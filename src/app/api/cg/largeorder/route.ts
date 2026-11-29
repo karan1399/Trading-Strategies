@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cgGet } from "@/lib/cg/client";
 import { BoundedMap } from "@/lib/cg/bounded";
-import { parseInterval, instrumentKeyOK } from "@/lib/cg/params";
+import { instrumentKeyOK, readIntervalParam, resolveInstrParam } from "@/lib/cg/params";
 import { fapiFetch } from "@/lib/live/fapi";
 import { hlCoinOf } from "@/lib/binance/aliases";
 import { microMapOf } from "@/lib/cg/micro";
@@ -96,11 +96,11 @@ async function fallbackLargeTrades(symbolKey: string): Promise<{ source: string;
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const hours = Math.min(Math.max(Number(sp.get("hours") ?? 24) || 24, 1), 24 * 30);
-  const interval = parseInterval(sp.get("interval"));
+  const interval = readIntervalParam(sp);
   if (!interval) {
     return NextResponse.json({ ok: false, error: "invalid interval" }, { status: 400 });
   }
-  const symbol = sp.get("symbol") ?? "Binance_BTCUSDT";
+  const symbol = resolveInstrParam(sp, "Binance_BTCUSDT");
   // instrument-key shape validation (see kline route)
   if (!instrumentKeyOK(symbol)) {
     return NextResponse.json({ ok: false, error: `invalid symbol ${symbol}` }, { status: 400 });

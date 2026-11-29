@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cgGet } from "@/lib/cg/client";
-import { parseInterval, clampLimit, instrumentKeyOK } from "@/lib/cg/params";
+import { clampLimit, instrumentKeyOK, readIntervalParam, resolveInstrParam } from "@/lib/cg/params";
 import { fetchBinCandles } from "@/lib/cg/fallbacks";
 import type { KlineRow, OiKlineRow } from "@/lib/cg/types";
 
@@ -9,12 +9,12 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const type = sp.get("type") === "oi" ? "oi_kline" : "kline";
-  const interval = parseInterval(sp.get("interval"));
+  const interval = readIntervalParam(sp);
   if (!interval) {
     return NextResponse.json({ ok: false, error: "invalid interval" }, { status: 400 });
   }
   const limit = clampLimit(sp.get("limit"), 300, 2880);
-  const symbol = sp.get("symbol") ?? "Binance_BTCUSDT";
+  const symbol = resolveInstrParam(sp, "Binance_BTCUSDT");
   if (!instrumentKeyOK(symbol)) {
     return NextResponse.json({ ok: false, error: `invalid symbol ${symbol}` }, { status: 400 });
   }

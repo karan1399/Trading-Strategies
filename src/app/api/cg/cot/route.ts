@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { perpMapOf } from "@/lib/cg/perpmap";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -52,7 +53,7 @@ function zscore(valsDesc: number[]): number | null {
 }
 
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "").toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "");
   if (!sym) return NextResponse.json({ ok: false, error: "missing sym" }, { status: 400 });
   const entry = perpMapOf(sym);
   if (!entry?.cot) {

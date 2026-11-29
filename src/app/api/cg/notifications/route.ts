@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { listFeed, feedStats } from "@/lib/cg/notify";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +17,7 @@ export async function GET(req: NextRequest) {
   const since = sp.get("since");
   const items = listFeed({
     sinceId: since != null && since !== "" ? Number(since) : undefined,
-    asset: sp.get("asset") ?? undefined,
+    asset: sp.get("asset")?.trim() || readSymParam(sp, "") || undefined,
     source: sp.get("source") ?? undefined,
     dir: sp.get("dir") ?? undefined,
     limit: Number(sp.get("limit") ?? 200) || 200,

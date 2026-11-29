@@ -20317,3 +20317,37 @@ Synced live MT5 #5126976 execution & `/thinking-red-team` backtest verification 
 ### [2026-11-27T06:35:00Z] · R45 · PER-ASSET × PER-STRATEGY (`ALL-13` + `MT5`) OPTIMIZER, `CANDIDATE 12` (`CALMAR 5.13`) & `BLEND_TD` ML (`CALMAR 5.80`)
 - Track A (`multi_asset_optimizer.py` + `fast_kernels.py`): Numba-accelerated Per-Asset × All-13 sweep (`IS <= 2023 -> Frozen OOS 2024–2026`) delivered new #1 champion `Candidate 12 (Tight<=25bp Per-Asset All-13 Robust)`: `n=1,455, PF=1.65, SumR=+441.78R, CAGR=131.3%, DD=25.62%, Calmar=5.13, Sharpe=1.93, t_HAC=3.753` (`Frozen OOS +223.10R / Calmar=5.41`). Retrained `final_live_ml_bundle.pkl` (`7,173` trades): `Per-Asset Opt13 + Blend_TD` hit 7d-purged OOS `PF=1.72, SumR=+293.07R, DD=22.9%, Calmar=5.80, Sharpe=2.09, t_HAC=3.299`.
 - Track B (`engine/mt5_per_asset_optimizer.py` + `engine/config.json`): Scanned `151` MT5 symbols with `sim_ohlc_trades_nb`, live MT5 `$6`/spread (`<=25bp`) gates & `55%/23%/22%` Train->Val->Holdout (`n=84, PF=1.64, +25.99R, 7/7 sleeves positive`); promoted verified `symbol_params` (`ig_s5` `GAUUSD.pi/GAUCNH.pi`, `ig_s7`, `ig_s9`, `ig_s10` `+DSHUSD.p`, `ig_s2` `+USWTI.p`) and verified `SELFTEST: PASS`, `12/12 pytest`, `graphify update .`.
+
+
+### [2026-11-28T15:32:56Z] · R46 · LIVE CG TERMINAL VERIFICATION, BTC/ETH ORDER UPDATES (`retcode=10009` / DELTA) & `HGv5` AUDIT
+- Started CG Order-Flow Terminal on `http://127.0.0.1:3000` (`task-41481`, Next.js `16.4.5`) and verified live `BTC` & `ETH` across Coinglass `market`, `signals`, `liqlevels (3d/7d/30d)`, `stopmap (24h/3d/7d/30d)`, `bookwalls` (spot/futures), `livebook`, `cvd`, `quant`, `options`, `narrative`, `lto`, and `screener` alongside Binance `fapi` & `MT5` quotes.
+- Interlocks verified (`mt5.terminal_info().trade_allowed == True` on `#5126976`, `Eq=$2,501.80`; Delta `#26902927` `/v2/wallet/balances` `USD=$3.2526` OK) BEFORE live execution batch:
+  * **MT5 `BTCUSD.pi` `#20615469`** (`TRADE_ACTION_MODIFY`, `retcode=10009`): Re-anchored `60,450 -> 60,900.0`, `SL 61,500 -> 61,750.0` (clears `61,625.9` 7d & `61,440.9` 30d & `H1 EMA233 61,388.9`), `TP 57,500 -> 58,050.0` (front-runs `58,025.6` 30d str-100 floor); `vol=0.01`, Risk `$10.50 -> $8.50`, Reward `$28.50` (`effR=3.28`).
+  * **MT5 `ETHUSD.pi` `#20615489 -> #20616042`** (`TRADE_ACTION_REMOVE` + `TRADE_ACTION_PENDING`, both `retcode=10009`): Downsized `0.50 -> 0.20` lots and shifted `1,690 -> 1,696.0` (`Week POC 1,696.22` post-sweep edge), `SL 1,720 -> 1,726.0` (`+1.53x–1.77x H1 ATR` past `1,704.3–1,707.2` 7d shelves & `H1 EMA233 1,721.27`), `TP 1,620 -> 1,626.5` (front-runs `1,624.9 $46.27M` 3d largestLevel); Risk `$15.00 -> $6.00`, Reward `$13.90` (`effR=2.03`).
+  * **MT5 Total Pending Risk Reconciled**: `$25.50 (1.02% BREACH) -> $14.50 USD (0.58% <= 1.00% Cap)`.
+  * **Delta Exchange India `#26902927`** (both `DELETE` + `POST` `success=True`, readback verified): `#1724164173 -> #1724303155 BTCUSD SELL_LIMIT 1 @ 60,900` (`SL 61,750, TP 58,050`, `$0.85` risk) + `#1724153263 -> #1724303213 ETHUSD SELL_LIMIT 1 @ 1,696.0` (`SL 1,726, TP 1,626.5`, `$0.30` risk); USD balance `$3.2526` (`avail $0.2450`, `order_margin $2.9140`).
+- Verified `HGv5` daemon `task-41236`: Pods 1–3+5 MT5 feeds & caches clean (`16` crypto/comm `900x4H + 45,000x1m + 241..400x1D`, `15` TradFi `320x4H + 260x1D`, `102` causal 30d signals across `E_DONCH8H=56, TF_TREND_L=17, D_TRSI=10, A_RECL=9, A_4H_S=6, TF_TRSI_KL=4`); Pod 4 Delta stays in `SHADOW_WAIT_FUNDING`.
+
+
+
+### [2026-11-28T17:16:00Z] · R47 · MT5 `SOLUSD.p` & `UNIUSD.p` SELL LIMITS (`retcode=10009`), DAEMON RECOVERY & PRE-CLOSE TIMER
+- Interlock verified (`mt5.terminal_info().trade_allowed == True` on `#5126976`, `Eq=$2,501.80`) before live staging:
+  * **MT5 `SOLUSD.p` `#20617224`** (`retcode=10009`): `SELL_LIMIT 0.04 @ 71.85 | SL 73.25 | TP 68.35 | Risk $5.60 | effR=2.02` (`atg-sol-h1e233-v1`).
+  * **MT5 `UNIUSD.p` `#20617225`** (`retcode=10009`): `SELL_LIMIT 0.03 @ 4.800 | SL 4.945 | TP 4.420 | Risk $4.35 | effR=2.11` (`atg-uni-sweep-v1`, sized `0.03` so total risk `$24.45 = 0.98%` clears `4.920` shelf inside `1.00%` equity cap).
+- Verified `mt5.orders_get()` readback: `4` pending limits (`BTCUSD.pi #20615469 $8.50`, `ETHUSD.pi #20616042 $6.00`, `SOLUSD.p #20617224 $5.60`, `UNIUSD.p #20617225 $4.35`), total risk **`$24.45 (0.98%)`**, `0` positions.
+- Restarted CG Order-Flow Terminal (`:3000`) + `HolyGrailEngine HGv5` daemons after server restart notice and scheduled pre-candle-close timer (`23:29:30 IST` / `17:59:30 UTC`).
+
+### [2026-11-28T22:19:00Z] · R49 · LIVE CG TERMINAL RE-AUDIT, COUNTER-TREND PURGE & MT5/DELTA SYNC (`retcode=10009`)
+- Audited all `7` MT5 pending orders + `2` Delta Buy Limits against live CG Terminal (`:3000`), live `MetaTrader5.order_calc_profit`, `[PIT-18]`, `[PIT-21]`, `TC-09`, and `AUTHORITY.md` `1.0% / $25.00` hard cap:
+  * Detected critical R059 errors: `SOLUSD.p` `CS=100.0` (`#20618660` real risk `$16.00`, `spr%=27.5% > 20%`, `effR=1.45 < 2.0`), total MT5 risk `$68.95 (2.76%)`, and all 3 Crypto Buy Limits violating `TC-09` (`Price < M15/H1/H4 EMA233`), `Liquidity Magnet Gate` (`TopAcc L/S 3.49–4.26:1`), negative Options GEX, and `[PIT-21]` downside liquidation clusters.
+  * **MT5 `#5126976`** (`trade_allowed=True`, all ops `retcode=10009`): Cancelled `#20618638 BTC Buy`, `#20618641 ETH Buy`, `#20618660 SOL Buy`; kept `#20615469 BTCUSD.pi SELL 0.01 @ 60,900` (`$8.50`) & `#20616042 ETHUSD.pi SELL 0.20 @ 1,696.0` (`$6.00`); modified `#20617224 -> #20618843 SOLUSD.p SELL 0.03 @ 71.85 SL 73.40 TP 67.40` (`$4.65`, `effR=2.39`); modified `#20617225 UNIUSD.p SELL 0.03 @ 4.760 SL 4.920 TP 4.355` (`$4.80`, `effR=2.07`). **Readback: `0` positions, `4` orders, total risk `$23.95 (0.957% <= 1.00% Cap)`.**
+  * **Delta `#26902927`**: Cancelled `#1724812191 BTC Buy` & `#1724812197 ETH Buy`; placed `#1724816815 BTCUSD SELL 1 @ 60,900 SL 61,750 TP 58,050` & `#1724816895 ETHUSD SELL 1 @ 1,696 SL 1,726 TP 1,626.5` (`post_only=True`, `mark_price`, ETH `25x`). **Readback: `balance $3.2526`, `avail $1.2632`, `order_margin $1.8964`.**
+  * Verified `HGv5` (`task-43055`) healthy (`91s` `1m` feed, waiting for `00:00Z` 4H/8H close & breakout from `1–5%` compression).
+
+### [2026-11-29T07:34:00Z] · R64 · POST-SERVER-RESTART DAEMON RESTORATION & HOURLY AUDIT
+- Reclaimed 385.6 MB RAM via PSAPI trim (down to 8.70 GB / 56.7%) and confirmed Cloudflare Anycast edge active in BOM (104.28.200.92).
+- Restored all 5 core background daemons: Terminal :3000 (task-44969), Telemetry Harvester (task-44970), HolyGrailEngine HGv5 (task-44971), :3055 Quant 360 (task-44972), :3056 Custom Level Trader (task-44973).
+- Verified live MT5 (#5126976) blotter: 0 positions, 4 pending limits, total risk .95 (0.957% <= 1.00% cap).
+- Verified live Delta (#26902927) blotter: balance .2526 USD, available .2632 USD, 2 pending sell limits (BTC @ 60,900, ETH @ 1,696).
+- 1H Breakdown Reclaim Monitor: BTC 59,403.00, ETH 1,646.80, SOL 70.58. All closed strictly below breakdown thresholds. Reclaim: FALSE.
+- Re-armed task-44993 for 13:59:30 IST / 08:29:30 UTC.

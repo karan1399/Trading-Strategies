@@ -21,6 +21,7 @@ import { aggVenues, liqVenues, pinCvdInstruments, symDecs } from "@/lib/cg/asset
 import { buildLiqModel, liqStats, type KeyLevel, type RawLiqPayload } from "@/lib/cg/liq-model";
 import { buildWallsModel, decodeRow, fetchAggregateWithDiscovery, type BookSnapshot } from "@/lib/cg/book-walls";
 import { getLivePrice } from "@/lib/live/server-price";
+import { readSymParam } from "@/lib/cg/params";
 import { BoundedMap } from "@/lib/cg/bounded";
 import type { KlineRow, LtoGroup, LtoSupport } from "@/lib/cg/types";
 
@@ -701,7 +702,7 @@ const TTL_MS = 60_000;
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "").trim().toUpperCase();
+  const sym = readSymParam(sp, "");
   if (!sym) return NextResponse.json({ ok: false, error: "missing ?sym" }, { status: 400 });
   if (!/^[A-Z0-9]{2,20}$/.test(sym)) {
     return NextResponse.json({ ok: false, error: `bad symbol shape ${sym}` }, { status: 400 });

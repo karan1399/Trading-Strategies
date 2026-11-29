@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""
+start_live_terminal.py — Single-Command Production Launcher (P3 Engine + Legend Pro UI)
+
+Starts both:
+  1. In-House Legend Pro HTTP & UI server (http://127.0.0.1:3057) with persistent SQLite WAL store
+  2. Closed-Candle P3 (`4H WT_LIQ_TREND_CONT` + `1H WT_LIQ_1H_CONT`) MT5 Execution / Dry-Run Worker
+
+Safety & Persistence Guarantees:
+  - Resets UI execution switch to OFF (DRY RUN · LOG ONLY) on every fresh launcher/PC reboot
+  - Persists switch changes across browser refreshes, plus all DRY/LIVE trades, PnL, and logs in
+    `engine/data/live_trades.db`
+  - Only punches real orders on Blueberry Markets MT5 #5126976 when UI switch is ON AND MT5 Algo
+    Trading button is green (`trade_allowed == True`); logs DRY paper trades otherwise
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+
+PKG_ROOT = Path(__file__).resolve().parent
+ROOT = PKG_ROOT.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from liquidation_terminal.engine.liq_fp_live_engine import LiqFpLiveEngine  # noqa: E402
+from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
+import liquidation_terminal.server.inhouse_liq_server as srv_mod  # noqa: E402
+
+P3_PURE_SETUPS = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Single-file P3 Live Engine + Legend Pro Terminal Launcher")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=3057)
+    ap.add_argument("--poll-sec", type=int, default=60)
+    ap.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
+    ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    ap.add_argument("--dry-once", action="store_true", help="Run one engine cycle synchronously and exit")
+    return ap
+
+
+def ensure_ui_built() -> None:
+    ui_dir = PKG_ROOT / "ui"
+    dist_js = ui_dir / "dist" / "app.js"
+    src_ts = ui_dir / "src" / "app.ts"
+    idx_html = ui_dir / "index.html"
+    newest_src = max(
+        src_ts.stat().st_mtime if src_ts.exists() else 0.0,
+        idx_html.stat().st_mtime if idx_html.exists() else 0.0,
+    )
+    if (not dist_js.exists()) or dist_js.stat().st_mtime < newest_src:
+        print("[Launcher] Building Legend UI bundle...", flush=True)
+        subprocess.run(["node", str(ui_dir / "build.mjs")], cwd=str(ROOT), check=True)
+
+
+def run_engine_loop(eng: LiqFpLiveEngine, poll_sec: int, stop_ev: threading.Event) -> None:
+    interval = max(15, int(poll_sec))
+    while not stop_ev.is_set():
+        try:
+            st = eng.step_once(dry=None)
+            ready = sum(1 for s in st.get("active_setups", []) if s.get("status") == "READY_SETUP")
+            mt5_s = st.get("mt5_status") or {}
+            print(
+                f"[{st.get('updated_at', '')}] mode={st.get('mode')} mt5={mt5_s.get('login')} "
+                f"eq=${float(st.get('equity_usd', 0.0)):.2f} risk=${float(st.get('book_risk_usd', 0.0)):.2f} "
+                f"ready={ready} actions={len(st.get('recent_actions', []))}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[P3Engine] cycle error: {exc}", flush=True)
+            if eng.store is not None:
+                eng.store.append_log("ERROR", "DRY", "ERROR", f"Engine cycle error: {exc}")
+        stop_ev.wait(timeout=interval)
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    store = LiveTradeStore(args.db_path)
+    store.reset_execution_on_boot()
+    srv_mod.set_live_store(store)
+
+    eng = LiqFpLiveEngine(store=store, setup_allowlist=P3_PURE_SETUPS)
+    if args.dry_once:
+        st = eng.step_once(dry=True)
+        print(f"[Launcher] dry-once complete: mode={st['mode']} setups={len(st.get('active_setups', []))}", flush=True)
+        store.close()
+        return 0
+
+    ensure_ui_built()
+    srv = srv_mod.ReusableThreadingHTTPServer((args.host, args.port), srv_mod.LiqHandler)
+    stop_ev = threading.Event()
+    worker = threading.Thread(target=run_engine_loop, args=(eng, args.poll_sec, stop_ev), daemon=True)
+    worker.start()
+
+    url = f"http://{args.host}:{args.port}/"
+    print(f"[P3 Live Terminal] Serving UI + P3 Engine at {url}", flush=True)
+    print(f"[P3 Live Terminal] SQLite DB: {args.db_path} | Initial switch: DRY RUN (OFF)", flush=True)
+    if not args.no_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[P3 Live Terminal] Shutting down cleanly...", flush=True)
+    finally:
+        stop_ev.set()
+        srv.shutdown()
+        srv.server_close()
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

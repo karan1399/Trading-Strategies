@@ -1,25 +1,28 @@
-"""Holy Grail Unified Dual-Venue Production Engine (`4_HGv4_Core+TRSI+TF_CS16_R1.00`).
+"""Holy Grail Unified Dual-Venue Production Engine (`5_HGv5_Pods1to5_Donch8H_CS14d`).
 
-End-to-end live-ready 4-Pod multi-asset architecture built on SovereignCoreEngine
-(24/7 Crypto + Friday 20:30 UTC Non-Crypto Flatten + Interlock-First Safety):
+End-to-end live-ready 5-Pod multi-asset architecture built on SovereignCoreEngine
+(24/7 Crypto + Friday 19:00/20:30 UTC Non-Crypto Flatten + Interlock-First Safety):
   1. Live Data Feed & Incremental Capture (`fapi.binance.com` 4H/1D/1m klines,
-     5m Open Interest, 8h Funding, WebSocket aggTrades, plus MT5 4H/D1 bars)
+     5m/4H Open Interest, 8h Funding, WebSocket aggTrades, plus MT5 4H/D1 bars)
      atomically persisted to `engine/data/live_cache/`.
-  2. Four Orthogonal Causal Signal Pods (non-blocking across sleeves/pods):
-     - Pod 1 (CORE): Sleeve A (4H Physics + Post-Liq Reclaim), Sleeve B (FOMC t+15m),
-       Sleeve C (Adaptive Volume-Clock) on 16 Crypto + Commodity CFDs (MT5)
+  2. Five Orthogonal Causal Signal Pods (non-blocking across sleeves/pods):
+     - Pod 1 (CORE): Sleeve A (4H Physics w/ REST Imb-Abstention + S18 Post-Liq Reclaim),
+       Sleeve B (FOMC t+15m), Sleeve C (Adaptive Volume-Clock) on 16 Crypto+Comm (MT5)
      - Pod 2 (KL_MR): S17 Kaminsky-Lo Triple-RSI Mean Reversion on Daily Crypto+Comm
        (`RSI5 > 50` exit, `12d` hold cap, `6x ATR` catastrophe SL scaled safely)
      - Pod 3 (TRADFI): `TF_TREND_L` (4H Trend Breakout) + `TF_TRSI_KL` (Daily Triple-RSI)
        across 15 MT5 TradFi Indices, Metals, Energy & G4 FX (auto Friday flatten)
-     - Pod 4 (CS_DELTA): `S19` Market-Neutral Funding Carry + 7d-1d Momentum across 27
+     - Pod 4 (CS_DELTA): `S19` Market-Neutral Funding Carry + 14d-1d Momentum across 27
        perps targeting `delta_exchange_india`, gated on `min_delta_equity_usd` ($250)
        with continuous live shadow signal & MTM tracking below threshold.
+     - Pod 5 (DONCH8H): `E_DONCH8H` Slow Donchian-55 CTA on strictly closed UTC `8H` bars
+       across 11 tight-spread MT5-executable cryptos (`0.75x` risk scale, `6.0%` priority-idle cap
+       so Pods 1-3 retain full `8.0%` book headroom).
   3. Live Pre-Trade Gate, Sizing & Execution (`BlueberryMarketsSVG-Live #5126976` + Delta):
-     - Terminal `trade_allowed`, expected login, & equity floor interlocks
-     - Pod-isolated non-blocking caps (`CORE:8 / KL_MR:4 / TRADFI:4`), max 1.0% SL risk
+     - Terminal `trade_allowed`, expected login, & equity floor interlocks (+ auto-rearm)
+     - Pod-isolated non-blocking caps (`CORE:8 / KL_MR:4 / TRADFI:4 / DONCH8H:4`), max 1.0% SL risk
      - Strict `spread <= 20% SL` & non-compressed `lots_for_risk` gate
-     - Atomic server-side bracket order (`send_bracket`) + `T4_Convex` / KL-RSI exits
+     - Atomic server-side bracket order (`send_bracket`) + closed-bar `T4_Convex` / KL-RSI exits
 
 Usage:
   python engine/holy_grail_engine.py --selftest
@@ -54,6 +57,8 @@ from scripts import delta_direct
 from strategies.core.indicators import wilder_atr
 from strategies.s17_kl_triple_rsi.strategy import exit_signal_at as s17_exit_at
 from strategies.s17_kl_triple_rsi.strategy import signal_at as s17_signal_at
+from strategies.s18_kl_flush_reclaim.strategy import exit_signal_at as s18_exit_at
+from strategies.s18_kl_flush_reclaim.strategy import signal_at as s18_signal_at
 from strategies.s19_cs_carry_momentum.strategy import compute_target_weights as s19_target_weights
 
 DEFAULT_CONFIG_PATH = ROOT / "engine" / "config_holy_grail.json"
@@ -126,6 +131,26 @@ def is_friday_close_ts(ts_sec: int) -> bool:
     return (dt.hour > 20) or (dt.hour == 20 and dt.minute >= 30)
 
 
+def _safe_read_parquet(path: Path | None, *, unlink_corrupt: bool = False) -> pd.DataFrame:
+    """Read a parquet cache cleanly; unlink only rebuildable live caches on corruption."""
+    if path is None or not path.is_file():
+        return pd.DataFrame()
+    try:
+        return pd.read_parquet(path)
+    except Exception as exc:
+        if unlink_corrupt:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(
+            f"[parquet-heal] unreadable parquet {path}: {exc}"
+            + (" (unlinked)" if unlink_corrupt else ""),
+            flush=True,
+        )
+        return pd.DataFrame()
+
+
 def _atomic_write_parquet(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".parquet.tmp")
@@ -169,13 +194,18 @@ def fetch_binance_klines(
     return pd.DataFrame(rows)
 
 
-def fetch_binance_oi_and_funding(sym: str, oi_limit: int = 100, timeout: int = 10) -> tuple[pd.DataFrame, float]:
-    """Fetch live 5m Open Interest USD history & current perpetual funding rate (bps)."""
+def fetch_binance_oi_and_funding(
+    sym: str,
+    oi_limit: int = 100,
+    timeout: int = 10,
+    period: str = "5m",
+) -> tuple[pd.DataFrame, float]:
+    """Fetch live Binance Open Interest USD history (`period` e.g. '5m' or '4h') & spot funding (bps)."""
     oi_rows = []
     try:
         r_oi = requests.get(
             f"{FAPI_BASE}/futures/data/openInterestHist",
-            params={"symbol": sym.upper(), "period": "5m", "limit": int(oi_limit)},
+            params={"symbol": sym.upper(), "period": period, "limit": int(oi_limit)},
             timeout=timeout,
         )
         if r_oi.ok:
@@ -197,6 +227,126 @@ def fetch_binance_oi_and_funding(sym: str, oi_limit: int = 100, timeout: int = 1
     return df_oi, fund_bp
 
 
+def fetch_binance_funding_history(sym: str, limit: int = 60, timeout: int = 10) -> pd.DataFrame:
+    """Fetch real settled 8h funding rate history (bps) from Binance Futures REST."""
+    rows = []
+    try:
+        r_f = requests.get(
+            f"{FAPI_BASE}/fapi/v1/fundingRate",
+            params={"symbol": sym.upper(), "limit": int(limit)},
+            timeout=timeout,
+        )
+        if r_f.ok:
+            for item in r_f.json():
+                rows.append({
+                    "ts": int(item["fundingTime"]) // 1000,
+                    "fund_bp": float(item["fundingRate"]) * 10000.0,
+                })
+    except Exception:
+        pass
+    return pd.DataFrame(rows).sort_values("ts").reset_index(drop=True) if rows else pd.DataFrame(columns=["ts", "fund_bp"])
+
+
+def _compute_1m_4h_poc_map(k1: pd.DataFrame, sym: str = "") -> dict[int, float]:
+    """Reconstruct approximate 4H Point-of-Control price from closed 1m volume profile (r ~ 0.9999)."""
+    if k1.empty or "bar_1m" not in k1.columns or "close" not in k1.columns:
+        return {}
+    c1 = k1["close"].to_numpy(float)
+    v1 = k1["volume"].to_numpy(float) if "volume" in k1.columns else np.ones(len(k1), dtype=float)
+    ts1 = k1["bar_1m"].to_numpy(np.int64)
+    tb_arr = np.fromiter(
+        (5.0 if sym.upper() == "BTCUSDT" else core.compute_adaptive_tick_bucket(float(px)) for px in c1),
+        dtype=float,
+        count=len(c1),
+    )
+    tb_arr = np.where(np.isfinite(tb_arr) & (tb_arr > 0), tb_arr, 1e-4)
+    pb = np.floor(c1 / tb_arr) * tb_arr
+    ts4 = (ts1 // 14400) * 14400
+    counts = pd.DataFrame({"ts4": ts4, "c": 1}).groupby("ts4")["c"].sum()
+    full_ts4 = set(counts[counts >= 180].index.to_numpy(np.int64).tolist())
+    if not full_ts4:
+        return {}
+    grp = (
+        pd.DataFrame({"ts4": ts4, "pb": pb, "v": np.maximum(v1, 0.0)})
+        .groupby(["ts4", "pb"], as_index=False)["v"]
+        .sum()
+        .sort_values(["ts4", "v"], ascending=[True, False])
+        .drop_duplicates("ts4")
+    )
+    return {int(r["ts4"]): float(r["pb"]) for _, r in grp.iterrows() if int(r["ts4"]) in full_ts4}
+
+
+def _enrich_oi_funding_from_disk_and_rest(
+    sym: str,
+    df4: pd.DataFrame,
+    oi_4h: pd.DataFrame | None = None,
+    f8_hist: pd.DataFrame | None = None,
+    spot_fund_bp: float | None = None,
+) -> pd.DataFrame:
+    """Attach genuine point-in-time Open Interest changes (`oi_chg_6b`) and 8h `fund_bp`."""
+    if df4.empty:
+        return df4
+    d = df4.sort_values("ts").reset_index(drop=True).copy()
+    if "end_ts" not in d.columns:
+        d["end_ts"] = d["ts"].astype(np.int64) + 14400
+    d["end_ts"] = d["end_ts"].astype(np.int64)
+
+    oi_parts = []
+    disk_oi_p = FP_DATA_DIR / f"{sym}_metrics_5m_full.parquet"
+    if disk_oi_p.is_file():
+        try:
+            d_oi = pd.read_parquet(disk_oi_p, columns=["ts", "oi_usd"]).dropna()
+            d_oi["ts"] = d_oi["ts"].astype(np.int64)
+            oi_parts.append(d_oi[["ts", "oi_usd"]])
+        except Exception:
+            pass
+    if oi_4h is not None and not oi_4h.empty:
+        oi_parts.append(oi_4h[["ts", "oi_usd"]].dropna())
+    if oi_parts:
+        oi_all = pd.concat(oi_parts, ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts")
+        for col in ("oi_usd", "oi_chg_6b", "m_ts"):
+            if col in d.columns:
+                d = d.drop(columns=[col])
+        d = pd.merge_asof(
+            d.sort_values("end_ts"),
+            oi_all.rename(columns={"ts": "m_ts"}),
+            left_on="end_ts", right_on="m_ts", direction="backward", tolerance=14400,
+        )
+        d["oi_chg_6b"] = d["oi_usd"].pct_change(6).fillna(0.0) * 100.0
+    elif "oi_chg_6b" not in d.columns:
+        d["oi_chg_6b"] = 0.0
+
+    f_parts = []
+    disk_f_p = FP_DATA_DIR / f"{sym}_funding_8h.parquet"
+    if disk_f_p.is_file():
+        try:
+            d_f = pd.read_parquet(disk_f_p).dropna()
+            rc = "funding_rate" if "funding_rate" in d_f.columns else ("fundingRate" if "fundingRate" in d_f.columns else d_f.columns[1])
+            f_parts.append(pd.DataFrame({"ts": d_f["ts"].astype(np.int64), "fund_bp": d_f[rc].astype(float) * 10000.0}))
+        except Exception:
+            pass
+    if f8_hist is not None and not f8_hist.empty:
+        f_parts.append(f8_hist[["ts", "fund_bp"]].dropna())
+    if f_parts:
+        f_all = pd.concat(f_parts, ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts")
+        for col in ("fund_bp", "f_ts"):
+            if col in d.columns:
+                d = d.drop(columns=[col])
+        d = pd.merge_asof(
+            d.sort_values("end_ts"),
+            f_all.rename(columns={"ts": "f_ts"}),
+            left_on="end_ts", right_on="f_ts", direction="backward", tolerance=28800,
+        )
+        if spot_fund_bp is not None and np.isfinite(spot_fund_bp):
+            d["fund_bp"] = d["fund_bp"].fillna(float(spot_fund_bp))
+        else:
+            d["fund_bp"] = d["fund_bp"].fillna(0.0)
+    elif "fund_bp" not in d.columns:
+        d["fund_bp"] = float(spot_fund_bp) if spot_fund_bp is not None else 0.0
+
+    return d.sort_values("ts").reset_index(drop=True)
+
+
 def sync_live_symbol_feeds(
     sym: str,
     live_dir: Path = DEFAULT_LIVE_CACHE_DIR,
@@ -206,60 +356,62 @@ def sync_live_symbol_feeds(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Maintain incrementally captured live 4H, 1m & 5m-OI frames pinned up to now_ts.
 
-    Splices historical footprint parquet cache with REST incremental closed bars
-    and atomic disk persistence under `live_dir` for uninterrupted capture.
+    Splices historical footprint parquet cache with REST incremental closed bars,
+    real 4H OI history, real 8h settled funding history, and 1m-derived POC fallback.
     """
     cur_ts = int(now_ts if now_ts is not None else time.time())
     cur_ms = (cur_ts - 3) * 1000  # 3s exchange clock-skew guard: never ingest a still-forming bar
     live_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load & update 4H bars + OI + Funding
+    # 1. Load & update 4H bars + real OI + Funding history
     live_4h_p = live_dir / f"{sym}_4h_live.parquet"
     hist_4h_p = CACHE_4H_DIR / f"{sym}_4h.parquet"
-    base_4h = pd.read_parquet(live_4h_p) if live_4h_p.is_file() else (pd.read_parquet(hist_4h_p) if hist_4h_p.is_file() else pd.DataFrame())
+    raw_hist_4h = _safe_read_parquet(hist_4h_p)
+    hist_fp_df = raw_hist_4h.sort_values("ts").tail(900).reset_index(drop=True) if not raw_hist_4h.empty else pd.DataFrame()
+    hist_fp_max_ts = int(hist_fp_df["ts"].max()) if not hist_fp_df.empty else -1
+    base_4h = _safe_read_parquet(live_4h_p, unlink_corrupt=True)
+    if base_4h.empty:
+        base_4h = hist_fp_df.copy()
     if not base_4h.empty:
-        base_4h = base_4h.sort_values("ts").tail(600).reset_index(drop=True)
+        if not hist_fp_df.empty and len(base_4h) < 880:
+            base_4h = pd.concat([hist_fp_df, base_4h], ignore_index=True).drop_duplicates("ts", keep="last")
+        base_4h = base_4h.sort_values("ts").tail(900).reset_index(drop=True)
 
     m5_df = pd.DataFrame(columns=["ts", "oi_usd"])
     fund_bp = 0.0
     if enable_rest:
         try:
             rest4 = fetch_binance_klines(sym, "4h", limit=300, now_ms=cur_ms)
-            m5_df, fund_bp = fetch_binance_oi_and_funding(sym, oi_limit=100)
+            oi_4h, fund_bp = fetch_binance_oi_and_funding(sym, oi_limit=200, period="4h")
+            m5_df, _ = fetch_binance_oi_and_funding(sym, oi_limit=300, period="5m")
+            f8_df = fetch_binance_funding_history(sym, limit=60)
             if not rest4.empty:
                 rest4 = rest4.rename(columns={"ts_open": "ts", "ts_close": "end_ts"})
                 rest4["d_pct"] = np.where(rest4["v"] > 0, (rest4["bv"] - rest4["sv"]) / rest4["v"] * 100.0, 0.0)
-                rest4["buy_imb"] = 0
-                rest4["sell_imb"] = 0
-                rest4["fund_bp"] = fund_bp
-                if not m5_df.empty:
-                    rest4 = pd.merge_asof(
-                        rest4.sort_values("end_ts"),
-                        m5_df.rename(columns={"ts": "m_ts"}),
-                        left_on="end_ts", right_on="m_ts", direction="backward", tolerance=14400,
-                    )
-                    rest4["oi_chg_6b"] = rest4["oi_usd"].pct_change(6).fillna(0.0) * 100.0
-                else:
-                    rest4["oi_usd"] = np.nan
-                    rest4["oi_chg_6b"] = 0.0
+                rest4["buy_imb"] = np.nan
+                rest4["sell_imb"] = np.nan
+                rest4["poc"] = np.nan
+                rest4 = _enrich_oi_funding_from_disk_and_rest(sym, rest4, oi_4h=oi_4h, f8_hist=f8_df, spot_fund_bp=fund_bp)
 
                 if base_4h.empty:
                     base_4h = rest4
                 else:
-                    keep_cols = ["ts", "end_ts", "o", "h", "l", "c", "v", "bv", "sv", "nt", "d_pct", "buy_imb", "sell_imb", "oi_chg_6b", "fund_bp"]
+                    keep_cols = ["ts", "end_ts", "o", "h", "l", "c", "v", "bv", "sv", "nt", "d_pct", "buy_imb", "sell_imb", "poc", "oi_chg_6b", "fund_bp"]
                     for col in keep_cols:
                         if col not in base_4h.columns:
-                            base_4h[col] = 0.0
+                            base_4h[col] = np.nan if col in {"buy_imb", "sell_imb", "poc"} else 0.0
                         if col not in rest4.columns:
-                            rest4[col] = 0.0
-                    # Preserve historical footprint imbalances for old cached timestamps; append/update recent bars
-                    old_max_ts = int(base_4h["ts"].max())
-                    comb4 = pd.concat([base_4h[keep_cols], rest4[rest4["ts"] >= old_max_ts - 86400][keep_cols]], ignore_index=True)
-                    base_4h = comb4.drop_duplicates("ts", keep="first").sort_values("ts").tail(600).reset_index(drop=True)
-                    # Always refresh the newest closed bars > old_max_ts
-                    newer = rest4[rest4["ts"] > old_max_ts][keep_cols]
-                    if not newer.empty:
-                        base_4h = pd.concat([base_4h[base_4h["ts"] <= old_max_ts], newer], ignore_index=True).sort_values("ts").tail(600).reset_index(drop=True)
+                            rest4[col] = np.nan if col in {"buy_imb", "sell_imb", "poc"} else 0.0
+                    # Preserve historical tick-footprint bars (<= hist_fp_max_ts); refresh REST tail so fixed OI/funding/NaN-imbalance self-heal
+                    if hist_fp_max_ts >= 0:
+                        fp_part = base_4h[base_4h["ts"] <= hist_fp_max_ts][keep_cols]
+                        rest_min_new = max(hist_fp_max_ts + 1, int(rest4["ts"].min()))
+                        tail_old = base_4h[(base_4h["ts"] > hist_fp_max_ts) & (base_4h["ts"] < rest_min_new)][keep_cols]
+                        rest_new = rest4[rest4["ts"] > hist_fp_max_ts][keep_cols]
+                        fp_part = _enrich_oi_funding_from_disk_and_rest(sym, fp_part, oi_4h=oi_4h, f8_hist=f8_df, spot_fund_bp=fund_bp) if not fp_part.empty else fp_part
+                        base_4h = pd.concat([fp_part, tail_old, rest_new], ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts").tail(900).reset_index(drop=True)
+                    else:
+                        base_4h = pd.concat([base_4h[keep_cols], rest4[keep_cols]], ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts").tail(900).reset_index(drop=True)
                 _atomic_write_parquet(base_4h, live_4h_p)
         except Exception:
             pass
@@ -267,12 +419,13 @@ def sync_live_symbol_feeds(
     # 2. Load & increment 1m bars (~28 days tail for exact Volume-Clock 20d adaptive warmup)
     live_1m_p = live_dir / f"{sym}_1m_live.parquet"
     hist_1m_p = FP_DATA_DIR / f"{sym}_klines_1m.parquet"
-    if live_1m_p.is_file():
-        k1 = pd.read_parquet(live_1m_p)
-    elif hist_1m_p.is_file():
-        k1 = pd.read_parquet(hist_1m_p).sort_values("bar_1m").tail(42000).reset_index(drop=True)
-    else:
-        k1 = pd.DataFrame(columns=["bar_1m", "open", "high", "low", "close", "volume", "taker_buy_vol", "count"])
+    k1 = _safe_read_parquet(live_1m_p, unlink_corrupt=True)
+    if k1.empty:
+        raw_h1 = _safe_read_parquet(hist_1m_p)
+        if not raw_h1.empty:
+            k1 = raw_h1.sort_values("bar_1m").tail(42000).reset_index(drop=True)
+        else:
+            k1 = pd.DataFrame(columns=["bar_1m", "open", "high", "low", "close", "volume", "taker_buy_vol", "count"])
 
     if enable_rest:
         try:
@@ -313,8 +466,9 @@ def sync_live_symbol_feeds(
         ws_p = (ws_dir / f"{sym}_ws_1m_fp.parquet") if ws_dir is not None else None
         if ws_p is not None and ws_p.is_file():
             try:
-                wdf = pd.read_parquet(ws_p)
-                wdf = wdf[wdf["bar_1m"] <= cur_ts - 60]
+                wdf = _safe_read_parquet(ws_p, unlink_corrupt=True)
+                if not wdf.empty:
+                    wdf = wdf[wdf["bar_1m"] <= cur_ts - 60]
                 if not wdf.empty:
                     wg = wdf.groupby("bar_1m", as_index=False).agg(
                         open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"),
@@ -333,6 +487,21 @@ def sync_live_symbol_feeds(
                     )
             except Exception:
                 pass
+
+    # Populate missing 4H `poc` cleanly from closed 1m volume profile (r ~ 0.9999) when REST bars lack footprint POC
+    if enable_rest and not base_4h.empty and not k1.empty:
+        if "poc" not in base_4h.columns:
+            base_4h["poc"] = np.nan
+        miss_poc = ~np.isfinite(base_4h["poc"].to_numpy(float))
+        if miss_poc.any():
+            poc_map = _compute_1m_4h_poc_map(k1, sym=sym)
+            if poc_map:
+                mapped = base_4h.loc[miss_poc, "ts"].astype(np.int64).map(poc_map)
+                base_4h.loc[miss_poc, "poc"] = mapped.to_numpy(float)
+                try:
+                    _atomic_write_parquet(base_4h, live_4h_p)
+                except Exception:
+                    pass
 
     return base_4h, k1, m5_df
 
@@ -371,7 +540,7 @@ def compute_4h_physics_features(df4: pd.DataFrame, btc_df4: pd.DataFrame | None 
             d["avg_sz_rk"] = pd.Series(avg_sz).rolling(120, min_periods=30).rank(pct=True)
         else:
             d["avg_sz_rk"] = 0.5
-    for col, fallback in (("buy_imb", 0), ("sell_imb", 0), ("oi_chg_6b", 0.0), ("fund_bp", 0.0)):
+    for col, fallback in (("buy_imb", np.nan), ("sell_imb", np.nan), ("poc", np.nan), ("oi_chg_6b", 0.0), ("fund_bp", 0.0)):
         if col not in d.columns:
             d[col] = fallback
 
@@ -402,22 +571,46 @@ def compute_4h_physics_features(df4: pd.DataFrame, btc_df4: pd.DataFrame | None 
     else:
         d["btc_bull"] = (d["c"] > d["ema233"]).to_numpy(bool)
 
+    d["has_imb"] = np.isfinite(d["buy_imb"].to_numpy(float)) & np.isfinite(d["sell_imb"].to_numpy(float))
     p1 = (d["was_sq"] | (d["hurst_4h"] > 0.52)).astype(int)
     p2 = ((d["d_pct"] > 5.0) & (d["vol_rel20"] > 1.3)).astype(int)
-    p3 = ((d["avg_sz_rk"] > 0.60) & (d["buy_imb"] >= 1)).astype(int)
+    p3 = np.where(d["has_imb"], ((d["avg_sz_rk"] > 0.60) & (d["buy_imb"] >= 1)).astype(int), 0)
     p4 = (d["vr4"] > 1.05).astype(int)
     p5 = ((d["oi_chg_6b"] > 1.5) & (d["fund_bp"] <= 1.2)).fillna(False).astype(int)
     d["sc_long"] = p1 + p2 + p3 + p4 + p5
 
     s2 = ((d["d_pct"] < -5.0) & (d["vol_rel20"] > 1.3)).astype(int)
-    s3 = ((d["avg_sz_rk"] > 0.60) & (d["sell_imb"] >= 1)).astype(int)
+    s3 = np.where(d["has_imb"], ((d["avg_sz_rk"] > 0.60) & (d["sell_imb"] >= 1)).astype(int), 0)
     s5 = ((d["oi_chg_6b"] > 1.5) & (d["fund_bp"] >= -0.5)).fillna(False).astype(int)
     d["sc_short"] = p1 + s2 + s3 + p4 + s5
     return d
 
 
+def _df4_to_s18_fp(df4_feat: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Build causal numpy dict expected by `s18_kl_flush_reclaim`."""
+    n = len(df4_feat)
+    fp = {
+        "atr20": df4_feat["atr"].to_numpy(float),
+        "vwz48": df4_feat["vwz48"].to_numpy(float),
+        "oi_chg_6b": df4_feat["oi_chg_6b"].to_numpy(float) if "oi_chg_6b" in df4_feat else np.zeros(n),
+        "vol_rel20": df4_feat["vol_rel20"].to_numpy(float) if "vol_rel20" in df4_feat else np.ones(n),
+        "clv": df4_feat["clv"].to_numpy(float),
+        "d_pct": df4_feat["d_pct"].to_numpy(float),
+        "poc": df4_feat["poc"].to_numpy(float) if "poc" in df4_feat else np.full(n, np.nan),
+    }
+    return fp
+
+
+def eval_s18_exit_latest(df4_feat: pd.DataFrame) -> bool:
+    """Return True strictly on the latest closed 4H bar when S18 reclaims fair value (`vwz48>=0` or `c>=poc`)."""
+    if df4_feat.empty or len(df4_feat) < 50:
+        return False
+    c = df4_feat["c"].to_numpy(float)
+    return bool(s18_exit_at(c, len(df4_feat) - 1, extra={"fp": _df4_to_s18_fp(df4_feat)}))
+
+
 def eval_4h_physics_latest(df4_feat: pd.DataFrame, sym: str, is_comm: bool = False) -> list[dict[str, Any]]:
-    """Evaluate Sleeve A signals cleanly on the latest CLOSED 4H bar only."""
+    """Evaluate Sleeve A (`A_4H_L`, `A_4H_S`) & S18 Kaminsky-Lo (`A_RECL`) on the latest CLOSED 4H bar."""
     if df4_feat.empty or len(df4_feat) < 245:
         return []
     row = df4_feat.iloc[-1]
@@ -430,28 +623,37 @@ def eval_4h_physics_latest(df4_feat: pd.DataFrame, sym: str, is_comm: bool = Fal
         (float(row["vol_rel20"]) > 2.0 and float(row["clv"]) > 0.0)
         or (float(row["oi_chg_6b"]) < -6.0 and float(row["clv"]) > -0.2)
     )
+    has_imb = bool(row.get("has_imb", True))
+    req_long = 3 if has_imb else 2
+    req_short = 4 if has_imb else 3
     signals: list[dict[str, Any]] = []
 
-    if bool(row["brk_up20"]) and bool(row["ema_bull"]) and bool(row["btc_bull"]) and float(row["clv"]) > 0.15 and int(row["sc_long"]) >= 3:
+    if bool(row["brk_up20"]) and bool(row["ema_bull"]) and bool(row["btc_bull"]) and float(row["clv"]) > 0.15 and int(row["sc_long"]) >= req_long:
         signals.append({
             "sym": sym, "sleeve": "A_4H_L", "family": "A", "side": 1, "ts_sig": ts_sig, "tf": "4H",
             "ref_px": px, "atr": ai, "sl_dist": 2.5 * ai, "short_ratchet": False, "climax_warn": False, "is_comm": is_comm,
         })
-    if bool(row["brk_dn20"]) and bool(row["ema_bear"]) and float(row["clv"]) < -0.15 and int(row["sc_short"]) >= 4:
+    if bool(row["brk_dn20"]) and bool(row["ema_bear"]) and float(row["clv"]) < -0.15 and int(row["sc_short"]) >= req_short:
         signals.append({
             "sym": sym, "sleeve": "A_4H_S", "family": "A", "side": -1, "ts_sig": ts_sig, "tf": "4H",
             "ref_px": px, "atr": ai, "sl_dist": 2.5 * ai, "short_ratchet": True, "climax_warn": sh_warn, "is_comm": is_comm,
         })
-    if (
-        float(row["vwz48"]) < -1.8
-        and float(row["oi_chg_6b"]) < -7.0
-        and float(row["vol_rel20"]) > 1.5
-        and float(row["clv"]) > 0.1
-        and float(row["d_pct"]) > 0.0
-    ):
+
+    idx_last = len(df4_feat) - 1
+    o_a = df4_feat["o"].to_numpy(float)
+    h_a = df4_feat["h"].to_numpy(float)
+    l_a = df4_feat["l"].to_numpy(float)
+    c_a = df4_feat["c"].to_numpy(float)
+    atr_a = df4_feat["atr"].to_numpy(float)
+    s18_sig = s18_signal_at(o_a, h_a, l_a, c_a, None, atr_a, idx_last, {}, extra={"fp": _df4_to_s18_fp(df4_feat)})
+    if s18_sig is not None:
         signals.append({
             "sym": sym, "sleeve": "A_RECL", "family": "A", "side": 1, "ts_sig": ts_sig, "tf": "4H",
-            "ref_px": px, "atr": ai, "sl_dist": 2.5 * ai, "short_ratchet": False, "climax_warn": False, "is_comm": is_comm,
+            "ref_px": px, "atr": ai, "sl_dist": float(s18_sig["cat_rd"]),
+            "risk_scale": float(s18_sig["risk_scale"]),
+            "kl_nosl": True,
+            "max_hold_sec": int(s18_sig["max_hold"]) * 14400,
+            "short_ratchet": False, "climax_warn": False, "is_comm": is_comm,
         })
     return signals
 
@@ -623,7 +825,7 @@ def eval_fomc_15m_aligned(
     k1 = k1_df.sort_values("bar_1m").reset_index(drop=True)
     ts_a = k1["bar_1m"].to_numpy(np.int64)
     i0 = int(np.searchsorted(ts_a, fomc_ts))
-    if i0 < 1440 or i0 + 14 >= len(k1):
+    if i0 < 1440 or i0 + 14 >= len(k1) or abs(int(ts_a[i0]) - int(fomc_ts)) > 120:
         return None
     p0 = float(k1["open"].iloc[i0])
     p15 = float(k1["close"].iloc[i0 + 14])
@@ -711,7 +913,7 @@ def sync_binance_daily_closed(
     cur_ms = (cur_ts - 3) * 1000  # 3s exchange clock-skew guard: never ingest a still-forming bar
     live_dir.mkdir(parents=True, exist_ok=True)
     live_1d_p = live_dir / f"{sym}_1d_live.parquet"
-    base = pd.read_parquet(live_1d_p) if live_1d_p.is_file() else pd.DataFrame()
+    base = _safe_read_parquet(live_1d_p, unlink_corrupt=True)
 
     if base.empty:
         hist_4h_p = CACHE_4H_DIR / f"{sym}_4h.parquet"
@@ -802,7 +1004,7 @@ def sync_mt5_bars(
                     return out
         except Exception:
             pass
-    return pd.read_parquet(cache_p) if cache_p.is_file() else pd.DataFrame()
+    return _safe_read_parquet(cache_p, unlink_corrupt=True)
 
 
 def eval_tradfi_4h_latest(
@@ -881,28 +1083,105 @@ def eval_kl_triple_rsi_latest(
     return cand, exit_now
 
 
+def resample_4h_to_8h_closed(df4: pd.DataFrame, don_len: int = 55) -> pd.DataFrame:
+    """Resample closed 4H OHLC bars into strictly complete closed UTC 8H bars (`count == 2`)."""
+    if df4.empty or len(df4) < 10:
+        return pd.DataFrame()
+    d = df4.sort_values("ts").drop_duplicates("ts", keep="last")
+    ts4 = d["ts"].to_numpy(np.int64)
+    b8 = (ts4 // 28800) * 28800
+    agg = pd.DataFrame({
+        "ts": b8, "o": d["o"].to_numpy(float), "h": d["h"].to_numpy(float),
+        "l": d["l"].to_numpy(float), "c": d["c"].to_numpy(float), "orig_ts": ts4,
+    }).groupby("ts", sort=True, as_index=False).agg(
+        o=("o", "first"), h=("h", "max"), l=("l", "min"), c=("c", "last"), n=("orig_ts", "count")
+    )
+    # Only emit strictly complete 8H buckets (both 4H halves closed) — prevents half-formed lookahead
+    agg = agg[agg["n"] == 2].sort_values("ts").reset_index(drop=True)
+    if agg.empty:
+        return agg
+    agg["end_ts"] = agg["ts"].to_numpy(np.int64) + 28800
+    h = agg["h"].to_numpy(float)
+    l = agg["l"].to_numpy(float)
+    c = agg["c"].to_numpy(float)
+    agg["atr"] = wilder_atr(h, l, c, 14)
+    agg["ema89"] = pd.Series(c).ewm(span=89, adjust=False).mean().to_numpy(float)
+    agg["ema233"] = pd.Series(c).ewm(span=233, adjust=False).mean().to_numpy(float)
+    agg["clv"] = np.where((h - l) > 1e-12, (2.0 * c - h - l) / (h - l), 0.0)
+    agg["hh"] = pd.Series(h).shift(1).rolling(int(don_len)).max().to_numpy(float)
+    agg["ll"] = pd.Series(l).shift(1).rolling(int(don_len)).min().to_numpy(float)
+    return agg
+
+
+def eval_donch8h_latest(
+    f8: pd.DataFrame,
+    sym: str,
+    params: dict[str, Any] | None = None,
+    mt5_symbol: str | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate Pod 5 causal Donch55_CTA @ 8H (`E_DONCH8H`) on latest complete closed 8H bar."""
+    if f8.empty or len(f8) < 245:
+        return []
+    row = f8.iloc[-1]
+    ai = float(row["atr"])
+    if not (np.isfinite(ai) and ai > 0 and np.isfinite(row["hh"]) and np.isfinite(row["ll"])):
+        return []
+    dp = params or {}
+    clv_min = float(dp.get("clv_min", 0.10))
+    sl_atr = float(dp.get("sl_atr", 2.5))
+    risk_scale = float(dp.get("risk_scale", 0.75))
+    c_i = float(row["c"])
+    h_i = float(row["h"])
+    l_i = float(row["l"])
+    e89 = float(row["ema89"])
+    e233 = float(row["ema233"])
+    clv = float(row["clv"])
+    ts_sig = int(row.get("end_ts", int(row["ts"]) + 28800))
+
+    side = 0
+    if h_i > float(row["hh"]) and c_i > e89 > e233 and clv > clv_min:
+        side = 1
+    elif l_i < float(row["ll"]) and c_i < e89 < e233 and clv < -clv_min:
+        side = -1
+    if side == 0:
+        return []
+    return [{
+        "sym": sym, "mt5_symbol": mt5_symbol or sym, "sleeve": "E_DONCH8H", "family": "E", "pod": "DONCH8H",
+        "side": side, "ts_sig": ts_sig, "tf": "8H", "ref_px": c_i, "atr": ai,
+        "sl_dist": sl_atr * ai, "risk_scale": risk_scale, "kl_nosl": False,
+        "short_ratchet": False, "climax_warn": False, "is_comm": False,
+    }]
+
+
 def holy_grail_portfolio_gate(
     cand: dict[str, Any],
     active: list[dict[str, Any]],
     governor: dict[str, Any],
     macro_events: list[int],
     now_ts: int,
+    session_policy: dict[str, Any] | None = None,
+    open_risk_pct: float | None = None,
 ) -> tuple[bool, str]:
-    """Enforce non-blocking pod/sleeve gate, concurrency caps, Friday cutoff & macro blackouts."""
+    """Enforce non-blocking pod/sleeve gate, Pod 5 idle risk reservation, Friday cutoff & macro blackouts."""
     sym = cand["sym"]
     fam = cand["family"]
     pod = cand.get("pod", "CORE")
     side = int(cand["side"])
     is_non_crypto = bool(cand.get("is_comm", False) or pod == "TRADFI")
 
-    if is_non_crypto and is_friday_close_ts(now_ts):
+    sched_state = sc.non_crypto_schedule_state(now_ts, {"session_policy": session_policy} if session_policy else None)
+    if is_non_crypto and (is_friday_close_ts(now_ts) or sched_state in {"FRIDAY_CUTOFF", "FRIDAY_CLOSE", "WEEKEND_BLACKOUT"}):
         return False, "FRIDAY_COMMODITY_BLACKOUT"
     if fam in ("A", "C", "TF") and is_in_macro_blackout(now_ts, macro_events):
         return False, "MACRO_PRE_EVENT_BLACKOUT"
+    if pod == "DONCH8H" and open_risk_pct is not None:
+        max_pod5_risk = float((governor.get("donch8h_params") or {}).get("max_book_risk_pct", 6.0))
+        if float(open_risk_pct) >= max_pod5_risk:
+            return False, "MAX_POD_RISK_RESERVED"
     pod_caps = governor.get("pod_caps") or {}
     if pod in pod_caps and sum(1 for a in active if a.get("pod", "CORE") == pod) >= int(pod_caps[pod]):
         return False, f"MAX_POD_{pod}"
-    if len(active) >= int(governor.get("max_global", 16)):
+    if len(active) >= int(governor.get("max_global", 20)):
         return False, "MAX_GLOBAL_CONCURRENCY"
     if sum(1 for a in active if a["sym"] == sym) >= int(governor.get("max_per_asset", 2)):
         return False, "MAX_PER_ASSET"
@@ -915,6 +1194,10 @@ def holy_grail_portfolio_gate(
             return False, "MAX_SAME_MT5_SYMBOL"
     if pod == "CORE" and sum(1 for a in active if a.get("pod", "CORE") == "CORE" and int(a["side"]) == side) >= int(governor.get("max_same_side", 6)):
         return False, "MAX_SAME_SIDE"
+    if pod == "DONCH8H":
+        max_d8_side = int((governor.get("donch8h_params") or {}).get("max_same_side", 3))
+        if sum(1 for a in active if a.get("pod") == "DONCH8H" and int(a["side"]) == side) >= max_d8_side:
+            return False, "MAX_POD5_SAME_SIDE"
     return True, "PASS"
 
 
@@ -937,7 +1220,7 @@ def venue_risk_size(
 
 
 class HolyGrailEngine(sc.SovereignCoreEngine):
-    """Unified 4-Pod Dual-Venue Production Runner (`4_HGv4_Core+TRSI+TF_CS16_R1.00`)."""
+    """Unified 5-Pod Dual-Venue Production Runner (`5_HGv5_Pods1to5_Donch8H_CS14d`)."""
 
     def __init__(
         self,
@@ -953,10 +1236,14 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
         self._fomc_events = raw_map["fomc"]
         self._comm_set = set(self.cfg.get("commodities", []))
         self._excluded = set(self.cfg.get("excluded_assets", ["XPDUSDT"]))
-        self.pair_by_src = {p["source_symbol"]: p for p in self.pairs}
+        self.pair_by_key = {(p["source_symbol"], p.get("pod", "CORE")): p for p in self.pairs}
+        self.pair_by_src = {p["source_symbol"]: p for p in self.pairs if p.get("pod", "CORE") != "DONCH8H"}
+        for p in self.pairs:
+            self.pair_by_src.setdefault(p["source_symbol"], p)
         self.live_cache_dir = ROOT / self.cfg.get("live_feed", {}).get("live_cache_dir", "engine/data/live_cache")
         self._ws_collector: core.BinanceAggTradeCollector | None = None
         self._last_feed_sync_info: dict[str, dict[str, Any]] = {}
+        self._last_feat_8h_map: dict[str, pd.DataFrame] = {}
         self._last_daily_exit_map: dict[str, bool] = {}
         self._last_daily_sync_ts: int = 0
         self._daily_cache: dict[str, pd.DataFrame] = {}
@@ -969,22 +1256,24 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             return
         if self._ws_collector is not None:
             return
-        ws_syms = [
+        ws_syms = sorted({
             p["source_symbol"] for p in self.pairs
             if p.get("category") == "CRYPTO" and p.get("feed_type") != "mt5_h4"
-        ]
+        })
         if ws_syms and hasattr(core, "BinanceAggTradeCollector"):
             self._ws_collector = core.BinanceAggTradeCollector(ws_syms, self.live_cache_dir / "ws")
             self._ws_collector.start()
 
     def _hg_sleeve_signals(self, now_ts: int) -> tuple[list[dict[str, Any]], dict[str, pd.DataFrame]]:
-        """Sync live Binance & MT5 feeds and evaluate Pod 1 (CORE), Pod 2 (KL_MR) & Pod 3 (TRADFI)."""
+        """Sync live Binance & MT5 feeds and evaluate Pods 1 (CORE), 2 (KL_MR), 3 (TRADFI) & 5 (DONCH8H)."""
         lf = self.cfg.get("live_feed", {})
         use_rest = bool(lf.get("enable_rest_sync", False)) and (self.live or not self.dry or lf.get("dry_use_rest", False))
         gov = self.cfg.get("governor", {})
         max_stale_1m = int(gov.get("max_feed_staleness_sec", 300))
         kl_params = gov.get("kl_mr_params", {})
         tf_params = gov.get("tradfi_params", {})
+        d8_params = gov.get("donch8h_params", {})
+        d8_universe = set(d8_params.get("universe", [])) if d8_params.get("enabled", True) else set()
         refresh_daily_rest = use_rest and ((now_ts - self._last_daily_sync_ts) >= 300)
 
         # 1. Sync & compute BTCUSDT 4H macro trend first
@@ -996,13 +1285,15 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
 
         out: list[dict[str, Any]] = []
         feat_4h_map: dict[str, pd.DataFrame] = {}
+        feat_8h_map: dict[str, pd.DataFrame] = {}
         daily_exit_map: dict[str, bool] = {}
 
-        # 2. Pod 1 (CORE: Sleeves A/B/C) + Pod 2 (KL_MR: Daily S17) on Crypto Majors & Commodities
+        # 2. Pod 1 (CORE: Sleeves A/B/C), Pod 2 (KL_MR: Daily S17) & Pod 5 (DONCH8H: Slow 8H CTA)
         core_pairs = [
             p for p in self.pairs
             if p["source_symbol"] not in self._excluded
             and p.get("enabled", True)
+            and p.get("pod", "CORE") == "CORE"
             and p.get("feed_type") != "mt5_h4"
         ]
         for pair in core_pairs:
@@ -1021,10 +1312,20 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             if not df4.empty:
                 f4 = compute_4h_physics_features(df4, btc_4h if not btc_4h.empty else None)
                 feat_4h_map[sym] = f4
+                daily_exit_map[f"{sym}:A_RECL"] = eval_s18_exit_latest(f4)
                 for s in eval_4h_physics_latest(f4, sym, is_comm=is_comm):
                     s["pod"] = "CORE"
                     s["mt5_symbol"] = msym
                     out.append(s)
+
+                # Pod 5 (DONCH8H: closed 2x4H -> 8H Donchian-55 CTA on 11 tight-spread MT5 cryptos)
+                if sym in d8_universe and not is_comm:
+                    f8 = resample_4h_to_8h_closed(df4, don_len=int(d8_params.get("don_len", 55)))
+                    if not f8.empty:
+                        feat_8h_map[sym] = f8
+                        d8_pair = self.pair_by_key.get((sym, "DONCH8H"), pair)
+                        if d8_pair.get("enabled", True):
+                            out.extend(eval_donch8h_latest(f8, sym, params=d8_params, mt5_symbol=d8_pair["mt5_symbol"]))
 
             if not k1.empty:
                 fresh_ok = True if (is_comm or not use_rest or feed_age_1m <= max_stale_1m) else False
@@ -1050,9 +1351,11 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                 daily_df, sym, sleeve="D_TRSI_KL", pod="KL_MR", family="D",
                 is_comm=is_comm, kl_params=kl_params, mt5_symbol=msym,
             )
-            daily_exit_map[sym] = exit_kl
+            daily_exit_map[f"{sym}:D_TRSI_KL"] = exit_kl
             if cand_kl is not None:
                 out.append(cand_kl)
+
+        self._last_feat_8h_map = feat_8h_map
 
         # 3. Pod 3 (TRADFI: `TF_TREND_L` 4H + `TF_TRSI_KL` 1D on 15 MT5 TradFi Assets)
         tradfi_pairs = [p for p in self.pairs if p.get("feed_type") == "mt5_h4" and p.get("enabled", True)]
@@ -1065,6 +1368,15 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                 df_tf4 = sync_mt5_bars(msym, tf_h4, 14400, "4h", self.live_cache_dir, bars_count=320, now_ts=now_ts)
                 age_tf4 = (now_ts - int(df_tf4["end_ts"].iloc[-1])) if not df_tf4.empty else -1
                 self._last_feed_sync_info[sym] = {"bars_4h": len(df_tf4), "bars_1m": 0, "age_4h_s": age_tf4, "age_1m_s": -1}
+                if not df_tf4.empty and len(df_tf4) >= 25:
+                    tf_d = df_tf4.sort_values("ts").reset_index(drop=True).copy()
+                    pc_tf = tf_d["c"].shift(1)
+                    tr_tf = np.maximum(tf_d["h"] - tf_d["l"], np.maximum((tf_d["h"] - pc_tf).abs(), (tf_d["l"] - pc_tf).abs()))
+                    tf_d["atr"] = pd.Series(tr_tf).ewm(alpha=1.0 / 20.0, adjust=False).mean()
+                    tf_d["vol_rel20"] = 1.0
+                    tf_d["oi_chg_6b"] = 0.0
+                    tf_d["clv"] = 0.0
+                    feat_4h_map[sym] = tf_d
                 for s in eval_tradfi_4h_latest(df_tf4, sym, params=tf_params, mt5_symbol=msym):
                     out.append(s)
 
@@ -1077,7 +1389,7 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                         d_tf, sym, sleeve="TF_TRSI_KL", pod="TRADFI", family="D",
                         is_comm=True, kl_params=trsi_kl_p, mt5_symbol=msym,
                     )
-                    daily_exit_map[sym] = exit_tf_kl
+                    daily_exit_map[f"{sym}:TF_TRSI_KL"] = exit_tf_kl
                     if cand_tf_kl is not None:
                         out.append(cand_tf_kl)
 
@@ -1145,10 +1457,19 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             tgt_sz = int(round((float(w) * delta_eq_usd * gross_scale) / (cval * mark)))
             cur_sz = cur_pos.get(pid, 0)
             diff = tgt_sz - cur_sz
+            if abs(float(w)) > 1e-6 and tgt_sz == 0:
+                self.journal.log("DELTA_ZERO_ROUND", sleeve="CS_POD4", symbol=sym, side="FLAT", lots=0.0,
+                                 note=f"w={float(w):+.4f} eq={delta_eq_usd:.2f} rounded_to_0")
             if diff != 0:
-                side = "buy" if diff > 0 else "sell"
-                reduce_only = (cur_sz > 0 and diff < 0 and abs(diff) <= abs(cur_sz)) or (cur_sz < 0 and diff > 0 and abs(diff) <= abs(cur_sz))
-                orders_to_send.append((0 if reduce_only else 1, {"product_id": pid, "size": abs(diff), "side": side, "order_type": "market_order", "reduce_only": reduce_only}, pid, sym))
+                if (cur_sz > 0 and tgt_sz < 0) or (cur_sz < 0 and tgt_sz > 0):
+                    close_side = "sell" if cur_sz > 0 else "buy"
+                    open_side = "buy" if tgt_sz > 0 else "sell"
+                    orders_to_send.append((0, {"product_id": pid, "size": abs(cur_sz), "side": close_side, "order_type": "market_order", "reduce_only": True}, pid, sym))
+                    orders_to_send.append((1, {"product_id": pid, "size": abs(tgt_sz), "side": open_side, "order_type": "market_order", "reduce_only": False}, pid, sym))
+                else:
+                    side = "buy" if diff > 0 else "sell"
+                    reduce_only = (cur_sz > 0 and diff < 0 and abs(diff) <= abs(cur_sz)) or (cur_sz < 0 and diff > 0 and abs(diff) <= abs(cur_sz))
+                    orders_to_send.append((0 if reduce_only else 1, {"product_id": pid, "size": abs(diff), "side": side, "order_type": "market_order", "reduce_only": reduce_only}, pid, sym))
 
         orders_to_send.sort(key=lambda x: x[0])
         for _, payload, _, sym in orders_to_send:
@@ -1192,26 +1513,34 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             if df4 is None or df4.empty:
                 live_p = self.live_cache_dir / f"{sym}_4h_live.parquet"
                 hist_p = CACHE_4H_DIR / f"{sym}_4h.parquet"
-                df4 = pd.read_parquet(live_p) if live_p.is_file() else (pd.read_parquet(hist_p) if hist_p.is_file() else pd.DataFrame())
+                df4 = _safe_read_parquet(live_p, unlink_corrupt=True)
+                hist_tail = _safe_read_parquet(hist_p).tail(260) if df4.empty or len(df4) < 120 else pd.DataFrame()
+                if df4.empty:
+                    df4 = hist_tail
+                elif not hist_tail.empty and len(df4) < 120:
+                    df4 = pd.concat([hist_tail, df4], ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts").tail(260)
                 if use_rest:
                     try:
-                        rest4 = fetch_binance_klines(sym, "4h", limit=120, now_ms=(cur_ts - 3) * 1000)
+                        rest4 = fetch_binance_klines(sym, "4h", limit=150, now_ms=(cur_ts - 3) * 1000)
                         _, fund_bp = fetch_binance_oi_and_funding(sym, oi_limit=1)
+                        f8_hist = fetch_binance_funding_history(sym, limit=60)
                         if not rest4.empty:
                             rest4 = rest4.rename(columns={"ts_open": "ts", "ts_close": "end_ts"})
                             rest4["d_pct"] = np.where(rest4["v"] > 0, (rest4["bv"] - rest4["sv"]) / rest4["v"] * 100.0, 0.0)
-                            rest4["fund_bp"] = fund_bp
+                            rest4 = _enrich_oi_funding_from_disk_and_rest(sym, rest4, f8_hist=f8_hist, spot_fund_bp=fund_bp)
                             keep = ["ts", "end_ts", "o", "h", "l", "c", "v", "bv", "sv", "d_pct", "fund_bp"]
                             if not df4.empty:
                                 for col in keep:
                                     if col not in df4.columns:
                                         df4[col] = 0.0
-                                df4 = pd.concat([df4[keep], rest4[keep]], ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts").tail(200)
+                                df4 = pd.concat([df4[keep], rest4[keep]], ignore_index=True).drop_duplicates("ts", keep="last").sort_values("ts").tail(260)
                             else:
                                 df4 = rest4[keep]
                             _atomic_write_parquet(df4.reset_index(drop=True), live_p)
                     except Exception:
                         pass
+            elif df4 is not None and not df4.empty and "fund_bp" not in df4.columns:
+                df4 = _enrich_oi_funding_from_disk_and_rest(sym, df4)
             if df4 is None or len(df4) < 48:
                 continue
             d = df4.sort_values("ts").reset_index(drop=True)
@@ -1219,10 +1548,12 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             dp = d["d_pct"].to_numpy(float) if "d_pct" in d.columns else np.zeros(len(d))
             fb = d["fund_bp"].to_numpy(float) if "fund_bp" in d.columns else np.zeros(len(d))
             rets = np.diff(c[-26:]) / np.maximum(c[-26:-1], 1e-12)
+            ret_42b = float(c[-1] / max(c[-43], 1e-12) - 1.0)
             rows.append({
                 "sym": sym,
                 "fund_72h": float(np.nanmean(fb[-18:])),
-                "ret_42b": float(c[-1] / max(c[-43], 1e-12) - 1.0),
+                "ret_84b": float(c[-1] / max(c[-85], 1e-12) - 1.0) if len(c) >= 85 else ret_42b,
+                "ret_42b": ret_42b,
                 "ret_6b": float(c[-1] / max(c[-7], 1e-12) - 1.0),
                 "dp_6b": float(np.nanmean(dp[-6:])),
                 "vol_24": float(np.std(rets[-24:])),
@@ -1292,11 +1623,12 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                 continue
             pair = self.pair_by_magic[int(p.magic)]
             meta = pos_meta.get(str(p.ticket), {})
+            def_fam = "E" if pair.get("pod") == "DONCH8H" else ("TF" if pair.get("pod") == "TRADFI" else "A")
             book.append({
                 "sym": pair["source_symbol"],
                 "mt5_symbol": p.symbol,
                 "pod": meta.get("pod", pair.get("pod", "CORE")),
-                "family": meta.get("family", "TF" if pair.get("pod") == "TRADFI" else "A"),
+                "family": meta.get("family", def_fam),
                 "side": 1 if int(p.type) == 0 else -1,
                 "ticket": int(p.ticket),
             })
@@ -1304,11 +1636,12 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             if int(o.magic) not in self.pair_by_magic:
                 continue
             pair = self.pair_by_magic[int(o.magic)]
+            def_fam_o = "E" if pair.get("pod") == "DONCH8H" else ("TF" if pair.get("pod") == "TRADFI" else "A")
             book.append({
                 "sym": pair["source_symbol"],
                 "mt5_symbol": o.symbol,
                 "pod": pair.get("pod", "CORE"),
-                "family": "TF" if pair.get("pod") == "TRADFI" else "A",
+                "family": def_fam_o,
                 "side": 1 if int(o.type) in (0, 2, 4) else -1,
                 "ticket": int(o.ticket),
             })
@@ -1320,8 +1653,9 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
         feat_4h_map: dict[str, pd.DataFrame],
         cur_ts: int,
         daily_exit_map: dict[str, bool] | None = None,
+        feat_8h_map: dict[str, pd.DataFrame] | None = None,
     ) -> None:
-        """Apply T4_Convex trailing SL (CORE/TF_TREND) and Kaminsky-Lo RSI>50 + 12d exits (KL_MR/TF_TRSI_KL)."""
+        """Apply closed-bar T4_Convex trailing SL (CORE/TRADFI/DONCH8H) and Kaminsky-Lo exits (KL_MR/TF_TRSI_KL/S18)."""
         if not self.live or self.dry:
             return
         pos_state = self.state.get("positions", {}) or {}
@@ -1343,8 +1677,9 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             tid = str(p.ticket)
             pair = self.pair_by_magic[int(p.magic)]
             side = 1 if int(p.type) == 0 else -1
+            def_fam = "E" if pair.get("pod") == "DONCH8H" else ("TF" if pair.get("pod") == "TRADFI" else "A")
             meta = pos_state.setdefault(tid, {
-                "sleeve": pair["sid"], "family": "TF" if pair.get("pod") == "TRADFI" else "A",
+                "sleeve": pair["sid"], "family": def_fam,
                 "pod": pair.get("pod", "CORE"), "magic": int(p.magic), "mt5_symbol": p.symbol,
                 "source_symbol": pair["source_symbol"], "side": side, "entry": float(p.price_open),
                 "orig_sd": abs(float(p.price_open) - float(p.sl)) if float(p.sl) > 0 else float(p.price_open) * 0.01,
@@ -1374,17 +1709,40 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                 continue
 
             if meta.get("kl_nosl"):
-                if d_exits.get(str(meta.get("source_symbol", "")), False):
+                exit_key = f"{meta.get('source_symbol', '')}:{meta.get('sleeve', '')}"
+                exit_flag = bool(d_exits.get(exit_key, d_exits.get(str(meta.get("source_symbol", "")), False)))
+                if exit_flag:
                     res = self.bridge.close_position(p, dev)
+                    exit_note = "S18 VWAP/POC reclaim exit" if meta.get("sleeve") == "A_RECL" else "Daily RSI(5)>50 exit"
                     self.journal.log("HG_KL_RSI_EXIT", sleeve=meta.get("sleeve", ""), magic=int(p.magic),
                                      symbol=p.symbol, price=cur_px, retcode=str(getattr(res, "retcode", "NONE")),
-                                     note="Daily RSI(5)>50 exit")
+                                     note=exit_note)
                 continue
 
-            f4 = feat_4h_map.get(pair["source_symbol"])
-            cur_atr = float(f4["atr"].iloc[-1]) * (cur_px / max(float(f4["c"].iloc[-1]), 1e-9)) if (f4 is not None and not f4.empty) else float(meta["orig_sd"]) / 2.5
-            cur_close_scaled = float(f4["c"].iloc[-1]) * (cur_px / max(float(f4["c"].iloc[-1]), 1e-9)) if (f4 is not None and not f4.empty) else cur_px
-            climax_warn = bool(side == -1 and f4 is not None and not f4.empty and ((float(f4["vol_rel20"].iloc[-1]) > 2.0 and float(f4["clv"].iloc[-1]) > 0.0) or (float(f4["oi_chg_6b"].iloc[-1]) < -6.0 and float(f4["clv"].iloc[-1]) > -0.2)))
+            if pair.get("tf") == "8H":
+                f4 = (feat_8h_map or {}).get(pair["source_symbol"])
+            else:
+                f4 = feat_4h_map.get(pair["source_symbol"])
+            bar_close_only = bool(tr_cfg.get("bar_close_only", True))
+            has_bar_data = f4 is not None and not f4.empty
+            if has_bar_data and bar_close_only:
+                bar_ts = int(f4["ts"].iloc[-1])
+                if int(meta.get("last_trail_bar_ts", 0) or 0) == bar_ts:
+                    continue
+                ref_c = float(f4["c"].iloc[-1])
+                px_scale = float(meta.get("px_scale") or (1.0 if abs(ref_c - cur_px) / max(cur_px, 1e-9) < 0.15 else (cur_px / max(ref_c, 1e-9))))
+                meta["px_scale"] = px_scale
+                mt5_bar_c = ref_c * px_scale
+                if (side == 1 and mt5_bar_c > float(meta["best_px"])) or (side == -1 and mt5_bar_c < float(meta["best_px"])):
+                    meta["best_px"] = mt5_bar_c
+                cur_atr = float(f4["atr"].iloc[-1]) * px_scale
+                cur_close_scaled = mt5_bar_c
+                meta["last_trail_bar_ts"] = bar_ts
+            else:
+                cur_atr = float(f4["atr"].iloc[-1]) * (cur_px / max(float(f4["c"].iloc[-1]), 1e-9)) if has_bar_data else float(meta["orig_sd"]) / 2.5
+                cur_close_scaled = float(f4["c"].iloc[-1]) * (cur_px / max(float(f4["c"].iloc[-1]), 1e-9)) if has_bar_data else cur_px
+            has_of_cols = has_bar_data and "vol_rel20" in f4.columns and "oi_chg_6b" in f4.columns
+            climax_warn = bool(side == -1 and has_of_cols and ((float(f4["vol_rel20"].iloc[-1]) > 2.0 and float(f4["clv"].iloc[-1]) > 0.0) or (float(f4["oi_chg_6b"].iloc[-1]) < -6.0 and float(f4["clv"].iloc[-1]) > -0.2)))
 
             be_r = 1.0 if meta.get("family") == "B" else float(tr_cfg.get("be_trigger_r", 1.5))
             trail_atr = (1.5 * float(meta["orig_sd"]) / max(cur_atr, 1e-9)) if meta.get("family") == "B" else float(tr_cfg.get("trail_atr", 5.0))
@@ -1414,7 +1772,12 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
     ) -> tuple[bool, str]:
         """Validate live MT5 spread/tick/sizing non-compression & execute atomic server-side bracket."""
         src_sym = cand["sym"]
-        pair = self.pair_by_src.get(src_sym)
+        cand_pod = cand.get("pod", "CORE")
+        pair = (
+            self.pair_by_key.get((src_sym, cand_pod))
+            or self.pair_by_key.get((src_sym, "CORE"))
+            or self.pair_by_src.get(src_sym)
+        )
         if not pair or not pair.get("enabled", True):
             return False, "UNMAPPED_MT5_PAIR"
         msym = pair["mt5_symbol"]
@@ -1469,9 +1832,9 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                     "sleeve": cand["sleeve"], "family": cand["family"], "pod": cand.get("pod", pair.get("pod", "CORE")),
                     "magic": int(pair["magic"]), "mt5_symbol": msym, "source_symbol": src_sym, "side": side,
                     "entry": float(p.price_open), "orig_sd": abs(float(p.price_open) - float(p.sl)),
-                    "best_px": float(p.price_open), "open_ts": cur_ts,
+                    "best_px": float(p.price_open), "open_ts": cur_ts, "px_scale": float(scale),
                     "kl_nosl": bool(cand.get("kl_nosl", False)),
-                    "max_hold_sec": int(cand.get("max_hold_days", 12)) * 86400,
+                    "max_hold_sec": int(cand.get("max_hold_sec") or int(cand.get("max_hold_days", 12)) * 86400),
                 }
         self.state.set("positions", pos_state)
         self.journal.log("HG_EXEC_OPEN", sleeve=cand["sleeve"], magic=int(pair["magic"]), symbol=msym,
@@ -1498,8 +1861,19 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             if not bool(getattr(ti, "trade_allowed", False)):
                 self._record_interlock_failure(cur_ts)
                 self.state.set("interlock_rearm_required", True)
+                self.state.set("interlock_healthy_streak", 0)
                 self.state.save()
                 return {"engine": "HolyGrail", "trade_allowed": False, "signals": 0, "executed": 0}
+            if self.state.get("interlock_rearm_required", False):
+                req_polls = int(self.cfg.get("governor", {}).get("auto_rearm_healthy_polls", 10))
+                streak = int(self.state.get("interlock_healthy_streak", 0) or 0) + 1
+                self.state.set("interlock_healthy_streak", streak)
+                if req_polls > 0 and streak >= req_polls:
+                    self.state.set("interlock_rearm_required", False)
+                    self.state.set("interlock_healthy_streak", 0)
+                    self.journal.log("INTERLOCK_REARM", note=f"auto_rearmed after {streak} healthy trade_allowed=True polls")
+                else:
+                    self.journal.log("INTERLOCK_HOLD", note=f"awaiting rearm streak={streak}/{req_polls}")
 
         eq = float(ai.equity) if ai is not None else float(self.cfg.get("account", {}).get("reference_equity_usd", 2501.80))
         eq_floor = float(self.cfg.get("account", {}).get("equity_floor_usd", 1800.0))
@@ -1519,7 +1893,7 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
 
         cands, feat_4h_map = self._hg_sleeve_signals(cur_ts)
         if mt5_ok and self.live and not self.dry and not self.state.get("interlock_rearm_required", False):
-            self._manage_hg_open_positions(positions, feat_4h_map, cur_ts)
+            self._manage_hg_open_positions(positions, feat_4h_map, cur_ts, feat_8h_map=getattr(self, "_last_feat_8h_map", None))
             positions = self.bridge.positions()
             committed_risk = self.bridge.total_sl_risk_usd(positions)
 
@@ -1541,12 +1915,19 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                 max_lag = int(gov.get("max_signal_lag_vc_sec", 900))
             elif tf_c == "1D":
                 max_lag = int(gov.get("max_signal_lag_1d_sec", 43200))
+            elif tf_c == "8H":
+                max_lag = int(gov.get("max_signal_lag_8h_sec", 3600))
             else:
                 max_lag = int(gov.get("max_signal_lag_4h_sec", 1800))
             if (cur_ts - ts_sig) > max_lag:
                 continue
 
-            ok, reason = holy_grail_portfolio_gate(cand, active_book, gov, self._macro_events, cur_ts)
+            cur_open_risk_pct = (committed_risk / max(eq, 1.0) * 100.0) if eq > 0 else 0.0
+            ok, reason = holy_grail_portfolio_gate(
+                cand, active_book, gov, self._macro_events, cur_ts,
+                session_policy=self.cfg.get("session_policy"),
+                open_risk_pct=cur_open_risk_pct,
+            )
             if not ok:
                 self.journal.log("HG_VETO", sleeve=cand["sleeve"], symbol=cand["sym"],
                                  side="LONG" if cand["side"] > 0 else "SHORT", price=float(cand["ref_px"]), note=reason)
@@ -1596,7 +1977,7 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
         """Continuous live execution daemon with WebSocket tape capture, MT5 TradFi & Delta Pod 4."""
         poll_s = int(self.cfg.get("governor", {}).get("poll_seconds", 30))
         self._start_ws_collector_if_needed()
-        print(f"[HolyGrailEngine] Started HGv4 loop (live={self.live}, dry={self.dry}, poll={poll_s}s, pairs={len(self.pairs)})", flush=True)
+        print(f"[HolyGrailEngine] Started HGv5 loop (live={self.live}, dry={self.dry}, poll={poll_s}s, pairs={len(self.pairs)})", flush=True)
         try:
             while True:
                 t0 = time.time()
@@ -1630,9 +2011,9 @@ def print_status(cfg_path: Path, state_path: Path) -> None:
     cs_st = json.loads(cs_st_p.read_text(encoding="utf-8")) if cs_st_p.is_file() else {}
     print(f"HolyGrailEngine Status | Version={cfg['_meta']['version']} | Locked={cfg['_meta']['locked_config']}")
     print(f"  Risk={gov['risk_pct']}% | MaxPos={gov['max_global']} | PodCaps={gov.get('pod_caps')} | DD={gov['dd_throttle']} | MT5Pairs={len(cfg['pairs'])}")
-    print(f"  HGv4 Combined OOS (16 Folds): Tr={meta['trades']} PF={meta['pf']} CAGR=+{meta['cagr_pct']}% MaxDD={meta['max_dd_pct']}% Cal={meta.get('calmar')} Sh={meta['sharpe']} DSR={meta['dsr']}")
+    print(f"  HGv5 Combined OOS (16 Folds): Tr={meta['trades']} PF={meta['pf']} CAGR=+{meta['cagr_pct']}% MaxDD={meta['max_dd_pct']}% Cal={meta.get('calmar')} Sh={meta['sharpe']} DSR={meta['dsr']}")
     if mt5_only:
-        print(f"  HGv4 MT5-Only (Pods 1-3): EndEq=${mt5_only.get('end_equity_2500'):,.2f} CAGR=+{mt5_only.get('cagr_pct')}% MaxDD={mt5_only.get('max_dd_pct')}% Cal={mt5_only.get('calmar')} Sh={mt5_only.get('sharpe')}")
+        print(f"  HGv5 MT5-Only (Pods 1+2+3+5): EndEq=${mt5_only.get('end_equity_2500'):,.2f} CAGR=+{mt5_only.get('cagr_pct')}% MaxDD={mt5_only.get('max_dd_pct')}% Cal={mt5_only.get('calmar')} Sh={mt5_only.get('sharpe')}")
     print(f"  Pod 4 Delta CS ({len(cs.get('universe', []))} coins): Mode={cs_st.get('mode','NOT_RUN')} | Avail=${cs_st.get('delta_avail_usd',0):.2f} / Min=${cs.get('min_delta_equity_usd',250):.0f} | ShadowEq=${cs_st.get('shadow_equity_usd',1000):.2f}")
     print(f"  PeakEquity=${st.get('peak_equity', cfg['account']['reference_equity_usd']):,.2f} | InterlockRearm={st.get('interlock_rearm_required', False)}")
 
@@ -1641,12 +2022,15 @@ def run_selftest() -> None:
     """Fast self-contained verification of HGv4 causality, 4-Pod gates, KL Triple-RSI, TradFi & Delta readiness."""
     cfg = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
 
-    # 1. Friday 20:30 UTC Non-Crypto Flatten invariant (Commodities + TradFi)
+    # 1. Friday 19:00 entry cutoff & 20:30 UTC Non-Crypto Flatten invariant (Commodities + TradFi)
+    fri_1915 = int(datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc).timestamp())
     fri_2030 = int(datetime(2026, 11, 27, 20, 30, tzinfo=timezone.utc).timestamp())
     fri_1855 = int(datetime(2026, 11, 27, 18, 55, tzinfo=timezone.utc).timestamp())
     assert is_friday_close_ts(fri_2030) is True
     assert is_friday_close_ts(fri_1855) is False
-    ok_tf_fri, r_tf_fri = holy_grail_portfolio_gate({"sym": "US2000.p", "family": "TF", "pod": "TRADFI", "side": 1, "is_comm": True}, [], cfg["governor"], [], fri_2030)
+    ok_tf_cut, r_tf_cut = holy_grail_portfolio_gate({"sym": "US2000.p", "family": "TF", "pod": "TRADFI", "side": 1, "is_comm": True}, [], cfg["governor"], [], fri_1915, session_policy=cfg.get("session_policy"))
+    ok_tf_fri, r_tf_fri = holy_grail_portfolio_gate({"sym": "US2000.p", "family": "TF", "pod": "TRADFI", "side": 1, "is_comm": True}, [], cfg["governor"], [], fri_2030, session_policy=cfg.get("session_policy"))
+    assert ok_tf_cut is False and r_tf_cut == "FRIDAY_COMMODITY_BLACKOUT"
     assert ok_tf_fri is False and r_tf_fri == "FRIDAY_COMMODITY_BLACKOUT"
 
     # 2. Macro 30m Blackout Gate vs B_FOMC bypass
@@ -1691,10 +2075,20 @@ def run_selftest() -> None:
     vc = build_causal_volclock_bars(k1, None, "TESTUSDT", is_comm=True)
     assert not vc.empty and "vah" in vc.columns and "val" in vc.columns
 
-    # 7. Dual venue sizing + HGv4 pairs & Pod 4 config schema
+    # 7. Dual venue sizing + HGv5 pairs & Pod 4/5 config schema
     qty, _ = venue_risk_size(25.0, 25.0, 25.0, venue="perp")
-    assert qty == 1.0 and len(cfg["pairs"]) >= 30 and len(cfg["cs_pod4"]["universe"]) >= 25
-    print("HOLY_GRAIL_ENGINE HGv4 SELFTEST PASS (7/7 invariants verified)")
+    assert qty == 1.0 and len(cfg["pairs"]) >= 40 and len(cfg["cs_pod4"]["universe"]) >= 25
+    assert cfg["governor"]["pod_caps"].get("DONCH8H") == 4 and cfg["governor"]["donch8h_params"]["max_book_risk_pct"] == 6.0
+
+    # 8. Pod 5 (DONCH8H) strict complete-8H resampling + priority 6.0% risk reservation
+    ts4_s = np.arange(0, 21, 1, dtype=np.int64) * 14400 + 1700006400  # 21x 4H bars -> last bucket has only 1 bar
+    df4_s = pd.DataFrame({"ts": ts4_s, "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0})
+    f8_s = resample_4h_to_8h_closed(df4_s)
+    assert len(f8_s) == 10 and int(f8_s["ts"].iloc[-1]) < int((ts4_s[-1] // 28800) * 28800)
+    ok_d8_blocked, r_d8 = holy_grail_portfolio_gate({"sym": "ETHUSDT", "family": "E", "pod": "DONCH8H", "side": 1}, [], cfg["governor"], [], fri_1855, open_risk_pct=6.1)
+    ok_c_free, _ = holy_grail_portfolio_gate({"sym": "ETHUSDT", "family": "A", "pod": "CORE", "side": 1}, [], cfg["governor"], [], fri_1855, open_risk_pct=6.1)
+    assert ok_d8_blocked is False and r_d8 == "MAX_POD_RISK_RESERVED" and ok_c_free is True
+    print("HOLY_GRAIL_ENGINE HGv5 SELFTEST PASS (8/8 invariants verified)")
 
 
 def main() -> None:
@@ -1704,6 +2098,7 @@ def main() -> None:
     ap.add_argument("--journal", type=Path, default=DEFAULT_JOURNAL_PATH)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--rearm-interlock", action="store_true", help="Explicitly clear interlock_rearm_required latch in state store")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--sync-live", action="store_true", help="Pull live Binance REST bars/OI/funding during --dry inspection")
     ap.add_argument("--live", action="store_true")
@@ -1713,6 +2108,13 @@ def main() -> None:
 
     if args.selftest:
         run_selftest()
+        return
+    if args.rearm_interlock:
+        st_store = core.StateStore(args.state)
+        st_store.set("interlock_rearm_required", False)
+        st_store.set("interlock_healthy_streak", 0)
+        st_store.save()
+        print(f"HolyGrailEngine interlock re-armed cleanly: {args.state}")
         return
     if args.status:
         print_status(args.config, args.state)

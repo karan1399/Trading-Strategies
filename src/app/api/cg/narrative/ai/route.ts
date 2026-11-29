@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { anyTerminalSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -22,10 +23,11 @@ export const dynamic = "force-dynamic";
  * itself is always available at /api/cg/narrative.
  */
 export async function POST(req: NextRequest) {
-  let sym = "BTC";
+  let sym = readSymParam(req.nextUrl.searchParams, "BTC");
   try {
-    const body = (await req.json().catch(() => ({}))) as { sym?: string };
-    sym = (body.sym ?? "BTC").trim().toUpperCase();
+    const body = (await req.json().catch(() => ({}))) as { sym?: string; symbol?: string };
+    const bodySym = body.sym ?? body.symbol;
+    if (bodySym?.trim()) sym = bodySym.trim().toUpperCase();
   } catch {
     /* default sym */
   }

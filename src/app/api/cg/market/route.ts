@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { buildMarketSnapshot } from "@/lib/cg/market";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
 import { markViewed } from "@/lib/cg/scan";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -13,7 +14,7 @@ export const dynamic = "force-dynamic";
  * VWAP ±1σ/2σ/3σ (UTC day open anchor, timezone-independent).
  */
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "BTC").toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }

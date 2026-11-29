@@ -1,0 +1,226 @@
+//@version=6
+strategy(
+     title                  = "Scenario 1: 4H EMA89>233 High -> 1H Kiss Short / Breach Long (1:2 RR)",
+     shorttitle             = "S1 4H-EMA89/233 1H",
+     overlay                = true,
+     initial_capital        = 2500,
+     default_qty_type       = strategy.percent_of_equity,
+     default_qty_value      = 10,
+     commission_type        = strategy.commission.percent,
+     commission_value       = 0.05,
+     pyramiding             = 0,
+     process_orders_on_close = true,
+     calc_on_every_tick     = false,
+     max_lines_count        = 300,
+     max_labels_count       = 300,
+     max_boxes_count        = 300
+)
+
+// ============================================================================
+// 1. INPUTS
+// ============================================================================
+grpHtf          = "4H Regime & Level Settings"
+htfTf           = input.timeframe("240", "Higher Timeframe (4H)", group = grpHtf)
+emaFastLen      = input.int(89,  "EMA Fast Length", minval = 1, group = grpHtf)
+emaSlowLen      = input.int(233, "EMA Slow Length", minval = 1, group = grpHtf)
+requireBull4H   = input.bool(true, "Require 4H EMA 89 > EMA 233 Active", group = grpHtf)
+
+grpEntry        = "1H Entry & Risk Settings"
+enableShort     = input.bool(true,  "Enable 1H Kiss Short", group = grpEntry)
+enableLong      = input.bool(true,  "Enable 1H Breach-Close Long", group = grpEntry)
+oneShotPerSide  = input.bool(true,  "Max 1 Short & 1 Long per Marked 4H Level", group = grpEntry)
+rrRatio         = input.float(2.0,  "Risk : Reward Ratio (1 : R)", minval = 0.5, step = 0.25, group = grpEntry)
+slBufferTicks   = input.int(0,      "SL Buffer (Ticks beyond 1H Candle High/Low)", minval = 0, group = grpEntry)
+useRiskSizing   = input.bool(true,  "Size Position by Fixed % Equity Risk per Trade", group = grpEntry)
+riskPctPerTrade = input.float(1.0,  "Risk % of Equity per Trade", minval = 0.1, maxval = 10.0, step = 0.1, group = grpEntry)
+
+grpVis          = "Visuals & Dashboard"
+showHtfEmas     = input.bool(true,  "Plot 4H EMA 89 & EMA 233", group = grpVis)
+showTradeBoxes  = input.bool(true,  "Show BUY/SELL Green TP & Red SL Boxes", group = grpVis)
+showDash        = input.bool(true,  "Show Status Dashboard", group = grpVis)
+
+// ============================================================================
+// 2. NON-REPAINTING 4H DATA (CONFIRMED CLOSED 4H BARS ONLY)
+// ============================================================================
+// Using [1] with barmerge.lookahead_on returns the latest CLOSED 4H candle
+// without repainting on historical or realtime 1H bars.
+f_htfData() =>
+    e89  = ta.ema(close, emaFastLen)
+    e233 = ta.ema(close, emaSlowLen)
+    xUp  = ta.crossover(e89, e233)
+    [e89[1], e233[1], xUp[1], high[1], time[1]]
+
+[ema89_4h, ema233_4h, crossUp_4h, high_4h, time_4h] = request.security(
+     syminfo.tickerid,
+     htfTf,
+     f_htfData(),
+     gaps      = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on
+)
+
+new4HConfirmed = ta.change(time_4h) != 0
+bullRegime4H   = ema89_4h > ema233_4h
+
+// ============================================================================
+// 3. MARKED 4H LEVEL STATE MACHINE
+// ============================================================================
+var float activeLevel   = na
+var bool  shortTaken    = false
+var bool  longTaken     = false
+var line  activeLine    = na
+var float activeSL      = na
+var float activeTP      = na
+var box   activeTpBox   = na
+var box   activeSlBox   = na
+
+if new4HConfirmed and crossUp_4h
+    activeLevel := high_4h
+    shortTaken  := false
+    longTaken   := false
+    if not na(activeLine)
+        line.set_x2(activeLine, bar_index)
+    activeLine := line.new(
+         x1     = bar_index,
+         y1     = activeLevel,
+         x2     = bar_index + 1,
+         y2     = activeLevel,
+         color  = color.new(color.blue, 0),
+         width  = 2,
+         style  = line.style_solid
+    )
+    label.new(
+         bar_index,
+         activeLevel,
+         "4H Cross High: " + str.tostring(activeLevel, format.mintick),
+         style     = label.style_label_down,
+         color     = color.new(color.blue, 15),
+         textcolor = color.white,
+         size      = size.small
+    )
+
+// Extend active level line while valid
+levelValid = not na(activeLevel) and (not requireBull4H or bullRegime4H)
+if levelValid and not na(activeLine)
+    line.set_x2(activeLine, bar_index + 1)
+
+// ============================================================================
+// 4. 1H ENTRY SIGNALS (AT 1H CANDLE CLOSE)
+// ============================================================================
+is1HOrLower = timeframe.in_seconds() <= timeframe.in_seconds("60")
+canTrade    = barstate.isconfirmed and levelValid and strategy.position_size == 0 and is1HOrLower
+
+// Kiss & Reject Short:
+// 1H candle approaches from below (low < level), kisses/wicks into activeLevel (high >= level),
+// and closes at or below activeLevel (close <= level).
+kissShortCond = enableShort and canTrade and (not oneShotPerSide or not shortTaken) and
+     (low < activeLevel) and (high >= activeLevel) and (close <= activeLevel)
+
+// Breach & Close Above Long:
+// 1H candle breaches activeLevel and closes strictly above it (first close above from below/touch).
+breachLongCond = enableLong and canTrade and (not oneShotPerSide or not longTaken) and
+     (close > activeLevel) and (close[1] <= activeLevel or low <= activeLevel)
+
+// Position sizing helper (fixed % equity risk divided by SL distance)
+f_calcQty(float riskDist) =>
+    if useRiskSizing and riskDist > 0 and syminfo.pointvalue > 0
+        riskCash = strategy.equity * (riskPctPerTrade / 100.0)
+        q = riskCash / (riskDist * syminfo.pointvalue)
+        q > 0 ? q : na
+    else
+        na
+
+float buf = slBufferTicks * syminfo.mintick
+
+// Execute Short
+if kissShortCond
+    float slPrice = high + buf
+    float risk    = slPrice - close
+    if risk > 0
+        float tpPrice = close - risk * rrRatio
+        float qty     = f_calcQty(risk)
+        shortTaken   := true
+        activeSL     := slPrice
+        activeTP     := tpPrice
+        if na(qty)
+            strategy.entry("KissShort", strategy.short, alert_message = "S1 SELL @ " + str.tostring(close))
+        else
+            strategy.entry("KissShort", strategy.short, qty = qty, alert_message = "S1 SELL @ " + str.tostring(close))
+        strategy.exit("KissShort_Exit", from_entry = "KissShort", stop = slPrice, limit = tpPrice)
+        if showTradeBoxes
+            activeTpBox := box.new(bar_index, close, bar_index + 1, tpPrice, bgcolor = color.new(color.teal, 75), border_color = color.new(color.teal, 35))
+            activeSlBox := box.new(bar_index, slPrice, bar_index + 1, close, bgcolor = color.new(color.red, 75),  border_color = color.new(color.red, 35))
+            label.new(
+                 bar_index, high,
+                 "SELL @ " + str.tostring(close, format.mintick) + "\nSL: " + str.tostring(slPrice, format.mintick) + "\nTP: " + str.tostring(tpPrice, format.mintick),
+                 style = label.style_label_down, color = color.new(color.red, 10), textcolor = color.white, size = size.small
+            )
+
+// Execute Long
+if breachLongCond
+    float slPrice = low - buf
+    float risk    = close - slPrice
+    if risk > 0
+        float tpPrice = close + risk * rrRatio
+        float qty     = f_calcQty(risk)
+        longTaken    := true
+        activeSL     := slPrice
+        activeTP     := tpPrice
+        if na(qty)
+            strategy.entry("BreachLong", strategy.long, alert_message = "S1 BUY @ " + str.tostring(close))
+        else
+            strategy.entry("BreachLong", strategy.long, qty = qty, alert_message = "S1 BUY @ " + str.tostring(close))
+        strategy.exit("BreachLong_Exit", from_entry = "BreachLong", stop = slPrice, limit = tpPrice)
+        if showTradeBoxes
+            activeTpBox := box.new(bar_index, tpPrice, bar_index + 1, close, bgcolor = color.new(color.teal, 75), border_color = color.new(color.teal, 35))
+            activeSlBox := box.new(bar_index, close, bar_index + 1, slPrice, bgcolor = color.new(color.red, 75),  border_color = color.new(color.red, 35))
+            label.new(
+                 bar_index, low,
+                 "BUY @ " + str.tostring(close, format.mintick) + "\nSL: " + str.tostring(slPrice, format.mintick) + "\nTP: " + str.tostring(tpPrice, format.mintick),
+                 style = label.style_label_up, color = color.new(color.green, 10), textcolor = color.white, size = size.small
+            )
+
+// Extend TP/SL boxes while position is open; freeze cleanly on exit bar
+if strategy.position_size != 0 or (strategy.position_size == 0 and strategy.position_size[1] != 0)
+    if not na(activeTpBox)
+        box.set_right(activeTpBox, bar_index)
+    if not na(activeSlBox)
+        box.set_right(activeSlBox, bar_index)
+
+if strategy.position_size == 0 and not kissShortCond and not breachLongCond
+    activeSL    := na
+    activeTP    := na
+    activeTpBox := na
+    activeSlBox := na
+
+// ============================================================================
+// 5. PLOTS & DASHBOARD
+// ============================================================================
+plot(showHtfEmas ? ema89_4h  : na, "4H EMA 89",  color = color.new(color.orange, 0), linewidth = 2)
+plot(showHtfEmas ? ema233_4h : na, "4H EMA 233", color = color.new(color.green, 0),  linewidth = 2)
+
+plot(strategy.position_size != 0 ? activeSL : na, "Active SL", color = color.new(color.red, 0),   style = plot.style_linebr, linewidth = 1)
+plot(strategy.position_size != 0 ? activeTP : na, "Active TP", color = color.new(color.teal, 0),  style = plot.style_linebr, linewidth = 1)
+
+plotshape(kissShortCond,  title = "SELL Signal", style = shape.triangledown, location = location.abovebar, color = color.red,   size = size.tiny)
+plotshape(breachLongCond, title = "BUY Signal",  style = shape.triangleup,   location = location.belowbar, color = color.green, size = size.tiny)
+
+if showDash and barstate.islast
+    var table dash = table.new(position.top_right, 2, 6, border_width = 1, frame_color = color.gray, bgcolor = color.new(color.black, 20))
+    table.cell(dash, 0, 0, "Scenario 1 (4H -> 1H)", text_color = color.white, bgcolor = color.new(color.blue, 30), text_size = size.small)
+    table.cell(dash, 1, 0, is1HOrLower ? "TF OK" : "Use <= 1H", text_color = is1HOrLower ? color.lime : color.red, bgcolor = color.new(color.blue, 30), text_size = size.small)
+
+    table.cell(dash, 0, 1, "4H Regime", text_color = color.silver, text_size = size.small)
+    table.cell(dash, 1, 1, bullRegime4H ? "EMA89 > EMA233" : "EMA89 <= EMA233", text_color = bullRegime4H ? color.lime : color.orange, text_size = size.small)
+
+    table.cell(dash, 0, 2, "Active 4H High", text_color = color.silver, text_size = size.small)
+    table.cell(dash, 1, 2, na(activeLevel) ? "Waiting Cross" : str.tostring(activeLevel, format.mintick), text_color = color.aqua, text_size = size.small)
+
+    table.cell(dash, 0, 3, "Short / Long Used", text_color = color.silver, text_size = size.small)
+    table.cell(dash, 1, 3, (shortTaken ? "Y" : "N") + " / " + (longTaken ? "Y" : "N"), text_color = color.white, text_size = size.small)
+
+    float wr = strategy.closedtrades > 0 ? (strategy.wintrades / strategy.closedtrades) * 100.0 : 0.0
+    table.cell(dash, 0, 4, "Trades / Win%", text_color = color.silver, text_size = size.small)
+    table.cell(dash, 1, 4, str.tostring(strategy.closedtrades) + " / " + str.tostring(wr, "#.1") + "%", text_color = color.white, text_size = size.small)
+
+    table.cell(dash, 0, 5, "Net PnL", text_color = color.silver, text_size = size.small)
+    table.cell(dash, 1, 5, str.tostring(strategy.netprofit, "#.##"), text_color = strategy.netprofit >= 0 ? color.lime : color.red, text_size = size.small)

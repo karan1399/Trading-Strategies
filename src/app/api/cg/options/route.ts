@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { anyTerminalSym, gateReject, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { resolveCgSym } from "@/lib/binance/aliases";
 
 export const dynamic = "force-dynamic";
@@ -274,7 +275,7 @@ function telemetryOf(stamps: number[], source: string): {
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
 
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: gateReject(sym) }, { status: 400 });

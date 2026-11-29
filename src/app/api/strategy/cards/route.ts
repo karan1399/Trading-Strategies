@@ -29,7 +29,8 @@ const histCache = new Map<string, { rows: { t: number; o: number; h: number; l: 
 const HIST_TTL = 15 * 60_000;
 
 export async function GET(req: NextRequest) {
-  const symParam = req.nextUrl.searchParams.get("sym")?.trim().toUpperCase() ?? "";
+  const sp = req.nextUrl.searchParams;
+  const symParam = (sp.get("sym") ?? sp.get("symbol") ?? sp.get("syms") ?? "").trim().toUpperCase();
   const syms = symParam
     ? symParam.split(",").map((s) => s.trim()).filter(Boolean)
     : DEFAULT_SYMS;

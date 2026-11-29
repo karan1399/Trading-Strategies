@@ -5,6 +5,7 @@ import { buildStopModel, buildRollingStopModel, lastRollingNullReason, type LiqH
 import { isAsset } from "@/lib/cg/assets";
 import { isCuratedPerp } from "@/lib/cg/assets";
 import { anyTerminalSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { BoundedMap } from "@/lib/cg/bounded";
 import {
   fetchModel1Heatmap,
@@ -80,7 +81,7 @@ async function loadStopmap(sym: string, endTime: number | undefined, ttlMs = 25_
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }

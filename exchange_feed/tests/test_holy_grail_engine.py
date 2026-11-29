@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -371,3 +372,218 @@ def test_ws_collector_out_dir_splice(tmp_path: Path) -> None:
     }).to_parquet(live_dir / "ETHUSDT_1m_live.parquet", index=False)
     _, k1, _ = hg.sync_live_symbol_feeds("ETHUSDT", live_dir=live_dir, now_ts=1700000200, enable_rest=False, ws_collector=ws)
     assert len(k1) == 3 and int(k1["bar_1m"].iloc[-1]) == 1700000060 and float(k1["volume"].iloc[-1]) == 40.0
+
+
+def test_r054_p1_p2_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify GLM R054 P1-1..P1-3, P2-1/3/4/6/7 and live OI/POC fixes."""
+    from types import SimpleNamespace
+
+    cfg = json.loads(hg.DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+
+    # P2-7: Friday 19:15 UTC blocked by declared FRIDAY_CUTOFF policy
+    fri_1915 = int(datetime(2026, 11, 27, 19, 15, tzinfo=timezone.utc).timestamp())
+    assert hg.holy_grail_portfolio_gate(
+        {"sym": "US2000.p", "family": "TF", "pod": "TRADFI", "side": 1, "is_comm": True},
+        [], cfg["governor"], [], fri_1915, session_policy=cfg["session_policy"],
+    ) == (False, "FRIDAY_COMMODITY_BLACKOUT")
+    assert hg.holy_grail_portfolio_gate(
+        {"sym": "BTCUSDT", "family": "A", "pod": "CORE", "side": 1, "is_comm": False},
+        [], cfg["governor"], [], fri_1915, session_policy=cfg["session_policy"],
+    )[0] is True
+
+    # P1-1: REST NaN imbalances trigger abstention parity (Long >=2/4, Short >=3/4), never zero-starvation
+    df4 = _synth_4h_df(300)
+    btc4 = _synth_4h_df(300, seed=99)
+    df_rest = df4.drop(columns=["buy_imb", "sell_imb"])
+    feat_rest = hg.compute_4h_physics_features(df_rest, btc4)
+    assert bool(feat_rest["has_imb"].iloc[-1]) is False
+    # Force bullish breakout with only 2 of 4 non-footprint pillars active (p1=1, p2=1, p4=0, p5=0 -> sc_long=2)
+    feat_rest.iloc[-1, feat_rest.columns.get_loc("brk_up20")] = True
+    feat_rest.iloc[-1, feat_rest.columns.get_loc("ema_bull")] = True
+    feat_rest.iloc[-1, feat_rest.columns.get_loc("btc_bull")] = True
+    feat_rest.iloc[-1, feat_rest.columns.get_loc("clv")] = 0.4
+    feat_rest.iloc[-1, feat_rest.columns.get_loc("sc_long")] = 2
+    sigs_abstain = hg.eval_4h_physics_latest(feat_rest, "ETHUSDT")
+    assert any(s["sleeve"] == "A_4H_L" for s in sigs_abstain)
+
+    # P1-2: A_RECL routes through s18_kl_flush_reclaim (kl_nosl=True, 6*ATR cap, 0.40 scale, 18 bars, vwz48/poc exit)
+    feat_rec = hg.compute_4h_physics_features(df4, btc4)
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("brk_up20")] = False
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("brk_dn20")] = False
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("vwz48")] = -2.2
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("oi_chg_6b")] = -9.0
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("vol_rel20")] = 2.0
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("clv")] = 0.35
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("d_pct")] = 8.0
+    sigs_rec = hg.eval_4h_physics_latest(feat_rec, "BTCUSDT")
+    recls = [s for s in sigs_rec if s["sleeve"] == "A_RECL"]
+    assert len(recls) == 1
+    assert recls[0]["kl_nosl"] is True and recls[0]["risk_scale"] == pytest.approx(0.40)
+    assert recls[0]["max_hold_sec"] == 18 * 14400
+    assert recls[0]["sl_dist"] == pytest.approx(6.0 * float(feat_rec["atr"].iloc[-1]), rel=1e-5)
+    assert hg.eval_s18_exit_latest(feat_rec) is False
+    feat_rec.iloc[-1, feat_rec.columns.get_loc("vwz48")] = 0.1
+    assert hg.eval_s18_exit_latest(feat_rec) is True
+
+    # P1-3: Interlock sets True on trade_allowed=False, then cleanly re-arms after configured healthy polls
+    st_p = tmp_path / "interlock_s.json"
+    jr_p = tmp_path / "interlock_j.csv"
+    eng = hg.HolyGrailEngine(hg.DEFAULT_CONFIG_PATH, st_p, jr_p, dry=False, live=True)
+    eng.cfg["governor"]["auto_rearm_healthy_polls"] = 2
+    eng._hg_sleeve_signals = lambda ts: ([], {})
+    eng._step_pod4_cs_delta = lambda ts, **kw: {"mode": "SHADOW_WAIT_FUNDING", "delta_avail_usd": 0.0}
+    eng.bridge.connect = lambda: True
+    eng.bridge.positions = lambda: []
+    eng.bridge.total_sl_risk_usd = lambda pos=None: 0.0
+    allowed_flag = [False]
+    class _FakeMT5Rearm:
+        def terminal_info(self): return SimpleNamespace(trade_allowed=allowed_flag[0])
+        def account_info(self): return SimpleNamespace(login=5126976, equity=2501.80)
+        def orders_get(self): return []
+    monkeypatch.setattr(hg.core, "MT5_OK", True)
+    monkeypatch.setattr(hg.core, "mt5", _FakeMT5Rearm())
+    monkeypatch.setattr(hg.sc, "INTERLOCK_DIR", tmp_path / "events")
+    eng.step_once(now_ts=1795860000)
+    assert eng.state.get("interlock_rearm_required") is True
+    allowed_flag[0] = True
+    eng.step_once(now_ts=1795860030)
+    assert eng.state.get("interlock_rearm_required") is True and eng.state.get("interlock_healthy_streak") == 1
+    eng.step_once(now_ts=1795860060)
+    assert eng.state.get("interlock_rearm_required") is False and "INTERLOCK_REARM" in jr_p.read_text(encoding="utf-8")
+
+    # P2-3: Closed-bar T4 gating only trails once per closed 4H bar
+    mod_bar_sls = []
+    class _FakeMT5Bar:
+        def symbol_info(self, sym): return SimpleNamespace(digits=2, point=0.01, trade_stops_level=10)
+        def symbol_info_tick(self, sym): return SimpleNamespace(ask=1810.0, bid=1805.0)
+    monkeypatch.setattr(hg.core, "mt5", _FakeMT5Bar())
+    eng.bridge.modify_sl = lambda tid, sl, tp: mod_bar_sls.append((tid, sl)) or SimpleNamespace(retcode=10009)
+    eng.state.set("positions", {
+        "7711": {"sleeve": "A_4H_L", "family": "A", "pod": "CORE", "magic": 46002, "mt5_symbol": "ETHUSD.pi",
+                 "source_symbol": "ETHUSDT", "side": 1, "entry": 100.0, "orig_sd": 5.0, "best_px": 100.0,
+                 "open_ts": 1795800000, "kl_nosl": False, "px_scale": 1.0}
+    })
+    f4_bar = pd.DataFrame({"ts": [1795852800], "c": [120.0], "atr": [2.0], "vol_rel20": [1.0], "oi_chg_6b": [0.0], "clv": [0.5]})
+    pos_b = SimpleNamespace(ticket=7711, magic=46002, symbol="ETHUSD.pi", type=0, price_open=100.0, sl=95.0, tp=160.0, time=1795800000)
+    eng._manage_hg_open_positions([pos_b], {"ETHUSDT": f4_bar}, 1795853000)
+    eng._manage_hg_open_positions([pos_b], {"ETHUSDT": f4_bar}, 1795853030)  # same bar_ts -> must skip duplicate poll!
+    assert len(mod_bar_sls) == 1
+
+    # P2-6: Delta flip splits into reduce_only close + open
+    delta_orders = []
+    def _mock_delta(m, p, q="", body=""):
+        if m == "GET" and p == "/v2/products":
+            return {"success": True, "result": [{"id": 101, "symbol": "BTCUSD", "contract_type": "perpetual_futures", "contract_value": "0.001", "mark_price": "50000"}]}
+        if m == "GET" and p == "/v2/positions/margined":
+            return {"success": True, "result": [{"product_id": 101, "size": 3}]}
+        if m == "POST" and p == "/v2/orders":
+            delta_orders.append(json.loads(body))
+            return {"success": True}
+        return {"success": False}
+    monkeypatch.setattr(hg.delta_direct, "request_delta", _mock_delta)
+    eng._rebalance_delta_pod4({"BTCUSDT": -0.50}, delta_eq_usd=400.0, dd_mult=1.0, cs_cfg={"target_ann_vol": 0.16})
+    # cur=+3 -> tgt = round(-0.50*400/50) = -4 -> must send reduce_only sell 3 first, then sell 4 non-reduce!
+    assert len(delta_orders) == 2
+    assert delta_orders[0]["reduce_only"] is True and delta_orders[0]["size"] == 3 and delta_orders[0]["side"] == "sell"
+    assert delta_orders[1]["reduce_only"] is False and delta_orders[1]["size"] == 4 and delta_orders[1]["side"] == "sell"
+
+
+def test_hgv5_pod5_donch8h_causality_gate_and_magic(tmp_path, monkeypatch):
+    """Verify HGv5 Pod 5 (E_DONCH8H): strict 2x4H 8H closure, non-blocking 6% reservation, magic 463xx & 8H bar trail."""
+    cfg = json.loads(hg.DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    gov = cfg["governor"]
+    assert gov["pod_caps"]["DONCH8H"] == 4 and gov["donch8h_params"]["max_book_risk_pct"] == 6.0
+
+    # 1. Strict complete 8H bucket resampling: odd trailing 4H bar MUST NOT create a half-formed 8H bar
+    n4 = 520  # 260 complete 8H bars
+    ts4 = np.arange(n4 + 1, dtype=np.int64) * 14400 + 1700006400  # aligned 00:00 UTC + 1 extra half-bucket bar
+    base_c = np.linspace(100.0, 220.0, n4 + 1)
+    df4 = pd.DataFrame({
+        "ts": ts4,
+        "o": base_c - 0.5,
+        "h": base_c + 1.5,
+        "l": base_c - 1.5,
+        "c": base_c,
+    })
+    df4.iloc[-1, df4.columns.get_loc("c")] = 250.0
+    df4.iloc[-1, df4.columns.get_loc("h")] = 252.0
+    f8 = hg.resample_4h_to_8h_closed(df4)
+    assert len(f8) == 260
+    assert int(f8["ts"].iloc[-1]) == int((ts4[-2] // 28800) * 28800)
+    # Trigger strong breakout on last complete closed 8H bar
+    f8.iloc[-1, f8.columns.get_loc("h")] = float(f8["hh"].iloc[-1]) + 2.0
+    f8.iloc[-1, f8.columns.get_loc("c")] = float(f8["hh"].iloc[-1]) + 1.5
+    f8.iloc[-1, f8.columns.get_loc("l")] = float(f8["hh"].iloc[-1]) - 0.5
+    f8.iloc[-1, f8.columns.get_loc("clv")] = 0.75
+    sigs = hg.eval_donch8h_latest(f8, "ETHUSDT", params=gov["donch8h_params"], mt5_symbol="ETHUSD.pi")
+    assert len(sigs) == 1 and sigs[0]["sleeve"] == "E_DONCH8H" and sigs[0]["pod"] == "DONCH8H" and sigs[0]["risk_scale"] == pytest.approx(0.75)
+
+    # 2. Priority-idle 6.0% book risk reservation (blocks DONCH8H at 6.1%, leaves CORE unblocked)
+    t_open = int(datetime(2026, 11, 25, 16, 5, tzinfo=timezone.utc).timestamp())
+    ok_d8_free, _ = hg.holy_grail_portfolio_gate(sigs[0], [], gov, [], t_open, open_risk_pct=5.2)
+    ok_d8_res, r_d8_res = hg.holy_grail_portfolio_gate(sigs[0], [], gov, [], t_open, open_risk_pct=6.1)
+    ok_core_hi, _ = hg.holy_grail_portfolio_gate({"sym": "ETHUSDT", "mt5_symbol": "ETHUSD.pi", "family": "A", "pod": "CORE", "side": 1}, [], gov, [], t_open, open_risk_pct=6.1)
+    assert ok_d8_free is True and ok_d8_res is False and r_d8_res == "MAX_POD_RISK_RESERVED" and ok_core_hi is True
+
+    # 3. Magic number separation: pair_by_key keeps CORE (46002) and DONCH8H (46306) distinct + 8H bar-close trailing
+    st_p = tmp_path / "hg5_s.json"
+    jr_p = tmp_path / "hg5_j.csv"
+    eng = hg.HolyGrailEngine(hg.DEFAULT_CONFIG_PATH, st_p, jr_p, dry=False, live=True)
+    assert eng.pair_by_key[("ETHUSDT", "CORE")]["magic"] == 46002
+    assert eng.pair_by_key[("ETHUSDT", "DONCH8H")]["magic"] == 46306
+    mod_sls = []
+    class _FakeMT58H:
+        def symbol_info(self, sym): return SimpleNamespace(digits=2, point=0.01, trade_stops_level=10)
+        def symbol_info_tick(self, sym): return SimpleNamespace(ask=1810.0, bid=1805.0)
+    monkeypatch.setattr(hg.core, "MT5_OK", True)
+    monkeypatch.setattr(hg.core, "mt5", _FakeMT58H())
+    eng.bridge.modify_sl = lambda tid, sl, tp: mod_sls.append((tid, sl)) or SimpleNamespace(retcode=10009)
+    eng.state.set("positions", {
+        "8801": {"sleeve": "E_DONCH8H", "family": "E", "pod": "DONCH8H", "magic": 46306, "mt5_symbol": "ETHUSD.pi",
+                 "source_symbol": "ETHUSDT", "side": 1, "entry": 100.0, "orig_sd": 5.0, "best_px": 100.0,
+                 "open_ts": 1795800000, "kl_nosl": False, "px_scale": 1.0}
+    })
+    f4_new = pd.DataFrame({"ts": [1795852800], "c": [125.0], "atr": [2.0]})
+    f8_bar = pd.DataFrame({"ts": [1795824000], "c": [120.0], "atr": [2.0]})
+    pos8 = SimpleNamespace(ticket=8801, magic=46306, symbol="ETHUSD.pi", type=0, price_open=100.0, sl=95.0, tp=160.0, time=1795800000)
+    eng._manage_hg_open_positions([pos8], {"ETHUSDT": f4_new}, 1795853000, feat_8h_map={"ETHUSDT": f8_bar})
+    eng._manage_hg_open_positions([pos8], {"ETHUSDT": f4_new}, 1795853030, feat_8h_map={"ETHUSDT": f8_bar})
+    assert len(mod_sls) == 1 and eng.state.get("positions")["8801"]["last_trail_bar_ts"] == 1795824000
+
+
+def test_corrupt_live_parquet_self_heals_from_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Truncated/corrupt live_cache parquets unlink cleanly and fall back to seed history without deleting seeds."""
+    cache_dir = tmp_path / "seed_4h"
+    fp_dir = tmp_path / "fp_1m"
+    live_dir = tmp_path / "live_cache"
+    cache_dir.mkdir(parents=True)
+    fp_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+
+    # Seed 4H parquet intact; live 4H & 1m caches corrupted
+    seed_df = _synth_4h_df(20)
+    seed_p = cache_dir / "AVAXUSDT_4h.parquet"
+    seed_df.to_parquet(seed_p, index=False)
+
+    corrupt_live_4h = live_dir / "AVAXUSDT_4h_live.parquet"
+    corrupt_live_4h.write_bytes(b"PAR1_CORRUPTED_FOOTER")
+    corrupt_live_1m = live_dir / "AVAXUSDT_1m_live.parquet"
+    corrupt_live_1m.write_bytes(b"")
+
+    # Seed corruption must NEVER unlink the historical seed file
+    corrupt_seed = tmp_path / "intact_seed.parquet"
+    corrupt_seed.write_bytes(b"BAD_SEED")
+    assert hg._safe_read_parquet(corrupt_seed, unlink_corrupt=False).empty
+    assert corrupt_seed.is_file()
+
+    monkeypatch.setattr(hg, "CACHE_4H_DIR", cache_dir)
+    monkeypatch.setattr(hg, "FP_DATA_DIR", fp_dir)
+    monkeypatch.setattr(hg, "DEFAULT_LIVE_CACHE_DIR", live_dir)
+
+    f4, k1, _ = hg.sync_live_symbol_feeds("AVAXUSDT", live_dir=live_dir, now_ts=int(seed_df["ts"].iloc[-1]) + 3600, enable_rest=False)
+    assert len(f4) == len(seed_df)
+    assert not corrupt_live_4h.is_file()
+    assert k1.empty and not corrupt_live_1m.is_file()
+    # Second pass after self-healing unlink remains clean and returns intact seed history
+    f4_retry, _, _ = hg.sync_live_symbol_feeds("AVAXUSDT", live_dir=live_dir, now_ts=int(seed_df["ts"].iloc[-1]) + 3600, enable_rest=False)
+    assert len(f4_retry) == len(seed_df)

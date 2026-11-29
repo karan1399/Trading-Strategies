@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { CLASSIC_ASSETS, classicOf, classicCounts, isClassic, type ClassicCfg } from "@/lib/cg/classic";
 import { microLiveQuote, microMapOf, type LiveQuote, hlXyzSnapshot } from "@/lib/cg/micro";
 import { HL_XYZ_MAP } from "@/lib/binance/aliases";
+import { readSymParam, toPageInterval } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -292,7 +293,7 @@ export async function GET(req: NextRequest) {
       })),
     });
   }
-  const sym = (sp.get("sym") ?? "").toUpperCase();
+  const sym = readSymParam(sp, "");
   if (!sym) {
     return NextResponse.json({ ok: false, error: "missing sym (or ?list=1 for the inventory)" }, { status: 400 });
   }
@@ -303,7 +304,7 @@ export async function GET(req: NextRequest) {
     );
   }
   const cfg = classicOf(sym)!;
-  const interval = sp.get("interval") ?? "15m";
+  const interval = toPageInterval(sp.get("interval") ?? sp.get("itv") ?? "15m");
   const range = sp.get("range") ?? "5d";
   if (!INTERVALS.has(interval) || !RANGES.has(range)) {
     return NextResponse.json({ ok: false, error: `interval must be one of ${[...INTERVALS].join("/")} and range one of ${[...RANGES].join("/")}` }, { status: 400 });

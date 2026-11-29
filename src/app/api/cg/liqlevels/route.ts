@@ -5,6 +5,7 @@ import { cgGet } from "@/lib/cg/client";
 import { buildLiqModel, fetchLiqVenuePayload, liqStats, type LiqModel, type RawLiqLevel, type RawLiqPayload } from "@/lib/cg/liq-model";
 import { leadInstr, liqVenues, symDecs } from "@/lib/cg/assets";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { getLivePrice } from "@/lib/live/server-price";
 import { fetchBinCandles } from "@/lib/cg/fallbacks";
 import { BoundedMap } from "@/lib/cg/bounded";
@@ -205,12 +206,12 @@ async function referencePrice(sym: string): Promise<number | null> {
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: "unknown asset " + sym }, { status: 400 });
   }
   const rangeRaw = sp.get("range") ?? "3d";
-  const range = ["3d", "7d", "30d"].includes(rangeRaw) ? rangeRaw : "3d";
+  const range = ["3d", "7d", "14d", "30d"].includes(rangeRaw) ? rangeRaw : "3d";
   const lvR = Math.min(Math.max(Number(sp.get("lvR") ?? 4) || 4, 1), 8);
   const limit = Math.max(1, Math.min(Math.floor(Number(sp.get("limit") ?? 4000) || 4000), 6000));
   if (!(await knownSym(sym))) {

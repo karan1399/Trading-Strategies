@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fapiFetch } from "@/lib/live/fapi";
 import { binAssetOf, getUniverse } from "@/lib/binance/universe";
-import { clampLimit } from "@/lib/cg/params";
+import { clampLimit, readSymParam, toPageInterval } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -29,8 +29,8 @@ const MAX_ENTRIES = 96;
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "").trim().toUpperCase();
-  const iv = (sp.get("interval") ?? "15m").trim();
+  const sym = readSymParam(sp, "");
+  const iv = toPageInterval(sp.get("interval") ?? sp.get("itv") ?? "15m");
   const limit = clampLimit(sp.get("limit"), 300, 1000);
   if (!sym) return NextResponse.json({ ok: false, error: "missing ?sym" }, { status: 400 });
   if (!/^[A-Z0-9]{2,20}$/.test(sym)) {

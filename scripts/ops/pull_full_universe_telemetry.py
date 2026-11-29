@@ -79,17 +79,17 @@ def pull_telemetry():
         sym_bundle["tabs"]["overview"] = fetch_json(f"/api/cg/ticker?sym={sym}")
         
         # Tab 2: Footprint (Taker Buy/Sell USD, Delta %, POC)
-        sym_bundle["tabs"]["footprint_15m"] = fetch_json(f"/api/cg/fp?sym={sym}&interval=15m&limit=12")
-        sym_bundle["tabs"]["footprint_1h"] = fetch_json(f"/api/cg/fp?sym={sym}&interval=1h&limit=12")
+        sym_bundle["tabs"]["footprint_15m"] = fetch_json(f"/api/cg/fp?sym={sym}&itv=m15&limit=12")
+        sym_bundle["tabs"]["footprint_1h"] = fetch_json(f"/api/cg/fp?sym={sym}&itv=h1&limit=12")
 
         # Tab 3: Large Orders / Whale Flow
-        sym_bundle["tabs"]["large_orders"] = fetch_json(f"/api/cg/largeorder?symbol={sym}")
+        sym_bundle["tabs"]["large_orders"] = fetch_json(f"/api/cg/largeorder?sym={sym}")
 
         # Tab 4: Liquidation Levels (Key levels above/below, strength 0-100, USD notional)
         sym_bundle["tabs"]["liqlevels"] = fetch_json(f"/api/cg/liqlevels?sym={sym}")
 
         # Tab 5: Orderbook Walls & Imbalance (Binance & Aggregate Depth)
-        sym_bundle["tabs"]["bookwalls"] = fetch_json(f"/api/cg/bookwalls?market={sym}USDT")
+        sym_bundle["tabs"]["bookwalls"] = fetch_json(f"/api/cg/bookwalls?sym={sym}&market=futures")
 
         # Tab 6: CVD (Spot & Perp Cumulative Volume Delta, Divergences)
         sym_bundle["tabs"]["cvd_1h"] = fetch_json(f"/api/cg/cvd?sym={sym}&itv=1h")

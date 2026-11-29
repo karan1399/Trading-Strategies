@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { knownSym, gateReject } from "@/lib/cg/sym-gate";
 import { getLivePrice, TTL } from "@/lib/live/server-price";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +29,7 @@ export const dynamic = "force-dynamic";
  */
 
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "BTC").toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "BTC");
   if (!(await knownSym(sym))) {
     return NextResponse.json({ ok: false, error: gateReject(sym) }, { status: 400 });
   }

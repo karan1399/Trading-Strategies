@@ -49,10 +49,10 @@ async function run() {
     const opt = (sym === 'BTC' || sym === 'ETH') ? await fetch(`${base}/api/cg/options?sym=${sym}`).then(r => r.json()).catch(() => null) : null;
 
     // 5. Footprint (15m bars, delta, POC)
-    const fp = await fetch(`${base}/api/cg/footprint?sym=${sym}&itv=m15&limit=10`).then(r => r.json()).catch(() => null);
+    const fp = await fetch(`${base}/api/cg/fp?sym=${sym}&itv=m15&limit=10`).then(r => r.json()).catch(() => null);
 
     // 6. Book Walls (Depth, imbalance, confirmed walls)
-    const walls = await fetch(`${base}/api/cg/bookwalls?market=Binance_${sym}USDT&interval=m15`).then(r => r.json()).catch(() => null);
+    const walls = await fetch(`${base}/api/cg/bookwalls?sym=${sym}&market=futures&interval=m15`).then(r => r.json()).catch(() => null);
 
     // 7. Liquidation Levels (Clusters, sweep magnets)
     const liq = await fetch(`${base}/api/cg/liqlevels?sym=${sym}&range=3d`).then(r => r.json()).catch(() => null);

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { loadFpBars } from "@/lib/cg/fp-load";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
 import { markViewed } from "@/lib/cg/scan";
-import { parseInterval } from "@/lib/cg/params";
+import { readIntervalParam, readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -27,7 +27,7 @@ export const dynamic = "force-dynamic";
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }
@@ -43,7 +43,7 @@ export async function GET(req: NextRequest) {
       updatedAt: Date.now(),
     });
   }
-  const itv = parseInterval(sp.get("itv"));
+  const itv = readIntervalParam(sp);
   if (!itv) {
     return NextResponse.json({ ok: false, error: "invalid interval" }, { status: 400 });
   }

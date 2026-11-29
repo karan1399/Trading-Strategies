@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cgGet, FAPI } from "@/lib/cg/client";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { hlCoinOf, resolveCgSym } from "@/lib/binance/aliases";
 import { microMapOf } from "@/lib/cg/micro";
 import { fetchHlCtxAndBook, fetchHlRecentTrades } from "@/lib/cg/fallbacks";
@@ -16,7 +17,7 @@ const LAST_GOOD_MAX_MS = 30 * 60_000;
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const minVolUsd = Math.max(0, Number(sp.get("minVolUsd") ?? 100_000) || 0);
-  const symbol = (sp.get("symbol") ?? "BTC").trim().toUpperCase();
+  const symbol = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(symbol))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${symbol}` }, { status: 400 });
   }

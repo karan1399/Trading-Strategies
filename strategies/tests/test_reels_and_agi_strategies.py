@@ -109,3 +109,11 @@ def test_s19_cs_carry_momentum_dollar_neutral_and_causal():
     w_shuf, _ = compute_target_weights(df.sample(frac=1.0, random_state=99), None)
     for k in w1:
         assert np.isclose(w1[k], w_shuf[k], atol=1e-9)
+
+    # Upgraded 14d-1d (ret_84b) takes priority over ret_42b when present and preserves dollar neutrality
+    df_14d = df.copy()
+    df_14d["ret_84b"] = rng.normal(0.03, 0.12, len(syms))
+    w_14, _ = compute_target_weights(df_14d)
+    assert len(w_14) == 10
+    assert np.isclose(sum(v for v in w_14.values() if v > 0), 0.5, atol=1e-9)
+    assert np.isclose(sum(w_14.values()), 0.0, atol=1e-9)

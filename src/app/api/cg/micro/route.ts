@@ -7,6 +7,7 @@ import {
   type MicroResp, type HlCard, type LighterCard, type BboSection,
 } from "@/lib/cg/micro";
 import { resolveCurated } from "@/lib/universe/curated";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -61,7 +62,7 @@ const LO_ERR = (id: number, symbol: string, err: string): LighterCard => ({ ok: 
   partials: [], prints: [], printSpanS: null, newestPrintAgeS: null, takerBuyUsd: null, takerSellUsd: null });
 
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "").toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "");
   if (!sym) return NextResponse.json({ ok: false, error: "missing sym" }, { status: 400 });
   const cfg = microMapOf(sym);
   const curated = resolveCurated(sym);

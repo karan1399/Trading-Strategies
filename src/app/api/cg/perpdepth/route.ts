@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cgGet, FAPI, CAPI } from "@/lib/cg/client";
 import { perpMapOf } from "@/lib/cg/perpmap";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -74,7 +75,7 @@ const g = globalThis as unknown as { __cgPerpDepth?: Map<string, { at: number; b
 const cache = (g.__cgPerpDepth ??= new Map());
 
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "").toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "");
   if (!sym) return NextResponse.json({ ok: false, error: "missing sym" }, { status: 400 });
   const entry = perpMapOf(sym);
   if (!entry || entry.venues.length === 0) {

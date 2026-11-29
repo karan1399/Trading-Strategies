@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cgGet } from "@/lib/cg/client";
 import { fpVenues } from "@/lib/cg/assets";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
-import { parseInterval, clampLimit } from "@/lib/cg/params";
+import { clampLimit, readIntervalParam, readSymParam } from "@/lib/cg/params";
 import type { OrderFlowBucket, OrderFlowBar } from "@/lib/cg/types";
 
 export const dynamic = "force-dynamic";
@@ -78,7 +78,7 @@ function parseRows(d: unknown): [number, unknown[][]][] {
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }
@@ -93,7 +93,7 @@ export async function GET(req: NextRequest) {
     });
   }
   const VENUES = fpVenues(sym).map((v) => v.key);
-  const interval = parseInterval(sp.get("interval"));
+  const interval = readIntervalParam(sp);
   if (!interval) {
     return NextResponse.json({ ok: false, error: "invalid interval" }, { status: 400 });
   }

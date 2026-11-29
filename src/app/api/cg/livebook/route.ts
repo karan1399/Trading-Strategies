@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { buildWallsModel, minWallForSym, type BookSnapshot } from "@/lib/cg/book-walls";
 import { knownSym, anyTerminalSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { hlCoinOf, resolveBinPair } from "@/lib/binance/aliases";
 import { microMapOf } from "@/lib/cg/micro";
 import { cleanGridStep, fetchHlCtxAndBook } from "@/lib/cg/fallbacks";
@@ -276,7 +277,7 @@ function ensurePoller(sym: string, grid: number, band: number): Ring {
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cgGet } from "@/lib/cg/client";
 import { anyTerminalSym, gateReject, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { resolveBinPair, resolveCgSym } from "@/lib/binance/aliases";
 import { fapiFetch } from "@/lib/live/fapi";
 import { fetchBinCandles, fetchBinOi, fetchHlCtxAndBook } from "@/lib/cg/fallbacks";
@@ -306,7 +307,7 @@ function toTakerMetric(rows: LsRow[] | undefined | null, perpPrice: number | nul
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
 
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: gateReject(sym) }, { status: 400 });

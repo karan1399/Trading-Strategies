@@ -6,6 +6,7 @@ import {
   resetPaperBook,
 } from "@/lib/cg/paperbook";
 import { anyTerminalSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +27,7 @@ export const dynamic = "force-dynamic";
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "").trim().toUpperCase();
+  const sym = readSymParam(sp, "");
   if (sym && !(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }

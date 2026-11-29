@@ -13,6 +13,7 @@ import {
 } from "@/lib/cg/cvd";
 import type { KlineRow } from "@/lib/cg/types";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { pinCvdInstruments, symDecs } from "@/lib/cg/assets";
 import { BoundedMap } from "@/lib/cg/bounded";
 import { hlCoinOf, resolveCgSym } from "@/lib/binance/aliases";
@@ -236,11 +237,11 @@ const NORMALIZE: Record<string, string> = { m1: "1m", m5: "5m", m15: "15m", m30:
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }
-  const rawItv = sp.get("itv") ?? "m15";
+  const rawItv = sp.get("itv") ?? sp.get("interval") ?? "m15";
   const itvKey = ITVS[rawItv] ? rawItv : (NORMALIZE[rawItv] ?? "m15");
   const limit = Math.min(Math.max(Number(sp.get("limit") ?? 1500) || 1500, 300), 1500);
   const mode = ["perp", "spot", "total", "split"].includes(sp.get("mode") ?? "") ? (sp.get("mode") as string) : "total";

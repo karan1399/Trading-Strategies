@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cgGet } from "@/lib/cg/client";
 import { leadInstr } from "@/lib/cg/assets";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { hlCoinOf } from "@/lib/binance/aliases";
 import { fetchBinCandles, fetchHlCtxAndBook, fetchYahooCandles, resolveClassicYahooTicker } from "@/lib/cg/fallbacks";
 
@@ -117,7 +118,7 @@ async function refresh(sym: string): Promise<TickerEntry> {
 }
 
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cgGet } from "@/lib/cg/client";
 import { isAsset } from "@/lib/cg/assets";
 import { anyTerminalSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { resolveCgSym } from "@/lib/binance/aliases";
 import { getUniverse, isBinanceSym } from "@/lib/binance/universe";
 import { classicOf } from "@/lib/cg/classic";
@@ -45,7 +46,7 @@ interface FundingVenue {
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
 
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });

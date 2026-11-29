@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { binAssetOf, getUniverse } from "@/lib/binance/universe";
 import { t24Of, premOf, oiOf } from "@/lib/binance/market-batch";
+import { readSymParam } from "@/lib/cg/params";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +17,7 @@ export const dynamic = "force-dynamic";
  * is absent, never fabricated.
  */
 export async function GET(req: NextRequest) {
-  const sym = (req.nextUrl.searchParams.get("sym") ?? "").trim().toUpperCase();
+  const sym = readSymParam(req.nextUrl.searchParams, "");
   if (!sym) return NextResponse.json({ ok: false, error: "missing ?sym" }, { status: 400 });
   if (!/^[A-Z0-9]{2,20}$/.test(sym)) {
     return NextResponse.json({ ok: false, error: `bad symbol shape ${sym}` }, { status: 400 });

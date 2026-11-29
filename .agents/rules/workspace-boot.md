@@ -182,7 +182,8 @@ On EVERY autonomous wake-up, scheduled cron review, and conversational turn, Ant
 - [ ] **6. Trend Protocol Adherence (`TC-09`)**: Verify `Price < EMA 233` (Short-Only) or `Price > EMA 233` (Long-Only) across M15/H1 + Finished Auction Zero-Prints (`0 | X` / `X | 0`); purge any counter-trend orders immediately.
 - [ ] **7. Asymmetric Bounded Risk & `WS-14` Re-Validation**: Verify `$5.00–$6.00` setup risk, $R \ge 2.0$, stop clearing widest `3d/7d/30d` shelf + M15 ATR noise, and audit pending limits for developing POC migration.
 - [ ] **8. Background Daemons Health**: Inspect live processes dynamically via `manage_task(Action='list')` (`telemetry_daemon.py`, `unified_alpha_pilot.py`, `npm start`, plus wake scheduler / `antigravity_auto_wake.ps1`).
-- [ ] **9. Kaizen 4-Pillar Self-Optimization**: Complete response with verified empirical Benchmark, 5-Whys, Surgical Fix, and Anti-Regression Ledger (`antigravity_selfcheck.py` on desk rounds).
+- [ ] **9. RAM Optimization & Cloudflare IP Rotation**: Execute `python scripts/ops/clear_cache_memory.py` on wake-up to purge compilation/bytecode cache, trim userland process working sets via PSAPI (reclaiming 1.5–3.0+ GB RAM), and rotate local public egress IP via Cloudflare WARP Anycast edge.
+- [ ] **10. Kaizen 4-Pillar Self-Optimization**: Complete response with verified empirical Benchmark, 5-Whys, Surgical Fix, and Anti-Regression Ledger (`antigravity_selfcheck.py` on desk rounds).
 
 ---
 

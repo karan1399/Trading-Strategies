@@ -1,0 +1,195 @@
+//@version=5
+indicator("4H CHOCH & BOS Multi-Timeframe Structure", shorttitle="4H CHOCH & BOS", overlay=true, max_lines_count=500, max_labels_count=500)
+
+// =============================================================================
+// INPUTS & SETTINGS
+// =============================================================================
+grp_htf       = "Higher Timeframe (HTF) Structure"
+htf_tf        = input.timeframe("240", "HTF Timeframe (Default 240 = 4 Hour)", group=grp_htf)
+pivot_len     = input.int(2, "4H Pivot Length (Bars Left / Right)", minval=1, maxval=5, group=grp_htf, tooltip="2 bars left + 2 bars right on 4H confirms a major structural pivot")
+
+grp_display   = "Visuals & Labels"
+show_choch    = input.bool(true, "Show 4H CHOCH (Change of Character)", group=grp_display)
+show_bos      = input.bool(true, "Show 4H BOS (Break of Structure)", group=grp_display)
+show_htf_line = input.bool(true, "Plot Active 4H High / Low Range Lines", group=grp_display, tooltip="Stepline showing the current active 4H ceiling and floor across 15M candles")
+show_labels   = input.bool(true, "Show '4H' Text on Breakout Labels", group=grp_display)
+lbl_size_inp  = input.string("small", "Label Size", options=["tiny", "small", "normal"], group=grp_display)
+
+grp_colors    = "Color Palette"
+c_bull_choch  = input.color(color.new(#00e676, 0), "Bullish CHOCH (+)", group=grp_colors)
+c_bear_choch  = input.color(color.new(#ff5252, 0), "Bearish CHOCH (-)", group=grp_colors)
+c_bull_bos    = input.color(color.new(#26a69a, 20), "Bullish BOS (+)", group=grp_colors)
+c_bear_bos    = input.color(color.new(#ef5350, 20), "Bearish BOS (-)", group=grp_colors)
+c_4h_high     = input.color(color.new(#58a6ff, 20), "Active 4H High Line (Blue)", group=grp_colors)
+c_4h_low      = input.color(color.new(#f0883e, 20), "Active 4H Low Line (Orange)", group=grp_colors)
+
+grp_15m       = "15M Execution Triggers"
+show_15m_sigs = input.bool(true, "Plot 15M Entry Markers", group=grp_15m)
+enable_rej    = input.bool(true, "Enable 15M Mean-Reversion Rejections", group=grp_15m)
+enable_brk    = input.bool(true, "Enable 15M Trend Breakouts", group=grp_15m)
+
+// =============================================================================
+// HTF DATA INGESTION (ZERO REPAINTING)
+// =============================================================================
+// Detect the boundary of each new 4H candle
+is_new_4h = ta.change(time(htf_tf)) != 0
+
+// Request the confirmed (closed) 4H candle data using lookahead_off to prevent repainting
+[h_4h, l_4h, c_4h, t_4h] = request.security(
+     syminfo.tickerid, htf_tf,
+     [high[1], low[1], close[1], time[1]],
+     barmerge.gaps_off, barmerge.lookahead_off
+ )
+
+// Label size converter
+f_size(s) =>
+    s == "tiny" ? size.tiny : s == "normal" ? size.normal : size.small
+
+// =============================================================================
+// 4H ROLLING BAR BUFFER & PIVOT TRACKER
+// =============================================================================
+var array<float> a_h = array.new_float(0)
+var array<float> a_l = array.new_float(0)
+var array<float> a_c = array.new_float(0)
+var array<int>   a_t = array.new_int(0)
+
+// Active structural state
+var int   trend       = 0   // 1 = Bullish, -1 = Bearish
+var float last_ph     = na
+var int   last_ph_t   = na
+var float last_pl     = na
+var int   last_pl_t   = na
+
+var float active_4h_h = na
+var float active_4h_l = na
+
+// Helper function to test pivot on historical 4H array
+f_is_ph(arr, idx, p_len) =>
+    val = array.get(arr, idx)
+    is_max = true
+    for k = 1 to p_len
+        if (idx - k >= 0 and array.get(arr, idx - k) > val) or (idx + k < array.size(arr) and array.get(arr, idx + k) > val)
+            is_max := false
+            break
+    is_max
+
+f_is_pl(arr, idx, p_len) =>
+    val = array.get(arr, idx)
+    is_min = true
+    for k = 1 to p_len
+        if (idx - k >= 0 and array.get(arr, idx - k) < val) or (idx + k < array.size(arr) and array.get(arr, idx + k) < val)
+            is_min := false
+            break
+    is_min
+
+// When a new 4H bar opens, process the newly closed 4H bar
+if is_new_4h
+    array.unshift(a_h, h_4h)
+    array.unshift(a_l, l_4h)
+    array.unshift(a_c, c_4h)
+    array.unshift(a_t, t_4h)
+
+    if array.size(a_h) > 50
+        array.pop(a_h)
+        array.pop(a_l)
+        array.pop(a_c)
+        array.pop(a_t)
+
+    // Check if the 4H bar at pivot_len is a confirmed pivot
+    if array.size(a_h) >= (2 * pivot_len + 1)
+        p_idx = pivot_len
+        
+        if f_is_ph(a_h, p_idx, pivot_len)
+            last_ph   := array.get(a_h, p_idx)
+            last_ph_t := array.get(a_t, p_idx)
+            active_4h_h := last_ph
+
+        if f_is_pl(a_l, p_idx, pivot_len)
+            last_pl   := array.get(a_l, p_idx)
+            last_pl_t := array.get(a_t, p_idx)
+            active_4h_l := last_pl
+
+    // Evaluate Structure Break on the newly closed 4H bar
+    cur_c = h_4h // Close of the closed 4H bar is c_4h
+    cur_c := c_4h
+    cur_t = t_4h
+
+    if not na(last_ph) and not na(last_pl)
+        // ---------------------------------------------------------------------
+        // 1. BULLISH CHOCH (Downtrend / Neutral -> Breaks above previous Lower High)
+        // ---------------------------------------------------------------------
+        if trend <= 0 and cur_c > last_ph
+            trend := 1
+            if show_choch
+                line.new(x1=last_ph_t, y1=last_ph, x2=time, y2=last_ph, xloc=xloc.bar_time, color=c_bull_choch, width=2, style=line.style_solid)
+                label.new(x=time, y=last_ph, text=(show_labels ? "4H +CHOCH" : "+CHOCH"), xloc=xloc.bar_time, color=c_bull_choch, textcolor=color.black, style=label.style_label_down, size=f_size(lbl_size_inp))
+            active_4h_h := h_4h
+            active_4h_l := last_pl
+
+        // ---------------------------------------------------------------------
+        // 2. BEARISH CHOCH (Uptrend / Neutral -> Breaks below previous Higher Low)
+        // ---------------------------------------------------------------------
+        else if trend >= 0 and cur_c < last_pl
+            trend := -1
+            if show_choch
+                line.new(x1=last_pl_t, y1=last_pl, x2=time, y2=last_pl, xloc=xloc.bar_time, color=c_bear_choch, width=2, style=line.style_solid)
+                label.new(x=time, y=last_pl, text=(show_labels ? "4H -CHOCH" : "-CHOCH"), xloc=xloc.bar_time, color=c_bear_choch, textcolor=color.white, style=label.style_label_up, size=f_size(lbl_size_inp))
+            active_4h_h := last_ph
+            active_4h_l := l_4h
+
+        // ---------------------------------------------------------------------
+        // 3. BULLISH BOS (Uptrend Continuation -> Breaks above Higher High)
+        // ---------------------------------------------------------------------
+        else if trend == 1 and cur_c > last_ph
+            if show_bos
+                line.new(x1=last_ph_t, y1=last_ph, x2=time, y2=last_ph, xloc=xloc.bar_time, color=c_bull_bos, width=2, style=line.style_dashed)
+                label.new(x=time, y=last_ph, text=(show_labels ? "4H +BOS" : "+BOS"), xloc=xloc.bar_time, color=c_bull_bos, textcolor=color.white, style=label.style_label_down, size=f_size(lbl_size_inp))
+            active_4h_h := h_4h
+
+        // ---------------------------------------------------------------------
+        // 4. BEARISH BOS (Downtrend Continuation -> Breaks below Lower Low)
+        // ---------------------------------------------------------------------
+        else if trend == -1 and cur_c < last_pl
+            if show_bos
+                line.new(x1=last_pl_t, y1=last_pl, x2=time, y2=last_pl, xloc=xloc.bar_time, color=c_bear_bos, width=2, style=line.style_dashed)
+                label.new(x=time, y=last_pl, text=(show_labels ? "4H -BOS" : "-BOS"), xloc=xloc.bar_time, color=c_bear_bos, textcolor=color.white, style=label.style_label_up, size=f_size(lbl_size_inp))
+            active_4h_l := l_4h
+
+// =============================================================================
+// PLOT ACTIVE 4H HIGH / LOW CEILING AND FLOOR (STEPLINES)
+// =============================================================================
+plot(show_htf_line ? active_4h_h : na, title="4H Active High (Ceiling)", color=c_4h_high, linewidth=2, style=plot.style_stepline)
+plot(show_htf_line ? active_4h_l : na, title="4H Active Low (Floor)",   color=c_4h_low,  linewidth=2, style=plot.style_stepline)
+
+// =============================================================================
+// 15M EXECUTION TRIGGERS (AT 15M CANDLE CLOSE)
+// =============================================================================
+var float prev_15m_c = na
+
+// 1. Mean Reversion Rejection at 4H High (Touches level, closes back inside)
+m15_high_rej = enable_rej and not na(active_4h_h) and (high >= active_4h_h) and (close <= active_4h_h)
+
+// 2. Mean Reversion Rejection at 4H Low (Touches level, closes back inside)
+m15_low_rej  = enable_rej and not na(active_4h_l) and (low <= active_4h_l)   and (close >= active_4h_l)
+
+// 3. Trend Breakout at 4H High (Closes cleanly outside above)
+m15_high_brk = enable_brk and not na(active_4h_h) and (close > active_4h_h) and (low <= active_4h_h or (not na(prev_15m_c) and prev_15m_c <= active_4h_h))
+
+// 4. Trend Breakdown at 4H Low (Closes cleanly outside below)
+m15_low_brk  = enable_brk and not na(active_4h_l) and (close < active_4h_l) and (high >= active_4h_l or (not na(prev_15m_c) and prev_15m_c >= active_4h_l))
+
+prev_15m_c := close
+
+// Plot 15M Execution Markers on Chart
+plotshape(show_15m_sigs and m15_high_rej, title="15M Rejection Short (4H High)", style=shape.triangledown, location=location.abovebar, color=color.orange, size=size.tiny, text="15m Rej Short")
+plotshape(show_15m_sigs and m15_low_rej,  title="15M Rejection Long (4H Low)",   style=shape.triangleup,   location=location.belowbar, color=color.aqua,   size=size.tiny, text="15m Rej Long")
+plotshape(show_15m_sigs and m15_high_brk, title="15M Breakout Long (4H High)",  style=shape.arrowup,      location=location.belowbar, color=color.green,  size=size.tiny, text="15m Break Long")
+plotshape(show_15m_sigs and m15_low_brk,  title="15M Breakdown Short (4H Low)", style=shape.arrowdown,    location=location.abovebar, color=color.red,    size=size.tiny, text="15m Break Short")
+
+// =============================================================================
+// TRADINGVIEW ALERTS
+// =============================================================================
+alertcondition(m15_high_rej, title="15M Rej Short at 4H High", message="[15M Trigger] 15M candle rejected 4H High on {{ticker}} at {{close}} — Mean Reversion SHORT!")
+alertcondition(m15_low_rej,  title="15M Rej Long at 4H Low",   message="[15M Trigger] 15M candle rejected 4H Low on {{ticker}} at {{close}} — Mean Reversion LONG!")
+alertcondition(m15_high_brk, title="15M Break Long at 4H High", message="[15M Trigger] 15M candle closed above 4H High on {{ticker}} at {{close}} — Trend LONG!")
+alertcondition(m15_low_brk,  title="15M Break Short at 4H Low", message="[15M Trigger] 15M candle closed below 4H Low on {{ticker}} at {{close}} — Trend SHORT!")

@@ -230,7 +230,7 @@ async function main() {
         fetchJson(`${BASE_URL}/api/cg/market?sym=${sym}`),
         fetchJson(`${BASE_URL}/api/cg/signals?sym=${sym}`),
         fetchJson(`${BASE_URL}/api/cg/cvd?sym=${sym}`),
-        fetchJson(`${BASE_URL}/api/cg/bookwalls?symbol=${sym}`),
+        fetchJson(`${BASE_URL}/api/cg/bookwalls?sym=${sym}`),
         fetchJson(`${BASE_URL}/api/cg/lto?sym=${sym}`),
         (sym === 'BTC' || sym === 'ETH') ? fetchJson(`${BASE_URL}/api/cg/options?sym=${sym}`) : Promise.resolve(null),
         fetchJson(`${BASE_URL}/api/cg/fp?sym=${sym}`)

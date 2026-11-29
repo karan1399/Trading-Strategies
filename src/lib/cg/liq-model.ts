@@ -108,7 +108,7 @@ export function unwrapLiqPayload(val: unknown): RawLiqPayload | null {
  * the unwrappable-payload case) is rethrown so real failures (429, network)
  * keep their existing semantics for the caller.
  */
-export const LIQ_RANGE_ORDER = ["3d", "7d", "30d"] as const;
+export const LIQ_RANGE_ORDER = ["3d", "7d", "14d", "30d"] as const;
 export type LiqRange = (typeof LIQ_RANGE_ORDER)[number];
 
 export async function fetchLiqVenuePayload(

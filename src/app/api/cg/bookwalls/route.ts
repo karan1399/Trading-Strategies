@@ -10,6 +10,7 @@ import {
 import type { KlineRow } from "@/lib/cg/types";
 import { aggVenues } from "@/lib/cg/assets";
 import { anyTerminalSym, knownSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { BoundedMap } from "@/lib/cg/bounded";
 import { hlCoinOf, resolveBinPair, resolveCgSym } from "@/lib/binance/aliases";
 import { microMapOf } from "@/lib/cg/micro";
@@ -91,13 +92,13 @@ function buildSnapFromBook(
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
   }
   const cgSym = resolveCgSym(sym);
   const market = sp.get("market") === "spot" ? "spot" : "futures";
-  const rawItv = sp.get("interval") ?? "m15";
+  const rawItv = sp.get("interval") ?? sp.get("itv") ?? "m15";
   const interval = INTERVALS.includes(rawItv as (typeof INTERVALS)[number])
     ? rawItv
     : (NORMALIZE[rawItv] ?? "15m");

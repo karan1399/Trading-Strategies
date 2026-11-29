@@ -55,6 +55,20 @@ def _live_continue_enrich(
             "rsi": mkt.get("rsi"),
             "levels": mkt.get("levels"),
         }
+        mp = mkt.get("price")
+        mp_last = mp.get("last") if isinstance(mp, dict) else mp
+        if isinstance(mp_last, (int, float)) and mp_last > 0:
+            t_cur = d.get("ticker") if isinstance(d.get("ticker"), dict) else {}
+            prev_px = t_cur.get("price")
+            dir_s = "flat"
+            if isinstance(prev_px, (int, float)) and prev_px > 0:
+                dir_s = "up" if mp_last > prev_px else ("down" if mp_last < prev_px else "flat")
+            d["ticker"] = {
+                **t_cur,
+                "price": mp_last,
+                "dir": dir_s,
+                "source": mkt.get("source") or t_cur.get("source") or "cg_market_live",
+            }
         enriched = True
 
     sm3 = _http_get_json(f"{base}/api/cg/stopmap?sym={sym}&model=1&mode=coin&range=3d", timeout_s=timeout_s)

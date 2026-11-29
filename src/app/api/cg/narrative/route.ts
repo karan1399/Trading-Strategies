@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { buildNarrative } from "@/lib/cg/narrative";
 import { anyTerminalSym } from "@/lib/cg/sym-gate";
+import { readSymParam } from "@/lib/cg/params";
 import { markViewed } from "@/lib/cg/scan";
 import { armFromVerdict, ensurePaperBook } from "@/lib/cg/paperbook";
 
@@ -24,7 +25,7 @@ const TTL = 20_000;
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const sym = (sp.get("sym") ?? "BTC").trim().toUpperCase();
+  const sym = readSymParam(sp, "BTC");
   if (!sym) return NextResponse.json({ ok: false, error: "missing sym" }, { status: 400 });
   if (!(await anyTerminalSym(sym))) {
     return NextResponse.json({ ok: false, error: `unknown asset ${sym}` }, { status: 400 });
