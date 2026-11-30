@@ -125,12 +125,17 @@ def _extract_candle_arrays(
         else np.pad(np.asarray(oi_vals or [], dtype=np.float64), (0, max(0, n - len(oi_vals or []))), mode="constant")
     )
     raw_oi = np.where(np.isfinite(raw_oi) & (raw_oi > 0.0), raw_oi, np.nan)
-    # Strictly causal forward fill (never .bfill()!) + local qvol liquidity fallback for zero/missing OI
+    # Strictly causal forward fill (never .bfill()!) + tracked qvol fallback for zero/missing OI (F-15 / Q-7)
     oi_ff = pd.Series(raw_oi).ffill().to_numpy(dtype=np.float64)
     oi_usd = (oi_ff * np.maximum(c, 1e-9)) if oi_is_coin else oi_ff
+    oi_valid = np.isfinite(oi_usd) & (oi_usd > 1e4)
     fallback_oi = np.maximum(qvol * 1.25, 1e6)
-    oi_usd = np.where(np.isfinite(oi_usd) & (oi_usd > 1e4), oi_usd, fallback_oi)
-    return {"o": o, "h": h, "l": l, "c": c, "qvol": qvol, "tb_qvol": tb_qvol, "oi_usd": oi_usd}
+    oi_usd = np.where(oi_valid, oi_usd, fallback_oi)
+    return {
+        "o": o, "h": h, "l": l, "c": c,
+        "qvol": qvol, "tb_qvol": tb_qvol, "oi_usd": oi_usd,
+        "oi_fallback_mask": (~oi_valid).astype(np.float64),
+    }
 
 
 def compute_tf_direct_frame(
@@ -246,6 +251,7 @@ def compute_tf_direct_frame(
                 act_s[ks] = act_s.get(ks, 0.0) + birth * wt
     df["swp_l_oi"] = swp_l
     df["swp_s_oi"] = swp_s
+    df["oi_fallback_mask"] = arr["oi_fallback_mask"]
     return df
 
 
@@ -308,6 +314,7 @@ def predict_tf_direct_liquidations(
         "wt_hist": df["wt_hist"].to_numpy(dtype=np.float64),
         "e233": df["e233"].to_numpy(dtype=np.float64),
         "atr14": df["atr14"].to_numpy(dtype=np.float64),
+        "oi_fallback_mask": df["oi_fallback_mask"].to_numpy(dtype=np.float64),
     }
 
 
@@ -422,7 +429,9 @@ def extract_wt_liq_cont_setups_at(
         "expected_r": exp_r,
         "er_thr": 0.25,
         "ml_pass": True,
-        "confluence_votes": 5,
-        "total_models": 5,
+        "ml_pass_label": "RULE_BASED",
+        "signal_source": "RULE_BASED",
+        "confluence_votes": 0,
+        "total_models": 0,
         "per_model": {per_model_k: exp_r},
     }]

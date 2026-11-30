@@ -116,6 +116,17 @@ class LiveTradeStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA_SQL)
+            existing_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(trades)").fetchall()
+            }
+            for col_name, col_def in (
+                ("closed_atr", "REAL"),
+                ("last_tf_cts", "INTEGER NOT NULL DEFAULT 0"),
+                ("realized_partial_usd", "REAL NOT NULL DEFAULT 0.0"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_def}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -132,10 +143,22 @@ class LiveTradeStore:
             ).fetchone()
             return bool(row and row["value"] == "1")
 
-    def set_execution_enabled(self, enabled: bool, actor: str = "ui") -> dict[str, Any]:
+    def get_execution_toggled_ts(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM engine_settings WHERE key = 'execution_toggled_ts'"
+            ).fetchone()
+            try:
+                return int(row["value"]) if row else 0
+            except Exception:
+                return 0
+
+    def set_execution_enabled(self, enabled: bool, actor: str = "ui", now_ts: int | None = None) -> dict[str, Any]:
         val = "1" if enabled else "0"
-        now_s = _utc_iso()
+        now_i = int(time.time() if now_ts is None else now_ts)
+        now_s = _utc_iso(now_i)
         mode_lbl = "LIVE" if enabled else "DRY"
+        tog_ts = str(now_i) if enabled else "0"
         with self._lock:
             self._conn.execute(
                 """
@@ -145,15 +168,24 @@ class LiveTradeStore:
                 """,
                 (val, now_s),
             )
+            self._conn.execute(
+                """
+                INSERT INTO engine_settings(key, value, updated_at)
+                VALUES('execution_toggled_ts', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (tog_ts, now_s),
+            )
             self._conn.commit()
         self.append_log(
             level="WARN" if enabled else "INFO",
             mode=mode_lbl,
             event_type="TOGGLE",
             message=f"Execution switch turned {'ON (LIVE MT5 PUNCH)' if enabled else 'OFF (DRY RUN · LOG ONLY)'} by {actor}",
-            payload={"execution_enabled": bool(enabled), "actor": actor},
+            payload={"execution_enabled": bool(enabled), "actor": actor, "toggled_ts": int(tog_ts)},
+            ts=now_i,
         )
-        return {"ok": True, "execution_enabled": bool(enabled), "mode": mode_lbl, "updated_at": now_s}
+        return {"ok": True, "execution_enabled": bool(enabled), "mode": mode_lbl, "updated_at": now_s, "execution_toggled_ts": int(tog_ts)}
 
     def reset_execution_on_boot(self) -> None:
         now_s = _utc_iso()
@@ -166,6 +198,14 @@ class LiveTradeStore:
                 """,
                 (now_s,),
             )
+            self._conn.execute(
+                """
+                INSERT INTO engine_settings(key, value, updated_at)
+                VALUES('execution_toggled_ts', '0', ?)
+                ON CONFLICT(key) DO UPDATE SET value='0', updated_at=excluded.updated_at
+                """,
+                (now_s,),
+            )
             self._conn.commit()
         self.append_log(
             level="INFO",
@@ -173,6 +213,91 @@ class LiveTradeStore:
             event_type="BOOT",
             message="Terminal launched safely in DRY RUN (OFF) mode; SQLite trade ledger & PnL restored.",
         )
+
+    def check_and_enforce_breakers(
+        self,
+        equity_usd: float,
+        now_ts: int | None = None,
+        dd_limit_pct: float = 2.0,
+        ttl_sec: int = 12 * 3600,
+        max_consec_losses: int = 4,
+    ) -> tuple[bool, str | None]:
+        """Enforce Q-10 persistent breakers: 12h session TTL, -2% intraday DD, 4-loss streak (disarm-only)."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        utc_day = datetime.fromtimestamp(now_i, tz=timezone.utc).strftime("%Y-%m-%d")
+        eq = float(equity_usd or 0.0)
+        dd_pct = 0.0
+        peak_eq = eq
+
+        if eq > 0.0:
+            anc = self.get_kv("dd_anchor", {}) or {}
+            if anc.get("day") != utc_day or float(anc.get("peak_eq", 0.0) or 0.0) <= 0.0:
+                peak_eq = eq
+            else:
+                peak_eq = max(float(anc["peak_eq"]), eq)
+            self.set_kv("dd_anchor", {"day": utc_day, "peak_eq": round(peak_eq, 2), "last_eq": round(eq, 2)})
+            dd_pct = max(0.0, (peak_eq - eq) / max(peak_eq, 1e-9) * 100.0)
+
+        if not self.get_execution_enabled():
+            self.set_kv("breaker_state", {"armed": False, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "tripped": None})
+            return False, None
+
+        toggled_ts = self.get_execution_toggled_ts()
+        reason: str | None = None
+        actor = "breaker"
+        if toggled_ts > 0 and (now_i - toggled_ts) >= int(ttl_sec):
+            reason = f"SESSION_TTL_EXPIRED({(now_i - toggled_ts)/3600:.1f}h>={ttl_sec/3600:.0f}h)"
+            actor = "ttl_breaker"
+        elif eq > 0.0 and dd_pct >= float(dd_limit_pct):
+            reason = f"INTRADAY_DD_BREAKER(-{dd_pct:.2f}%>=-{dd_limit_pct:.1f}%)"
+            actor = "dd_breaker"
+        else:
+            with self._lock:
+                recent = self._conn.execute(
+                    """
+                    SELECT realized_pnl_usd, closed_ts FROM trades
+                    WHERE mode='LIVE' AND status='CLOSED' AND COALESCE(closed_ts, 0) >= ?
+                    ORDER BY closed_ts DESC, id DESC LIMIT ?
+                    """,
+                    (int(toggled_ts), int(max_consec_losses)),
+                ).fetchall()
+            if len(recent) == int(max_consec_losses) and all(float(r["realized_pnl_usd"] or 0.0) < 0.0 for r in recent):
+                reason = f"LOSS_STREAK_BREAKER({max_consec_losses}_CONSEC_LIVE_LOSSES)"
+                actor = "loss_streak_breaker"
+
+        if reason:
+            self.set_execution_enabled(False, actor=actor, now_ts=now_i)
+            self.append_log(
+                level="WARN",
+                mode="DRY",
+                event_type="BREAKER",
+                message=f"Auto-disarmed execution ({actor}): {reason}. Manual re-arm required.",
+                payload={"actor": actor, "reason": reason, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "equity": round(eq, 2)},
+                ts=now_i,
+            )
+            self.set_kv("breaker_state", {"armed": False, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "tripped": reason, "tripped_ts": now_i})
+            return False, reason
+
+        self.set_kv("breaker_state", {"armed": True, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "toggled_ts": toggled_ts, "tripped": None})
+        return True, None
+
+    def has_symbol_loss_cooldown(self, sym: str, now_ts: int, streak: int = 3, cooldown_sec: int = 24 * 3600) -> bool:
+        """Return True when `sym` suffered `streak` consecutive LIVE losses within `cooldown_sec` (Q-8)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT realized_pnl_usd, closed_ts FROM trades
+                WHERE mode='LIVE' AND status='CLOSED' AND sym=?
+                ORDER BY closed_ts DESC, id DESC LIMIT ?
+                """,
+                (sym, int(streak)),
+            ).fetchall()
+        if len(rows) < int(streak):
+            return False
+        if not all(float(r["realized_pnl_usd"] or 0.0) < 0.0 for r in rows):
+            return False
+        last_close = int(rows[0]["closed_ts"] or 0)
+        return last_close > 0 and (int(now_ts) - last_close) < int(cooldown_sec)
 
     def get_kv(self, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -247,6 +372,8 @@ class LiveTradeStore:
         trail_rule: str = "CHANDELIER_35",
         fp_signals: list[str] | None = None,
         notes: str = "",
+        closed_atr: float | None = None,
+        opened_bar_cts: int = 0,
     ) -> int:
         mode_u = mode.upper()
         if mode_u == "DRY":
@@ -254,6 +381,7 @@ class LiveTradeStore:
         else:
             status = "OPEN" if str(order_type).upper() == "MARKET" else "PENDING"
         fp_json = json.dumps(fp_signals or [], separators=(",", ":"))
+        atr_v = float(closed_atr) if closed_atr is not None else round(abs(float(entry_price) - float(sl_price)) * 0.35, 8)
         with self._lock:
             existing = self._conn.execute("SELECT id FROM trades WHERE trade_key = ?", (trade_key,)).fetchone()
             if existing:
@@ -264,9 +392,9 @@ class LiveTradeStore:
                     trade_key, mode, sym, mt5_symbol, tf, setup_type, side, lots,
                     entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
                     status, ticket, position_id, opened_ts, best_px, trail_sl,
-                    trail_rule, trail_phase, fp_signals_json, notes
+                    trail_rule, trail_phase, fp_signals_json, notes, closed_atr, last_tf_cts
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INIT', ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INIT', ?, ?, ?, ?)
                 """,
                 (
                     trade_key, mode_u, sym, mt5_symbol, tf, setup_type, side.lower(),
@@ -275,6 +403,7 @@ class LiveTradeStore:
                     float(expected_r) if expected_r is not None else None,
                     status, int(ticket) if ticket else None, int(ticket) if ticket else None,
                     int(opened_ts), float(entry_price), float(sl_price), trail_rule, fp_json, notes,
+                    atr_v, int(opened_bar_cts or 0),
                 ),
             )
             self._conn.commit()
@@ -288,10 +417,12 @@ class LiveTradeStore:
         mt5_deals: list[Any] | None = None,
         mt5_verified: bool = True,
         now_ts: int | None = None,
+        tf_quotes: dict[tuple[str, str], dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Reconcile open LIVE MT5 positions/deals and virtual DRY mark-to-market PnL."""
+        """Reconcile open LIVE MT5 positions/deals (partial-close safe) and TF-calibrated DRY PnL."""
         now_i = int(time.time() if now_ts is None else now_ts)
         q_map = quotes or {}
+        tf_q_map = tf_quotes or {}
         pos_by_tk = {int(p["ticket"]): p for p in (mt5_positions or []) if p.get("ticket")}
         ord_by_tk = {int(o["ticket"]): o for o in (mt5_orders or []) if o.get("ticket")}
 
@@ -327,9 +458,9 @@ class LiveTradeStore:
                 if mode == "LIVE":
                     tk = int(row["ticket"] or 0)
                     pos_id = int(row["position_id"] or tk)
+                    still_open = (tk in pos_by_tk) or (pos_id in pos_by_tk)
                     matched_deals = deals_out.get(pos_id) or deals_out.get(tk) or []
                     if matched_deals:
-                        # Dedup deal list by object id in case position_id == order
                         seen_d: set[int] = set()
                         uniq_deals = []
                         for md in matched_deals:
@@ -342,6 +473,19 @@ class LiveTradeStore:
                             + float((m.get("swap") if isinstance(m, dict) else getattr(m, "swap", 0.0)) or 0.0)
                             for m in uniq_deals
                         )
+                        if still_open:
+                            # F-09: Partial exit leaves residual open position in MT5; keep OPEN until flat
+                            p = pos_by_tk.get(tk) or pos_by_tk.get(pos_id) or {}
+                            pnl_f = float(p.get("pnl", 0.0) or 0.0)
+                            sl_cur = float(p.get("sl") or row["trail_sl"] or orig_sl)
+                            self._conn.execute(
+                                """
+                                UPDATE trades SET status='OPEN', realized_partial_usd=?,
+                                    unrealized_pnl_usd=?, trail_sl=? WHERE id=?
+                                """,
+                                (round(net_pnl, 2), round(pnl_f, 2), sl_cur, tid),
+                            )
+                            continue
                         last_d = uniq_deals[-1]
                         ex_px = float((last_d.get("price") if isinstance(last_d, dict) else getattr(last_d, "price", entry_px)) or entry_px)
                         ex_ts = int((last_d.get("time") if isinstance(last_d, dict) else getattr(last_d, "time", now_i)) or now_i)
@@ -349,15 +493,15 @@ class LiveTradeStore:
                         self._conn.execute(
                             """
                             UPDATE trades SET status='CLOSED', closed_ts=?, exit_price=?,
-                                realized_pnl_usd=?, realized_r=?, unrealized_pnl_usd=0.0,
-                                trail_phase='CLOSED'
+                                realized_pnl_usd=?, realized_partial_usd=?, realized_r=?,
+                                unrealized_pnl_usd=0.0, trail_phase='CLOSED'
                             WHERE id=?
                             """,
-                            (ex_ts, ex_px, round(net_pnl, 2), real_r, tid),
+                            (ex_ts, ex_px, round(net_pnl, 2), round(net_pnl, 2), real_r, tid),
                         )
                         closed_events.append({"id": tid, "mode": "LIVE", "sym": sym, "tf": tf, "ticket": tk, "pnl": round(net_pnl, 2), "r": real_r})
-                    elif tk in pos_by_tk:
-                        p = pos_by_tk[tk]
+                    elif still_open:
+                        p = pos_by_tk.get(tk) or pos_by_tk.get(pos_id) or {}
                         pnl_f = float(p.get("pnl", 0.0) or 0.0)
                         sl_cur = float(p.get("sl") or row["trail_sl"] or orig_sl)
                         self._conn.execute(
@@ -372,45 +516,61 @@ class LiveTradeStore:
                             (now_i, tid),
                         )
                 else:
-                    q = q_map.get(sym)
+                    q = tf_q_map.get((sym, tf)) or q_map.get(sym)
                     if not q or float(q.get("price", 0.0) or 0.0) <= 0:
                         continue
                     px = float(q["price"])
-                    atr = float(q.get("atr14") or dist * 0.4)
+                    q_hi = float(q.get("high") or px)
+                    q_lo = float(q.get("low") or px)
+                    bar_cts = int(q.get("bar_close_ts") or 0)
+                    last_cts = int(row["last_tf_cts"] or 0) if "last_tf_cts" in row.keys() else 0
+                    stored_atr = float(row["closed_atr"] or 0.0) if "closed_atr" in row.keys() else 0.0
+                    atr = float(q.get("atr14") or stored_atr or dist * 0.4)
                     cur_sl = float(row["trail_sl"] or orig_sl)
                     tp_px = float(row["tp_price"])
                     best_px = float(row["best_px"] or entry_px)
                     max_r = float(row["max_r"] or 0.0)
 
-                    hit_sl = (px <= cur_sl) if is_long else (px >= cur_sl)
-                    hit_tp = (px >= tp_px) if is_long else (px <= tp_px)
+                    # F-03/F-08: When closed TF bar boundaries are supplied, advance Chandelier only at new TF closes
+                    if bar_cts > 0 and bar_cts <= last_cts:
+                        flt_r = ((px - entry_px) * d_sign) / dist
+                        self._conn.execute(
+                            "UPDATE trades SET unrealized_pnl_usd=? WHERE id=?",
+                            (round(flt_r * risk_usd, 2), tid),
+                        )
+                        continue
+
+                    hit_sl = (q_lo <= cur_sl) if is_long else (q_hi >= cur_sl)
+                    hit_tp = (q_hi >= tp_px) if is_long else (q_lo <= tp_px)
                     if hit_tp or hit_sl:
-                        ex_px = tp_px if hit_tp else cur_sl
+                        # Conservative adverse-first tie-break matches _chand_loop_nb
+                        ex_px = cur_sl if hit_sl else tp_px
                         real_r = round(((ex_px - entry_px) * d_sign) / dist, 3)
                         real_pnl = round(real_r * risk_usd, 2)
-                        phase = "DRY_TP" if hit_tp else ("DRY_TRAIL_WIN" if real_r > 0 else "DRY_SL")
+                        phase = "DRY_TP" if (hit_tp and not hit_sl) else ("DRY_TRAIL_WIN" if real_r > 0 else "DRY_SL")
                         self._conn.execute(
                             """
                             UPDATE trades SET status='DRY_CLOSED', closed_ts=?, exit_price=?,
                                 realized_pnl_usd=?, realized_r=?, unrealized_pnl_usd=0.0,
-                                trail_phase=?
+                                trail_phase=?, closed_atr=?, last_tf_cts=?
                             WHERE id=?
                             """,
-                            (int(q.get("ts") or now_i), ex_px, real_pnl, real_r, phase, tid),
+                            (int(q.get("ts") or bar_cts or now_i), ex_px, real_pnl, real_r, phase, atr, max(last_cts, bar_cts), tid),
                         )
                         closed_events.append({"id": tid, "mode": "DRY", "sym": sym, "tf": tf, "ticket": None, "pnl": real_pnl, "r": real_r})
                     else:
+                        fav_px = max(px, q_hi) if is_long else min(px, q_lo)
                         new_sl, new_max_r, new_best, new_phase = compute_chandelier_trail_sl(
-                            side, entry_px, orig_sl, cur_sl, best_px, atr, px, max_r_seen=max_r
+                            side, entry_px, orig_sl, cur_sl, best_px, atr, fav_px, max_r_seen=max_r
                         )
                         flt_r = ((px - entry_px) * d_sign) / dist
                         flt_pnl = round(flt_r * risk_usd, 2)
                         self._conn.execute(
                             """
-                            UPDATE trades SET unrealized_pnl_usd=?, max_r=?, best_px=?, trail_sl=?, trail_phase=?
+                            UPDATE trades SET unrealized_pnl_usd=?, max_r=?, best_px=?, trail_sl=?, trail_phase=?, closed_atr=?, last_tf_cts=?
                             WHERE id=?
                             """,
-                            (flt_pnl, round(new_max_r, 4), new_best, new_sl, new_phase, tid),
+                            (flt_pnl, round(new_max_r, 4), new_best, new_sl, new_phase, atr, max(last_cts, bar_cts), tid),
                         )
             self._conn.commit()
 
@@ -429,6 +589,7 @@ class LiveTradeStore:
     def get_dashboard_snapshot(self, log_limit: int = 120, trade_limit: int = 120) -> dict[str, Any]:
         with self._lock:
             exec_enabled = self.get_execution_enabled()
+            exec_toggled_ts = self.get_execution_toggled_ts()
             trade_rows = [
                 dict(r) for r in self._conn.execute(
                     "SELECT * FROM trades ORDER BY opened_ts DESC, id DESC LIMIT ?", (int(trade_limit),)
@@ -443,6 +604,7 @@ class LiveTradeStore:
                 ).fetchall()
             ]
             latest_snap = self.get_kv("latest_snapshot", {}) or {}
+            breaker_state = self.get_kv("breaker_state", {}) or {}
 
         for tr in trade_rows:
             try:
@@ -490,6 +652,8 @@ class LiveTradeStore:
         }
         return {
             "execution_enabled": exec_enabled,
+            "execution_toggled_ts": exec_toggled_ts,
+            "breaker_state": breaker_state,
             "pnl_summary": pnl_summary,
             "db_trades": trade_rows,
             "trading_logs": log_rows,

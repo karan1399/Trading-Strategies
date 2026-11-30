@@ -90,8 +90,103 @@ def _ema(arr: List[float], span: int) -> List[float]:
     return out
 
 
-_LIVE_FP_CACHE: Dict[Tuple[str, int, float], Tuple[float, Dict[int, Dict[float, List[float]]]]] = {}
+_LIVE_FP_CACHE: Dict[Tuple[str, int, float], Tuple[float, Dict[int, Dict[float, Tuple[float, float]]]]] = {}
+_LIVE_1M_KLINE_CACHE: Dict[str, Tuple[float, List[Tuple[int, float, float, float, float, float, float]]]] = {}
 _FP_COOLDOWN_UNTIL: float = 0.0
+
+
+def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: int = 5) -> List[Tuple[int, float, float, float, float, float, float]]:
+    """Fetch bounded 1m Binance Futures klines backwards from end_ms to cover parquet->now footprint gaps."""
+    global _FP_COOLDOWN_UNTIL
+    now_s = time.time()
+    cached = _LIVE_1M_KLINE_CACHE.get(bsym)
+    if cached and (now_s - cached[0]) < 60.0:
+        rows = cached[1]
+        if rows and rows[0][0] * 1000 <= start_ms + 120000:
+            return rows
+    if now_s < _FP_COOLDOWN_UNTIL:
+        return cached[1] if cached else []
+
+    out: List[Tuple[int, float, float, float, float, float, float]] = []
+    cur_end = end_ms
+    for _ in range(max_batches):
+        url = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval=1m&endTime={cur_end}&limit=1500"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as herr:
+            if herr.code in (418, 429):
+                _FP_COOLDOWN_UNTIL = time.time() + 65.0
+            break
+        except Exception:
+            break
+        if not raw:
+            break
+        parsed = [
+            (
+                int(r[0]) // 1000,
+                float(r[1]),
+                float(r[2]),
+                float(r[3]),
+                float(r[4]),
+                float(r[5]),
+                float(r[9]),
+            )
+            for r in raw
+        ]
+        out = parsed + out
+        first_ms = int(raw[0][0])
+        if first_ms <= start_ms or len(raw) < 1500:
+            break
+        cur_end = first_ms - 1
+    if out:
+        dedup = {row[0]: row for row in out}
+        out = [dedup[k] for k in sorted(dedup.keys())]
+        _LIVE_1M_KLINE_CACHE[bsym] = (time.time(), out)
+    return out
+
+
+def _distribute_1m_subbar(
+    b_map: Dict[float, Tuple[float, float]],
+    o_1m: float,
+    h_1m: float,
+    l_1m: float,
+    c_1m: float,
+    vol_b: float,
+    tb_b: float,
+    fp_tick: float,
+) -> None:
+    """Distribute 1m bar's exact taker buy (ask) & taker sell (bid) across price ticks [l_1m..h_1m]."""
+    ask_tot = max(0.0, min(vol_b, tb_b))
+    bid_tot = max(0.0, vol_b - ask_tot)
+    if (ask_tot + bid_tot) <= 0 or fp_tick <= 0:
+        return
+    k_lo = int(round(l_1m / fp_tick))
+    k_hi = max(k_lo, int(round(h_1m / fp_tick)))
+    if (k_hi - k_lo) > 120:
+        k_lo = int(round(min(o_1m, c_1m) / fp_tick))
+        k_hi = max(k_lo, int(round(max(o_1m, c_1m) / fp_tick)))
+    n_lvls = max(1, k_hi - k_lo + 1)
+    if n_lvls == 1:
+        rp = round(k_lo * fp_tick, 6)
+        pb, ps = b_map.get(rp, (0.0, 0.0))
+        b_map[rp] = (pb + ask_tot, ps + bid_tot)
+        return
+    body_mid = 0.5 * (o_1m + c_1m)
+    half_span = max(fp_tick, 0.5 * (k_hi - k_lo) * fp_tick)
+    weights: List[float] = []
+    for k in range(k_lo, k_hi + 1):
+        rp = k * fp_tick
+        # Triangular density centered toward 1m body/close rather than flat box
+        w = max(0.25, 1.35 - abs(rp - body_mid) / half_span)
+        weights.append(w)
+    w_sum = sum(weights) or 1.0
+    for idx, k in enumerate(range(k_lo, k_hi + 1)):
+        rp = round(k * fp_tick, 6)
+        frac = weights[idx] / w_sum
+        pb, ps = b_map.get(rp, (0.0, 0.0))
+        b_map[rp] = (pb + ask_tot * frac, ps + bid_tot * frac)
 
 
 def _fetch_live_agg_trades(bsym: str, start_ms: int, end_ms: int, max_batches: int = 8) -> List[Dict[str, Any]]:
@@ -169,27 +264,34 @@ def _load_parquet_fp_buckets(
             pass
 
     # Fill live tail gap backward from NOW: bounded 8 batches (weight-safe <=160) with 120s cache
+    now_sec = int(time.time())
     max_pq_ts = max(out.keys()) if out else 0
     max_tail_span = 14400
     gap_start_sec = max(t_min, max_pq_ts + bar_sec) if max_pq_ts else max(t_min, t_max - max_tail_span)
     if (t_max - gap_start_sec) > max_tail_span:
         gap_start_sec = max(t_min, t_max - max_tail_span)
-    if gap_start_sec <= int(time.time()):
+    agg_bars: Dict[int, Dict[float, Tuple[float, float]]] = {}
+    if gap_start_sec <= now_sec and t_max >= now_sec - 14 * 86400:
         ck = (bsym, bar_sec, fp_tick)
         cached_tail = _LIVE_FP_CACHE.get(ck)
         if cached_tail and (time.time() - cached_tail[0]) < 120.0:
-            for bts, bmap in cached_tail[1].items():
-                if t_min <= bts <= t_max and bts > max_pq_ts:
-                    out[bts] = {px: (vals[0], vals[1]) for px, vals in bmap.items()}
-            if cached_tail[1]:
-                src = "parquet+live-aggTrades" if max_pq_ts else "live-aggTrades"
+            agg_bars = {
+                bts: {px: (vals[0], vals[1]) for px, vals in bmap.items()}
+                for bts, bmap in cached_tail[1].items()
+                if t_min <= bts <= t_max and bts > max_pq_ts
+            }
         else:
-            trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, int(time.time() * 1000), max_batches=8)
+            trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_sec * 1000, max_batches=10)
             if trades:
                 tail_map: Dict[int, Dict[float, Tuple[float, float]]] = {}
+                first_tr_bar = (int(trades[0]["T"]) // 1000 // bar_sec) * bar_sec
+                truncated = len(trades) >= 9500
                 for tr in trades:
                     ts_sec = (int(tr["T"]) // 1000 // bar_sec) * bar_sec
                     if ts_sec < t_min:
+                        continue
+                    # Drop earliest partial aggTrade bar if batch-truncated so 1m kline fill renders full bar cleanly
+                    if truncated and ts_sec == first_tr_bar and first_tr_bar > gap_start_sec:
                         continue
                     px = float(tr["p"])
                     qty = float(tr["q"])
@@ -199,15 +301,45 @@ def _load_parquet_fp_buckets(
                     pb, ps = d_t.get(rp, (0.0, 0.0))
                     d_t[rp] = (pb, ps + qty) if is_sell else (pb + qty, ps)
                 _LIVE_FP_CACHE[ck] = (time.time(), tail_map)
-                for bts, bmap in tail_map.items():
-                    if t_min <= bts <= t_max and bts > max_pq_ts:
-                        out[bts] = dict(bmap)
-                src = "parquet+live-aggTrades" if max_pq_ts else "live-aggTrades"
+                agg_bars = {
+                    bts: dict(bmap)
+                    for bts, bmap in tail_map.items()
+                    if t_min <= bts <= t_max and bts > max_pq_ts
+                }
             elif cached_tail and cached_tail[1]:
-                for bts, bmap in cached_tail[1].items():
-                    if t_min <= bts <= t_max and bts > max_pq_ts:
-                        out[bts] = dict(bmap)
-                src = "parquet+live-aggTrades-cached" if max_pq_ts else "live-aggTrades-cached"
+                agg_bars = {
+                    bts: dict(bmap)
+                    for bts, bmap in cached_tail[1].items()
+                    if t_min <= bts <= t_max and bts > max_pq_ts
+                }
+
+    # Fill any multi-hour/multi-day gap between max(parquet) and live aggTrades via exact 1m Binance klines!
+    used_1m_fill = False
+    if t_max >= now_sec - 14 * 86400:
+        fill_start = max(t_min, (max_pq_ts + bar_sec) if max_pq_ts else max(t_min, t_max - 7 * 86400))
+        fill_end = min(now_sec, t_max + bar_sec)
+        if fill_start <= fill_end:
+            kl_1m = _fetch_live_1m_klines(bsym, fill_start * 1000, fill_end * 1000, max_batches=5)
+            for ts_1m, o_1, h_1, l_1, c_1, v_1, tb_1 in kl_1m:
+                bts = (ts_1m // bar_sec) * bar_sec
+                if bts < t_min or bts > t_max or bts in agg_bars or bts <= max_pq_ts:
+                    continue
+                b_map = out.setdefault(bts, {})
+                _distribute_1m_subbar(b_map, o_1, h_1, l_1, c_1, v_1, tb_1, fp_tick)
+                used_1m_fill = True
+
+    for bts, bmap in agg_bars.items():
+        out[bts] = bmap
+
+    if agg_bars or used_1m_fill:
+        parts = []
+        if max_pq_ts:
+            parts.append("parquet")
+        if used_1m_fill:
+            parts.append("1m-kline")
+        if agg_bars:
+            parts.append("live-aggTrades")
+        src = "+".join(parts)
     return out, src
 
 
@@ -677,12 +809,14 @@ def compute_signals_and_study(
         if is_hi:
             if last_hi >= 0 and (a - last_hi) <= 40 and highs[a] > highs[last_hi] and (cvd[last_hi] - cvd[a]) > d_thr:
                 _push(a, "sdiv", "sell", highs[a], "Bearish Swing CVD Divergence",
-                      f"Higher price high ({highs[a]} > {highs[last_hi]}) while CVD made lower high (gap -{cvd[last_hi]-cvd[a]:,.0f}).")
+                      f"Higher price high ({highs[a]} > {highs[last_hi]}) while CVD made lower high (gap -{cvd[last_hi]-cvd[a]:,.0f}).",
+                      extra={"prevTs": times[last_hi], "prevPrice": round(highs[last_hi], 5)})
             last_hi = a
         if is_lo:
             if last_lo >= 0 and (a - last_lo) <= 40 and lows[a] < lows[last_lo] and (cvd[a] - cvd[last_lo]) > d_thr:
                 _push(a, "sdiv", "buy", lows[a], "Bullish Swing CVD Divergence",
-                      f"Lower price low ({lows[a]} < {lows[last_lo]}) while CVD made higher low (gap +{cvd[a]-cvd[last_lo]:,.0f}).")
+                      f"Lower price low ({lows[a]} < {lows[last_lo]}) while CVD made higher low (gap +{cvd[a]-cvd[last_lo]:,.0f}).",
+                      extra={"prevTs": times[last_lo], "prevPrice": round(lows[last_lo], 5)})
             last_lo = a
 
     raw_signals.sort(key=lambda x: (-x["ts"], x["t"]))

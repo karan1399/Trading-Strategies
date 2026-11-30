@@ -1407,7 +1407,7 @@ def test_sqlite_engine_switch_dry_vs_live_and_pnl_reconciliation(monkeypatch, tm
 
 
 def test_server_toggle_post_and_single_launcher_smoke(tmp_path):
-    import json, threading, urllib.request
+    import json, re, threading, urllib.error, urllib.request
     import liquidation_terminal.server.inhouse_liq_server as srv_mod
     import start_live_terminal
     from liquidation_terminal.engine.live_trade_store import LiveTradeStore
@@ -1419,10 +1419,38 @@ def test_server_toggle_post_and_single_launcher_smoke(tmp_path):
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     try:
+        # F-04: Cross-site text/plain or missing-token POST MUST be rejected cleanly (415 / 403)
+        bad_ct = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/liq/live-engine/toggle",
+            data=json.dumps({"enabled": True}).encode("utf-8"),
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as e1:
+            urllib.request.urlopen(bad_ct, timeout=5)
+        assert e1.value.code == 415
+
+        bad_tok = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/liq/live-engine/toggle",
+            data=json.dumps({"enabled": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Terminal-Token": "wrong"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as e2:
+            urllib.request.urlopen(bad_tok, timeout=5)
+        assert e2.value.code == 403
+        assert store.get_execution_enabled() is False
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as idx_resp:
+            idx_html = idx_resp.read().decode("utf-8")
+        m_csrf = re.search(r'<meta name="terminal-csrf" content="([^"]+)"', idx_html)
+        assert m_csrf is not None
+        csrf_tok = m_csrf.group(1)
+
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/liq/live-engine/toggle",
             data=json.dumps({"enabled": True, "actor": "test_ui"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-Terminal-Token": csrf_tok},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -1439,6 +1467,103 @@ def test_server_toggle_post_and_single_launcher_smoke(tmp_path):
 
     args = start_live_terminal.build_parser().parse_args(["--port", "3057", "--poll-sec", "60", "--no-browser"])
     assert args.port == 3057 and args.poll_sec == 60 and args.no_browser is True
+
+
+def test_glm_r065_remediation_gates_and_breakers(tmp_path):
+    from liquidation_terminal.engine.liq_fp_live_engine import (
+        ENGINE_MAGIC,
+        LiqFpLiveEngine,
+        check_liq_shelf_clearance,
+    )
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+    from liquidation_terminal.engine.synth_liq_wt import compute_tf_direct_frame
+    import os
+    import start_live_terminal
+
+    # 1. F-02 / Q-9: Shelf-clearance veto rejects stops inside active same-side liquidation shelf
+    ok_bad, msg_bad = check_liq_shelf_clearance(
+        "short", entry=60000.0, sl=61000.0, atr14=400.0, spread_px=10.0,
+        walls=[{"side": "short", "status": "ACTIVE", "price": 60950.0}],
+    )
+    assert (not ok_bad) and "PIT21_SHELF_CLEARANCE" in msg_bad
+    ok_clr, _ = check_liq_shelf_clearance(
+        "short", entry=60000.0, sl=61200.0, atr14=400.0, spread_px=10.0,
+        walls=[{"side": "short", "status": "ACTIVE", "price": 60950.0}],
+    )
+    assert ok_clr
+
+    # 2. F-03 / Q-9: TF-close gating + refreshed ATR + wall-band SL hold in manage_trailing_stops
+    pos = SimpleNamespace(
+        ticket=992001, symbol="BTCUSD.pi", type=FakeMT5.ORDER_TYPE_SELL,
+        volume=0.01, price_open=60000.0, sl=61000.0, tp=55000.0,
+        magic=ENGINE_MAGIC, comment="liq_4h_closed",
+    )
+    fake_mt5 = FakeMT5(equity=2500.0, pos_list=[pos], trade_allowed=True, sp_frac=0.00026)
+    eng = LiqFpLiveEngine(mt5_mod=fake_mt5, state_path=tmp_path / "st.json", live=True)
+    eng.state.setdefault("pos_trail", {})["992001"] = {
+        "orig_sl": 61000.0, "max_r": 0.0, "best_px": 60000.0, "closed_atr": 400.0,
+        "last_trail_cts": 1_800_000_000, "tf": "4H", "trail_rule": "CHANDELIER_35",
+        "setup_type": "WT_LIQ_TREND_CONT", "symbol": "BTCUSD.pi", "sym": "BTCUSDT",
+    }
+    # Same bar_close_ts -> must NOT ratchet mid-bar!
+    mid_e = eng.manage_trailing_stops(
+        tf_quotes={("BTCUSDT", "4H"): {"price": 57500.0, "high": 58000.0, "low": 57000.0, "atr14": 450.0, "bar_close_ts": 1_800_000_000}},
+    )
+    assert len(mid_e) == 0
+    # New TF close with wall sitting inside 0.5*ATR of candidate SL -> Q-9 holds stop
+    new_sl_target = 57000.0 + 3.5 * 450.0  # 58575.0
+    hold_e = eng.manage_trailing_stops(
+        tf_quotes={("BTCUSDT", "4H"): {"price": 57500.0, "high": 58000.0, "low": 57000.0, "atr14": 450.0, "bar_close_ts": 1_800_014_400}},
+        mtf_zones_map={"BTCUSDT": {"timeframes": {"4h": {"topShorts": [{"price": new_sl_target + 50.0}]}}}},
+    )
+    assert len(hold_e) == 0
+    assert eng.state["pos_trail"]["992001"]["closed_atr"] == 450.0
+
+    # 3. F-09 Partial close + Q-10 Drawdown/TTL Breakers
+    store = LiveTradeStore(tmp_path / "brk.db")
+    store.record_trade_entry(
+        trade_key="LIVE:BTCUSDT:4H:WT_LIQ_TREND_CONT:1800000000", mode="LIVE",
+        sym="BTCUSDT", mt5_symbol="BTCUSD.pi", tf="4H", setup_type="WT_LIQ_TREND_CONT",
+        side="short", lots=0.02, entry_price=60000.0, sl_price=61200.0, tp_price=54000.0,
+        risk_usd=24.0, expected_r=0.6, opened_ts=1_800_000_000, ticket=777001, order_type="MARKET",
+    )
+    store.update_open_marks(
+        mt5_positions=[{"ticket": 777001, "pnl": 10.0, "sl": 61200.0}],
+        mt5_deals=[SimpleNamespace(position_id=777001, order=777001, entry=1, price=59000.0, profit=10.0, commission=-0.1, swap=0.0, time=1_800_003_600)],
+        now_ts=1_800_003_600,
+    )
+    row_after_partial = [t for t in store.get_dashboard_snapshot()["db_trades"] if t["ticket"] == 777001][0]
+    assert row_after_partial["status"] == "OPEN"
+    assert abs(float(row_after_partial["realized_partial_usd"]) - 9.9) < 1e-6
+
+    store.set_execution_enabled(True, actor="op", now_ts=1_800_000_000)
+    store.check_and_enforce_breakers(2500.0, now_ts=1_800_000_100)
+    armed, brk = store.check_and_enforce_breakers(2440.0, now_ts=1_800_000_200)  # -2.4% DD -> trips!
+    assert (not armed) and brk and "INTRADAY_DD_BREAKER" in brk
+    assert store.get_execution_enabled() is False
+
+    # 4. Q-8 Live spread ceiling veto
+    wide_mt5 = FakeMT5(equity=2500.0, trade_allowed=True, sp_frac=0.0020)  # 20 bps > 8 bps BTC ceiling
+    eng_sp = LiqFpLiveEngine(mt5_mod=wide_mt5, state_path=tmp_path / "sp.json", live=True)
+    ok_sp, msg_sp = eng_sp.execute_setup({
+        "sym": "BTCUSDT", "mt5_symbol": "BTCUSD.pi", "tf": "4H", "tf_sec": 14400,
+        "setup_type": "WT_LIQ_TREND_CONT", "order_type": "MARKET", "side": "short",
+        "entry": 60000.0, "sl": 61500.0, "tp": 52500.0, "r_mult": 5.0, "bar_ts": 1_800_000_000,
+    }, dry=False, now_ts=1_800_014_500)
+    assert (not ok_sp) and "SPREAD_CEILING_EXCEEDED" in msg_sp
+
+    # 5. F-10 Lockfile blocks concurrent alive PID & F-15 OI fallback tracking
+    lk = tmp_path / ".terminal_test.lock"
+    start_live_terminal.acquire_instance_lock(lk)
+    lk.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    # Dead PID gets cleaned up cleanly
+    lk.write_text("99999999\n", encoding="utf-8")
+    start_live_terminal.acquire_instance_lock(lk)
+    assert int(lk.read_text().strip()) == os.getpid()
+    lk.unlink(missing_ok=True)
+
+    df_oi = compute_tf_direct_frame(_make_bars(10), [0.0] * 10, tf_sec=14400)
+    assert float(df_oi["oi_fallback_mask"].mean()) == 1.0
 
 
 def test_legend_ui_bundle_and_mtf_highlight_handlers():

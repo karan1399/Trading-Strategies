@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Legend Pro — Real-Time Liquidation, Footprint &amp; P3 Live Terminal</title>
   <link rel="stylesheet" href="/assets/app.css" />
-  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" integrity="sha384-6pZys+XyCH0tACkmBDDBmI3cqbXjHWKKPtaZLx45PUShrKwmpQljmRsBkU58Ln1F" crossorigin="anonymous"></script>
 </head>
 <body class="bg-[#0e0e10] text-[#ededf0] text-xs h-screen w-screen overflow-hidden flex flex-col select-none">
   <!-- Floating Wall Hover Tooltip -->
@@ -153,6 +153,7 @@
       </div>
 
       <div class="flex items-center gap-1 flex-wrap">
+        <button id="emaBtn" class="pill-btn active border border-white/[0.09]" title="Toggle EMA 89 / EMA 233 Ribbon (E)">EMA: ON</button>
         <button id="lvlBtn" class="pill-btn active border border-white/[0.09]">Levels: ON</button>
         <button id="profBtn" class="pill-btn active border border-white/[0.09]">Profile: ON</button>
         <button id="sigBtn" class="pill-btn active border border-white/[0.09]">Signals: ON</button>
@@ -216,9 +217,9 @@
     </aside>
 
     <!-- Primary Chart Column -->
-    <div class="flex-1 min-w-0 flex flex-col min-h-0 relative">
-      <!-- Floating Chart HUD -->
-      <div id="hud" class="absolute top-2 left-2.5 z-20 pointer-events-none bg-[#131316]/90 border border-white/[0.1] rounded-lg px-2.5 py-1 text-[11px] backdrop-blur-md max-w-[72%] tab-num shadow-[0_12px_32px_rgba(0,0,0,0.5)]">
+    <div class="flex-1 min-w-0 flex flex-col min-h-0 relative bg-[#0b0c0e]">
+      <!-- CoinGlass Legend Style Borderless Corner Overlay Stack -->
+      <div id="hud" class="absolute top-2 left-3 z-20 pointer-events-none select-none flex flex-col gap-0.5 text-[11px] leading-[1.35] max-w-[74%] tab-num drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
         Loading Binance Futures telemetry...
       </div>
 
@@ -235,7 +236,7 @@
       </div>
 
       <!-- Main Chart Canvas -->
-      <div id="mainChart" class="flex-1 min-h-[240px] w-full min-w-0 relative"></div>
+      <div id="mainChart" class="flex-1 min-h-[240px] w-full min-w-0 relative bg-[#0b0c0e]"></div>
 
       <!-- Replay Scrubber -->
       <div id="replayScrubWrap" class="hidden shrink-0 items-center gap-2 px-3 py-1 bg-[#131316] border-t border-white/[0.08]">
@@ -247,9 +248,13 @@
       </div>
 
       <!-- Sub-Chart 1 (CoinGlass-Parity Synth Aggregated Liquidations + OI/CVD) -->
-      <div id="subChart" class="h-[92px] shrink-0 w-full min-w-0 border-t border-white/[0.08] relative"></div>
+      <div id="subChart" class="h-[94px] shrink-0 w-full min-w-0 border-t border-white/[0.08] relative bg-[#0b0c0e]">
+        <div id="subLiqHud" class="absolute top-1 left-3 z-10 pointer-events-none select-none text-[10.5px] text-[#a3a3ad] tab-num">&lt;Legend&gt; Aggregated Liquidations</div>
+      </div>
       <!-- Sub-Chart 2 (WaveTrend Oscillator LazyBear: WT1/WT2 + Histogram) -->
-      <div id="wtChart" class="h-[96px] shrink-0 w-full min-w-0 border-t border-white/[0.08] relative"></div>
+      <div id="wtChart" class="h-[92px] shrink-0 w-full min-w-0 border-t border-white/[0.08] relative bg-[#0b0c0e]">
+        <div id="wtHud" class="absolute top-1 left-3 z-10 pointer-events-none select-none text-[10.5px] text-[#84848d] tab-num">WaveTrend (10,21,4)</div>
+      </div>
     </div>
 
     <!-- Right Docked Live & Historical Footprint Anatomy Drawer -->

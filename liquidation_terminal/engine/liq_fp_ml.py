@@ -991,13 +991,16 @@ def compute_er_target_risk_usd(
 
 
 def _ensure_pt_live_model(bundle: dict[str, Any]) -> Any:
-    """Reconstitute FootprintSeqERNet from serialized state_dict if needed."""
+    """Reconstitute FootprintSeqERNet from serialized state_dict if torch is installed; else return None."""
     if bundle.get("pt_model_live") is not None:
         return bundle["pt_model_live"]
     sd = bundle.get("pt_state_dict")
     if sd is None:
         return None
-    from exchange_feed.backtesting.ml_meta_engine import _make_pytorch_seq_er_net
+    try:
+        from exchange_feed.backtesting.ml_meta_engine import _make_pytorch_seq_er_net
+    except Exception:
+        return None
 
     n_tab = int(bundle.get("pt_n_tab", 36))
     n_seq = int(bundle.get("pt_n_seq_ch", 12))

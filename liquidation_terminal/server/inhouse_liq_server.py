@@ -8,8 +8,10 @@ inhouse_liq_engine.py + inhouse_fp_signals.py (100% Binance Exchange-Direct, zer
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import re
+import secrets
 import sys
 import threading
 import time
@@ -39,6 +41,19 @@ from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTr
 
 _LIVE_STORE: LiveTradeStore | None = None
 _STORE_LOCK = threading.Lock()
+_SESSION_CSRF_TOKEN: str = secrets.token_urlsafe(24)
+
+
+def get_csrf_token() -> str:
+    return _SESSION_CSRF_TOKEN
+
+
+def _render_index_html() -> bytes:
+    html = (UI_DIR / "index.html").read_text(encoding="utf-8")
+    meta = f'<meta name="terminal-csrf" content="{_SESSION_CSRF_TOKEN}" />'
+    if 'name="terminal-csrf"' not in html and "</head>" in html:
+        html = html.replace("</head>", f"  {meta}\n</head>", 1)
+    return html.encode("utf-8")
 
 
 def set_live_store(store: LiveTradeStore | None) -> None:
@@ -72,6 +87,8 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "v3_active": bool(mi.get("version") == "liq_fp_ensemble_v3"),
         "shadow_symbols": ["XAUUSDT"],
         "execution_enabled": exec_on,
+        "execution_toggled_ts": db_snap.get("execution_toggled_ts", 0),
+        "breaker_state": db_snap.get("breaker_state", {}),
         "mode": "LIVE" if exec_on else "DRY",
         "last_scan_mode": state.get("mode", "DRY"),
         "strategy_profile": state.get("strategy_profile", "P3_PURE (4H WT_LIQ_TREND_CONT + 1H WT_LIQ_1H_CONT)"),
@@ -180,7 +197,7 @@ class LiqHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path in ("/", "/index.html"):
-            self._send_bytes(200, "text/html; charset=utf-8", (UI_DIR / "index.html").read_bytes())
+            self._send_bytes(200, "text/html; charset=utf-8", _render_index_html())
             return
 
         if parsed.path == "/assets/app.css":
@@ -341,6 +358,22 @@ class LiqHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/liq/live-engine/toggle":
+            host_hdr = str(self.headers.get("Host") or "").split(":")[0].lower().strip()
+            if host_hdr and host_hdr not in ("127.0.0.1", "localhost", "[::1]"):
+                self._send_json(403, {"ok": False, "error": f"Disallowed Host header: {host_hdr}"})
+                return
+            origin_hdr = str(self.headers.get("Origin") or "").strip().lower()
+            if origin_hdr and not origin_hdr.startswith(("http://127.0.0.1", "http://localhost")):
+                self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
+                return
+            ctype = str(self.headers.get("Content-Type") or "").lower()
+            if not ctype.startswith("application/json"):
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                return
+            tok_hdr = str(self.headers.get("X-Terminal-Token") or "").strip()
+            if not tok_hdr or not hmac.compare_digest(tok_hdr, _SESSION_CSRF_TOKEN):
+                self._send_json(403, {"ok": False, "error": "Invalid or missing X-Terminal-Token"})
+                return
             try:
                 clen = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(min(max(clen, 0), 65536)) if clen > 0 else b"{}"

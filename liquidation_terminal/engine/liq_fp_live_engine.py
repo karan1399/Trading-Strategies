@@ -128,6 +128,86 @@ CORE_UNIVERSE: dict[str, dict[str, Any]] = {
     "XAUUSDT": {"mt5": "XAUUSD.pi", "default_sp_bps": 0.44, "ttl_h": 96},
 }
 
+# Q-8 / F-11: Per-symbol live spread ceilings (bps) — reject outlier widening rather than inflating SL
+SPREAD_CEILING_BPS: dict[str, float] = {
+    "BTCUSDT": 8.0,
+    "ETHUSDT": 40.0,
+    "SOLUSDT": 60.0,
+    "XAUUSDT": 25.0,
+}
+
+
+def _wilder_atr14(bars: list[dict[str, Any]]) -> float:
+    """Compute exact closed-bar Wilder ATR14 matching compute_tf_direct_frame."""
+    if not bars:
+        return 0.0
+    if len(bars) == 1:
+        return max(0.0, float(bars[0].get("h", 0.0)) - float(bars[0].get("l", 0.0)))
+    alpha = 1.0 / 14.0
+    atr = max(0.0, float(bars[0]["h"]) - float(bars[0]["l"]))
+    prev_c = float(bars[0]["c"])
+    for b in bars[1:]:
+        h_v, l_v, c_v = float(b["h"]), float(b["l"]), float(b["c"])
+        tr = max(h_v - l_v, abs(h_v - prev_c), abs(l_v - prev_c))
+        atr = alpha * tr + (1.0 - alpha) * atr
+        prev_c = c_v
+    return float(atr)
+
+
+def check_liq_shelf_clearance(
+    side: str,
+    entry: float,
+    sl: float,
+    atr14: float,
+    spread_px: float,
+    walls: list[dict[str, Any]] | None = None,
+    mtf_zones: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Enforce AUTHORITY.md §3.3 / PIT-21: stop must clear nearby active liquidation shelves."""
+    s_l = str(side).lower()
+    is_long = s_l in ("long", "buy")
+    buf = max(0.25 * max(float(atr14), 0.0), 3.0 * max(float(spread_px), 0.0))
+    if buf <= 0.0:
+        buf = abs(float(entry) - float(sl)) * 0.10
+
+    shelf_prices: list[float] = []
+    target_side = "long" if is_long else "short"
+    for w in (walls or []):
+        if str(w.get("side", "")).lower() == target_side and str(w.get("status", "ACTIVE")).upper() == "ACTIVE":
+            is_material = (w.get("peak_usd") is not None) or ("norm" not in w) or (float(w.get("norm") or 0.0) >= 0.80)
+            px = float(w.get("price") or 0.0)
+            if is_material and px > 0.0:
+                shelf_prices.append(px)
+    if mtf_zones and isinstance(mtf_zones.get("timeframes"), dict):
+        key = "topLongs" if is_long else "topShorts"
+        for tf_obj in mtf_zones["timeframes"].values():
+            for w in (tf_obj.get(key) or []):
+                px = float(w.get("price") or 0.0)
+                if px > 0.0:
+                    shelf_prices.append(px)
+    if mtf_zones and isinstance(mtf_zones.get("confluences"), list):
+        for cl in mtf_zones["confluences"]:
+            if str(cl.get("side", "")).lower() == target_side:
+                px = float(cl.get("price") or 0.0)
+                if px > 0.0:
+                    shelf_prices.append(px)
+
+    ent = float(entry)
+    stp = float(sl)
+    if is_long:
+        near = [px for px in shelf_prices if (stp - buf) <= px < ent]
+        if near:
+            widest = min(near)
+            if stp > widest - buf:
+                return False, f"PIT21_SHELF_CLEARANCE(long sl={stp:.4g} > shelf={widest:.4g}-buf={buf:.4g})"
+    else:
+        near = [px for px in shelf_prices if ent < px <= (stp + buf)]
+        if near:
+            widest = max(near)
+            if stp < widest + buf:
+                return False, f"PIT21_SHELF_CLEARANCE(short sl={stp:.4g} < shelf={widest:.4g}+buf={buf:.4g})"
+    return True, "OK"
+
 
 def ema_arr(arr: list[float], span: int = 233) -> list[float]:
     if not arr:
@@ -542,6 +622,7 @@ def evaluate_closed_candidates_v3(
         "synth_short_usd": round(float(synth_wt["synth_s"][i]), 1),
         "synth_long_rk": round(float(synth_wt["synth_l_rk"][i]), 4),
         "synth_short_rk": round(float(synth_wt["synth_s_rk"][i]), 4),
+        "oi_fallback_rate": round(float(np.mean(synth_wt["oi_fallback_mask"][-min(len(closed), 24):])), 4) if "oi_fallback_mask" in synth_wt and len(synth_wt["oi_fallback_mask"]) else 0.0,
         "shadow_observe": is_shadow,
     }
 
@@ -596,7 +677,9 @@ def evaluate_closed_candidates_v3(
             "norm": wc["norm"], "walls_count": len(walls_cur), "top_walls": walls_cur[:3],
             "fp_signals_aligned": fp_tags, "fp_confluence_count": len(fp_tags),
             "sp_bps": sp_val, "ttl_h": wc["ttl_h"],
-            "expected_r": wc["expected_r"], "er_thr": wc["er_thr"], "ml_pass": True,
+            "expected_r": wc["expected_r"], "er_thr": wc["er_thr"], "ml_pass": wc.get("ml_pass", True),
+            "ml_pass_label": wc.get("ml_pass_label", "RULE_BASED"),
+            "signal_source": wc.get("signal_source", "RULE_BASED"),
             "confluence_votes": wc["confluence_votes"], "total_models": wc["total_models"],
             "per_model": wc["per_model"], "ml_prob": wc["expected_r"], "ml_thr": wc["er_thr"],
             "conviction_mult": conv_mult, "target_risk_usd": tgt_usd, "mtf_stack": htf_stack,
@@ -993,6 +1076,8 @@ class LiqFpLiveEngine:
         universe: dict[str, dict[str, Any]] | None = None,
         store: Any = None,
         setup_allowlist: set[str] | None = None,
+        max_engine_risk_usd: float | None = None,
+        live_shelf_fetch: bool | None = None,
     ) -> None:
         self.mt5 = mt5_mod
         self.state_path = Path(state_path)
@@ -1000,7 +1085,13 @@ class LiqFpLiveEngine:
         self.universe = universe or CORE_UNIVERSE
         self.store = store
         self.setup_allowlist = set(setup_allowlist) if setup_allowlist is not None else None
+        env_cap = os.getenv("P3_MAX_BOOK_RISK_USD")
+        self.max_engine_risk_usd = float(max_engine_risk_usd) if max_engine_risk_usd is not None else (float(env_cap) if env_cap else float(HARD_CAP_USD))
+        self.live_shelf_fetch = (mt5_mod is None) if live_shelf_fetch is None else bool(live_shelf_fetch)
         self._last_interlock_msg = ""
+        self._mtf_zones_by_sym: dict[str, dict[str, Any]] = {}
+        self._mtf_zones_ts: dict[str, float] = {}
+        self._v3_fallback_warned = False
         self.state: dict[str, Any] = self._load_state()
         if self.store is not None:
             saved_bars = self.store.get_kv("last_bar_ts") or {}
@@ -1131,6 +1222,20 @@ class LiqFpLiveEngine:
 
         side = setup["side"].lower()
         buy = side == "long"
+        sym_k = str(setup.get("sym") or msym)
+        sp_px = float(tick.ask) - float(tick.bid)
+        mid_px = 0.5 * (float(tick.ask) + float(tick.bid))
+        sp_bps_live = (sp_px / max(mid_px, 1e-9)) * 10000.0
+        sp_ceil = float(SPREAD_CEILING_BPS.get(sym_k, 60.0))
+        if sp_bps_live > sp_ceil:
+            return False, f"SPREAD_CEILING_EXCEEDED({sp_bps_live:.1f}bps>{sp_ceil:.1f}bps)"
+        tk_ts = int(getattr(tick, "time", 0) or 0)
+        if tk_ts > 0 and abs(now - tk_ts) > 30:
+            return False, f"STALE_TICK_QUOTE(age={abs(now - tk_ts)}s)"
+        if (not dry) and self.store is not None and hasattr(self.store, "has_symbol_loss_cooldown"):
+            if self.store.has_symbol_loss_cooldown(sym_k, now):
+                return False, f"SYMBOL_LOSS_COOLDOWN_24H_{sym_k}"
+
         tf_sec = int(setup.get("tf_sec") or TF_SEC_4H)
         max_stale = max(2 * tf_sec, 7200)
         bar_close_ts = int(setup.get("bar_close_ts") or (int(setup.get("bar_ts") or 0) + tf_sec))
@@ -1142,6 +1247,17 @@ class LiqFpLiveEngine:
         sl_dist_r = abs(entry - sl)
         if sl_dist_r <= 0 or (buy and sl >= entry) or ((not buy) and sl <= entry):
             return False, "INVALID_MARKET_BRACKET_SIDE"
+
+        # F-02 / Q-9: AUTHORITY.md §3.3 liquidation-shelf clearance veto (PIT-21)
+        atr_est = float(setup.get("closed_atr") or (sl_dist_r * 0.35))
+        mtf_z = setup.get("mtf_zones") or self._mtf_zones_by_sym.get(sym_k)
+        ok_shelf, msg_shelf = check_liq_shelf_clearance(
+            side, entry, sl, atr_est, sp_px,
+            walls=setup.get("top_walls"), mtf_zones=mtf_z,
+        )
+        if not ok_shelf:
+            return False, msg_shelf
+
         tp_mult = max(2.01, float(setup.get("r_mult") or 2.0))
         if abs(tp_mult - 2.0) < 0.05:
             tp_mult = 2.01
@@ -1179,7 +1295,13 @@ class LiqFpLiveEngine:
             return False, f"DUPLICATE_SETUP_FAMILY_{msym}_{setup_fam}"
 
         eq_cap = min(float(HARD_CAP_USD), equity_usd * 0.01)
-        headroom = eq_cap - committed_usd
+        engine_committed = sum(
+            float(x.get("risk_usd", 0.0))
+            for x in (existing_pos + existing_orders)
+            if int(x.get("magic", 0)) == ENGINE_MAGIC
+        )
+        ext_committed = max(0.0, committed_usd - engine_committed)
+        headroom = min(eq_cap - committed_usd, float(self.max_engine_risk_usd) - engine_committed)
         if tf_sec == TF_SEC_15M:
             pt = self.state.get("pos_trail", {})
             open_15m_usd = sum(
@@ -1189,6 +1311,8 @@ class LiqFpLiveEngine:
             )
             headroom = min(headroom, max(0.0, 0.50 * eq_cap - open_15m_usd))
         if headroom <= 0.0:
+            if ext_committed > 0.0 and engine_committed < float(self.max_engine_risk_usd):
+                return False, f"BOOK_RISK_CAP_EXTERNAL_REACHED(ext=${ext_committed:.2f},total=${committed_usd:.2f}>=${eq_cap:.2f})"
             return False, f"BOOK_RISK_CAP_REACHED(committed=${committed_usd:.2f}>=${eq_cap:.2f})"
 
         try:
@@ -1252,8 +1376,10 @@ class LiqFpLiveEngine:
                 "max_r": 0.0,
                 "best_px": float(entry),
                 "closed_atr": float(setup.get("closed_atr") or abs(entry - sl) * 0.35),
+                "last_trail_cts": int(setup.get("bar_close_ts") or 0),
                 "phase": "ACTIVE" if is_mkt else "PENDING",
                 "symbol": msym,
+                "sym": sym_k,
                 "tf": setup.get("tf", TF_SEC_TO_NAME.get(tf_sec, "4H")),
                 "setup_type": setup_fam,
                 "trail_rule": setup.get("trail_rule", "BE15_TP3"),
@@ -1280,19 +1406,27 @@ class LiqFpLiveEngine:
         self.state["trades"] = self.state["trades"][-120:]
         return True, f"PLACED ticket={tk_id} lots={lots} risk=${risk_usd:.2f}"
 
-    def manage_trailing_stops(self) -> list[dict[str, Any]]:
-        """Ratchet SL monotonically via StepTrail3 (+1.0R->+0.05R BE, trail maxR-0.90R) on open positions."""
+    def manage_trailing_stops(
+        self,
+        tf_quotes: dict[tuple[str, str], dict[str, Any]] | None = None,
+        mtf_zones_map: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Ratchet SL monotonically on TF-close cadence with refreshed ATR14 & wall-band protection (F-03/Q-9)."""
         mt5 = self._ensure_mt5()
         ti = mt5.terminal_info()
         if not bool(getattr(ti, "trade_allowed", False)):
             return []
         pos_trail = self.state.setdefault("pos_trail", {})
         edits: list[dict[str, Any]] = []
+        mt5_to_bsym = {v["mt5"]: k for k, v in self.universe.items()}
+        z_map = mtf_zones_map if mtf_zones_map is not None else self._mtf_zones_by_sym
+
         for p in (mt5.positions_get() or []):
             if int(getattr(p, "magic", 0) or 0) != ENGINE_MAGIC:
                 continue
             tk = int(getattr(p, "ticket", 0) or 0)
             msym = str(p.symbol)
+            bsym = mt5_to_bsym.get(msym, msym)
             is_short = int(p.type) == 1
             side = "short" if is_short else "long"
             entry = float(p.price_open)
@@ -1316,16 +1450,33 @@ class LiqFpLiveEngine:
                 best_px = float(rec.get("best_px", entry))
                 closed_atr = float(rec.get("closed_atr") or abs(entry - orig_sl) * 0.33)
                 t_rule = str(rec.get("trail_rule", "StepTrail3"))
+                tf_k = str(rec.get("tf") or "4H")
+                last_cts = int(rec.get("last_trail_cts") or 0)
             else:
                 orig_sl = cur_sl
                 prev_max_r = 0.0
                 best_px = entry
                 closed_atr = abs(entry - orig_sl) * 0.33
                 t_rule = "StepTrail3"
+                tf_k = "4H"
+                last_cts = 0
+
+            # F-03: Refresh ATR14 from closed TF bar & restrict Chandelier ratchet to TF-close boundaries
+            tq = (tf_quotes or {}).get((bsym, tf_k))
+            fav_px = cur_px
+            if tq is not None:
+                cur_tf_cts = int(tq.get("bar_close_ts") or 0)
+                if float(tq.get("atr14") or 0.0) > 0.0:
+                    closed_atr = float(tq["atr14"])
+                if cur_tf_cts > 0 and cur_tf_cts <= last_cts:
+                    continue
+                if cur_tf_cts > 0:
+                    last_cts = cur_tf_cts
+                    fav_px = float(tq.get("low") if is_short else tq.get("high")) or cur_px
 
             if "chandelier" in t_rule.lower():
                 new_sl_raw, max_r, new_best, phase = compute_chandelier_trail_sl(
-                    side, entry, orig_sl, cur_sl, best_px, closed_atr, cur_px, max_r_seen=prev_max_r,
+                    side, entry, orig_sl, cur_sl, best_px, closed_atr, fav_px, max_r_seen=prev_max_r,
                 )
             else:
                 trail_fn = compute_be15_trail_sl if "be15" in t_rule.lower() else compute_step_trail3_sl
@@ -1333,14 +1484,27 @@ class LiqFpLiveEngine:
                 new_best = min(best_px, cur_px) if is_short else max(best_px, cur_px)
 
             new_sl = round(new_sl_raw, digits)
+            # Q-9: Hold stop instead of parking inside an active 1H/4H liquidation wall band
+            if "chandelier" in t_rule.lower() and z_map and bsym in z_map:
+                z_obj = z_map[bsym]
+                w_key = "topShorts" if is_short else "topLongs"
+                walls_cands = []
+                for tf_sub_k in ("1h", "4h"):
+                    walls_cands.extend((z_obj.get("timeframes") or {}).get(tf_sub_k, {}).get(w_key) or [])
+                if any(abs(new_sl - float(w.get("price") or 0.0)) < 0.5 * closed_atr for w in walls_cands):
+                    new_sl = cur_sl
+
             pos_trail[str(tk)] = {
                 **(rec or {}),
                 "orig_sl": orig_sl,
                 "max_r": round(max_r, 4),
                 "best_px": round(new_best, digits),
                 "closed_atr": closed_atr,
+                "last_trail_cts": last_cts,
                 "phase": phase,
                 "symbol": msym,
+                "sym": bsym,
+                "tf": tf_k,
                 "trail_rule": t_rule,
             }
             tightens = (new_sl < cur_sl - 0.5 * point) if is_short else (new_sl > cur_sl + 0.5 * point)
@@ -1431,6 +1595,25 @@ class LiqFpLiveEngine:
             out["reason"] = f"MT5_OFFLINE:{exc}"
         return out
 
+    def _refresh_mtf_zones(self, bsym: str, now_ts: int) -> dict[str, Any] | None:
+        """Lazily refresh 15m(3d)/1h(7d)/4h(14d) shelf confluence with a 60s TTL (never raises offline)."""
+        if not self.live_shelf_fetch:
+            return self._mtf_zones_by_sym.get(bsym)
+        last_t = float(self._mtf_zones_ts.get(bsym, 0.0))
+        if bsym in self._mtf_zones_by_sym and (now_ts - last_t) < 60.0:
+            return self._mtf_zones_by_sym[bsym]
+        try:
+            from liquidation_terminal.server.inhouse_liq_engine import build_multi_tf_confluence
+            base = bsym[:-4] if bsym.endswith("USDT") else bsym
+            z = build_multi_tf_confluence(base, model_id=1, mode="coin")
+            if isinstance(z, dict) and z.get("ok"):
+                self._mtf_zones_by_sym[bsym] = z
+                self._mtf_zones_ts[bsym] = float(now_ts)
+                return z
+        except Exception:
+            pass
+        return self._mtf_zones_by_sym.get(bsym)
+
     def step_once(self, now_ts: int | None = None, dry: bool | None = None) -> dict[str, Any]:
         """Run one closed-candle Multi-TF ML scan + trailing + execution/dry-log cycle across universe."""
         now = int(now_ts if now_ts is not None else time.time())
@@ -1438,6 +1621,17 @@ class LiqFpLiveEngine:
         is_dry = (not exec_enabled) if dry is None else bool(dry)
         mt5_status = self.probe_mt5_status()
         acc_match = bool(mt5_status["account_match"])
+
+        try:
+            book_risk, equity, pos_out, ord_out = self.committed_book_risk_usd()
+        except Exception:
+            book_risk = 0.0
+            equity = float(mt5_status.get("equity") or self.state.get("equity_usd") or 2500.0)
+            pos_out, ord_out = [], []
+
+        if self.store is not None and dry is None and hasattr(self.store, "check_and_enforce_breakers"):
+            exec_enabled, _breaker_reason = self.store.check_and_enforce_breakers(equity, now_ts=now)
+            is_dry = not exec_enabled
 
         if (not is_dry) and (not (acc_match and mt5_status["trade_allowed"])) and self.store is not None:
             msg_lk = f"LIVE SAFE HALT: {mt5_status['reason']}"
@@ -1447,25 +1641,25 @@ class LiqFpLiveEngine:
         elif not is_dry and acc_match and mt5_status["trade_allowed"]:
             self._last_interlock_msg = ""
 
-        trail_edits = self.manage_trailing_stops() if (not is_dry and acc_match) else []
-        if self.store is not None:
-            for te in trail_edits:
-                self.store.append_log(
-                    "INFO", "LIVE", "TRAIL",
-                    f"TRAIL SL {te['symbol']} ticket={te['ticket']} {te['old_sl']}->{te['new_sl']} ({te['max_r']:+.2f}R {te['phase']})",
-                    sym=str(te.get("symbol", "")), payload=te, ts=now,
-                )
+        # F-05: Graceful fallback if optional v3 ensemble fails to load (e.g., host missing torch)
         try:
-            book_risk, equity, pos_out, ord_out = self.committed_book_risk_usd()
+            mdl_v3 = load_ensemble_v3()
+        except Exception as exc:
+            mdl_v3 = None
+            if not self._v3_fallback_warned:
+                self._v3_fallback_warned = True
+                if self.store is not None:
+                    self.store.append_log("WARN", "DRY" if is_dry else "LIVE", "MODEL", f"v3 ensemble fallback active: {exc}", ts=now)
+        try:
+            mdl = mdl_v3 if mdl_v3 is not None else load_ensemble()
         except Exception:
-            book_risk = 0.0
-            equity = float(mt5_status.get("equity") or self.state.get("equity_usd") or 2500.0)
-            pos_out, ord_out = [], []
-
-        mdl_v3 = load_ensemble_v3()
-        mdl = mdl_v3 if mdl_v3 is not None else load_ensemble()
+            mdl = None
         is_v3 = bool(mdl is not None and mdl.get("version") == "liq_fp_ensemble_v3")
-        tf_map = ASSET_TFS_V3 if is_v3 else ASSET_TFS
+        tf_map = ASSET_TFS_V3 if is_v3 else (
+            {"BTCUSDT": [("4H", 14400), ("1H", 3600)], "ETHUSDT": [("4H", 14400), ("1H", 3600)], "SOLUSDT": [("4H", 14400), ("1H", 3600)], "XAUUSDT": [("4H", 14400)]}
+            if (self.setup_allowlist and self.setup_allowlist <= {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"})
+            else ASSET_TFS
+        )
         setups: list[dict[str, Any]] = []
         regimes: dict[str, str] = {}
         last_bars = self.state.get("last_bar_ts") or {}
@@ -1473,6 +1667,15 @@ class LiqFpLiveEngine:
         closed_sigs = list(self.state.get("closed_signals") or [])
         seen_keys = {f"{x.get('sym')}:{x.get('tf', '4H')}:{x.get('setup_type', 'WALL_LIM')}:{x.get('bar_ts')}" for x in closed_sigs}
         latest_quotes: dict[str, dict[str, float]] = {}
+        tf_quotes: dict[tuple[str, str], dict[str, Any]] = {}
+        recent_4h_dirs: dict[str, tuple[int, str]] = dict(self.state.get("recent_4h_dirs") or {})  # {sym: (bar_ts, side)}
+        pos_trail_map = self.state.get("pos_trail") or {}
+        open_4h_side_set = {
+            str(x.get("side", "")).lower()
+            for x in (pos_out + ord_out)
+            if str((pos_trail_map.get(str(x.get("ticket", ""))) or {}).get("tf", "")).upper() == "4H"
+        }
+        oi_drift_alerts: list[str] = []
 
         btc_ref: dict[str, np.ndarray] | None = None
         if "BTCUSDT" in self.universe:
@@ -1499,18 +1702,36 @@ class LiqFpLiveEngine:
             tfs = tf_map.get(bsym, [("4H", TF_SEC_4H)])
             bars_4h = btc_4h if (bsym == "BTCUSDT" and btc_4h) else fetch_closed_tf_bars_and_oi(bsym, tf_sec=14400, days=65, use_live_rest=True, now_ts=now)[0]
             if bars_4h:
-                latest_quotes[bsym] = {"price": float(bars_4h[-1]["c"]), "atr14": float(bars_4h[-1].get("h", 0.0) - bars_4h[-1].get("l", 0.0)), "ts": int(bars_4h[-1]["close_ts"])}
+                atr4 = _wilder_atr14(bars_4h[-120:])
+                latest_quotes[bsym] = {
+                    "price": float(bars_4h[-1]["c"]),
+                    "high": float(bars_4h[-1]["h"]),
+                    "low": float(bars_4h[-1]["l"]),
+                    "atr14": atr4,
+                    "bar_close_ts": int(bars_4h[-1]["close_ts"]),
+                    "ts": int(bars_4h[-1]["close_ts"]),
+                }
             for tf_name, tf_sec in tfs:
                 bars, oi_vals = (bars_4h, [b.get("oi", 0.0) for b in bars_4h]) if tf_sec == 14400 else fetch_closed_tf_bars_and_oi(bsym, tf_sec=tf_sec, days=35 if tf_sec == 900 else 50, use_live_rest=True, now_ts=now)
-                if bars and bsym not in latest_quotes:
-                    latest_quotes[bsym] = {"price": float(bars[-1]["c"]), "atr14": float(bars[-1].get("h", 0.0) - bars[-1].get("l", 0.0)), "ts": int(bars[-1]["close_ts"])}
+                if bars:
+                    tf_atr = _wilder_atr14(bars[-120:])
+                    tf_quotes[(bsym, tf_name)] = {
+                        "price": float(bars[-1]["c"]),
+                        "high": float(bars[-1]["h"]),
+                        "low": float(bars[-1]["l"]),
+                        "atr14": tf_atr,
+                        "bar_close_ts": int(bars[-1]["close_ts"]),
+                        "ts": int(bars[-1]["close_ts"]),
+                    }
+                    if bsym not in latest_quotes:
+                        latest_quotes[bsym] = dict(tf_quotes[(bsym, tf_name)])
                 htf = bars_4h if tf_sec < 14400 else None
                 if evaluate_closed_multi_tf_setup is not _ORIG_EVALUATE_MTF:
                     cands = [evaluate_closed_multi_tf_setup(
                         bsym, tf_sec, bars, oi_vals,
                         now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=equity or 2466.0,
                     )]
-                elif is_v3:
+                elif is_v3 or (mdl is None and self.setup_allowlist and self.setup_allowlist <= {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"}):
                     cands = evaluate_closed_candidates_v3(
                         bsym, tf_sec, bars, oi_vals,
                         now_ts=now, sp_bps=sp_bps, htf_bars=htf,
@@ -1526,6 +1747,8 @@ class LiqFpLiveEngine:
                     if tf_sec == 14400 or msym not in regimes:
                         if "regime" in res:
                             regimes[msym] = res["regime"]
+                    if float(res.get("oi_fallback_rate") or 0.0) > 0.02:
+                        oi_drift_alerts.append(f"{bsym}:{tf_name}={float(res['oi_fallback_rate'])*100:.1f}%")
                     styp = str(res.get("setup_type", "WALL_LIM"))
                     if res.get("status") in ("READY_SETUP", "SHADOW_OBSERVE") and self.setup_allowlist is not None and styp not in self.setup_allowlist:
                         setups.append({**res, "status": "PROFILE_EXCLUDED"})
@@ -1544,6 +1767,7 @@ class LiqFpLiveEngine:
                                 "norm": res["norm"], "ml_prob": res.get("ml_prob"), "expected_r": res.get("expected_r"),
                                 "er_thr": res.get("er_thr"), "confluence_votes": res.get("confluence_votes"),
                                 "total_models": res.get("total_models"), "per_model": res.get("per_model", {}),
+                                "ml_pass_label": res.get("ml_pass_label"),
                                 "vwz2d_c": res.get("vwz2d_c"), "vpin_rk": res.get("vpin_rk"),
                                 "poc_trap": res.get("poc_trap"), "z_doi1": res.get("z_doi1"),
                                 "ml_pass": res.get("ml_pass"), "shadow_observe": bool(res.get("shadow_observe")),
@@ -1561,7 +1785,21 @@ class LiqFpLiveEngine:
                                 )
                                 last_bars[lb_key] = bts
                             continue
+
+                        # Q-6 (F-06): Throttle correlated 4H + 1H overlap
+                        if styp == "WT_LIQ_TREND_CONT" and tf_name == "4H":
+                            recent_4h_dirs[bsym] = (bts, str(res["side"]).lower())
+                        elif styp == "WT_LIQ_1H_CONT" and tf_name == "1H":
+                            r4 = recent_4h_dirs.get(bsym)
+                            if r4 and int(r4[0]) > 0 and (bts - int(r4[0])) <= 4 * 3600 and str(r4[1]).lower() == str(res["side"]).lower():
+                                actions.append({"sym": bsym, "tf": tf_name, "setup_type": styp, "ok": False, "msg": "Q6_4H_COOLDOWN_SKIP", "bar_ts": bts})
+                                last_bars[lb_key] = bts
+                                continue
+                            if str(res["side"]).lower() in open_4h_side_set and res.get("target_risk_usd") is not None:
+                                res["target_risk_usd"] = round(float(res["target_risk_usd"]) * 0.5, 2)
+
                         if res.get("ml_pass", True) and int(last_bars.get(lb_key, 0) or 0) < bts:
+                            self._refresh_mtf_zones(bsym, now)
                             if is_dry:
                                 try:
                                     ok, msg = self.execute_setup(res, dry=True, now_ts=now)
@@ -1589,6 +1827,8 @@ class LiqFpLiveEngine:
                                         trail_rule=str(res.get("trail_rule", "CHANDELIER_35")),
                                         fp_signals=list(res.get("fp_signals_aligned") or []),
                                         notes=msg,
+                                        closed_atr=res.get("closed_atr"),
+                                        opened_bar_cts=int(res.get("bar_close_ts") or 0),
                                     )
                                     self.store.append_log(
                                         "TRADE", "DRY", "DRY_SIGNAL",
@@ -1626,6 +1866,8 @@ class LiqFpLiveEngine:
                                             trail_rule=str(res.get("trail_rule", "CHANDELIER_35")),
                                             fp_signals=list(res.get("fp_signals_aligned") or []),
                                             notes=msg,
+                                            closed_atr=res.get("closed_atr"),
+                                            opened_bar_cts=int(res.get("bar_close_ts") or 0),
                                         )
                                         self.store.append_log(
                                             "TRADE", "LIVE", "LIVE_ORDER",
@@ -1633,12 +1875,27 @@ class LiqFpLiveEngine:
                                             sym=bsym, tf=tf_name, setup_type=styp, ts=now,
                                         )
                                 elif self.store is not None:
+                                    lvl = "INFO" if msg.startswith("BOOK_RISK_CAP_EXTERNAL_REACHED") else "WARN"
                                     self.store.append_log(
-                                        "WARN", "LIVE", "BLOCK",
+                                        lvl, "LIVE", "BLOCK",
                                         f"LIVE BLOCK {bsym} {tf_name} {styp}: {msg}",
                                         sym=bsym, tf=tf_name, setup_type=styp, ts=now,
                                     )
 
+        trail_edits = self.manage_trailing_stops(tf_quotes=tf_quotes, mtf_zones_map=self._mtf_zones_by_sym) if (not is_dry and acc_match) else []
+        if self.store is not None:
+            for te in trail_edits:
+                self.store.append_log(
+                    "INFO", "LIVE", "TRAIL",
+                    f"TRAIL SL {te['symbol']} ticket={te['ticket']} {te['old_sl']}->{te['new_sl']} ({te['max_r']:+.2f}R {te['phase']})",
+                    sym=str(te.get("symbol", "")), payload=te, ts=now,
+                )
+            if oi_drift_alerts:
+                self.store.append_log(
+                    "WARN", "DRY" if is_dry else "LIVE", "DRIFT",
+                    f"OI fallback rate > 2%: {', '.join(oi_drift_alerts)}",
+                    ts=now,
+                )
         pruned = self.prune_stale_orders(regimes, now_ts=now) if (not is_dry and acc_match) else 0
         mt5_deals: list[Any] = []
         try:
@@ -1659,7 +1916,9 @@ class LiqFpLiveEngine:
                 mt5_deals=mt5_deals,
                 mt5_verified=acc_match,
                 now_ts=now,
+                tf_quotes=tf_quotes,
             )
+            self.state["recent_4h_dirs"] = recent_4h_dirs
 
         model_info = {
             "version": mdl.get("version", "liq_fp_ensemble_v2") if mdl else "UNLOADED",

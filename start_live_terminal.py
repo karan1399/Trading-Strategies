@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from liquidation_terminal.start_live_terminal import (
     P3_PURE_SETUPS,
+    acquire_instance_lock,
     build_parser,
     ensure_ui_built,
     main,
@@ -12,6 +13,7 @@ from liquidation_terminal.start_live_terminal import (
 
 __all__ = [
     "P3_PURE_SETUPS",
+    "acquire_instance_lock",
     "build_parser",
     "ensure_ui_built",
     "main",

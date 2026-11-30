@@ -16,6 +16,7 @@ Safety & Persistence Guarantees:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -80,8 +81,58 @@ def run_engine_loop(eng: LiqFpLiveEngine, poll_sec: int, stop_ev: threading.Even
         stop_ev.wait(timeout=interval)
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return bool(ok and code.value == 259)  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_instance_lock(lock_path: Path) -> Path:
+    """Prevent duplicate terminal processes from racing bar cursors & order sizing (F-10)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            return lock_path
+        except FileExistsError:
+            try:
+                old_pid = int(lock_path.read_text(encoding="utf-8").strip() or "0")
+            except Exception:
+                old_pid = 0
+            if _pid_alive(old_pid):
+                raise RuntimeError(f"Another :3057 terminal instance is already running (PID={old_pid}, lock={lock_path})")
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raise RuntimeError(f"Unable to acquire terminal lock: {lock_path}")
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    lock_path: Path | None = None
+    if not args.dry_once:
+        lock_path = acquire_instance_lock(args.db_path.parent / f".terminal_{args.port}.lock")
     store = LiveTradeStore(args.db_path)
     store.reset_execution_on_boot()
     srv_mod.set_live_store(store)
@@ -114,6 +165,8 @@ def main() -> int:
         srv.shutdown()
         srv.server_close()
         store.close()
+        if lock_path is not None:
+            lock_path.unlink(missing_ok=True)
     return 0
 
 
