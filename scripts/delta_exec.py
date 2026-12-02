@@ -44,7 +44,24 @@ DEFAULT_DELTA_MAP: dict[str, str] = {
     "XMR": "XMRUSD", "XMRUSDT": "XMRUSD", "XMRUSD.p": "XMRUSD",
     "BCH": "BCHUSD", "BCHUSDT": "BCHUSD", "BCHUSD.p": "BCHUSD",
     "PAXG": "PAXGUSD", "PAXGUSDT": "PAXGUSD", "PAXGUSD": "PAXGUSD",
-    "XAU": "XAUTUSD", "XAUUSDT": "XAUTUSD", "XAUUSD.pi": "XAUTUSD",
+    "XAU": "XAUTUSD", "XAUUSD": "XAUTUSD", "XAUUSDT": "XAUTUSD", "XAUUSD.pi": "XAUTUSD", "XAUUSD.p": "XAUTUSD",
+    "XAUT": "XAUTUSD", "XAUTUSD": "XAUTUSD", "XAUTUSDT": "XAUTUSD", "GOLD": "XAUTUSD",
+    "SUI": "SUIUSD", "SUIUSDT": "SUIUSD", "SUIUSD": "SUIUSD",
+    "ONDO": "ONDOUSD", "ONDOUSDT": "ONDOUSD", "ONDOUSD": "ONDOUSD",
+    "HYPE": "HYPEUSD", "HYPEUSDT": "HYPEUSD", "HYPEUSD": "HYPEUSD",
+    "TAO": "TAOUSD", "TAOUSDT": "TAOUSD", "TAOUSD": "TAOUSD",
+    "APT": "APTUSD", "APTUSDT": "APTUSD", "APTUSD": "APTUSD",
+    "ARB": "ARBUSD", "ARBUSDT": "ARBUSD", "ARBUSD": "ARBUSD",
+    "OP": "OPUSD", "OPUSDT": "OPUSD", "OPUSD": "OPUSD",
+    "INJ": "INJUSD", "INJUSDT": "INJUSD", "INJUSD": "INJUSD",
+    "TIA": "TIAUSD", "TIAUSDT": "TIAUSD", "TIAUSD": "TIAUSD",
+    "WIF": "WIFUSD", "WIFUSDT": "WIFUSD", "WIFUSD": "WIFUSD",
+    "RENDER": "RENDERUSD", "RENDERUSDT": "RENDERUSD", "RENDERUSD": "RENDERUSD",
+    "FET": "FETUSD", "FETUSDT": "FETUSD", "FETUSD": "FETUSD",
+    "PEPE": "1000PEPEUSD", "PEPEUSDT": "1000PEPEUSD", "1000PEPE": "1000PEPEUSD", "1000PEPEUSDT": "1000PEPEUSD", "1000PEPEUSD": "1000PEPEUSD",
+    "SHIB": "1000SHIBUSD", "SHIBUSDT": "1000SHIBUSD", "1000SHIB": "1000SHIBUSD", "1000SHIBUSDT": "1000SHIBUSD", "1000SHIBUSD": "1000SHIBUSD",
+    "BONK": "1000BONKUSD", "BONKUSDT": "1000BONKUSD", "1000BONK": "1000BONKUSD", "1000BONKUSDT": "1000BONKUSD", "1000BONKUSD": "1000BONKUSD",
+    "FLOKI": "1000FLOKIUSD", "FLOKIUSDT": "1000FLOKIUSD", "1000FLOKI": "1000FLOKIUSD", "1000FLOKIUSDT": "1000FLOKIUSD", "1000FLOKIUSD": "1000FLOKIUSD",
 }
 
 
@@ -106,11 +123,16 @@ class DeltaLive:
         if direct:
             return direct
         up = key.upper()
-        if up.endswith("USDT"):
-            candidate = up[:-4] + "USD"
-            if self.product_spec(candidate):
-                self.symbol_map[key] = candidate
-                return candidate
+        for suf in (".PI", ".P"):
+            if up.endswith(suf):
+                up = up[: -len(suf)]
+                if up in self.symbol_map:
+                    return self.symbol_map[up]
+        base = up[:-4] if up.endswith("USDT") else (up[:-3] if up.endswith("USD") else up)
+        for cand in (f"{base}USD", f"1000{base}USD", up):
+            if cand and self.product_spec(cand):
+                self.symbol_map[key] = cand
+                return cand
         return None
 
     def _refresh_products(self, force: bool = False) -> dict[str, dict]:
@@ -188,9 +210,14 @@ class DeltaLive:
 
     def book_counts_and_risk(self) -> tuple[int, float]:
         """Return (filled_positions_count, total_bracket_risk_usd); limit orders do not consume slots."""
-        prods = self._products_cache or {}
+        try:
+            prods = self._products_cache or self._refresh_products()
+        except Exception:
+            prods = self._products_cache or {}
         pos_resp = delta_direct.request_delta("GET", "/v2/positions/margined")
-        ord_resp = delta_direct.request_delta("GET", "/v2/orders", query="?state=open")
+        ord_resp = delta_direct.request_delta("GET", "/v2/orders", query="?states=open,pending")
+        if not ord_resp.get("success"):
+            ord_resp = delta_direct.request_delta("GET", "/v2/orders", query="?state=open")
         positions = (pos_resp.get("result") or []) if pos_resp.get("success") else []
         orders = (ord_resp.get("result") or []) if ord_resp.get("success") else []
         active_pos = [p for p in positions if abs(float(p.get("size") or 0)) > 0]
@@ -198,15 +225,17 @@ class DeltaLive:
         risk = 0.0
         for o in entry_orders:
             sym = o.get("product_symbol") or ""
-            cv = float((prods.get(sym) or {}).get("contract_value") or 0)
-            ep = float(o.get("limit_price") or 0)
-            sl = float(o.get("bracket_stop_loss_price") or 0)
-            sz = abs(float(o.get("size") or 0))
+            nested_cv = (o.get("product") or {}).get("contract_value")
+            cv = float(nested_cv or (prods.get(sym) or {}).get("contract_value") or 0)
+            ep = float(o.get("limit_price") or o.get("stop_price") or 0)
+            sl = float(o.get("bracket_stop_loss_price") or o.get("bracket_stop_loss_limit_price") or 0)
+            sz = abs(float(o.get("unfilled_size") if o.get("unfilled_size") is not None else (o.get("size") or 0)))
             if cv > 0 and ep > 0 and sl > 0:
                 risk += abs(ep - sl) * cv * sz
         for p in active_pos:
             sym = p.get("product_symbol") or ""
-            cv = float((prods.get(sym) or {}).get("contract_value") or 0)
+            nested_cv = (p.get("product") or {}).get("contract_value")
+            cv = float(nested_cv or (prods.get(sym) or {}).get("contract_value") or 0)
             ep = float(p.get("entry_price") or 0)
             sz = abs(float(p.get("size") or 0))
             # estimate open position risk from matching stop order if present

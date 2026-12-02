@@ -78,6 +78,16 @@ def _grade_matches(grade: str, min_grade: str) -> bool:
     return g.startswith(mg)
 
 
+def _score_to_grade(score: float) -> str:
+    if score >= 82.0:
+        return "A+ QUANT360"
+    if score >= 76.0:
+        return "A QUANT360"
+    if score >= 70.0:
+        return "B QUANT360"
+    return "C QUANT360"
+
+
 def load_setups_from_source(
     source_path: str | Path,
     min_grade: str = "A+",
@@ -85,7 +95,7 @@ def load_setups_from_source(
     symbols_filter: set[str] | None = None,
     venue_filter: str = "all",
 ) -> list[BosSetup]:
-    """Extract and validate setups from a Cycle HTML file (`const DATA = ...`) or JSON."""
+    """Extract and validate setups from a Cycle HTML file (`const DATA = ...`), proposals JSON, or Quant360 armed feed."""
     p = Path(source_path)
     raw_text = p.read_text(encoding="utf-8", errors="replace")
     if p.suffix.lower() in (".html", ".htm"):
@@ -101,68 +111,106 @@ def load_setups_from_source(
     else:
         data = json.loads(raw_text)
 
-    items = data.get("setups") or data.get("combined_ranked") or data.get("proposals") or []
+    if isinstance(data, list):
+        items = data
+    else:
+        live_scan = data.get("live_scan") if isinstance(data.get("live_scan"), dict) else {}
+        items = (
+            data.get("setups")
+            or data.get("combined_ranked")
+            or data.get("proposals")
+            or data.get("armed_sniper_limit_stop_queue")
+            or live_scan.get("armed_sniper_limit_stop_queue")
+            or []
+        )
+
     out: list[BosSetup] = []
     for i, it in enumerate(items):
-        venue = str(it.get("venue") or "")
+        # Skip desktop MT5 review-only cards when MT5 daily -3.0R circuit breaker is tripped
+        if str(it.get("execution_gate") or "").upper() == "REVIEW_ONLY_MT5_CB_TRIPPED":
+            continue
+
+        tspec = it.get("trade_spec") if isinstance(it.get("trade_spec"), dict) else {}
+        venue = str(
+            it.get("venue")
+            or it.get("venue_route")
+            or tspec.get("venue_route")
+            or ("MT5_PROPOSAL" if it.get("mt5_symbol") and it.get("authority") else "")
+            or ""
+        )
         if any(tag in venue.upper() for tag in REFERENCE_VENUE_TAGS):
             continue
-        if "MT5" in venue.upper():
-            vtype = "mt5"
-        elif "DELTA" in venue.upper():
-            vtype = "delta"
+
+        vup = venue.upper()
+        cand_venues: list[tuple[str, str, float, float]] = []
+        base_entry = float(it.get("entry_px") or tspec.get("entry_px") or 0)
+        base_sl = float(it.get("sl_px") or tspec.get("sl_px") or 0)
+        if "DELTA" in vup and ("MT5_PROPOSAL" in vup or bool(it.get("mt5_proposal_eligible") or tspec.get("mt5_proposal_eligible"))):
+            d_meta = it.get("delta_india") or tspec.get("delta_india") or {}
+            d_sym = str(it.get("delta_symbol") or d_meta.get("delta_symbol") or it.get("symbol") or it.get("sym") or "")
+            m_sym = str(it.get("mt5_symbol") or tspec.get("mt5_symbol") or it.get("symbol") or it.get("sym") or "")
+            m_sl = float(it.get("mt5_sl_px") or tspec.get("mt5_sl_px") or base_sl)
+            cand_venues.append(("DELTA_INDIA", f"delta:{d_sym}", base_sl, float(it.get("slot_risk_usd") or tspec.get("slot_risk_usd") or 0.0)))
+            if not bool(it.get("mt5_cb_tripped") or tspec.get("mt5_cb_tripped")):
+                cand_venues.append(("MT5_PROPOSAL", f"mt5:{m_sym}", m_sl, float(it.get("mt5_slot_risk_usd") or tspec.get("mt5_slot_risk_usd") or 0.0)))
+        elif "MT5" in vup and "DELTA" not in vup:
+            m_sym = str(it.get("mt5_symbol") or it.get("symbol") or it.get("sym") or "")
+            cand_venues.append((venue, f"mt5:{m_sym}", base_sl, float(it.get("risk_usd") or it.get("slot_risk_usd") or 0.0)))
+        elif "DELTA" in vup:
+            d_meta = it.get("delta_india") or tspec.get("delta_india") or {}
+            d_sym = str(it.get("delta_symbol") or d_meta.get("delta_symbol") or it.get("symbol") or it.get("sym") or "")
+            cand_venues.append((venue, f"delta:{d_sym}", base_sl, float(it.get("risk_usd") or it.get("slot_risk_usd") or tspec.get("slot_risk_usd") or 0.0)))
         else:
             continue
-        if venue_filter != "all" and vtype != venue_filter:
-            continue
 
-        grade = str(it.get("grade") or "")
-        if not _grade_matches(grade, min_grade):
-            continue
-
-        sym = str(it.get("symbol") or "").upper().strip()
-        if symbols_filter and sym not in symbols_filter:
+        raw_grade = str(it.get("grade") or "").strip()
+        if not raw_grade and (it.get("confluence_score") is not None):
+            raw_grade = _score_to_grade(float(it.get("confluence_score") or 0.0))
+        if not _grade_matches(raw_grade, min_grade):
             continue
 
         direction = str(it.get("direction") or it.get("side") or "").upper().strip()
         if direction not in ("SHORT", "LONG"):
             continue
 
-        entry_px = float(it.get("entry_px") or 0)
-        sl_px = float(it.get("sl_px") or 0)
-        tp1_px = float(it.get("tp1_px") or 0)
-        tp2_px = float(it.get("tp2_px") or 0)
-        bos_trig = float(it.get("bos_15m_trigger") or 0)
-        if confirm_mode == "bos_trigger" and bos_trig > 0:
-            confirm_px = bos_trig
-        else:
-            confirm_px = entry_px
+        tp1_px = float(it.get("tp1_px") or tspec.get("tp1_px") or 0)
+        tp2_px = float(it.get("tp2_px") or tspec.get("tp2_px") or 0)
+        bos_trig = float(it.get("bos_15m_trigger") or tspec.get("bos_15m_trigger") or 0)
+        confirm_px = bos_trig if (confirm_mode == "bos_trigger" and bos_trig > 0) else base_entry
 
-        if entry_px <= 0 or sl_px <= 0 or tp1_px <= 0:
-            continue
-        if direction == "SHORT" and not (tp1_px < entry_px < sl_px):
-            continue
-        if direction == "LONG" and not (sl_px < entry_px < tp1_px):
-            continue
+        for v_label, vt_sym, sl_use, risk_u in cand_venues:
+            vtype, resolved_sym = vt_sym.split(":", 1)
+            if venue_filter != "all" and vtype != venue_filter:
+                continue
+            sym = resolved_sym.upper().strip() or str(it.get("symbol") or it.get("sym") or "").upper().strip()
+            raw_base = str(it.get("symbol") or it.get("sym") or sym).upper().strip()
+            if symbols_filter and (sym not in symbols_filter and raw_base not in symbols_filter):
+                continue
+            if base_entry <= 0 or sl_use <= 0 or tp1_px <= 0:
+                continue
+            if direction == "SHORT" and not (tp1_px < base_entry < sl_use):
+                continue
+            if direction == "LONG" and not (sl_use < base_entry < tp1_px):
+                continue
 
-        sid = str(it.get("id") or f"{vtype}_{sym}_{direction}_{i}")
-        out.append(
-            BosSetup(
-                setup_id=f"{sid}:{sym}:{direction}",
-                venue=venue,
-                venue_type=vtype,
-                symbol=sym,
-                direction=direction,
-                grade=grade,
-                entry_px=entry_px,
-                confirm_px=confirm_px,
-                sl_px=sl_px,
-                tp1_px=tp1_px,
-                tp2_px=tp2_px,
-                bin_sym=str(it.get("bin_sym") or ""),
-                raw_risk_usd=float(it.get("risk_usd") or it.get("slot_risk_usd") or 0.0),
+            sid = str(it.get("id") or f"{vtype}_{sym}_{direction}_{i}")
+            out.append(
+                BosSetup(
+                    setup_id=f"{sid}:{vtype}:{sym}:{direction}" if len(cand_venues) > 1 else f"{sid}:{sym}:{direction}",
+                    venue=v_label,
+                    venue_type=vtype,
+                    symbol=sym,
+                    direction=direction,
+                    grade=raw_grade,
+                    entry_px=base_entry,
+                    confirm_px=confirm_px,
+                    sl_px=sl_use,
+                    tp1_px=tp1_px,
+                    tp2_px=tp2_px,
+                    bin_sym=str(it.get("bin_sym") or ""),
+                    raw_risk_usd=risk_u,
+                )
             )
-        )
     return out
 
 
@@ -241,6 +289,13 @@ def evaluate_m15_state_machine(
                 continue
 
             bos_ok = (cl <= setup.confirm_px) if is_short else (cl >= setup.confirm_px)
+            tp1_tagged = setup.tp1_px > 0 and ((lo <= setup.tp1_px) if is_short else (hi >= setup.tp1_px))
+            if tp1_tagged and not bos_ok:
+                status = "INVALIDATED"
+                st["invalid_reason"] = f"TP1 {setup.tp1_px} already exhausted intrabar before M15 BOS close @ {bts}"
+                st["last_bar_ts"] = bts
+                event = "INVALIDATED"
+                break
             if bos_ok:
                 status = "CONFIRMED"
                 st["confirm_bar_ts"] = bts
@@ -545,6 +600,11 @@ def execute_mt5_confirmed(
     return {"ok": False, "status": "REJECTED", "why": f"retcode={getattr(res,'retcode',None)} {getattr(res,'comment',mt5.last_error())}"}
 
 
+def resolve_delta_symbol(dl: delta_exec.DeltaLive, raw_sym: str) -> str:
+    mapped = dl.map_symbol(raw_sym)
+    return mapped if mapped else str(raw_sym or "").upper().strip()
+
+
 def execute_delta_confirmed(
     dl: delta_exec.DeltaLive,
     setup: BosSetup,
@@ -552,43 +612,61 @@ def execute_delta_confirmed(
     tp_mode: str,
     min_r: float,
     live: bool,
+    delta_max_book_usd: float = 1.50,
+    delta_max_open: int = 3,
+    delta_order_mode: str = "market",
 ) -> dict[str, Any]:
-    spec = dl.product_spec(setup.symbol)
+    dsym = resolve_delta_symbol(dl, setup.symbol)
+    spec = dl.product_spec(dsym)
     if not spec:
-        return {"ok": False, "status": "SKIPPED", "why": f"{setup.symbol} not live on Delta"}
-    tk = dl.ticker(setup.symbol)
+        return {"ok": False, "status": "SKIPPED", "why": f"{dsym} ({setup.symbol}) not live on Delta"}
+    tk = dl.ticker(dsym)
     if not tk:
-        return {"ok": False, "status": "SKIPPED", "why": f"no Delta ticker for {setup.symbol}"}
+        return {"ok": False, "status": "SKIPPED", "why": f"no Delta ticker for {dsym}"}
 
     q = tk.get("quotes") or {}
     bid = float(q.get("best_bid") or tk.get("mark_price") or 0)
     ask = float(q.get("best_ask") or tk.get("mark_price") or 0)
-    spread = max(0.0, ask - bid)
-    fill_px = bid if setup.direction == "SHORT" else ask
+    tk_sz = float(spec.get("tick_size") or 0.01)
+    cv = float(spec.get("contract_value") or 0)
 
+    is_post_only = str(delta_order_mode or "market").lower() == "post_only"
+    if is_post_only:
+        raw_entry = max(ask, bid + tk_sz) if setup.direction == "SHORT" else min(bid, max(tk_sz, ask - tk_sz))
+        fill_px = float(delta_exec.snap_tick(raw_entry, tk_sz)) if tk_sz > 0 else raw_entry
+        eff_spread = 0.0
+    else:
+        eff_spread = max(0.0, ask - bid)
+        fill_px = bid if setup.direction == "SHORT" else ask
+
+    snapped_sl_str = delta_exec.snap_tick(setup.sl_px, tk_sz)
+    snapped_sl_px = float(snapped_sl_str)
     ok_r, chosen_tp, eff_r, r_err = compute_trade_metrics(
-        setup.direction, fill_px, setup.sl_px, setup.tp1_px, setup.tp2_px, spread, tp_mode, min_r
+        setup.direction, fill_px, snapped_sl_px, setup.tp1_px, setup.tp2_px, eff_spread, tp_mode, min_r
     )
     if not ok_r:
-        return {"ok": False, "status": "SKIPPED", "why": f"{setup.symbol} @ {fill_px}: {r_err}"}
+        return {"ok": False, "status": "SKIPPED", "why": f"{dsym} @ {fill_px}: {r_err}"}
 
-    cv = float(spec.get("contract_value") or 0)
-    tk_sz = float(spec.get("tick_size") or 0.01)
+    snapped_tp_str = delta_exec.snap_tick(chosen_tp, tk_sz)
+    target_risk = min(float(delta_risk_usd), float(setup.raw_risk_usd)) if setup.raw_risk_usd > 0 else float(delta_risk_usd)
     size, est_risk, sz_err = delta_exec.delta_contracts_for_risk(
-        fill_px, setup.sl_px, delta_risk_usd, delta_risk_usd, cv
+        fill_px, snapped_sl_px, target_risk, float(delta_risk_usd), cv
     )
     if size < 1:
-        return {"ok": False, "status": "SKIPPED", "why": f"{setup.symbol}: {sz_err}"}
+        return {"ok": False, "status": "SKIPPED", "why": f"{dsym}: {sz_err}"}
 
     if not live:
         return {
             "ok": True,
             "status": "DRY_RUN_PUNCH",
-            "symbol": setup.symbol,
+            "symbol": dsym,
+            "source_symbol": setup.symbol,
             "side": setup.direction,
+            "order_mode": "post_only" if is_post_only else "market",
             "fill_px": fill_px,
-            "sl": delta_exec.snap_tick(setup.sl_px, tk_sz),
-            "tp": delta_exec.snap_tick(chosen_tp, tk_sz),
+            "sl": snapped_sl_str,
+            "tp": snapped_tp_str,
+            "contract_value": cv,
             "size": size,
             "est_risk_usd": est_risk,
             "eff_r": round(eff_r, 2),
@@ -598,39 +676,58 @@ def execute_delta_confirmed(
     if not ok_ilk:
         return {"ok": False, "status": "HALT_ILK01", "why": err}
 
+    open_cnt, book_risk = dl.book_counts_and_risk()
+    if int(delta_max_open or 0) > 0 and open_cnt >= int(delta_max_open):
+        return {"ok": False, "status": "SKIPPED", "why": f"Delta open slots {open_cnt} >= cap {delta_max_open}"}
+    if float(delta_max_book_usd or 0.0) > 0.0 and (book_risk + est_risk > float(delta_max_book_usd) + 1e-9):
+        return {
+            "ok": False,
+            "status": "SKIPPED",
+            "why": f"Delta book risk ${book_risk:.4f} + ${est_risk:.4f} > cap ${delta_max_book_usd:.4f}",
+        }
+
     pos_resp = delta_direct.request_delta("GET", "/v2/positions/margined")
-    ord_resp = delta_direct.request_delta("GET", "/v2/orders", query="?state=open")
+    ord_resp = delta_direct.request_delta("GET", "/v2/orders", query="?states=open,pending")
+    if not ord_resp.get("success"):
+        ord_resp = delta_direct.request_delta("GET", "/v2/orders", query="?state=open")
     open_syms = {p.get("product_symbol") for p in (pos_resp.get("result") or []) if abs(float(p.get("size") or 0)) > 0}
     open_syms |= {o.get("product_symbol") for o in (ord_resp.get("result") or []) if not o.get("reduce_only")}
-    if setup.symbol in open_syms:
-        return {"ok": False, "status": "SKIPPED", "why": f"{setup.symbol} already active/resting on Delta"}
+    if dsym in open_syms:
+        return {"ok": False, "status": "SKIPPED", "why": f"{dsym} already active/resting on Delta"}
 
-    # Check isolated leverage safety before sending order
-    sl_frac = abs(setup.sl_px - fill_px) / fill_px
+    sl_frac = abs(snapped_sl_px - fill_px) / max(fill_px, 1e-12)
     mm_frac = float(spec.get("maintenance_margin") or 0.5) / 100.0
     max_lev = int(round(100.0 / float(spec.get("initial_margin") or 5.0)))
     safe_lev = max(1, min(max_lev, int(math.floor(1.0 / max(1e-6, mm_frac + sl_frac * 1.25 + 0.002)))))
     req_margin = (size * cv * fill_px) / safe_lev
     if req_margin > avail * 0.95:
-        return {"ok": False, "status": "SKIPPED", "why": f"{setup.symbol} req_margin=${req_margin:.2f} > avail=${avail:.2f}"}
+        return {"ok": False, "status": "SKIPPED", "why": f"{dsym} req_margin=${req_margin:.2f} > avail=${avail:.2f}"}
 
     pid = int(spec["id"])
-    delta_direct.request_delta(
+    lev_resp = delta_direct.request_delta(
         "POST",
         f"/v2/products/{pid}/orders/leverage",
         body=json.dumps({"leverage": str(safe_lev)}),
     )
-    body = {
+    if not lev_resp.get("success"):
+        return {"ok": False, "status": "SKIPPED", "why": f"{dsym} leverage set failed: {lev_resp.get('error') or lev_resp}"}
+
+    body: dict[str, Any] = {
         "product_id": pid,
-        "product_symbol": setup.symbol,
+        "product_symbol": dsym,
         "size": size,
         "side": "sell" if setup.direction == "SHORT" else "buy",
-        "order_type": "market_order",
-        "bracket_stop_loss_price": delta_exec.snap_tick(setup.sl_px, tk_sz),
-        "bracket_take_profit_price": delta_exec.snap_tick(chosen_tp, tk_sz),
+        "order_type": "limit_order" if is_post_only else "market_order",
+        "bracket_stop_loss_price": snapped_sl_str,
+        "bracket_take_profit_price": snapped_tp_str,
         "bracket_stop_trigger_method": "mark_price",
-        "client_order_id": f"bos_{setup.symbol}_{int(time.time())}"[:32],
+        "client_order_id": f"bos_{dsym}_{int(time.time())}"[:32],
     }
+    if is_post_only:
+        body["limit_price"] = delta_exec.snap_tick(fill_px, tk_sz)
+        body["time_in_force"] = "gtc"
+        body["post_only"] = True
+
     resp = delta_direct.request_delta("POST", "/v2/orders", body=json.dumps(body))
     if resp.get("success"):
         res = resp.get("result") or {}
@@ -638,7 +735,8 @@ def execute_delta_confirmed(
             "ok": True,
             "status": "EXECUTED",
             "order_id": res.get("id"),
-            "symbol": setup.symbol,
+            "symbol": dsym,
+            "order_mode": "post_only" if is_post_only else "market",
             "size": size,
             "est_risk_usd": est_risk,
             "eff_r": round(eff_r, 2),
@@ -697,7 +795,8 @@ def run_cycle(args: argparse.Namespace) -> list[dict[str, Any]]:
                     if not prior and args.lookback_bars == 0 and closed:
                         prior = {"status": "WAIT_SWEEP", "last_bar_ts": int(closed[-1]["time"])}
                 else:
-                    closed, live_bar = fetch_delta_m15_bars(s.symbol, limit=args.lookback_bars + 4)
+                    dsym = resolve_delta_symbol(dl, s.symbol)
+                    closed, live_bar = fetch_delta_m15_bars(dsym, limit=args.lookback_bars + 4)
                     if not prior and args.lookback_bars == 0 and closed:
                         prior = {"status": "WAIT_SWEEP", "last_bar_ts": int(closed[-1]["time"])}
                 if not closed:
@@ -722,28 +821,43 @@ def run_cycle(args: argparse.Namespace) -> list[dict[str, Any]]:
                 print(msg)
 
                 if nxt["status"] == "CONFIRMED":
-                    if s.venue_type == "mt5":
-                        res = execute_mt5_confirmed(
-                            s, args.mt5_risk_usd, args.mt5_max_book_pct, args.tp_target, args.min_r, args.live
-                        )
+                    confirm_bar_ts = int(nxt.get("confirm_bar_ts") or 0)
+                    if (not args.live) and confirm_bar_ts > 0 and int(nxt.get("dry_punched_bar_ts") or 0) == confirm_bar_ts:
+                        results.append({"setup": s.setup_id, "state": nxt, "exec": nxt.get("last_dry_exec")})
                     else:
-                        res = execute_delta_confirmed(
-                            dl, s, args.delta_risk_usd, args.tp_target, args.min_r, args.live
-                        )
-                    print(f"   -> EXEC RESULT: {json.dumps(res)}")
-                    if res.get("status") == "EXECUTED":
-                        nxt["status"] = "EXECUTED"
-                        nxt["exec_result"] = res
-                        ts_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        _append_log(
-                            DEFAULT_LOG_PATH,
-                            f"[{ts_z}] M15_BOS_AUTO | {s.venue_type.upper()} {s.symbol} {s.direction} -> {json.dumps(res)}",
-                        )
-                    elif res.get("status") in ("SKIPPED", "REJECTED"):
-                        nxt["last_exec_note"] = res
-                        if args.live and res.get("status") == "SKIPPED":
-                            nxt["status"] = "SKIPPED"
-                    results.append({"setup": s.setup_id, "state": nxt, "exec": res})
+                        if s.venue_type == "mt5":
+                            res = execute_mt5_confirmed(
+                                s, args.mt5_risk_usd, args.mt5_max_book_pct, args.tp_target, args.min_r, args.live
+                            )
+                        else:
+                            res = execute_delta_confirmed(
+                                dl,
+                                s,
+                                args.delta_risk_usd,
+                                args.tp_target,
+                                args.min_r,
+                                args.live,
+                                delta_max_book_usd=getattr(args, "delta_max_book_usd", 1.50),
+                                delta_max_open=getattr(args, "delta_max_open", 3),
+                                delta_order_mode=getattr(args, "delta_order_mode", "market"),
+                            )
+                        print(f"   -> EXEC RESULT: {json.dumps(res)}")
+                        if res.get("status") == "EXECUTED":
+                            nxt["status"] = "EXECUTED"
+                            nxt["exec_result"] = res
+                            ts_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            _append_log(
+                                DEFAULT_LOG_PATH,
+                                f"[{ts_z}] M15_BOS_AUTO | {s.venue_type.upper()} {s.symbol} {s.direction} -> {json.dumps(res)}",
+                            )
+                        elif res.get("status") == "DRY_RUN_PUNCH":
+                            nxt["dry_punched_bar_ts"] = confirm_bar_ts
+                            nxt["last_dry_exec"] = res
+                        elif res.get("status") in ("SKIPPED", "REJECTED"):
+                            nxt["last_exec_note"] = res
+                            if args.live and res.get("status") == "SKIPPED":
+                                nxt["status"] = "SKIPPED"
+                        results.append({"setup": s.setup_id, "state": nxt, "exec": res})
                 else:
                     results.append({"setup": s.setup_id, "state": nxt})
 
@@ -770,6 +884,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--mt5-risk-usd", type=float, default=12.0, help="Max USD risk per MT5 trade")
     ap.add_argument("--mt5-max-book-pct", type=float, default=1.0, help="Total MT5 book risk percent cap")
     ap.add_argument("--delta-risk-usd", type=float, default=0.32, help="Max USD risk per Delta trade (~₹29)")
+    ap.add_argument("--delta-max-book-usd", type=float, default=1.50, help="Max total open+resting Delta bracket risk in USD")
+    ap.add_argument("--delta-max-open", type=int, default=3, help="Max concurrent filled Delta positions")
+    ap.add_argument("--delta-order-mode", default="market", choices=["market", "post_only"], help="Delta order mode upon M15 BOS close")
     ap.add_argument("--tp-target", default="auto", choices=["auto", "tp1", "tp2"])
     ap.add_argument("--min-r", type=float, default=1.95, help="Minimum spread-adjusted effR at fill")
     ap.add_argument("--state-file", default=str(DEFAULT_STATE_PATH))
