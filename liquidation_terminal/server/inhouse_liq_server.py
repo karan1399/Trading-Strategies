@@ -34,6 +34,11 @@ from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     build_chart_payload,
     build_multi_tf_confluence,
     fetch_binance_live_stats,
+    fetch_live_deep_trades,
+    fetch_live_dom_snapshot,
+    fetch_live_gex_levels,
+    fetch_live_icebergs,
+    fetch_live_liq_tape,
 )
 from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study  # noqa: E402
 from liquidation_terminal.engine.liq_fp_live_engine import CORE_UNIVERSE, DEFAULT_STATE_PATH  # noqa: E402
@@ -208,6 +213,10 @@ class LiqHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "application/javascript; charset=utf-8", (UI_DIR / "dist" / "app.js").read_bytes())
             return
 
+        if parsed.path == "/assets/liq_alert.mp3":
+            self._send_bytes(200, "audio/mpeg", (UI_DIR / "assets" / "liq_alert.mp3").read_bytes())
+            return
+
         if parsed.path == "/health":
             self._send_json(
                 200,
@@ -230,7 +239,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 payload = CACHE.get_or_build(
                     ("live", sym),
-                    ttl_s=4.0,
+                    ttl_s=0.8,
                     builder=lambda: {"ok": True, **fetch_binance_live_stats(sym)},
                 )
                 self._send_json(200, payload)
@@ -249,7 +258,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             if tf not in TF_MINUTES or win not in WINDOW_DAYS or model not in MODEL_SPECS or mode not in ("coin", "pair"):
                 self._send_json(400, {"ok": False, "error": "Invalid tf/window/model/mode parameter"})
                 return
-            ttl = 12.0 if win in ("12h", "24h", "1d", "3d", "5d", "7d", "14d", "30d") else 45.0
+            ttl = 4.0 if win in ("12h", "24h", "1d", "3d", "5d", "7d", "14d", "30d") else 30.0
             try:
                 payload = CACHE.get_or_build(
                     ("chart", sym, tf, win, model, mode),
@@ -353,6 +362,90 @@ class LiqHandler(BaseHTTPRequestHandler):
             self._send_json(200, build_live_engine_payload())
             return
 
+        if parsed.path == "/api/liq/tape":
+            try:
+                limit = int(qs.get("limit", ["120"])[0])
+            except ValueError:
+                limit = 120
+            try:
+                payload = CACHE.get_or_build(
+                    ("tape", sym, limit),
+                    ttl_s=1.5,
+                    builder=lambda: fetch_live_liq_tape(sym=sym, limit=limit),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/icebergs":
+            try:
+                limit = int(qs.get("limit", ["100"])[0])
+            except ValueError:
+                limit = 100
+            try:
+                min_usd = float(qs.get("min_usd", ["5000"])[0])
+            except ValueError:
+                min_usd = 5000.0
+            try:
+                payload = CACHE.get_or_build(
+                    ("icebergs", sym, limit, int(min_usd)),
+                    ttl_s=1.5,
+                    builder=lambda: fetch_live_icebergs(sym=sym, limit=limit, min_usd=min_usd),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/dom":
+            try:
+                levels = int(qs.get("levels", ["24"])[0])
+            except ValueError:
+                levels = 24
+            try:
+                payload = CACHE.get_or_build(
+                    ("dom", sym, levels),
+                    ttl_s=1.0,
+                    builder=lambda: fetch_live_dom_snapshot(sym=sym, levels=levels),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/deep-trades":
+            try:
+                limit = int(qs.get("limit", ["100"])[0])
+            except ValueError:
+                limit = 100
+            try:
+                min_usd = float(qs.get("min_usd", ["15000"])[0])
+            except ValueError:
+                min_usd = 15000.0
+            try:
+                payload = CACHE.get_or_build(
+                    ("deep-trades", sym, limit, int(min_usd)),
+                    ttl_s=1.5,
+                    builder=lambda: fetch_live_deep_trades(sym=sym, limit=limit, min_usd=min_usd),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/gex":
+            try:
+                payload = CACHE.get_or_build(
+                    ("gex", sym),
+                    ttl_s=25.0,
+                    builder=lambda: fetch_live_gex_levels(sym=sym),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -399,6 +492,14 @@ class LiqHandler(BaseHTTPRequestHandler):
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def finish_request(self, request, client_address) -> None:
+        import socket
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        super().finish_request(request, client_address)
 
 
 def main() -> int:

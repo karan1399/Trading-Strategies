@@ -29,11 +29,11 @@ ROOT = PKG_ROOT.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from liquidation_terminal.engine.liq_fp_live_engine import LiqFpLiveEngine  # noqa: E402
+from liquidation_terminal.engine.liq_fp_live_engine import LiqFpLiveEngine, build_expanded_universe  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 import liquidation_terminal.server.inhouse_liq_server as srv_mod  # noqa: E402
 
-P3_PURE_SETUPS = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"}
+P3_PURE_SETUPS = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT", "EMA_SHELF_LIQ_BOUNCE"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,11 +50,13 @@ def build_parser() -> argparse.ArgumentParser:
 def ensure_ui_built() -> None:
     ui_dir = PKG_ROOT / "ui"
     dist_js = ui_dir / "dist" / "app.js"
-    src_ts = ui_dir / "src" / "app.ts"
-    idx_html = ui_dir / "index.html"
+    watch_paths = list((ui_dir / "src").rglob("*")) + [
+        ui_dir / "input.css",
+        ui_dir / "index.html",
+    ]
     newest_src = max(
-        src_ts.stat().st_mtime if src_ts.exists() else 0.0,
-        idx_html.stat().st_mtime if idx_html.exists() else 0.0,
+        (p.stat().st_mtime for p in watch_paths if p.is_file()),
+        default=0.0,
     )
     if (not dist_js.exists()) or dist_js.stat().st_mtime < newest_src:
         print("[Launcher] Building Legend UI bundle...", flush=True)
@@ -137,7 +139,12 @@ def main() -> int:
     store.reset_execution_on_boot()
     srv_mod.set_live_store(store)
 
-    eng = LiqFpLiveEngine(store=store, setup_allowlist=P3_PURE_SETUPS)
+    eng = LiqFpLiveEngine(
+        store=store,
+        universe=build_expanded_universe(),
+        setup_allowlist=P3_PURE_SETUPS,
+        runner_mode=True,
+    )
     if args.dry_once:
         st = eng.step_once(dry=True)
         print(f"[Launcher] dry-once complete: mode={st['mode']} setups={len(st.get('active_setups', []))}", flush=True)

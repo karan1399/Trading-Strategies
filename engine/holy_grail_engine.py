@@ -36,6 +36,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -1762,6 +1763,26 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                                  retcode=str(getattr(res, "retcode", "NONE")), note="T4_Convex")
         self.state.set("positions", pos_state)
 
+    def _hg_magic_sl_risk_usd(self, positions: list[Any], orders: list[Any]) -> float:
+        """Compute SL dollar risk across open positions and pending orders belonging to HGv5 magics."""
+        if not (getattr(core, "MT5_OK", False) and hasattr(core.mt5, "symbol_info")):
+            return 0.0
+        total = 0.0
+        for is_pending, rows in ((False, positions), (True, orders)):
+            for item in rows:
+                if int(getattr(item, "magic", 0) or 0) not in self.pair_by_magic:
+                    continue
+                sl = float(getattr(item, "sl", 0.0) or 0.0)
+                entry = float(getattr(item, "price_open", 0.0) or 0.0)
+                vol = float((getattr(item, "volume_current", 0.0) or getattr(item, "volume_initial", 0.0)) if is_pending else getattr(item, "volume", 0.0) or 0.0)
+                sym = str(getattr(item, "symbol", "") or "")
+                if sl <= 0 or vol <= 0 or not sym:
+                    continue
+                info = core.mt5.symbol_info(sym)
+                if info and float(getattr(info, "trade_tick_size", 0.0) or 0.0) > 0 and float(getattr(info, "trade_tick_value", 0.0) or 0.0) > 0:
+                    total += abs(sl - entry) * vol * (float(info.trade_tick_value) / float(info.trade_tick_size))
+        return float(total)
+
     def _punch_hg_signal(
         self,
         cand: dict[str, Any],
@@ -1769,6 +1790,7 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
         committed_risk: float,
         dd_mult: float,
         cur_ts: int,
+        hg_committed_risk: float | None = None,
     ) -> tuple[bool, str]:
         """Validate live MT5 spread/tick/sizing non-compression & execute atomic server-side bracket."""
         src_sym = cand["sym"]
@@ -1805,9 +1827,18 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
         risk_scale = float(cand.get("risk_scale", 1.0))
         target_risk = equity * (float(gov.get("risk_pct", 1.0)) / 100.0) * dd_mult * risk_scale
         max_single = equity * (float(gov.get("max_risk_single_trade_pct", 1.0)) / 100.0)
+        if gov.get("max_single_trade_risk_usd") is not None:
+            cap_s = float(gov["max_single_trade_risk_usd"])
+            max_single = min(max_single, cap_s)
+            target_risk = min(target_risk, cap_s)
         max_total = equity * (float(gov.get("max_total_open_risk_pct", 8.0)) / 100.0)
+        if gov.get("max_total_open_risk_usd") is not None:
+            max_total = min(max_total, float(gov["max_total_open_risk_usd"]))
         if committed_risk + target_risk > max_total:
             return False, "BOOK_RISK_CAP_REACHED"
+        hg_risk = float(committed_risk if hg_committed_risk is None else hg_committed_risk)
+        if gov.get("max_engine_open_risk_usd") is not None and (hg_risk + target_risk) > float(gov["max_engine_open_risk_usd"]):
+            return False, "ENGINE_RISK_CAP_REACHED"
 
         sp = pilot.SymbolSpec(msym, int(si.digits), float(si.point), float(si.trade_tick_value),
                               float(si.trade_tick_size), float(si.volume_min), float(si.volume_step))
@@ -1874,6 +1905,10 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                     self.journal.log("INTERLOCK_REARM", note=f"auto_rearmed after {streak} healthy trade_allowed=True polls")
                 else:
                     self.journal.log("INTERLOCK_HOLD", note=f"awaiting rearm streak={streak}/{req_polls}")
+        elif mt5_ok and ai is not None and exp_login and int(ai.login) != exp_login:
+            # In DRY mode, isolate reference equity/book when desktop MT5 is on a different account (e.g. FundedNext)
+            mt5_ok = False
+            ai = None
 
         eq = float(ai.equity) if ai is not None else float(self.cfg.get("account", {}).get("reference_equity_usd", 2501.80))
         eq_floor = float(self.cfg.get("account", {}).get("equity_floor_usd", 1800.0))
@@ -1890,12 +1925,15 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             if mt5_ok and self.live and not self.dry:
                 positions = self.bridge.positions()
         committed_risk = self.bridge.total_sl_risk_usd(positions) if mt5_ok else 0.0
+        hg_committed_risk = self._hg_magic_sl_risk_usd(positions, orders) if mt5_ok else 0.0
 
         cands, feat_4h_map = self._hg_sleeve_signals(cur_ts)
         if mt5_ok and self.live and not self.dry and not self.state.get("interlock_rearm_required", False):
             self._manage_hg_open_positions(positions, feat_4h_map, cur_ts, feat_8h_map=getattr(self, "_last_feat_8h_map", None))
             positions = self.bridge.positions()
+            orders = list(core.mt5.orders_get() or []) if core.MT5_OK else []
             committed_risk = self.bridge.total_sl_risk_usd(positions)
+            hg_committed_risk = self._hg_magic_sl_risk_usd(positions, orders)
 
         pod4_sm = self._step_pod4_cs_delta(cur_ts, dd_mult=dd_mult, feat_4h_map=feat_4h_map)
 
@@ -1937,7 +1975,7 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                 if eq < eq_floor or self.state.get("interlock_rearm_required", False):
                     self.journal.log("HG_SAFETY_BLOCK", sleeve=cand["sleeve"], symbol=cand["sym"], note="floor_or_rearm")
                     continue
-                punched, msg = self._punch_hg_signal(cand, eq, committed_risk, dd_mult, cur_ts)
+                punched, msg = self._punch_hg_signal(cand, eq, committed_risk, dd_mult, cur_ts, hg_committed_risk=hg_committed_risk)
                 if punched:
                     bars_seen[s_key] = ts_sig
                     active_book.append({
@@ -1945,7 +1983,10 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                         "pod": cand.get("pod", "CORE"), "family": cand["family"], "side": int(cand["side"]),
                     })
                     exec_count += 1
-                    committed_risk = self.bridge.total_sl_risk_usd(self.bridge.positions())
+                    positions = self.bridge.positions()
+                    orders = list(core.mt5.orders_get() or []) if core.MT5_OK else []
+                    committed_risk = self.bridge.total_sl_risk_usd(positions)
+                    hg_committed_risk = self._hg_magic_sl_risk_usd(positions, orders)
                 else:
                     self.journal.log("HG_SKIP", sleeve=cand["sleeve"], symbol=cand["sym"],
                                      side="LONG" if cand["side"] > 0 else "SHORT", price=float(cand["ref_px"]), note=msg)
@@ -1973,11 +2014,56 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             "feed_sync": self._last_feed_sync_info,
         }
 
-    def run_loop(self) -> None:
-        """Continuous live execution daemon with WebSocket tape capture, MT5 TradFi & Delta Pod 4."""
-        poll_s = int(self.cfg.get("governor", {}).get("poll_seconds", 30))
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        if pid <= 0 or pid == os.getpid():
+            return False
+        if os.name == "nt":
+            try:
+                import ctypes
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+                if not handle:
+                    return False
+                code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return bool(ok and code.value == 259)
+            except Exception:
+                return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    @classmethod
+    def _acquire_lock(cls, lock_path: Path) -> Path:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                finally:
+                    os.close(fd)
+                return lock_path
+            except FileExistsError:
+                try:
+                    old_pid = int(lock_path.read_text(encoding="utf-8").strip() or "0")
+                except Exception:
+                    old_pid = 0
+                if cls._pid_alive(old_pid):
+                    raise RuntimeError(f"Another HolyGrailEngine loop is already running (PID={old_pid}, lock={lock_path})")
+                lock_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Unable to acquire HolyGrailEngine lock: {lock_path}")
+
+    def run_loop(self, poll_sec: int | None = None) -> None:
+        """Continuous DRY/LIVE execution daemon with WebSocket tape capture, MT5 TradFi & Delta Pod 4."""
+        poll_s = int(poll_sec if (poll_sec is not None and poll_sec > 0) else self.cfg.get("governor", {}).get("poll_seconds", 30))
+        lock_p = self._acquire_lock(ROOT / "engine" / "data" / ".holy_grail.lock")
         self._start_ws_collector_if_needed()
-        print(f"[HolyGrailEngine] Started HGv5 loop (live={self.live}, dry={self.dry}, poll={poll_s}s, pairs={len(self.pairs)})", flush=True)
+        mode_lbl = "DRY" if (self.dry or not self.live) else "LIVE"
+        print(f"[HolyGrailEngine] Started HGv5 loop (mode={mode_lbl}, poll={poll_s}s, pairs={len(self.pairs)})", flush=True)
         try:
             while True:
                 t0 = time.time()
@@ -1985,19 +2071,20 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
                     sm = self.step_once()
                     p4 = sm.get("pod4", {})
                     print(
-                        f"[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}Z] "
+                        f"[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}Z] mode={mode_lbl} "
                         f"eq=${sm['equity']:.2f} dd_mult={sm['dd_mult']:.2f} pos={sm['open_pos']} "
-                        f"risk=${sm['committed_risk_usd']:.2f} sigs={sm['signals']} exec={sm['executed']} "
+                        f"risk=${sm['committed_risk_usd']:.2f} sigs={sm['signals']} dry_ok={sm['dry_ok']} exec={sm['executed']} "
                         f"pod4={p4.get('mode','?')}(${p4.get('delta_avail_usd',0):.2f})",
                         flush=True,
                     )
                 except Exception as exc:
                     print(f"[HolyGrailEngine] step error: {exc}", flush=True)
-                time.sleep(max(1.0, poll_s - (time.time() - t0)))
+                time.sleep(max(5.0, poll_s - (time.time() - t0)))
         finally:
             if self._ws_collector is not None:
                 self._ws_collector.stop()
             self.bridge.shutdown()
+            lock_p.unlink(missing_ok=True)
 
 
 def print_status(cfg_path: Path, state_path: Path) -> None:
@@ -2102,6 +2189,8 @@ def main() -> None:
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--sync-live", action="store_true", help="Pull live Binance REST bars/OI/funding during --dry inspection")
     ap.add_argument("--live", action="store_true")
+    ap.add_argument("--loop", action="store_true", help="Run continuous poll loop even in --dry mode")
+    ap.add_argument("--poll-sec", type=int, default=0, help="Override poll interval seconds in loop mode")
     ap.add_argument("--once", action="store_true", help="Run a single cycle and exit cleanly even with --live")
     ap.add_argument("--i-understand-live-risk", action="store_true")
     args = ap.parse_args()
@@ -2125,8 +2214,8 @@ def main() -> None:
     eng = HolyGrailEngine(args.config, args.state, args.journal, dry=(args.dry or not args.live), live=args.live)
     if args.sync_live:
         eng.cfg.setdefault("live_feed", {})["dry_use_rest"] = True
-    if args.live and not args.once and not args.dry:
-        eng.run_loop()
+    if (args.live and not args.once and not args.dry) or (args.loop and not args.once):
+        eng.run_loop(poll_sec=(args.poll_sec or None))
     else:
         sm = eng.step_once()
         print(f"HolyGrailEngine step completed cleanly: {json.dumps(sm)}")

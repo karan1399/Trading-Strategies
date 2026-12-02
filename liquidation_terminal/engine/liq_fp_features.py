@@ -485,3 +485,56 @@ def compute_chandelier_trail_sl(
 
     new_sl = max(float(cur_sl), cand) if is_buy else min(float(cur_sl), cand)
     return float(new_sl), max_r, new_best, phase
+
+
+def compute_step_lock_runner_sl(
+    side: str | int,
+    entry: float,
+    sl_orig: float,
+    cur_sl: float,
+    best_px: float,
+    closed_atr: float,
+    fav_px_for_mfe: float,
+    max_r_seen: float = 0.0,
+) -> tuple[float, float, float, str]:
+    """Empirically validated Step-Lock + 4.0 ATR uncapped trailing stop (PF 1.15-1.39 OOS).
+
+    Steps: BE_+0.05R @ 1.00R -> LOCK_+0.50R @ 1.80R -> LOCK_+1.50R @ 3.00R -> LOCK_+3.00R @ 5.00R
+    plus 4.0 ATR Chandelier trail once MFE >= 2.50R (monotonically protective, never loosens).
+    """
+    is_buy = (side == 1 or str(side).lower() in ("long", "buy"))
+    e = float(entry)
+    s0 = float(sl_orig)
+    risk = abs(e - s0)
+    if risk <= 1e-12:
+        return float(cur_sl), float(max_r_seen), float(best_px), "INVALID_RISK"
+
+    fp = float(fav_px_for_mfe)
+    new_best = max(float(best_px), fp) if is_buy else min(float(best_px), fp)
+    mfe_r = (new_best - e) / risk if is_buy else (e - new_best) / risk
+    max_r = max(float(max_r_seen), mfe_r)
+
+    if max_r < 1.00:
+        phase = "BE_ARMED" if (is_buy and cur_sl > e) or ((not is_buy) and cur_sl < e) else "INITIAL"
+        return float(cur_sl), max_r, new_best, phase
+
+    cand = e + 0.05 * risk if is_buy else e - 0.05 * risk
+    phase = "BE_+0.05R"
+    for r_trig, r_lock, lbl in (
+        (1.80, 0.50, "LOCK_+0.50R"),
+        (3.00, 1.50, "LOCK_+1.50R"),
+        (5.00, 3.00, "LOCK_+3.00R"),
+    ):
+        if max_r >= r_trig:
+            step_c = e + r_lock * risk if is_buy else e - r_lock * risk
+            if (is_buy and step_c > cand) or ((not is_buy) and step_c < cand):
+                cand = step_c
+                phase = lbl
+    if max_r >= 2.50 and closed_atr > 0.0:
+        ch_c = (new_best - 4.0 * float(closed_atr)) if is_buy else (new_best + 4.0 * float(closed_atr))
+        if (is_buy and ch_c > cand) or ((not is_buy) and ch_c < cand):
+            cand = ch_c
+            phase = "STEP_4.0ATR"
+
+    new_sl = max(float(cur_sl), cand) if is_buy else min(float(cur_sl), cand)
+    return float(new_sl), max_r, new_best, phase

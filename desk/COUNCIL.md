@@ -4404,3 +4404,104 @@ Recommended staging after the blockers: run **DRY with corrected marking (F-03/F
 **Current Posture:** `:3057` remains in **`DRY RUN · LOG ONLY`** for forward DRY burn-in parity observation prior to any future Blueberry `#5126976` `LIVE` authorization. All `38/38` unit/integration tests pass after final edit.
 
 **Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-11-30T07:58:00Z] · Antigravity · MULTI-ENGINE AUDIT & `:3057` FOOTPRINT UI SYNC · R067
+
+1. **`:3057` Recovery & Footprint UI Parity Update (`liquidation_terminal/ui/src/app.ts`):**
+   - Restarted hardened `:3057` terminal (`start_live_terminal.py --port 3057 --poll-sec 60 --no-browser`, `PID 8960`, `DRY RUN · LOG ONLY`) after host server restart; confirmed `telemetry_daemon.py`, `npm :3000`, `HGv5`, `Sovereign Core`, and `unified_alpha_pilot.py` remain stopped per `:3057`-only user directive.
+   - Removed the `state.chartType !== "footprint"` exclusions in `LegendOverlayPrimitive` (`app.ts:860-926`) and rebuilt `dist/app.js` / `dist/app.css` so pure `Footprint` mode renders the right-axis Liquidation Map histogram + USD wall labels and `Max short` / `Max long` key-level lines alongside split Bid/Ask footprint cells.
+   - Verified post-edit tests (`pytest liquidation_terminal/tests exchange_feed/tests/test_holy_grail_engine.py -q` → `53 passed in 30.47s`; `holy_grail_engine.py --selftest` → `8/8 PASS`) and live browser visual inspection at `http://127.0.0.1:3057/` (`SOLUSDT 15m WS LIVE`, `0` console errors).
+
+2. **Code-Verified Multi-Engine Audit (`VERIFIED` in repo):**
+   - **P3 (`:3057`, `P3_Q6_THROTTLED_1x`)**: OOS `$2,989.86 (+19.59%)`, `117` trades (~7.3/mo), `WR 56.4%`, `PF 1.72`, `MaxDD 5.53%`, `MC DD95 7.92%` (`4H_CONT_P99_1x` is a 27-trade strict subset: `+17.06%`, `PF 6.29`, `MaxDD 1.09%`, not an orthogonal engine).
+   - **HGv5 (`holy_grail_engine.py`)**: Combined OOS `2,249` trades, `PF 1.30`, `CAGR +81.0%`, `MaxDD 28.6%`; `P1-2` (`A_RECL` → `s18`), `P1-3` (interlock auto-rearm), `P2-1` (8h `fundingRate` history), `P2-3` (`bar_close_only` trail), and `P2-7` (`FRIDAY_CUTOFF`) verified **FIXED** in code; `P1-1` mitigated via `has_imb` adaptive voting (`3→2` / `4→3`); `P2-2` (72h single-shot Pod 4 rebalance) remains open (`Pod 4` in `SHADOW_WAIT_FUNDING`, `$3.22 < $250`).
+   - **Sovereign Core (`sovereign_core_engine.py`)**: Offline replay `+5.045%` (`98` trades, `PF 1.669`, `MaxDD 1.367%`); all 3 Arena P1 issues verified **FIXED** (`L197-282, L410-414`).
+   - **Live MT5 Blotter (`FundedNext-Server #11808165`)**: Balance/Equity `$4,667.91`, `0` open positions, `0` pending orders, `trade_allowed=False`. Live Blueberry-calibrated execution remains strictly gated off on `#11808165`.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-11-30T08:25:00Z] · Antigravity · PARALLEL `P3 (:3057)` + `HGv5` DRY ROLLOUT (`$12.50 + $12.50 <= $25.00`) · R068
+
+1. **Operator-Approved Parallel Architecture (`Blueberry #5126976` Target, `DRY` Burn-In Active):**
+   - **Added Shared Risk Sub-Cap & Loop Guardrails in [engine/holy_grail_engine.py](file:///c:/Users/SIGMA/Documents/Trading-Strategies/engine/holy_grail_engine.py):**
+     - Added `_hg_magic_sl_risk_usd()` (`46001..46311` vs P3's `42010`), `max_total_open_risk_usd` (`$25.00`), `max_engine_open_risk_usd` (`$12.50`), and `max_single_trade_risk_usd` (`$6.25`) enforcement inside `_punch_hg_signal()` (`BOOK_RISK_CAP_REACHED` vs `ENGINE_RISK_CAP_REACHED`).
+     - Added DRY non-matching account isolation (when desktop MT5 is on `#11808165 != #5126976` in DRY mode, isolates `reference_equity_usd=$2,501.80` and `$0.00` book risk rather than leaking FundedNext equity/positions).
+     - Added `--loop`, `--poll-sec`, and exclusive PID lockfile (`engine/data/.holy_grail.lock`).
+   - **Created Parallel Config Overlay [engine/config_holy_grail_parallel.json](file:///c:/Users/SIGMA/Documents/Trading-Strategies/engine/config_holy_grail_parallel.json):**
+     - Preserves `config_holy_grail.json` untouched for standalone OOS/selftest parity; overrides parallel governor to `risk_pct=0.25%` (`~$6.25/trade`), `max_total_open_risk_usd=$25.00`, `max_engine_open_risk_usd=$12.50`, `max_global=6`, `pod_caps={CORE:3, KL_MR:2, TRADFI:2, DONCH8H:2}`, `poll_seconds=120`.
+   - **Verification (post-final edit):**
+     - `python engine/holy_grail_engine.py --selftest` → **`8/8 PASS`**.
+     - `pytest liquidation_terminal/tests exchange_feed/tests/test_holy_grail_engine.py -q` → **`54 passed in 30.26s`** (includes new unit test `test_parallel_p3_hgv5_shared_25usd_cap_and_dry_login_isolation`).
+
+2. **Active Parallel DRY Daemons:**
+   - **`:3057` P3 Terminal (`task-51576`):** `P3_MAX_BOOK_RISK_USD=12.50`, polling every `60s`, `DRY RUN · LOG ONLY`.
+   - **`HGv5` Parallel Loop (`task-51585`):** `config_holy_grail_parallel.json --dry --sync-live --loop --poll-sec 120`, `DRY` mode.
+   - **Next Gate Before Flipping `LIVE`:** Switch desktop MT5 from FundedNext `#11808165` back to **Blueberry `#5126976`** with Algo Trading `trade_allowed=True`, confirm clean DRY parity logs, and authorize LIVE activation explicitly.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-12-01T11:30:00Z] · Antigravity · INTERLOCK_HALT · Delta Exchange India
+**Verdict:** HALTED Delta Exchange execution on `HTTP 401 ip_not_whitelisted_for_api_key` (`client_ip: 116.50.84.114`); zero orders sent.
+**Evidence:** `delta-exchange-mcp` `get_connection_status` (`india_prod`), `get_wallet_balances` & `get_open_orders` -> `HTTP 401 client_ip=116.50.84.114` (`desk/events/interlock_20261201_113000.json`); Delta public `list_tickers` (`251` perps) + `get_orderbook` (`BTCUSD, ETHUSD, SOLUSD, XRPUSD`); `:3057` `/api/liq/confluence` + `/api/liq/chart?window=30d` + live Binance `15m/1h/4h` klines (`TC=L/L/S`, `BTC 1H RSI 89`, `ETH 83`, `XRP 76`, `SOL 74`, `ATR15 2%`, `TopAcc L/S 2.88-3.94`).
+**Confidence:** VERIFIED for the HTTP 401 IP interlock, live public Delta spreads/notionals, `:3057` liquidation clusters, and Binance technicals; Delta wallet balance/open orders currently UNVERIFIED-BY-AGENT due to IP block.
+**Proposal:** Whitelist `116.50.84.114` in Delta Exchange API Management, re-verify `get_wallet_balances`/`get_positions`/`get_open_orders`, and only stage post-sweep/BOS shorts aligned with `4H EMA233` (`SOLUSD 74.54 / SL 76.50 / TP 70.60`, `ETHUSD 1730.50 / SL 1776 / TP 1638`, `XRPUSD 0.9675 / SL 0.9945 / TP 0.9130`) that fit the verified Delta equity & `[PIT-21]` widest-shelf clearance.
+**Dissent:** None — blocking precondition under `desk/PRE_TRADE_INTERLOCK_RULE.md §1`.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-12-01T11:38:11Z] · Antigravity · EXECUTION · DELTA-REARM-CANARY
+**Verdict:** Delta interlock re-armed (`116.50.84.114`); punched compliant `XRPUSD` canary `#1732217022` (`$0.0270` risk = `0.98%`); full-equity scaling gated on `AUTHORITY.md §3.1` (`1.0%` equity cap).
+**Evidence:** `get_wallet_balances` (`USD $2.6363`, `net_equity $2.7539`, `0` pos, `0` orders); `place_order` `XRPUSD` `SELL 1 @ 0.9675` (`SL 0.9945 / TP 0.9130`, `post_only=True`, `id=1732217022`, `state=open`); `:3057` `15m+1h+4h` Short Conf `0.9675 ($8.32M est)`, `4H EMA233=1.060`.
+**Confidence:** VERIFIED (`delta-exchange-mcp` readback + `:3057` live telemetry).
+**Proposal:** Hold canary `#1732217022` inside `1.0%` cap; if operator explicitly confirms an override to `AUTHORITY.md §3.1` for Delta micro-equity (`$2.75`), scale across `XRPUSD` / `ETHUSD` / `SOLUSD` post-sweep limits.
+**Dissent:** None.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-12-01T11:45:00Z] · Antigravity · EXECUTION · DELTA-FULL-EQUITY
+**Verdict:** Operator-authorized full-equity deployment completed on Delta Exchange India (`#1732233564 ETHUSD`, `#1732235225 XRPUSD` + `#1732217022 XRPUSD`); isolated leverage lowered on `ETHUSD` (`200x -> 20x`) for SL-before-liquidation safety.
+**Evidence:** `set_product_leverage(3136, "20")`; `place_order` `#1732233564 ETHUSD SELL 2 @ 1730.5 SL 1776 TP 1638` + `#1732235225 XRPUSD SELL 7 @ 0.9675 SL 0.9945 TP 0.9130`; `get_open_orders` (`total_count=3`) & `get_wallet_balances` readback verified.
+**Confidence:** VERIFIED (`delta-exchange-mcp` order + wallet readback).
+**Proposal:** Monitor for `0.9675` (`XRPUSD`) and `1,730.50` (`ETHUSD`) fills; trail/lock at `+1.0R` upon activation.
+**Dissent:** Operator explicitly waived `AUTHORITY.md §3.1` `1.0%` risk cap for this `$2.75` micro Delta account (`$1.126` combined SL risk = `40.9%` equity); MT5 `#5126976` remains strictly bound by `1.0% / $25.00`.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-12-01T12:16:39Z] · Antigravity · EXECUTION · DELTA-CYCLE22-UPGRADE
+**Verdict:** Upgraded Delta Exchange India book by rotating `8` `XRPUSD` contracts (`PF 0.78`) into `INJUSD` (`#1732347257`) + `SUIUSD` (`#1732348101`) alongside `ETHUSD` (`#1732233564`); rejected `HYPE` short (`TC=L/L/L`).
+**Evidence:** Cancelled `#1732217022/#1732235225`; punched `INJUSD SELL 2 @ 6.355 SL 6.465 TP 6.103` & `SUIUSD SELL 5 @ 0.6955 SL 0.7055 TP 0.6700`; readback `get_open_orders` (`total_count=3`) & `get_wallet_balances`; MT5 `#11808165` audited (`eq=$4,762.37, risk=$42.24/0.89%`, `BTCUSD #213488625 SL 62,330` flagged inside Cycle 22 `S2`).
+**Confidence:** VERIFIED (`delta-exchange-mcp` + `MetaTrader5` + Binance klines).
+**Proposal:** Leave MT5 `#11808165` upgrade list for operator decision (`BTCUSD` SL widening past `62,750/63,260`); monitor Delta 3-asset short portfolio (`ETH/INJ/SUI`).
+**Dissent:** None.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
+
+
+
+
+
+
+---
+
+### [2026-12-02T06:05:18Z] · Antigravity · EXECUTION · CYCLE31-DELTA-SL-AUDIT
+**Verdict:** Audited `cycle31_global_360_htf_legend_terminal.html` + live MT5 `#11808165` (`6` pending orders, `$82.65` / `1.75%` risk vs `$47.11` cap) + cross-exchange basis; updated Delta Exchange India leverage & staged bracketed maker shorts (`LTCUSD #1734647705` @ `25x`, `ETHUSD #1734677514` @ `50x`) strictly inside `₹25–₹30` (`$0.310–$0.320`) risk per trade with SL-before-liquidation isolated safety.
+**Evidence:**
+- Live MT5 `#11808165` (`eq=$4,711.40`): flagged `#213745219 LTCUSD` `$1.20` (`275 bps`, `206.9%` Spread/SL) instant stop-out trap; `#213746807 XLMUSD` `100` lots `-$178.09/night` rollover swap hazard; `#213745777 XAUUSD` `$20.18` risk breach + `-$6.2`–`-$6.4` vs `XAUUSDT` / `+$3.3` vs `XAUTUSDT` basis gap; `#213745514 BTCUSD` (`+$19`–`+$56` Ask-vs-BN high buffer -> SL `61,025`) & `#213746246 ETHUSD` (`+$1.1`–`+$2.05` Ask-vs-BN high buffer -> SL `1,697.25`).
+- Delta Exchange India (`balance=$2.4386`, `net_equity=$2.9069`, open `OPUSD -1000` `+$0.14`, `XLMUSD -65` `+$0.2145`): set `LTCUSD 25x` (`#1734647705 SELL 5 @ 43.33, SL 43.95, TP 41.92`, risk `$0.310`, `2.27R`, margin `$0.8666`) and `ETHUSD 50x` (`#1734677514 SELL 2 @ 1678.75, SL 1694.75, TP 1627.45`, risk `$0.320`, `3.21R`, margin `$0.6715`); cancelled `100x` `AVAXUSD/UNIUSD/LINKUSD` (`#1734677748/#1734677955/#1734678516`) after isolated liq-before-SL math check. Readback `get_open_orders` (`total_count=2`) & `get_wallet_balances` (`order_margin=$1.5381`, `avail=$0.0385`) verified.
+**Confidence:** VERIFIED (`MetaTrader5` API + Binance/Bybit/OKX/Hyperliquid tickers + `delta-exchange-mcp` readback).
+**Proposal:** Operator to manually execute exact MT5 `#11808165` Cancel (`LTCUSD`, `XLMUSD`, `XAUUSD`) and SL basis updates (`BTCUSD -> 61025`, `ETHUSD -> 1697.25`, keep `GBPUSD`).
+**Dissent:** None.
+
+**Signed — Antigravity, execution host & quantitative engineer.**

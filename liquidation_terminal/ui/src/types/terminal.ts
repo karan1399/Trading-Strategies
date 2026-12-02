@@ -1,0 +1,259 @@
+export interface WallRow {
+  side: "short" | "long";
+  tier: string;
+  price: number;
+  peak_usd: number;
+  start_ts: number;
+  end_ts: number;
+  hit_ts: number | null;
+  c0: number;
+  hit_bar: number | null;
+  start_utc: string;
+  hit_utc: string | null;
+  bars: number;
+  time_to_hit_h: number;
+  status: "ACTIVE" | "SWEPT";
+  reaction: string;
+  bounce_pct: number;
+  cascade_pct: number;
+  overshoot_pct: number;
+  dist_pct: number;
+  norm: number;
+  is_major: boolean;
+}
+
+export interface LadderRow {
+  price: number;
+  bid: number;
+  ask: number;
+  delta: number;
+  total: number;
+}
+
+export interface LadderPreview {
+  rowCount: number;
+  pocPrice: number | null;
+  topRows: LadderRow[];
+  botRows: LadderRow[];
+}
+
+export interface FpBarEntry {
+  poc: number;
+  delta: number;
+  vol: number;
+  zeroTop: boolean;
+  zeroBot: boolean;
+  rows: [number, number, number][];
+}
+
+export interface FpSignal {
+  i: number;
+  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv";
+  typeName: string;
+  short: string;
+  side: "buy" | "sell";
+  ts: number;
+  utc: string;
+  price: number;
+  close: number;
+  deltaPct: number;
+  title: string;
+  detail: string;
+  printStr?: string;
+  zeroSide?: "bid" | "ask";
+  ema233Aligned?: boolean;
+  wallMatch?: { price: number; peakUsd: number; side: string } | null;
+  ladder?: LadderPreview | null;
+  fwd4Pct: number | null;
+  fwd12Pct: number | null;
+  fav12Pct: number | null;
+  adv12Pct: number | null;
+  prevTs?: number;
+  prevPrice?: number;
+}
+
+export interface SignalStudyMetric {
+  type: string;
+  name: string;
+  short: string;
+  desc: string;
+  count: number;
+  buyCount: number;
+  sellCount: number;
+  win4Pct: number | null;
+  win12Pct: number | null;
+  avgRet4Pct: number | null;
+  avgRet12Pct: number | null;
+  avgFavPct: number | null;
+  avgAdvPct: number | null;
+  wallAligned: number;
+}
+
+export interface LiqTapeEvent {
+  t: number;
+  sym: string;
+  venue: string;
+  side: "long" | "short";
+  price: number;
+  qty: number;
+  usd: number;
+  isBig?: boolean;
+}
+
+export interface IcebergOrderEvent {
+  id: string;
+  sym: string;
+  venue: string;
+  side: "buy" | "sell";
+  price: number;
+  bucketPrice: number;
+  totalUsd: number;
+  totalQty: number;
+  fills: number;
+  avgClipUsd: number;
+  maxClipUsd: number;
+  cv: number;
+  depthUsd: number;
+  hiddenMult: number;
+  kind: "RELOAD" | "SPLIT" | "ABSORB" | string;
+  score: number;
+  status: "ACTIVE" | "FILLED" | string;
+  firstTs: number;
+  lastTs: number;
+  durationSec: number;
+}
+
+export interface DeepTradeEvent {
+  id: string;
+  t: number;
+  sym: string;
+  venue: string;
+  side: "buy" | "sell";
+  passiveSide: "buy" | "sell";
+  price: number;
+  qty: number;
+  usd: number;
+  clipMult: number;
+  zScore?: number;
+  pctRank?: number;
+  ticksCount?: number;
+  spanBps?: number;
+  impactScore?: number;
+  instTier?: "MEGA" | "WHALE" | "INST" | string;
+  depthUsd: number;
+  tag: "ABSORBED" | "SWEEP" | "BLOCK" | string;
+}
+
+export interface DomLevelRow {
+  price: number;
+  side: "buy" | "sell";
+  bnUsd: number;
+  okxUsd: number;
+  bybUsd: number;
+  gtUsd: number;
+  totalUsd: number;
+  totalQty: number;
+  cumUsd: number;
+  pct: number;
+}
+
+export interface DomSnapshot {
+  ok: boolean;
+  sym: string;
+  binStep: number;
+  bestBid: number;
+  bestAsk: number;
+  midPrice: number;
+  spreadBps: number;
+  bidTotalUsd: number;
+  askTotalUsd: number;
+  imbalancePct: number;
+  bids: DomLevelRow[];
+  asks: DomLevelRow[];
+  generatedAt: number;
+}
+
+export interface HighlightedLevel {
+  key: string;
+  price: number;
+  side: string;
+  label: string;
+  usd: number;
+  tfs: string[];
+}
+
+export interface HitLevelRecord {
+  key: string;
+  sym: string;
+  price: number;
+  side: string;
+  hitTs: number;
+  hitUtc: string;
+  distPct: number;
+  tfs: string[];
+  usd: number;
+  label: string;
+}
+
+export interface GexLevelItem {
+  key: string;
+  label: string;
+  price: number;
+  gexUsd: number;
+  color: string;
+  style: "solid" | "dashed" | "dotted" | string;
+}
+
+export interface GexStrikeBar {
+  strike: number;
+  callGex: number;
+  putGex: number;
+  netGex: number;
+  callOi: number;
+  putOi: number;
+}
+
+export interface GexPayload {
+  ok: boolean;
+  available: boolean;
+  sym: string;
+  reason?: string;
+  sources?: string[];
+  legsCounted?: number;
+  spot?: number;
+  regime?: "POSITIVE_GAMMA_PIN" | "NEGATIVE_GAMMA_EXPANSION" | string;
+  netGexUsdPer1Pct?: number;
+  gammaFlipPrice?: number | null;
+  p1Price?: number | null;
+  n1Price?: number | null;
+  n2Price?: number | null;
+  absGexPrice?: number | null;
+  maxPain?: number | null;
+  oneDMax?: number | null;
+  oneDMin?: number | null;
+  levels: GexLevelItem[];
+  strikes: GexStrikeBar[];
+}
+
+export interface HitToast {
+  id: string;
+  title: string;
+  subtitle: string;
+  side: string;
+}
+
+export const SYMBOLS = [
+  "BTC", "ETH", "SOL", "XAU", "XRP",
+  "BNB", "DOGE", "ADA", "AVAX", "LINK",
+  "LTC", "DOT", "UNI", "AAVE", "BCH",
+  "NEAR", "XLM", "XMR", "INJ", "SUI", "XAG", "XPT", "CL",
+];
+
+export const SIG_COLORS: Record<string, { badge: string; marker: string; label: string }> = {
+  fin:  { badge: "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/45", marker: "#a855f7", label: "FIN 0x" },
+  trap: { badge: "bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/45",    marker: "#fbbf24", label: "TRAP" },
+  abs:  { badge: "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/45", marker: "#00e5a8", label: "ABS" },
+  exh:  { badge: "bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/45",       marker: "#22d3ee", label: "EXH" },
+  div:  { badge: "bg-blue-500/20 text-blue-300 ring-1 ring-blue-400/45",       marker: "#60a5fa", label: "DIV" },
+  sdiv: { badge: "bg-fuchsia-500/20 text-fuchsia-300 ring-1 ring-fuchsia-400/45", marker: "#e879f9", label: "SDIV" },
+};

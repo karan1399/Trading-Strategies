@@ -23,14 +23,17 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+PKG_ROOT = Path(__file__).resolve().parents[1]
+
 
 _HTTP_LOCK = threading.Lock()
 _HTTP_CACHE: Dict[str, Tuple[float, Any]] = {}
-_HTTP_SEM = threading.Semaphore(2)
+_HTTP_SEM = threading.Semaphore(16)
 
 
 # Exact CoinGlass window cadence & bar counts extracted from Model 1 JS
@@ -121,7 +124,7 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
         hit = _HTTP_CACHE.get(url)
         if hit and (now - hit[0]) < ttl_s:
             return hit[1]
-        if now < _FAPI_BACKOFF_UNTIL:
+        if "fapi.binance.com" in url and now < _FAPI_BACKOFF_UNTIL:
             if hit:
                 return hit[1]
             raise urllib.error.HTTPError(url, 429, "Circuit-breaker cooldown active", {}, None)
@@ -141,9 +144,10 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
         except urllib.error.HTTPError as err:
             last_err = err
             if err.code in (418, 429):
-                ra = err.headers.get("Retry-After") if err.headers else None
-                cd = float(ra) if (ra and ra.isdigit()) else (90.0 if err.code == 418 else 30.0)
-                _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, time.time() + min(cd, 180.0))
+                if "fapi.binance.com" in url:
+                    ra = err.headers.get("Retry-After") if err.headers else None
+                    cd = float(ra) if (ra and ra.isdigit()) else (90.0 if err.code == 418 else 30.0)
+                    _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, time.time() + min(cd, 180.0))
                 with _HTTP_LOCK:
                     stale = _HTTP_CACHE.get(url)
                 if stale:
@@ -260,7 +264,9 @@ def fetch_binance_oi(
 
 
 def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
-    """Fetch live 24h ticker, open interest, mark price, and funding rate from Binance Futures."""
+    """Fetch live 24h ticker, open interest, mark price, and funding rate in parallel from Binance Futures."""
+    from concurrent.futures import ThreadPoolExecutor
+
     bsym = _binance_symbol(symbol)
     out: Dict[str, Any] = {
         "binanceSymbol": bsym,
@@ -273,25 +279,38 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
         "fundingRatePct": None,
         "nextFundingTimeMs": None,
     }
-    try:
-        t24 = _http_get_json(f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={bsym}", ttl_s=4.0)
-        out["lastPrice"] = float(t24.get("lastPrice", 0.0) or 0.0)
+
+    def _safe(url: str) -> Any:
+        try:
+            return _http_get_json(url, ttl_s=0.8, timeout=2.5)
+        except Exception:
+            return None
+
+    urls = {
+        "t24": f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={bsym}",
+        "oi": f"https://fapi.binance.com/fapi/v1/openInterest?symbol={bsym}",
+        "prem": f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={bsym}",
+    }
+    res: Dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = {k: pool.submit(_safe, u) for k, u in urls.items()}
+        for k, f in futs.items():
+            res[k] = f.result()
+
+    t24 = res.get("t24")
+    if isinstance(t24, dict):
+        out["lastPrice"] = float(t24.get("lastPrice", 0.0) or 0.0) or None
         out["pct24h"] = round(float(t24.get("priceChangePercent", 0.0) or 0.0), 2)
         out["vol24hUsd"] = round(float(t24.get("quoteVolume", 0.0) or 0.0), 2)
-    except Exception:
-        pass
-    try:
-        oi_j = _http_get_json(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={bsym}", ttl_s=4.0)
-        out["liveOiCoin"] = float(oi_j.get("openInterest", 0.0) or 0.0)
-    except Exception:
-        pass
-    try:
-        prem = _http_get_json(f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={bsym}", ttl_s=4.0)
-        out["markPrice"] = float(prem.get("markPrice", 0.0) or 0.0)
+    oi_j = res.get("oi")
+    if isinstance(oi_j, dict):
+        out["liveOiCoin"] = float(oi_j.get("openInterest", 0.0) or 0.0) or None
+    prem = res.get("prem")
+    if isinstance(prem, dict):
+        out["markPrice"] = float(prem.get("markPrice", 0.0) or 0.0) or None
         out["fundingRatePct"] = round(float(prem.get("lastFundingRate", 0.0) or 0.0) * 100.0, 4)
-        out["nextFundingTimeMs"] = int(prem.get("nextFundingTime", 0) or 0)
-    except Exception:
-        pass
+        out["nextFundingTimeMs"] = int(prem.get("nextFundingTime", 0) or 0) or None
+
     ref_px = out["lastPrice"] or out["markPrice"] or 0.0
     if out["liveOiCoin"] and ref_px > 0:
         out["liveOiUsd"] = round(out["liveOiCoin"] * ref_px, 2)
@@ -933,6 +952,1218 @@ def build_liq_heatmap(
     }
 
 
+_OF_BUNDLE_CACHE: Dict[str, Any] = {}
+_OF_BUNDLE_LOCK = threading.Lock()
+_OKX_CTVAL_CACHE: Dict[str, float] = {}
+_OKX_CTVAL_TS: float = 0.0
+_GATE_QUANTO_CACHE: Dict[str, float] = {}
+_GATE_QUANTO_TS: float = 0.0
+
+
+def _lookup_orderflow_liq_overlay(
+    sym: str,
+    tf_k: str,
+    kl: List[Dict[str, Any]],
+) -> Tuple[List[Optional[float]], List[Optional[float]], List[str]]:
+    """Lookup CoinGlass real + Multi-Venue ML liquidations from DuckDB or asset orderflow bundle."""
+    n = len(kl)
+    out_l: List[Optional[float]] = [None] * n
+    out_s: List[Optional[float]] = [None] * n
+    src_l: List[str] = ["synth_wt"] * n
+    if not kl:
+        return out_l, out_s, src_l
+
+    sym_clean = sym.upper().replace("USDT", "").strip()
+    tf_duck_map = {"5m": "m5", "15m": "m15", "1h": "h1", "4h": "h4", "1d": "d1"}
+    tf_duck = tf_duck_map.get(tf_k)
+    ts_list = [int(c["ts"]) for c in kl]
+    ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
+
+    duck_path = PKG_ROOT.parent / "data" / "orderflow_liq.duckdb"
+    if tf_duck and duck_path.exists():
+        try:
+            import duckdb  # type: ignore
+
+            con = duckdb.connect(str(duck_path), read_only=True)
+            rows = con.execute(
+                "SELECT ts, real_long_liq_usd, real_short_liq_usd, synth_algo_l, synth_algo_s "
+                "FROM orderflow_liq_bars WHERE symbol = ? AND tf = ? AND ts BETWEEN ? AND ?",
+                [sym_clean, tf_duck, min(ts_list), max(ts_list)],
+            ).fetchall()
+            con.close()
+            for ts_v, rl, rs, al, as_ in rows:
+                idx = ts_to_idx.get(int(ts_v))
+                if idx is None:
+                    continue
+                if rl is not None and rs is not None and math.isfinite(float(rl)) and math.isfinite(float(rs)):
+                    out_l[idx] = max(0.0, float(rl))
+                    out_s[idx] = max(0.0, float(rs))
+                    src_l[idx] = "legend"
+                elif al is not None and as_ is not None and math.isfinite(float(al)) and math.isfinite(float(as_)):
+                    out_l[idx] = max(0.0, float(al))
+                    out_s[idx] = max(0.0, float(as_))
+                    src_l[idx] = "synth_mv"
+        except Exception:
+            pass
+
+    missing_idx = [idx for idx in range(n) if out_l[idx] is None]
+    if missing_idx and tf_duck in ("m5", "m15", "h1", "h4", "d1") and n >= 40:
+        try:
+            from liquidation_terminal.engine.synth_liq_orderflow import (  # type: ignore
+                load_orderflow_bundle_for_symbol,
+                predict_orderflow_liquidations,
+            )
+
+            with _OF_BUNDLE_LOCK:
+                if sym_clean not in _OF_BUNDLE_CACHE:
+                    _OF_BUNDLE_CACHE[sym_clean] = load_orderflow_bundle_for_symbol(sym_clean)
+                bundle = _OF_BUNDLE_CACHE.get(sym_clean)
+            if bundle is not None:
+                pred = predict_orderflow_liquidations(
+                    [
+                        {
+                            "ts": int(c["ts"]),
+                            "o": float(c["o"]),
+                            "h": float(c["h"]),
+                            "l": float(c["l"]),
+                            "c": float(c["c"]),
+                            "vol": float(c.get("vol_base", 0.0)),
+                            "qvol": float(c.get("qvol", 0.0)),
+                            "tbv_qvol": float(c.get("taker_buy_qvol", 0.0)),
+                            "oi_coin": 0.0,
+                        }
+                        for c in kl
+                    ],
+                    tf_name=tf_duck,
+                    oi_is_coin=True,
+                    bundle=bundle,
+                    prefer_multi_venue=False,
+                )
+                al_arr = pred.get("algo_l")
+                as_arr = pred.get("algo_s")
+                if al_arr is not None and as_arr is not None and len(al_arr) == n:
+                    for idx in missing_idx:
+                        out_l[idx] = max(0.0, float(al_arr[idx]))
+                        out_s[idx] = max(0.0, float(as_arr[idx]))
+                        src_l[idx] = "synth_of"
+        except Exception:
+            pass
+
+    return out_l, out_s, src_l
+
+
+def _get_okx_swap_ctvals() -> Dict[str, float]:
+    """Fetch and cache OKX perpetual SWAP contract multipliers (coin units per contract)."""
+    global _OKX_CTVAL_TS
+    now = time.time()
+    if _OKX_CTVAL_CACHE and (now - _OKX_CTVAL_TS) < 3600.0:
+        return _OKX_CTVAL_CACHE
+    try:
+        data = _http_get_json("https://www.okx.com/api/v5/public/instruments?instType=SWAP", ttl_s=3500.0, timeout=4.0)
+        for row in data.get("data") or []:
+            inst_id = str(row.get("instId") or "")
+            ct_val = float(row.get("ctVal") or 0.0)
+            if inst_id and ct_val > 0:
+                _OKX_CTVAL_CACHE[inst_id] = ct_val
+        if _OKX_CTVAL_CACHE:
+            _OKX_CTVAL_TS = now
+    except Exception:
+        pass
+    return _OKX_CTVAL_CACHE
+
+
+def _get_gate_quanto_multipliers() -> Dict[str, float]:
+    """Fetch and cache Gate.io USDT-M futures contract quanto multipliers."""
+    global _GATE_QUANTO_TS
+    now = time.time()
+    if _GATE_QUANTO_CACHE and (now - _GATE_QUANTO_TS) < 3600.0:
+        return _GATE_QUANTO_CACHE
+    try:
+        data = _http_get_json("https://api.gateio.ws/api/v4/futures/usdt/contracts", ttl_s=3500.0, timeout=4.0)
+        if isinstance(data, list):
+            for row in data:
+                name = str(row.get("name") or "")
+                qm = float(row.get("quanto_multiplier") or 0.0)
+                if name and qm > 0:
+                    _GATE_QUANTO_CACHE[name] = qm
+            if _GATE_QUANTO_CACHE:
+                _GATE_QUANTO_TS = now
+    except Exception:
+        pass
+    return _GATE_QUANTO_CACHE
+
+
+_CG_CLIENT_MOD: Any = None
+_CG_CLIENT_LOCK = threading.Lock()
+
+
+def _cg_fetch_decrypted(url: str, ttl_s: float = 4.0) -> Any:
+    """Fetch and decrypt a capi.coinglass.com payload using scripts/cg_client.py with short TTL cache."""
+    now = time.time()
+    cache_key = f"cg_dec:{url}"
+    with _HTTP_LOCK:
+        hit = _HTTP_CACHE.get(cache_key)
+        if hit and now < hit[0]:
+            return hit[1]
+    global _CG_CLIENT_MOD
+    with _CG_CLIENT_LOCK:
+        if _CG_CLIENT_MOD is None:
+            import importlib.util
+            cg_path = PKG_ROOT.parent / "scripts" / "cg_client.py"
+            if not cg_path.exists():
+                return None
+            spec = importlib.util.spec_from_file_location("cg_client_runtime", str(cg_path))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec is not None and spec.loader is not None
+            spec.loader.exec_module(mod)
+            _CG_CLIENT_MOD = mod
+    with _HTTP_SEM:
+        res = _CG_CLIENT_MOD.fetch_decrypted(url)
+    if isinstance(res, dict) and ttl_s > 0:
+        with _HTTP_LOCK:
+            _HTTP_CACHE[cache_key] = (time.time() + ttl_s, res)
+    return res
+
+
+def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120) -> Dict[str, Any]:
+    """Aggregate live & recent forced liquidations across Binance, Bybit, OKX, Gate.io, and multi-venue JSONL."""
+    sym_u = sym.upper().replace("USDT", "").strip() or "ALL"
+    max_rows = max(10, min(300, int(limit)))
+    events: List[Dict[str, Any]] = []
+    ctvals = _get_okx_swap_ctvals()
+    qmap = _get_gate_quanto_multipliers()
+
+    # 1. Local multi-venue JSONL archive / stream (Binance, Bybit, OKX, Bitget, HTX, Hyperliquid)
+    cg_dir = PKG_ROOT.parent / "data" / "cg-liq"
+    if cg_dir.exists():
+        if sym_u == "ALL":
+            files = sorted(cg_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:24]
+            per_file = 12
+        else:
+            files = [p for p in ([cg_dir / f"{sym_u}.jsonl"] + ([cg_dir / "XAUT.jsonl"] if sym_u == "XAU" else [])) if p.exists()]
+            per_file = max_rows
+        for fp in files:
+            try:
+                lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()[-per_file:]
+                for ln in lines:
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    t_ms = int(row.get("t") or 0)
+                    px = float(row.get("price") or 0.0)
+                    usd = float(row.get("usd") or 0.0)
+                    if t_ms <= 0 or px <= 0 or usd <= 0:
+                        continue
+                    ev_sym = str(row.get("asset") or fp.stem).upper().replace("XAUT", "XAU")
+                    events.append({
+                        "t": t_ms,
+                        "sym": ev_sym,
+                        "venue": str(row.get("venue") or "cg").lower(),
+                        "side": "short" if str(row.get("side", "")).lower().startswith("s") else "long",
+                        "price": px,
+                        "qty": float(row.get("qtyBase") or (usd / px)),
+                        "usd": round(usd, 2),
+                    })
+            except Exception:
+                continue
+
+    # 2. Live OKX SWAP forced-liquidation REST (fetched in parallel for sub-second response)
+    okx_families = (
+        ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XAU-USDT", "XRP-USDT", "DOGE-USDT", "ADA-USDT", "SUI-USDT", "INJ-USDT", "AVAX-USDT"]
+        if sym_u == "ALL"
+        else [f"{sym_u}-USDT"]
+    )
+    okx_defaults = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "ADA": 100.0, "XAU": 0.001, "SUI": 1.0, "INJ": 1.0, "AVAX": 1.0}
+
+    def _pull_okx_fam(fam: str) -> List[Dict[str, Any]]:
+        rows_out: List[Dict[str, Any]] = []
+        try:
+            url = f"https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&instFamily={fam}&state=filled"
+            resp = _http_get_json(url, ttl_s=2.0, timeout=2.2)
+            base_sym = fam.split("-")[0]
+            ct_val = ctvals.get(f"{fam}-SWAP") or okx_defaults.get(base_sym, 1.0)
+            for block in (resp.get("data") if isinstance(resp, dict) else []) or []:
+                for det in block.get("details") or []:
+                    t_ms = int(det.get("ts") or det.get("time") or 0)
+                    px = float(det.get("bkPx") or 0.0)
+                    sz = float(det.get("sz") or 0.0)
+                    if t_ms <= 0 or px <= 0 or sz <= 0:
+                        continue
+                    coin_qty = sz * float(ct_val)
+                    usd = coin_qty * px
+                    pos_side = str(det.get("posSide") or "").lower()
+                    if pos_side not in ("long", "short"):
+                        pos_side = "long" if str(det.get("side", "")).lower() == "sell" else "short"
+                    rows_out.append({
+                        "t": t_ms,
+                        "sym": base_sym,
+                        "venue": "okx",
+                        "side": pos_side,
+                        "price": px,
+                        "qty": round(coin_qty, 6),
+                        "usd": round(usd, 2),
+                    })
+        except Exception:
+            pass
+        return rows_out
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(okx_families) + 1)) as pool:
+            for okx_rows in pool.map(_pull_okx_fam, okx_families):
+                events.extend(okx_rows)
+    except Exception:
+        pass
+
+    # 3. Live Gate.io USDT-M forced-liquidation REST (supports ALL market feed + exact per-contract filter)
+    gate_defaults = {"BTC_USDT": 0.0001, "ETH_USDT": 0.01, "SOL_USDT": 1.0, "XRP_USDT": 10.0, "XAU_USDT": 0.0001, "DOGE_USDT": 10.0, "INJ_USDT": 0.1, "SUI_USDT": 1.0}
+    gate_url = (
+        "https://api.gateio.ws/api/v4/futures/usdt/liq_orders?limit=80"
+        if sym_u == "ALL"
+        else f"https://api.gateio.ws/api/v4/futures/usdt/liq_orders?contract={sym_u}_USDT&limit=80"
+    )
+    try:
+        g_rows = _http_get_json(gate_url, ttl_s=6.0, timeout=2.5)
+        if isinstance(g_rows, list):
+            for row in g_rows:
+                contract = str(row.get("contract") or "")
+                px = float(row.get("fill_price") or row.get("order_price") or 0.0)
+                osz = float(row.get("order_size") or 0.0)
+                if osz == 0.0:
+                    osz = -float(row.get("size") or 0.0)
+                t_sec = float(row.get("time") or 0.0)
+                if not contract or px <= 0 or osz == 0 or t_sec <= 0:
+                    continue
+                qm = float(qmap.get(contract) or gate_defaults.get(contract) or 1.0)
+                coin_qty = abs(osz) * qm
+                usd = coin_qty * px
+                ev_sym = contract.replace("_USDT", "").upper()
+                if sym_u != "ALL" and ev_sym != sym_u:
+                    continue
+                # order_size < 0 is forced SELL (long liquidated); > 0 is forced BUY (short liquidated)
+                events.append({
+                    "t": int(t_sec * 1000),
+                    "sym": ev_sym,
+                    "venue": "gate",
+                    "side": "long" if osz < 0 else "short",
+                    "price": px,
+                    "qty": round(coin_qty, 6),
+                    "usd": round(usd, 2),
+                })
+    except Exception:
+        pass
+
+    # 4. Live Binance & Bybit forced-liquidation feed (via CoinGlass encrypted liquidation/order API,
+    #    since Binance retired fapi/v1/allForceOrders REST -> 404 and throttles !forceOrder@arr on shared egress)
+    def _pull_cg_ex(ex_name: str) -> List[Dict[str, Any]]:
+        out_rows: List[Dict[str, Any]] = []
+        sym_q = f"&symbol={sym_u}" if sym_u != "ALL" else ""
+        sz = 60 if sym_u == "ALL" else 50
+        url = f"https://capi.coinglass.com/api/futures/liquidation/order?exName={ex_name}{sym_q}&pageSize={sz}&pageNum=1"
+        try:
+            payload = _cg_fetch_decrypted(url, ttl_s=4.0)
+            items = payload.get("list") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return out_rows
+            v_lower = ex_name.lower()
+            for r in items:
+                try:
+                    t_ms = int(r.get("turnoverTime") or r.get("createTime") or 0)
+                    px = float(r.get("price") or 0.0)
+                    usd = float(r.get("volUsd") or 0.0)
+                    qty = float(r.get("amount") or r.get("qty") or (usd / px if px > 0 else 0.0))
+                    if t_ms <= 0 or px <= 0 or (usd <= 0 and qty <= 0):
+                        continue
+                    if usd <= 0:
+                        usd = qty * px
+                    ev_sym = str(r.get("symbol") or r.get("originalSymbol") or "").upper()
+                    for sfx in ("USDT", "USDC", "-SWAP", "_"):
+                        ev_sym = ev_sym.replace(sfx, "")
+                    if ev_sym == "XAUT":
+                        ev_sym = "XAU"
+                    if not ev_sym or (sym_u != "ALL" and ev_sym != sym_u):
+                        continue
+                    # CoinGlass convention (verified against Gate direct): 1 = long liq, 2 = short liq
+                    side_int = int(r.get("side") or 1)
+                    out_rows.append({
+                        "t": t_ms,
+                        "sym": ev_sym,
+                        "venue": v_lower,
+                        "side": "long" if side_int == 1 else "short",
+                        "price": px,
+                        "qty": round(qty, 6),
+                        "usd": round(usd, 2),
+                    })
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return out_rows
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for ex_events in pool.map(_pull_cg_ex, ("Binance", "Bybit")):
+                events.extend(ex_events)
+    except Exception:
+        pass
+
+    seen_k = set()
+    deduped: List[Dict[str, Any]] = []
+    for ev in sorted(events, key=lambda x: (-x["t"], -x["usd"])):
+        k = (ev["t"], ev["sym"], ev["venue"], ev["side"], round(ev["usd"], 1))
+        if k in seen_k:
+            continue
+        seen_k.add(k)
+        deduped.append(ev)
+        if len(deduped) >= max_rows:
+            break
+
+    long_usd = round(sum(e["usd"] for e in deduped if e["side"] == "long"), 2)
+    short_usd = round(sum(e["usd"] for e in deduped if e["side"] == "short"), 2)
+    venues: Dict[str, int] = {}
+    for e in deduped:
+        v = str(e.get("venue") or "other")
+        venues[v] = venues.get(v, 0) + 1
+    return {
+        "ok": True,
+        "sym": sym_u,
+        "count": len(deduped),
+        "longUsd": long_usd,
+        "shortUsd": short_usd,
+        "venues": venues,
+        "events": deduped,
+        "generatedAt": int(time.time()),
+    }
+
+
+def _nice_iceberg_step(price: float) -> float:
+    """Clean ~1.2 bps price bucket step across crypto and commodity scales."""
+    if not (price > 0):
+        return 0.01
+    raw = max(price * 0.00012, 1e-7)
+    exp = 10.0 ** math.floor(math.log10(raw))
+    scaled = raw / exp
+    mult = 1.0 if scaled <= 1.2 else 2.0 if scaled <= 2.2 else 2.5 if scaled <= 3.0 else 5.0 if scaled <= 6.0 else 10.0
+    return round(mult * exp, 8)
+
+
+def detect_iceberg_episodes(
+    trades: List[Dict[str, Any]],
+    venue: str,
+    sym: str,
+    bin_step: float,
+    depth_map: Optional[Dict[Tuple[str, float], float]] = None,
+    min_usd: float = 5000.0,
+    now_ms: Optional[int] = None,
+    gap_ms: int = 20000,
+) -> List[Dict[str, Any]]:
+    """
+    Detect passive iceberg execution & reload episodes from normalized trade prints.
+
+    Each input trade requires keys: t (ms), price (float), qty (float), side ("buy" | "sell",
+    representing the PASSIVE maker side absorbing aggressive flow).
+    """
+    if not trades or bin_step <= 0:
+        return []
+    now_t = int(now_ms if now_ms is not None else time.time() * 1000)
+    buckets: Dict[Tuple[str, float], List[Dict[str, Any]]] = {}
+    for tr in trades:
+        t_ms = int(tr.get("t") or 0)
+        px = float(tr.get("price") or 0.0)
+        qty = float(tr.get("qty") or 0.0)
+        side = str(tr.get("side") or "").lower()
+        if t_ms <= 0 or px <= 0 or qty <= 0 or side not in ("buy", "sell"):
+            continue
+        usd = px * qty
+        bpx = round(round(px / bin_step) * bin_step, 8)
+        buckets.setdefault((side, bpx), []).append({"t": t_ms, "px": px, "qty": qty, "usd": usd})
+
+    out: List[Dict[str, Any]] = []
+    dmap = depth_map or {}
+    for (side, bpx), fills in buckets.items():
+        if len(fills) < 5:
+            continue
+        fills.sort(key=lambda r: r["t"])
+        # Split into discrete iceberg episodes when gap exceeds gap_ms
+        episodes: List[List[Dict[str, Any]]] = []
+        cur: List[Dict[str, Any]] = [fills[0]]
+        for fl in fills[1:]:
+            if (fl["t"] - cur[-1]["t"]) <= gap_ms:
+                cur.append(fl)
+            else:
+                episodes.append(cur)
+                cur = [fl]
+        episodes.append(cur)
+
+        depth_usd = float(dmap.get((side, bpx), 0.0))
+        # Also tolerate +-1 bucket lookup for displayed L2 depth
+        if depth_usd <= 0.0 and dmap:
+            for d_mult in (-1.0, 1.0):
+                alt_px = round(bpx + d_mult * bin_step, 8)
+                if (side, alt_px) in dmap:
+                    depth_usd = max(depth_usd, float(dmap[(side, alt_px)]))
+
+        for ep in episodes:
+            if len(ep) < 5:
+                continue
+            clip_usds = np.array([x["usd"] for x in ep], dtype=np.float64)
+            tot_usd = float(clip_usds.sum())
+            if tot_usd < float(min_usd):
+                continue
+            max_clip = float(clip_usds.max())
+            # Reject single block trades masquerading as multi-slice icebergs
+            if (max_clip / tot_usd) > 0.45:
+                continue
+            mean_clip = float(clip_usds.mean())
+            std_clip = float(clip_usds.std())
+            cv = (std_clip / mean_clip) if mean_clip > 0 else 1.0
+            hidden_mult = round(tot_usd / depth_usd, 2) if depth_usd > 0 else 0.0
+
+            is_reload = hidden_mult >= 1.5 or (len(ep) >= 12 and cv <= 0.55)
+            is_uniform = cv <= 0.65
+            is_absorb = len(ep) >= 8
+            if not (is_reload or is_uniform or is_absorb):
+                continue
+
+            tot_qty = float(sum(x["qty"] for x in ep))
+            vwap_px = sum(x["px"] * x["qty"] for x in ep) / tot_qty if tot_qty > 0 else bpx
+            first_ts = int(ep[0]["t"])
+            last_ts = int(ep[-1]["t"])
+            dur_s = round(max(0.0, (last_ts - first_ts) / 1000.0), 1)
+            age_ms = max(0, now_t - last_ts)
+            is_active = age_ms <= 60_000 or (depth_usd > 0 and age_ms <= 180_000)
+
+            if hidden_mult >= 1.25 or (len(ep) >= 12 and cv <= 0.55):
+                kind = "RELOAD"
+            elif cv <= 0.55:
+                kind = "SPLIT"
+            else:
+                kind = "ABSORB"
+
+            # Institutional confidence score 0-100
+            sc_fills = min(35.0, len(ep) * 2.2)
+            sc_usd = min(30.0, math.log10(max(tot_usd, 1000.0)) * 6.0)
+            sc_unif = max(0.0, (1.0 - min(cv, 1.0)) * 20.0)
+            sc_hid = min(15.0, hidden_mult * 5.0) if hidden_mult > 0 else 5.0
+            score = int(min(99, max(25, round(sc_fills + sc_usd + sc_unif + sc_hid))))
+
+            out.append({
+                "id": f"{venue}:{sym}:{side}:{round(bpx, 6)}:{first_ts}",
+                "sym": sym,
+                "venue": venue,
+                "side": side,  # passive maker side: buy = hidden bid support, sell = hidden ask wall
+                "price": round(vwap_px, 6),
+                "bucketPrice": bpx,
+                "totalUsd": round(tot_usd, 2),
+                "totalQty": round(tot_qty, 6),
+                "fills": len(ep),
+                "avgClipUsd": round(mean_clip, 2),
+                "maxClipUsd": round(max_clip, 2),
+                "cv": round(cv, 2),
+                "depthUsd": round(depth_usd, 2),
+                "hiddenMult": hidden_mult,
+                "kind": kind,
+                "score": score,
+                "status": "ACTIVE" if is_active else "FILLED",
+                "firstTs": first_ts,
+                "lastTs": last_ts,
+                "durationSec": dur_s,
+            })
+    return out
+
+
+def _fetch_multi_venue_market_data(
+    sym_u: str,
+    need_trades: bool = True,
+    need_depth: bool = True,
+) -> Dict[str, Any]:
+    """Fetch normalized raw trades and L2 orderbooks across Binance, OKX, Bybit, and Gate.io."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ctvals = _get_okx_swap_ctvals()
+    qmap = _get_gate_quanto_multipliers()
+    okx_defaults = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "ADA": 100.0, "XAU": 0.001, "SUI": 1.0, "INJ": 1.0, "AVAX": 1.0}
+    gate_defaults = {"BTC_USDT": 0.0001, "ETH_USDT": 0.01, "SOL_USDT": 1.0, "XRP_USDT": 10.0, "XAU_USDT": 0.0001, "DOGE_USDT": 10.0, "INJ_USDT": 0.1, "SUI_USDT": 1.0}
+
+    def _safe_get(url: str, ttl_s: float = 3.0) -> Any:
+        try:
+            return _http_get_json(url, ttl_s=ttl_s, timeout=3.5)
+        except Exception:
+            return None
+
+    urls: Dict[str, str] = {}
+    if need_trades:
+        urls.update({
+            "bn_trades": f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={sym_u}USDT&limit=1000",
+            "okx_trades": f"https://www.okx.com/api/v5/market/trades?instId={sym_u}-USDT-SWAP&limit=500",
+            "byb_trades": f"https://api.bybit.com/v5/market/recent-trade?category=linear&symbol={sym_u}USDT&limit=1000",
+            "gate_trades": f"https://api.gateio.ws/api/v4/futures/usdt/trades?contract={sym_u}_USDT&limit=1000",
+        })
+    if need_depth:
+        urls.update({
+            "bn_depth": f"https://fapi.binance.com/fapi/v1/depth?symbol={sym_u}USDT&limit=20",
+            "okx_depth": f"https://www.okx.com/api/v5/market/books?instId={sym_u}-USDT-SWAP&sz=20",
+            "byb_depth": f"https://api.bybit.com/v5/market/orderbook?category=linear&symbol={sym_u}USDT&limit=25",
+            "gate_depth": f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={sym_u}_USDT&limit=20",
+        })
+
+    raw: Dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = {k: pool.submit(_safe_get, u, 1.0 if not need_trades else 1.5) for k, u in urls.items()}
+        for k, f in futs.items():
+            raw[k] = f.result()
+
+    venue_trades: Dict[str, List[Dict[str, Any]]] = {"binance": [], "okx": [], "bybit": [], "gate": []}
+    ref_prices: List[float] = []
+
+    if isinstance(raw.get("bn_trades"), list):
+        for r in raw["bn_trades"]:
+            try:
+                px, qty, t_ms = float(r.get("p") or 0.0), float(r.get("q") or 0.0), int(r.get("T") or 0)
+                if px > 0 and qty > 0 and t_ms > 0:
+                    venue_trades["binance"].append({"t": t_ms, "price": px, "qty": qty, "side": "buy" if r.get("m") else "sell"})
+                    ref_prices.append(px)
+            except Exception:
+                continue
+
+    okx_inst = f"{sym_u}-USDT-SWAP"
+    okx_ct = float(ctvals.get(okx_inst) or okx_defaults.get(sym_u, 1.0))
+    okx_data = raw.get("okx_trades", {}).get("data") if isinstance(raw.get("okx_trades"), dict) else None
+    if isinstance(okx_data, list):
+        for r in okx_data:
+            try:
+                px, sz, t_ms = float(r.get("px") or 0.0), float(r.get("sz") or 0.0), int(r.get("ts") or 0)
+                if px > 0 and sz > 0 and t_ms > 0:
+                    pside = "buy" if str(r.get("side") or "").lower() == "sell" else "sell"
+                    venue_trades["okx"].append({"t": t_ms, "price": px, "qty": sz * okx_ct, "side": pside})
+                    ref_prices.append(px)
+            except Exception:
+                continue
+
+    byb_list = raw.get("byb_trades", {}).get("result", {}).get("list") if isinstance(raw.get("byb_trades"), dict) else None
+    if isinstance(byb_list, list):
+        for r in byb_list:
+            try:
+                px, qty, t_ms = float(r.get("price") or 0.0), float(r.get("size") or 0.0), int(r.get("time") or 0)
+                if px > 0 and qty > 0 and t_ms > 0:
+                    pside = "buy" if str(r.get("side") or "").lower() == "sell" else "sell"
+                    venue_trades["bybit"].append({"t": t_ms, "price": px, "qty": qty, "side": pside})
+                    ref_prices.append(px)
+            except Exception:
+                continue
+
+    gate_contract = f"{sym_u}_USDT"
+    gate_qm = float(qmap.get(gate_contract) or gate_defaults.get(gate_contract) or 1.0)
+    if isinstance(raw.get("gate_trades"), list):
+        for r in raw["gate_trades"]:
+            try:
+                px, sz = float(r.get("price") or 0.0), float(r.get("size") or 0.0)
+                t_val = float(r.get("create_time_ms") or r.get("create_time") or 0.0)
+                t_ms = int(t_val if t_val > 1e12 else t_val * 1000.0)
+                if px > 0 and sz != 0 and t_ms > 0:
+                    pside = "buy" if sz < 0 else "sell"
+                    venue_trades["gate"].append({"t": t_ms, "price": px, "qty": abs(sz) * gate_qm, "side": pside})
+                    ref_prices.append(px)
+            except Exception:
+                continue
+
+    # Parse raw L2 book levels into (venue, side, price, qty, usd)
+    raw_books: Dict[str, Dict[str, List[Tuple[float, float, float]]]] = {
+        v: {"buy": [], "sell": []} for v in ("binance", "okx", "bybit", "gate")
+    }
+    if isinstance(raw.get("bn_depth"), dict):
+        for bs, sk in (("bids", "buy"), ("asks", "sell")):
+            for row in raw["bn_depth"].get(bs) or []:
+                try:
+                    px, qty = float(row[0]), float(row[1])
+                    if px > 0 and qty > 0:
+                        raw_books["binance"][sk].append((px, qty, px * qty))
+                        ref_prices.append(px)
+                except Exception:
+                    continue
+
+    okx_bk = raw.get("okx_depth", {}).get("data") if isinstance(raw.get("okx_depth"), dict) else None
+    if isinstance(okx_bk, list) and okx_bk:
+        for bs, sk in (("bids", "buy"), ("asks", "sell")):
+            for row in okx_bk[0].get(bs) or []:
+                try:
+                    px, sz = float(row[0]), float(row[1])
+                    if px > 0 and sz > 0:
+                        qty = sz * okx_ct
+                        raw_books["okx"][sk].append((px, qty, px * qty))
+                        ref_prices.append(px)
+                except Exception:
+                    continue
+
+    if isinstance(raw.get("gate_depth"), dict):
+        for bs, sk in (("bids", "buy"), ("asks", "sell")):
+            for row in raw["gate_depth"].get(bs) or []:
+                try:
+                    px, sz = float(row.get("p") or 0.0), abs(float(row.get("s") or 0.0))
+                    if px > 0 and sz > 0:
+                        qty = sz * gate_qm
+                        raw_books["gate"][sk].append((px, qty, px * qty))
+                        ref_prices.append(px)
+                except Exception:
+                    continue
+
+    byb_res = raw.get("byb_depth", {}).get("result") if isinstance(raw.get("byb_depth"), dict) else None
+    if isinstance(byb_res, dict):
+        for bs, sk in (("b", "buy"), ("a", "sell")):
+            for row in byb_res.get(bs) or []:
+                try:
+                    px, qty = float(row[0]), float(row[1])
+                    if px > 0 and qty > 0:
+                        raw_books["bybit"][sk].append((px, qty, px * qty))
+                        ref_prices.append(px)
+                except Exception:
+                    continue
+
+    mid_px = float(np.median(ref_prices)) if ref_prices else 0.0
+    bin_step = _nice_iceberg_step(mid_px)
+    depth_maps: Dict[str, Dict[Tuple[str, float], float]] = {"binance": {}, "okx": {}, "gate": {}, "bybit": {}}
+    if bin_step > 0:
+        for v, bmap in raw_books.items():
+            for sk in ("buy", "sell"):
+                for px, _qty, usd in bmap[sk]:
+                    bk = round(round(px / bin_step) * bin_step, 8)
+                    k = (sk, bk)
+                    depth_maps[v][k] = depth_maps[v].get(k, 0.0) + usd
+
+    return {
+        "midPrice": mid_px,
+        "binStep": bin_step,
+        "venueTrades": venue_trades,
+        "rawBooks": raw_books,
+        "depthMaps": depth_maps,
+    }
+
+
+def fetch_live_icebergs(sym: str = "SOL", limit: int = 100, min_usd: float = 5000.0) -> Dict[str, Any]:
+    """
+    Detect live multi-exchange iceberg orders across Binance, OKX, Bybit, and Gate.io
+    from real-time trade tapes combined with L2 visible orderbook depth.
+    """
+    sym_u = sym.upper().replace("USDT", "").strip() or "SOL"
+    max_rows = max(10, min(250, int(limit)))
+    floor_usd = max(500.0, float(min_usd))
+    mdata = _fetch_multi_venue_market_data(sym_u, need_trades=True, need_depth=True)
+    bin_step = float(mdata["binStep"])
+    venue_trades = mdata["venueTrades"]
+    depth_maps = mdata["depthMaps"]
+
+    now_ms = int(time.time() * 1000)
+    all_events: List[Dict[str, Any]] = []
+    if bin_step > 0:
+        for venue, trs in venue_trades.items():
+            if not trs:
+                continue
+            all_events.extend(
+                detect_iceberg_episodes(
+                    trs,
+                    venue=venue,
+                    sym=sym_u,
+                    bin_step=bin_step,
+                    depth_map=depth_maps.get(venue),
+                    min_usd=floor_usd,
+                    now_ms=now_ms,
+                )
+            )
+
+    all_events.sort(key=lambda e: (-e["lastTs"], -e["totalUsd"]))
+    all_events = all_events[:max_rows]
+
+    buy_usd = round(sum(e["totalUsd"] for e in all_events if e["side"] == "buy"), 2)
+    sell_usd = round(sum(e["totalUsd"] for e in all_events if e["side"] == "sell"), 2)
+    venues: Dict[str, int] = {}
+    for e in all_events:
+        v = str(e.get("venue") or "other")
+        venues[v] = venues.get(v, 0) + 1
+
+    return {
+        "ok": True,
+        "sym": sym_u,
+        "binStep": bin_step,
+        "count": len(all_events),
+        "activeCount": sum(1 for e in all_events if e["status"] == "ACTIVE"),
+        "buyUsd": buy_usd,
+        "sellUsd": sell_usd,
+        "venues": venues,
+        "events": all_events,
+        "generatedAt": int(time.time()),
+    }
+
+
+def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any]:
+    """Build merged Multi-Exchange VolBook DeepDOM orderbook snapshot with venue split & BBO spread."""
+    sym_u = sym.upper().replace("USDT", "").strip() or "SOL"
+    lv_lim = max(6, min(60, int(levels)))
+    mdata = _fetch_multi_venue_market_data(sym_u, need_trades=False, need_depth=True)
+    raw_books = mdata["rawBooks"]
+    bin_step = float(mdata["binStep"])
+
+    best_bids = [b[0] for v in raw_books.values() for b in v["buy"]]
+    best_asks = [a[0] for v in raw_books.values() for a in v["sell"]]
+    best_bid = max(best_bids) if best_bids else 0.0
+    best_ask = min(best_asks) if best_asks else 0.0
+    mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else float(mdata["midPrice"])
+    spread_bps = round(((best_ask - best_bid) / mid) * 10000.0, 2) if (best_bid > 0 and best_ask > 0 and mid > 0) else 0.0
+
+    buckets: Dict[Tuple[str, float], Dict[str, float]] = {}
+    if bin_step > 0:
+        for venue, bmap in raw_books.items():
+            for sk in ("buy", "sell"):
+                for px, qty, usd in bmap[sk]:
+                    bpx = round(round(px / bin_step) * bin_step, 8)
+                    row = buckets.setdefault((sk, bpx), {"bnUsd": 0.0, "okxUsd": 0.0, "bybUsd": 0.0, "gtUsd": 0.0, "totalUsd": 0.0, "totalQty": 0.0})
+                    v_key = {"binance": "bnUsd", "okx": "okxUsd", "bybit": "bybUsd", "gate": "gtUsd"}[venue]
+                    row[v_key] += usd
+                    row["totalUsd"] += usd
+                    row["totalQty"] += qty
+
+    bid_rows = []
+    for (_sk, bpx), vals in sorted([(k, v) for k, v in buckets.items() if k[0] == "buy"], key=lambda x: -x[0][1])[:lv_lim]:
+        bid_rows.append({"price": bpx, "side": "buy", **{k: round(v, 2) for k, v in vals.items()}})
+
+    ask_rows = []
+    for (_sk, bpx), vals in sorted([(k, v) for k, v in buckets.items() if k[0] == "sell"], key=lambda x: x[0][1])[:lv_lim]:
+        ask_rows.append({"price": bpx, "side": "sell", **{k: round(v, 2) for k, v in vals.items()}})
+
+    max_usd = max([r["totalUsd"] for r in (bid_rows + ask_rows)] or [1.0])
+    cum_b = 0.0
+    for r in bid_rows:
+        cum_b += r["totalUsd"]
+        r["cumUsd"] = round(cum_b, 2)
+        r["pct"] = round((r["totalUsd"] / max_usd) * 100.0, 1)
+    cum_a = 0.0
+    for r in ask_rows:
+        cum_a += r["totalUsd"]
+        r["cumUsd"] = round(cum_a, 2)
+        r["pct"] = round((r["totalUsd"] / max_usd) * 100.0, 1)
+
+    tot_bid = round(sum(r["totalUsd"] for r in bid_rows), 2)
+    tot_ask = round(sum(r["totalUsd"] for r in ask_rows), 2)
+    imb_pct = round(((tot_bid - tot_ask) / max(tot_bid + tot_ask, 1.0)) * 100.0, 2)
+    return {
+        "ok": True,
+        "sym": sym_u,
+        "binStep": bin_step,
+        "bestBid": best_bid,
+        "bestAsk": best_ask,
+        "midPrice": round(mid, 6),
+        "spreadBps": spread_bps,
+        "bidTotalUsd": tot_bid,
+        "askTotalUsd": tot_ask,
+        "imbalancePct": imb_pct,
+        "bids": bid_rows,
+        "asks": sorted(ask_rows, key=lambda r: -r["price"]),
+        "generatedAt": int(time.time()),
+    }
+
+
+def fetch_live_deep_trades(sym: str = "SOL", limit: int = 100, min_usd: float = 25000.0) -> Dict[str, Any]:
+    """
+    Detect true institutional aggressive punches (Deep Trades) across Binance, OKX, Bybit, and Gate.io.
+
+    Algorithm:
+    1. Aggregates rapid consecutive same-venue, same-aggressor fills within <=1500ms & <=25bps into unified sweeps/blocks.
+    2. Computes robust log-normal Iglewicz-Hoaglin MAD Z-scores (Z_log) and empirical tail percentiles across live venue fills.
+    3. Applies strict statistical tail gating (Z_log >= 2.20 and >=95th percentile + adaptive asset USD floor when >=20 fills exist)
+       and classifies passive L2 absorption vs level-clearing sweeps.
+    """
+    sym_u = sym.upper().replace("USDT", "").strip() or "SOL"
+    max_rows = max(10, min(250, int(limit)))
+    user_floor = max(1000.0, float(min_usd))
+    asset_floors = {
+        "BTC": 75000.0,
+        "ETH": 35000.0,
+        "SOL": 20000.0,
+        "XAU": 20000.0,
+        "XRP": 15000.0,
+        "BNB": 15000.0,
+        "DOGE": 15000.0,
+    }
+    floor_usd = max(user_floor, asset_floors.get(sym_u, 15000.0)) if user_floor >= 15000.0 else user_floor
+
+    mdata = _fetch_multi_venue_market_data(sym_u, need_trades=True, need_depth=True)
+    bin_step = float(mdata["binStep"])
+    mid_px = float(mdata.get("midPrice") or 0.0)
+    venue_trades = mdata["venueTrades"]
+    depth_maps = mdata["depthMaps"]
+
+    all_prints: List[Dict[str, Any]] = []
+    all_raw_usds: List[float] = []
+    p95_refs: List[float] = []
+    p99_refs: List[float] = []
+
+    for venue, trs in venue_trades.items():
+        if not trs:
+            continue
+        valid_trs = [x for x in sorted(trs, key=lambda r: (r["t"], r["price"])) if x["price"] > 0 and x["qty"] > 0]
+        if not valid_trs:
+            continue
+        raw_usds = np.array([x["price"] * x["qty"] for x in valid_trs], dtype=np.float64)
+        all_raw_usds.extend(raw_usds.tolist())
+        med_usd = float(np.median(raw_usds))
+        log_usds = np.log(np.maximum(raw_usds, 1.0))
+        log_med = float(np.median(log_usds))
+        log_mad = float(np.median(np.abs(log_usds - log_med)))
+        p95 = float(np.percentile(raw_usds, 95.0))
+        p99 = float(np.percentile(raw_usds, 99.0))
+        p95_refs.append(p95)
+        p99_refs.append(p99)
+
+        # 1. Cluster consecutive same-aggressor fills (<=1500ms gap, <=0.25% price sweep) into true institutional punches
+        clusters: List[Dict[str, Any]] = []
+        price_tol = max(bin_step * 6.0, mid_px * 0.0025, 1e-8)
+        for idx, tr in enumerate(valid_trs):
+            passive_side = tr["side"]
+            aggr_side = "sell" if passive_side == "buy" else "buy"
+            usd = tr["price"] * tr["qty"]
+            if (
+                clusters
+                and clusters[-1]["aggrSide"] == aggr_side
+                and (tr["t"] - clusters[-1]["lastTs"]) <= 1500
+                and abs(tr["price"] - clusters[-1]["lastPx"]) <= price_tol
+            ):
+                cl = clusters[-1]
+                cl["totalUsd"] += usd
+                cl["totalQty"] += tr["qty"]
+                cl["lastTs"] = tr["t"]
+                cl["lastPx"] = tr["price"]
+                cl["minPx"] = min(cl["minPx"], tr["price"])
+                cl["maxPx"] = max(cl["maxPx"], tr["price"])
+                cl["ticks"] += 1
+                cl["endIdx"] = idx
+            else:
+                clusters.append({
+                    "aggrSide": aggr_side,
+                    "passiveSide": passive_side,
+                    "firstTs": tr["t"],
+                    "lastTs": tr["t"],
+                    "firstPx": tr["price"],
+                    "lastPx": tr["price"],
+                    "minPx": tr["price"],
+                    "maxPx": tr["price"],
+                    "totalUsd": usd,
+                    "totalQty": tr["qty"],
+                    "ticks": 1,
+                    "endIdx": idx,
+                })
+
+        if not clusters:
+            continue
+        cl_usds = np.array([c["totalUsd"] for c in clusters], dtype=np.float64)
+        cl_sorted = np.sort(cl_usds)
+        dmap = depth_maps.get(venue, {})
+        use_stat_gate = len(raw_usds) >= 20
+
+        for cl in clusters:
+            total_usd = float(cl["totalUsd"])
+            if total_usd < floor_usd:
+                continue
+            z_log = float(0.6745 * (math.log(max(total_usd, 1.0)) - log_med) / max(log_mad, 0.25))
+            pct_rank = float(np.searchsorted(cl_sorted, total_usd, side="right") / max(len(cl_sorted), 1) * 100.0)
+            clip_mult = total_usd / max(med_usd, 100.0)
+
+            if use_stat_gate and not (z_log >= 2.20 and (pct_rank >= 95.0 or clip_mult >= 12.0)):
+                continue
+
+            vwap_px = total_usd / max(cl["totalQty"], 1e-12)
+            bpx = round(round(vwap_px / bin_step) * bin_step, 8) if bin_step > 0 else vwap_px
+            depth_usd = float(dmap.get((cl["passiveSide"], bpx), 0.0))
+
+            # Check passive limit absorption vs clean sweep
+            held = False
+            e_idx = cl["endIdx"]
+            if e_idx + 1 < len(valid_trs) and bin_step > 0 and depth_usd > 0:
+                nxt = valid_trs[e_idx + 1]
+                if (cl["passiveSide"] == "buy" and nxt["price"] >= vwap_px - bin_step) or (
+                    cl["passiveSide"] == "sell" and nxt["price"] <= vwap_px + bin_step
+                ):
+                    held = True
+
+            span_bps = ((cl["maxPx"] - cl["minPx"]) / max(vwap_px, 1e-12)) * 10000.0
+            tag = "ABSORBED" if held else ("SWEEP" if cl["ticks"] >= 2 and span_bps >= 0.3 else "BLOCK")
+            tier = "MEGA" if (z_log >= 4.2 or total_usd >= floor_usd * 4.5) else ("WHALE" if (z_log >= 3.0 or total_usd >= floor_usd * 2.0) else "INST")
+            book_impact = total_usd / max(depth_usd, med_usd, 1.0)
+            impact_score = min(99.0, round(24.0 * min(z_log / 2.5, 2.2) + 20.0 * min(math.log10(max(clip_mult, 1.0)), 2.5) + (12.0 if book_impact >= 0.35 else 0.0), 1))
+
+            all_prints.append({
+                "id": f"dt:{venue}:{sym_u}:{cl['lastTs']}:{cl['aggrSide']}:{round(total_usd, 0)}",
+                "t": int(cl["lastTs"]),
+                "sym": sym_u,
+                "venue": venue,
+                "side": cl["aggrSide"],
+                "passiveSide": cl["passiveSide"],
+                "price": round(vwap_px, 6),
+                "qty": round(cl["totalQty"], 6),
+                "usd": round(total_usd, 2),
+                "clipMult": round(clip_mult, 1),
+                "zScore": round(z_log, 2),
+                "pctRank": round(pct_rank, 1),
+                "ticksCount": int(cl["ticks"]),
+                "spanBps": round(span_bps, 2),
+                "impactScore": impact_score,
+                "instTier": tier,
+                "depthUsd": round(depth_usd, 2),
+                "tag": tag,
+            })
+
+    all_prints.sort(key=lambda e: (-e["t"], -e["usd"]))
+    all_prints = all_prints[:max_rows]
+    buy_usd = round(sum(e["usd"] for e in all_prints if e["side"] == "buy"), 2)
+    sell_usd = round(sum(e["usd"] for e in all_prints if e["side"] == "sell"), 2)
+    venues: Dict[str, int] = {}
+    for e in all_prints:
+        v = str(e.get("venue") or "other")
+        venues[v] = venues.get(v, 0) + 1
+    return {
+        "ok": True,
+        "sym": sym_u,
+        "count": len(all_prints),
+        "buyUsd": buy_usd,
+        "sellUsd": sell_usd,
+        "effectiveMinUsd": round(floor_usd, 2),
+        "medianFillUsd": round(float(np.median(all_raw_usds)), 2) if all_raw_usds else 0.0,
+        "p95FillUsd": round(float(np.mean(p95_refs)), 2) if p95_refs else 0.0,
+        "p99FillUsd": round(float(np.mean(p99_refs)), 2) if p99_refs else 0.0,
+        "venues": venues,
+        "events": all_prints,
+        "generatedAt": int(time.time()),
+    }
+
+
+def _parse_option_expiry_ms(exp_token: str) -> Optional[int]:
+    """Parse Deribit/Bybit expiry tokens like 18DEC26 or 3DEC26 into UTC ms at 08:00."""
+    try:
+        dt = datetime.strptime(exp_token.upper(), "%d%b%y").replace(tzinfo=timezone.utc, hour=8, minute=0, second=0)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def _bs_gamma(s: float, k: float, iv_dec: float, t_years: float) -> float:
+    """Black-Scholes gamma (r=0, q=0) returning coin delta sensitivity per $1 spot move."""
+    if not (s > 0 and k > 0 and iv_dec > 0 and t_years > 0):
+        return 0.0
+    sq_t = math.sqrt(t_years)
+    d1 = (math.log(s / k) + 0.5 * iv_dec * iv_dec * t_years) / (iv_dec * sq_t)
+    return math.exp(-0.5 * d1 * d1) / (math.sqrt(2.0 * math.pi) * s * iv_dec * sq_t)
+
+
+def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
+    """
+    Compute live options Gamma Exposure (GEX) levels from Deribit + Bybit options chains:
+    - Flip (zero-gamma regime pivot via 0.70x..1.30x grid + bisection)
+    - P1 Call Wall (+GEX ceiling), N1 / Abs GEX, N2 Put Wall (-GEX magnets)
+    - 1D +/- Expected Implied Move & Max Pain strike.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    sym_u = sym.upper().replace("USDT", "").strip() or "BTC"
+    now_ms = int(time.time() * 1000)
+    horizon_ms = 90 * 86_400_000
+    year_ms = 365.0 * 86_400_000.0
+
+    def _safe_get(url: str) -> Any:
+        try:
+            return _http_get_json(url, ttl_s=30.0, timeout=4.5)
+        except Exception:
+            return None
+
+    urls: Dict[str, str] = {}
+    if sym_u in ("BTC", "ETH"):
+        urls["deribit"] = f"https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency={sym_u}&kind=option"
+    if sym_u in ("BTC", "ETH", "SOL", "XRP", "DOGE"):
+        urls["bybit"] = f"https://api.bybit.com/v5/market/tickers?category=option&baseCoin={sym_u}"
+
+    if not urls:
+        return {"ok": True, "available": False, "sym": sym_u, "reason": f"No live crypto options chain for {sym_u}", "levels": [], "strikes": []}
+
+    raw: Dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = {k: pool.submit(_safe_get, u) for k, u in urls.items()}
+        for k, f in futs.items():
+            raw[k] = f.result()
+
+    # Normalize into unified option legs: (strike, opt_type 'C'|'P', exp_ms, oi, iv_dec, und, source)
+    legs: List[Dict[str, Any]] = []
+    sources_used: List[str] = []
+
+    deribit_rows = raw.get("deribit", {}).get("result") if isinstance(raw.get("deribit"), dict) else None
+    if isinstance(deribit_rows, list) and deribit_rows:
+        sources_used.append("deribit")
+        for r in deribit_rows:
+            try:
+                parts = str(r.get("instrument_name") or "").split("-")
+                if len(parts) < 4:
+                    continue
+                exp_ms = _parse_option_expiry_ms(parts[1])
+                strike = float(parts[2])
+                opt_t = parts[3].upper()
+                oi = float(r.get("open_interest") or 0.0)
+                iv_pct = float(r.get("mark_iv") or 0.0)
+                und = float(r.get("underlying_price") or r.get("estimated_delivery_price") or 0.0)
+                if exp_ms and strike > 0 and oi > 0 and iv_pct > 0 and und > 0 and opt_t in ("C", "P"):
+                    legs.append({"strike": strike, "type": opt_t, "expMs": exp_ms, "oi": oi, "ivDec": iv_pct / 100.0, "und": und, "src": "deribit"})
+            except Exception:
+                continue
+
+    byb_rows = raw.get("bybit", {}).get("result", {}).get("list") if isinstance(raw.get("bybit"), dict) else None
+    if isinstance(byb_rows, list) and byb_rows:
+        sources_used.append("bybit")
+        for r in byb_rows:
+            try:
+                parts = str(r.get("symbol") or "").split("-")
+                if len(parts) < 4:
+                    continue
+                exp_ms = _parse_option_expiry_ms(parts[1])
+                strike = float(parts[2])
+                opt_t = parts[3].upper()
+                oi = float(r.get("openInterest") or 0.0)
+                iv_dec = float(r.get("markIv") or 0.0)
+                und = float(r.get("underlyingPrice") or 0.0)
+                if exp_ms and strike > 0 and oi > 0 and iv_dec > 0 and und > 0 and opt_t in ("C", "P"):
+                    legs.append({"strike": strike, "type": opt_t, "expMs": exp_ms, "oi": oi, "ivDec": iv_dec, "und": und, "src": "bybit"})
+            except Exception:
+                continue
+
+    active = [l for l in legs if l["expMs"] > now_ms and (l["expMs"] - now_ms) <= horizon_ms]
+    if len(active) < 8:
+        return {"ok": True, "available": False, "sym": sym_u, "reason": "Insufficient active option legs (<8)", "levels": [], "strikes": []}
+
+    spot = float(np.median([l["und"] for l in active]))
+    strike_map: Dict[float, Dict[str, float]] = {}
+    net_gex_total = 0.0
+    atm_ivs: List[Tuple[float, float]] = []
+
+    for l in active:
+        t_y = (l["expMs"] - now_ms) / year_ms
+        g = _bs_gamma(spot, l["strike"], l["ivDec"], t_y)
+        if g <= 0:
+            continue
+        gex_1pct = (1.0 if l["type"] == "C" else -1.0) * l["oi"] * g * (spot * spot) * 0.01
+        net_gex_total += gex_1pct
+        row = strike_map.setdefault(l["strike"], {"strike": l["strike"], "callGex": 0.0, "putGex": 0.0, "netGex": 0.0, "callOi": 0.0, "putOi": 0.0})
+        if l["type"] == "C":
+            row["callGex"] += gex_1pct
+            row["callOi"] += l["oi"]
+        else:
+            row["putGex"] += gex_1pct
+            row["putOi"] += l["oi"]
+        row["netGex"] += gex_1pct
+        if abs(l["strike"] - spot) / spot <= 0.06 and t_y <= 14.0 / 365.0:
+            atm_ivs.append((l["ivDec"], l["oi"]))
+
+    # Zero-Gamma Flip root via grid scan + bisection
+    def _g_at(s_px: float) -> float:
+        total = 0.0
+        for l in active:
+            t_y = (l["expMs"] - now_ms) / year_ms
+            gm = _bs_gamma(s_px, l["strike"], l["ivDec"], t_y)
+            total += (1.0 if l["type"] == "C" else -1.0) * l["oi"] * gm
+        return total
+
+    gamma_flip: Optional[float] = None
+    lo_f, hi_f, steps_f = 0.70, 1.30, 100
+    prev_s = spot * lo_f
+    prev_g = _g_at(prev_s)
+    for idx in range(1, steps_f + 1):
+        cur_s = spot * (lo_f + ((hi_f - lo_f) * idx) / steps_f)
+        cur_g = _g_at(cur_s)
+        if cur_g == 0.0 or (prev_g > 0) != (cur_g > 0):
+            a, b, ga = prev_s, cur_s, prev_g
+            for _ in range(32):
+                mid_s = 0.5 * (a + b)
+                gm = _g_at(mid_s)
+                if gm == 0.0 or (b - a) < spot * 0.0001:
+                    break
+                if (ga > 0) != (gm > 0):
+                    b = mid_s
+                else:
+                    a, ga = mid_s, gm
+            gamma_flip = round(0.5 * (a + b), 2 if spot >= 100 else 4)
+            break
+        prev_s, prev_g = cur_s, cur_g
+
+    strikes_list = sorted(strike_map.values(), key=lambda x: x["strike"])
+    pos_strikes = sorted([r for r in strikes_list if r["netGex"] > 0], key=lambda x: -x["netGex"])
+    neg_strikes = sorted([r for r in strikes_list if r["netGex"] < 0], key=lambda x: x["netGex"])
+    abs_strikes = sorted(strikes_list, key=lambda x: -abs(x["netGex"]))
+
+    p1 = pos_strikes[0] if pos_strikes else None
+    n1 = neg_strikes[0] if neg_strikes else None
+    n2 = next((r for r in neg_strikes[1:] if r["strike"] != (n1["strike"] if n1 else -1)), None)
+    abs1 = abs_strikes[0] if abs_strikes else None
+
+    # Max Pain across nearby strikes (within +-35% of spot)
+    near_strikes = [r["strike"] for r in strikes_list if spot * 0.65 <= r["strike"] <= spot * 1.35]
+    max_pain: Optional[float] = None
+    if near_strikes:
+        best_pain = float("inf")
+        for cand_k in near_strikes:
+            pain = 0.0
+            for r in strikes_list:
+                if cand_k > r["strike"]:
+                    pain += (cand_k - r["strike"]) * r["callOi"]
+                elif cand_k < r["strike"]:
+                    pain += (r["strike"] - cand_k) * r["putOi"]
+            if pain < best_pain:
+                best_pain = pain
+                max_pain = cand_k
+
+    # 1D expected implied move (+Max / -Min)
+    one_d_iv = (sum(iv * oi for iv, oi in atm_ivs) / max(sum(oi for _iv, oi in atm_ivs), 1e-9)) if atm_ivs else float(np.median([l["ivDec"] for l in active]))
+    move_1d_pct = one_d_iv / math.sqrt(365.0)
+    one_d_max = round(spot * (1.0 + move_1d_pct), 2 if spot >= 100 else 4)
+    one_d_min = round(spot * (1.0 - move_1d_pct), 2 if spot >= 100 else 4)
+
+    levels: List[Dict[str, Any]] = []
+    if gamma_flip is not None:
+        levels.append({"key": "FLIP", "label": "GEX Flip", "price": gamma_flip, "gexUsd": 0.0, "color": "#e879f9", "style": "dotted"})
+    if p1 is not None:
+        levels.append({"key": "P1", "label": "P1 (+GEX Call Wall)", "price": p1["strike"], "gexUsd": round(p1["netGex"], 2), "color": "#00e5a8", "style": "solid"})
+    if n1 is not None:
+        n1_lbl = "N1 / Abs GEX" if abs1 and abs1["strike"] == n1["strike"] else "N1 (-GEX Put Wall)"
+        levels.append({"key": "N1", "label": n1_lbl, "price": n1["strike"], "gexUsd": round(n1["netGex"], 2), "color": "#ff3b6b", "style": "solid"})
+    if n2 is not None:
+        levels.append({"key": "N2", "label": "N2 (-GEX)", "price": n2["strike"], "gexUsd": round(n2["netGex"], 2), "color": "#fb7185", "style": "dashed"})
+    if abs1 is not None and (not n1 or abs1["strike"] != n1["strike"]) and (not p1 or abs1["strike"] != p1["strike"]):
+        levels.append({"key": "ABS", "label": "Abs GEX", "price": abs1["strike"], "gexUsd": round(abs1["netGex"], 2), "color": "#38bdf8", "style": "dashed"})
+    levels.append({"key": "1D_MAX", "label": "1D +Max", "price": one_d_max, "gexUsd": 0.0, "color": "#fbbf24", "style": "dotted"})
+    levels.append({"key": "1D_MIN", "label": "1D -Min", "price": one_d_min, "gexUsd": 0.0, "color": "#fbbf24", "style": "dotted"})
+    if max_pain is not None:
+        levels.append({"key": "MAX_PAIN", "label": "Max Pain", "price": max_pain, "gexUsd": 0.0, "color": "#94a3b8", "style": "dotted"})
+
+    top_profile = sorted(
+        [r for r in strikes_list if spot * 0.72 <= r["strike"] <= spot * 1.28],
+        key=lambda x: x["strike"],
+    )
+    return {
+        "ok": True,
+        "available": True,
+        "sym": sym_u,
+        "sources": sources_used,
+        "legsCounted": len(active),
+        "spot": round(spot, 2 if spot >= 100 else 4),
+        "regime": "POSITIVE_GAMMA_PIN" if net_gex_total >= 0 else "NEGATIVE_GAMMA_EXPANSION",
+        "netGexUsdPer1Pct": round(net_gex_total, 2),
+        "gammaFlipPrice": gamma_flip,
+        "p1Price": p1["strike"] if p1 else None,
+        "n1Price": n1["strike"] if n1 else None,
+        "n2Price": n2["strike"] if n2 else None,
+        "absGexPrice": abs1["strike"] if abs1 else None,
+        "maxPain": max_pain,
+        "oneDMax": one_d_max,
+        "oneDMin": one_d_min,
+        "levels": levels,
+        "strikes": [{k: (round(v, 2) if isinstance(v, float) and k != "strike" else v) for k, v in r.items()} for r in top_profile[:36]],
+        "generatedAt": int(time.time()),
+    }
+
+
 def build_chart_payload(
     sym: str,
     tf: str = "15m",
@@ -961,6 +2192,7 @@ def build_chart_payload(
     synth_wt = predict_tf_direct_liquidations(
         kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
     )
+    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl)
 
     y = res["_y"]
     mat = res["_mat"]
@@ -994,6 +2226,9 @@ def build_chart_payload(
             heat_cells.append([ci, ri, round(float(norm_mat[ci, ri]), 3), round(val, 1)])
 
     cvd = 0.0
+    real_bars = 0
+    mv_bars = 0
+    of_bars = 0
     candle_rows: List[Dict[str, Any]] = []
     for i, c in enumerate(kl):
         qv = float(c.get("qvol", 0.0))
@@ -1002,6 +2237,15 @@ def build_chart_payload(
         cvd += delta
         mid = (c["o"] + c["h"] + c["l"] + c["c"]) / 4.0
         amp = ((c["h"] - c["l"]) / max(c["l"], 1e-12)) * 100.0
+        l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
+        s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
+        l_src = of_src[i]
+        if l_src == "legend":
+            real_bars += 1
+        elif l_src == "synth_mv":
+            mv_bars += 1
+        elif l_src == "synth_of":
+            of_bars += 1
         candle_rows.append(
             {
                 "time": c["ts"],
@@ -1014,8 +2258,9 @@ def build_chart_payload(
                 "doiUsd": round(float(dois[i]) * mid, 1),
                 "sweptLongUsd": round(float(swept_long[i]), 1),
                 "sweptShortUsd": round(float(swept_short[i]), 1),
-                "synthLongLiqUsd": round(float(synth_wt["synth_l"][i]), 1),
-                "synthShortLiqUsd": round(float(synth_wt["synth_s"][i]), 1),
+                "synthLongLiqUsd": round(l_val, 1),
+                "synthShortLiqUsd": round(s_val, 1),
+                "liqSource": l_src,
                 "wt1": round(float(synth_wt["wt1"][i]), 3),
                 "wt2": round(float(synth_wt["wt2"][i]), 3),
                 "wtHist": round(float(synth_wt["wt_hist"][i]), 3),
@@ -1043,6 +2288,14 @@ def build_chart_payload(
         "barMinutes": bar_min,
         "window": win_k,
         "bars": len(candle_rows),
+        "liqParity": {
+            "realBars": real_bars,
+            "mvBars": mv_bars,
+            "ofBars": of_bars,
+            "totalBars": len(candle_rows),
+            "sumLongUsd": round(sum(float(r["synthLongLiqUsd"]) for r in candle_rows), 1),
+            "sumShortUsd": round(sum(float(r["synthShortLiqUsd"]) for r in candle_rows), 1),
+        },
         "spanStartUtc": datetime.fromtimestamp(candle_rows[0]["time"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M") if candle_rows else "",
         "spanEndUtc": datetime.fromtimestamp(candle_rows[-1]["time"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M") if candle_rows else "",
         "sources": {k: v for k, v in src_meta.items() if k != "liveStats"},

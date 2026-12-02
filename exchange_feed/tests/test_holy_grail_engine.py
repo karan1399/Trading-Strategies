@@ -587,3 +587,65 @@ def test_corrupt_live_parquet_self_heals_from_seed(tmp_path: Path, monkeypatch: 
     # Second pass after self-healing unlink remains clean and returns intact seed history
     f4_retry, _, _ = hg.sync_live_symbol_feeds("AVAXUSDT", live_dir=live_dir, now_ts=int(seed_df["ts"].iloc[-1]) + 3600, enable_rest=False)
     assert len(f4_retry) == len(seed_df)
+
+
+def test_parallel_p3_hgv5_shared_25usd_cap_and_dry_login_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify config_holy_grail_parallel.json enforces $12.50 HG sub-cap, $25.00 shared cap, and DRY wrong-account isolation."""
+    par_cfg_p = ROOT / "engine" / "config_holy_grail_parallel.json"
+    par_cfg = json.loads(par_cfg_p.read_text(encoding="utf-8"))
+    assert par_cfg["account"]["expected_login"] == 5126976
+    assert par_cfg["governor"]["max_total_open_risk_usd"] == pytest.approx(25.0)
+    assert par_cfg["governor"]["max_engine_open_risk_usd"] == pytest.approx(12.5)
+    assert par_cfg["governor"]["max_single_trade_risk_usd"] == pytest.approx(6.25)
+    assert all(int(p["magic"]) != 42010 for p in par_cfg["pairs"])
+
+    eng = hg.HolyGrailEngine(par_cfg_p, tmp_path / "p_s.json", tmp_path / "p_j.csv", dry=False, live=True)
+
+    class _FakeMT5Par:
+        TRADE_RETCODE_DONE = 10009
+        def symbol_info(self, sym):
+            return SimpleNamespace(digits=2, point=0.01, trade_tick_value=0.01, trade_tick_size=0.01, volume_min=0.01, volume_step=0.01, trade_stops_level=10)
+        def symbol_info_tick(self, sym):
+            return SimpleNamespace(ask=1646.0, bid=1644.0)
+
+    monkeypatch.setattr(hg.core, "MT5_OK", True)
+    monkeypatch.setattr(hg.core, "mt5", _FakeMT5Par())
+    eng.bridge.connect = lambda: True
+    eng.bridge.ensure_visible = lambda sym: None
+    eng.bridge.positions = lambda: []
+    sent = []
+    eng.bridge.send_bracket = lambda *a, **kw: sent.append(a) or SimpleNamespace(retcode=10009)
+
+    cand = {"sym": "ETHUSDT", "sleeve": "A_4H_L", "family": "A", "side": 1, "ts_sig": 1795860000, "tf": "4H", "ref_px": 1645.0, "atr": 40.0, "sl_dist": 100.0, "short_ratchet": False, "climax_warn": False, "is_comm": False}
+
+    # 1. External P3 book=$20.00, HG=$0 -> $20 + $6.25 > $25.00 shared cap -> BOOK_RISK_CAP_REACHED
+    ok_book, msg_book = eng._punch_hg_signal(cand, 2501.80, 20.0, 1.0, 1795860060, hg_committed_risk=0.0)
+    assert ok_book is False and msg_book == "BOOK_RISK_CAP_REACHED"
+
+    # 2. Total book=$10.00, HG=$8.00 -> $10+$6.25 <= $25.00 total, but $8+$6.25 > $12.50 HG sub-cap -> ENGINE_RISK_CAP_REACHED
+    ok_eng, msg_eng = eng._punch_hg_signal(cand, 2501.80, 10.0, 1.0, 1795860060, hg_committed_risk=8.0)
+    assert ok_eng is False and msg_eng == "ENGINE_RISK_CAP_REACHED"
+
+    # 3. Total book=$12.00, HG=$6.00 -> both shared ($18.25 <= $25) and sub-cap ($12.25 <= $12.50) pass!
+    ok_pass, _ = eng._punch_hg_signal(cand, 2501.80, 12.0, 1.0, 1795860060, hg_committed_risk=6.0)
+    assert ok_pass is True and len(sent) == 1 and sent[0][2] == 0.06  # floor(6.25 / 100.0, 0.01) = 0.06
+
+    # 4. DRY mode login isolation: FundedNext #11808165 ($4,667.91) does NOT leak into Blueberry ($2,501.80) DRY run
+    eng_dry = hg.HolyGrailEngine(par_cfg_p, tmp_path / "d_s.json", tmp_path / "d_j.csv", dry=True, live=False)
+    eng_dry._hg_sleeve_signals = lambda ts: ([], {})
+    eng_dry._step_pod4_cs_delta = lambda ts, **kw: {"mode": "SHADOW_WAIT_FUNDING", "delta_avail_usd": 0.0}
+    eng_dry.bridge.connect = lambda: True
+    eng_dry.bridge.positions = lambda: []
+    class _FakeMT5WrongAcc:
+        def terminal_info(self): return SimpleNamespace(trade_allowed=False)
+        def account_info(self): return SimpleNamespace(login=11808165, equity=4667.91)
+        def orders_get(self): return []
+    monkeypatch.setattr(hg.core, "mt5", _FakeMT5WrongAcc())
+    sm = eng_dry.step_once(now_ts=1795860060)
+    assert sm["mt5_connected"] is False and sm["equity"] == pytest.approx(2501.80) and sm["committed_risk_usd"] == 0.0
+
+    # 5. Lockfile exclusivity & cleanup check
+    lk_p = tmp_path / ".hg_test.lock"
+    acquired = hg.HolyGrailEngine._acquire_lock(lk_p)
+    assert acquired == lk_p and lk_p.is_file()
+    lk_p.unlink()

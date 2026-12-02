@@ -33,7 +33,7 @@ respected under all conditions.
 
 ```
 .
-├── src/                        # the terminal (Next.js App Router)
+├── src/                        # `:3000` Coinglass Order-Flow Terminal (Next.js App Router)
 │   ├── app/                    #   pages + /api/cg/* routes (all upstream calls)
 │   ├── components/cg/          #   tools: Overview · Footprint · Large Orders ·
 │   │                           #   Liq Levels · Book Walls · CVD · Binance tier
@@ -41,9 +41,14 @@ respected under all conditions.
 │   ├── lib/live/               #   WS/REST real-time lanes + shared breaker
 │   ├── lib/binance/            #   top-200 universe + SIGNED testnet client
 │   └── lib/universe/curated.ts #   canonical 231-asset registry
+├── liquidation_terminal/       # `:3057` In-House Liq + Legend Pro UI (React 19 + Python P3 engine)
+├── quant360/                   # Quant-360° 40-asset Spot/Perp CVD autobot + Cycle 27 walk-forward audit
+├── engine/                     # Sovereign / Holy Grail multi-sleeve execution engines & configs
+├── research/                   # Standalone MT5 / multi-strategy quantitative research scripts & results
 ├── mcp/server.mjs              # MCP server: terminal data → Antigravity
 ├── desk/                       # trade desk: canonical spec, wake inbox, state
 ├── scripts/                    # operational + research tooling
+│   ├── m15_bos_executor.py     #   Level-sweep + M15 closed-candle BOS confirmation auto-executor
 │   ├── trading/                #   key_level_auction_tracker.py (5m entries),
 │   │                           #   MT5 executor chain, punch engine
 │   ├── desk/ (rounds/ audit/)  #   round drivers, evidence builders, audits
@@ -51,6 +56,7 @@ respected under all conditions.
 │   ├── research/               #   Coinglass reverse-engineering probes + notes
 │   ├── data-pipeline/ ops/     #   backfills, maintenance
 │   └── archive/legacy-scripts/ #   historical one-offs (kept for provenance)
+├── tests/                      # Root verification suite (`m15_bos_executor`, `cg_sl_tp`, telemetry parity)
 ├── docs/
 │   ├── guides/                 #   install, local, antigravity, protocol guides
 │   ├── reports/ research/      #   audit + session reports, business research

@@ -53,10 +53,12 @@ from liquidation_terminal.server.inhouse_fp_signals import compute_signals_and_s
 try:
     from liquidation_terminal.engine.liq_fp_features import (  # noqa: E402
         compute_chandelier_trail_sl,
+        compute_step_lock_runner_sl,
         compute_unified_arrays,
         extract_unified_features_at,
     )
     from liquidation_terminal.engine.synth_liq_wt import (  # noqa: E402
+        extract_ema_shelf_liq_setups_at,
         extract_wt_liq_cont_setups_at,
         predict_tf_direct_liquidations,
     )
@@ -134,7 +136,74 @@ SPREAD_CEILING_BPS: dict[str, float] = {
     "ETHUSDT": 40.0,
     "SOLUSDT": 60.0,
     "XAUUSDT": 25.0,
+    "XRPUSDT": 45.0,
+    "ADAUSDT": 55.0,
+    "DOGEUSDT": 60.0,
+    "LINKUSDT": 50.0,
+    "LTCUSDT": 45.0,
+    "XLMUSDT": 60.0,
+    "XMRUSDT": 65.0,
+    "BNBUSDT": 40.0,
+    "AVAXUSDT": 55.0,
+    "DOTUSDT": 60.0,
+    "UNIUSDT": 60.0,
+    "AAVEUSDT": 55.0,
+    "BCHUSDT": 45.0,
+    "NEARUSDT": 65.0,
+    "XAGUSDT": 45.0,
+    "XPTUSDT": 65.0,
+    "CLUSDT": 40.0,
 }
+
+SECTOR_CAPS: dict[str, int] = {
+    "CRYPTO_MAJOR": 2,
+    "CRYPTO_ALT": 3,
+    "COMMODITY": 3,
+}
+
+
+def build_expanded_universe() -> dict[str, dict[str, Any]]:
+    """Multi-sector liquid universe resolving both FundedNext and Blueberry MT5 symbols."""
+    return {
+        "BTCUSDT": {"mt5": "BTCUSD", "mt5_candidates": ["BTCUSD", "BTCUSD.pi", "BTCUSD.p"], "sector": "CRYPTO_MAJOR", "default_sp_bps": 2.6, "ttl_h": 96},
+        "ETHUSDT": {"mt5": "ETHUSD", "mt5_candidates": ["ETHUSD", "ETHUSD.pi", "ETHUSD.p"], "sector": "CRYPTO_MAJOR", "default_sp_bps": 12.0, "ttl_h": 96},
+        "SOLUSDT": {"mt5": "SOLUSD.p", "mt5_candidates": ["SOLUSD", "SOLUSD.p", "SOLUSD.pi"], "sector": "CRYPTO_MAJOR", "default_sp_bps": 25.0, "ttl_h": 96},
+        "XRPUSDT": {"mt5": "XRPUSD", "mt5_candidates": ["XRPUSD", "XRPUSD.pi", "XRPUSD.p"], "sector": "CRYPTO_MAJOR", "default_sp_bps": 18.0, "ttl_h": 96},
+        "ADAUSDT": {"mt5": "ADAUSD", "mt5_candidates": ["ADAUSD", "ADAUSD.pi", "ADAUSD.p"], "sector": "CRYPTO_ALT", "default_sp_bps": 22.0, "ttl_h": 96},
+        "DOGEUSDT": {"mt5": "DOGUSD", "mt5_candidates": ["DOGUSD", "DOGEUSD", "DOGEUSD.pi", "DOGUSD.p"], "sector": "CRYPTO_ALT", "default_sp_bps": 25.0, "ttl_h": 96},
+        "LINKUSDT": {"mt5": "LNKUSD", "mt5_candidates": ["LNKUSD", "LINKUSD", "LINKUSD.pi", "LNKUSD.p"], "sector": "CRYPTO_ALT", "default_sp_bps": 22.0, "ttl_h": 96},
+        "LTCUSDT": {"mt5": "LTCUSD", "mt5_candidates": ["LTCUSD", "LTCUSD.pi", "LTCUSD.p"], "sector": "CRYPTO_ALT", "default_sp_bps": 20.0, "ttl_h": 96},
+        "XLMUSDT": {"mt5": "XLMUSD", "mt5_candidates": ["XLMUSD", "XLMUSD.pi", "XLMUSD.p"], "sector": "CRYPTO_ALT", "default_sp_bps": 25.0, "ttl_h": 96},
+        "XMRUSDT": {"mt5": "XMRUSD", "mt5_candidates": ["XMRUSD", "XMRUSD.pi", "XMRUSD.p"], "sector": "CRYPTO_ALT", "default_sp_bps": 28.0, "ttl_h": 96},
+        "BNBUSDT": {"mt5": "BNBUSD.p", "mt5_candidates": ["BNBUSD", "BNBUSD.p", "BNBUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 18.0, "ttl_h": 96},
+        "AVAXUSDT": {"mt5": "AVAXUSD.p", "mt5_candidates": ["AVAXUSD", "AVAXUSD.p", "AVAXUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 25.0, "ttl_h": 96},
+        "DOTUSDT": {"mt5": "DOTUSD.p", "mt5_candidates": ["DOTUSD", "DOTUSD.p", "DOTUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 25.0, "ttl_h": 96},
+        "UNIUSDT": {"mt5": "UNIUSD.p", "mt5_candidates": ["UNIUSD", "UNIUSD.p", "UNIUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 28.0, "ttl_h": 96},
+        "AAVEUSDT": {"mt5": "AAVEUSD.p", "mt5_candidates": ["AAVEUSD", "AAVEUSD.p", "AAVEUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 28.0, "ttl_h": 96},
+        "BCHUSDT": {"mt5": "BCHUSD.p", "mt5_candidates": ["BCHUSD", "BCHUSD.p", "BCHUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 22.0, "ttl_h": 96},
+        "NEARUSDT": {"mt5": "NEARUSD.p", "mt5_candidates": ["NEARUSD", "NEARUSD.p", "NEARUSD.pi"], "sector": "CRYPTO_ALT", "default_sp_bps": 28.0, "ttl_h": 96},
+        "XAUUSDT": {"mt5": "XAUUSD", "mt5_candidates": ["XAUUSD", "XAUUSD.pi", "XAUUSD.p"], "sector": "COMMODITY", "default_sp_bps": 1.5, "ttl_h": 96},
+        "XAGUSDT": {"mt5": "XAGUSD", "mt5_candidates": ["XAGUSD", "XAGUSD.pi", "XAGUSD.p"], "sector": "COMMODITY", "default_sp_bps": 8.0, "ttl_h": 96},
+        "XPTUSDT": {"mt5": "XPTUSD", "mt5_candidates": ["XPTUSD", "XPTUSD.pi", "XPTUSD.p"], "sector": "COMMODITY", "default_sp_bps": 18.0, "ttl_h": 96},
+        "CLUSDT": {"mt5": "USOUSD", "mt5_candidates": ["USOUSD", "USOUSD.pi", "USOIL", "WTI"], "sector": "COMMODITY", "default_sp_bps": 12.0, "ttl_h": 96},
+    }
+
+
+def _resolve_mt5_symbol(mt5_mod: Any, spec: dict[str, Any]) -> str:
+    """Resolve first live broker symbol present in MarketWatch without altering fallback default."""
+    default_sym = str(spec.get("mt5", ""))
+    cands = [str(x) for x in (spec.get("mt5_candidates") or [default_sym]) if x]
+    if mt5_mod is None:
+        return default_sym
+    for cand in cands:
+        try:
+            info = mt5_mod.symbol_info(cand)
+            if info is not None:
+                mt5_mod.symbol_select(cand, True)
+                return cand
+        except Exception:
+            continue
+    return default_sym
 
 
 def _wilder_atr14(bars: list[dict[str, Any]]) -> float:
@@ -562,16 +631,19 @@ def evaluate_closed_candidates_v3(
     btc_ref: dict[str, np.ndarray] | None = None,
     bundle: dict[str, Any] | None = None,
     equity_usd: float = 2500.0,
+    runner_mode: bool = False,
+    universe_map: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate strictly closed candle with v3 36f/16x12 features, Pivot Liq, and 5-model E[R] scoring."""
     cutoff = int(now_ts if now_ts is not None else time.time())
     tf_name = TF_SEC_TO_NAME.get(tf_sec, f"{tf_sec}s")
-    meta = CORE_UNIVERSE.get(sym, {"mt5": sym, "default_sp_bps": 20.0, "ttl_h": 96})
+    umap = universe_map or CORE_UNIVERSE
+    meta = umap.get(sym, {"mt5": sym, "default_sp_bps": 20.0, "ttl_h": 96})
     sp_val = float(sp_bps if sp_bps is not None else meta["default_sp_bps"])
     sp_frac = sp_val / 10000.0
     mdl = bundle if bundle is not None else load_ensemble_v3()
     trail_rule = str((mdl or {}).get("exit_mode", "BE15_TP3"))
-    is_shadow = sym == "XAUUSDT"
+    is_shadow = (sym == "XAUUSDT") and not runner_mode
 
     closed = strip_forming_bars(bars, now_ts=cutoff, tf_sec=tf_sec)
     if len(closed) < 250:
@@ -605,7 +677,13 @@ def evaluate_closed_candidates_v3(
             h_e233 = ema_series(h_cl, 233)
             htf_dir = 1 if h_cl[-1] > h_e233[-1] else (-1 if h_cl[-1] < h_e233[-1] else 0)
             htf_stack = 1.0 if ((d > 0 and h_cl[-1] > h_e233[-1]) or (d < 0 and h_cl[-1] < h_e233[-1])) else -1.0
-    wt_cont_cands = extract_wt_liq_cont_setups_at(sym, tf_name, tf_sec, closed, synth_wt, i, sp_frac, htf_dir=htf_dir)
+    wt_cont_cands = extract_wt_liq_cont_setups_at(
+        sym, tf_name, tf_sec, closed, synth_wt, i, sp_frac, htf_dir=htf_dir, runner_mode=runner_mode,
+    )
+    if runner_mode:
+        wt_cont_cands = list(wt_cont_cands) + extract_ema_shelf_liq_setups_at(
+            sym, tf_name, tf_sec, closed, synth_wt, i, sp_frac, runner_mode=runner_mode,
+        )
 
     fp_aligned = collect_causal_fp_signals(sym, closed[-160:], tf_sec, regime, cutoff, lookback_bars=3, walls=walls_cur)
     fp_tags = sorted({s["t"].upper() for s in fp_aligned})
@@ -1078,6 +1156,7 @@ class LiqFpLiveEngine:
         setup_allowlist: set[str] | None = None,
         max_engine_risk_usd: float | None = None,
         live_shelf_fetch: bool | None = None,
+        runner_mode: bool = False,
     ) -> None:
         self.mt5 = mt5_mod
         self.state_path = Path(state_path)
@@ -1085,6 +1164,7 @@ class LiqFpLiveEngine:
         self.universe = universe or CORE_UNIVERSE
         self.store = store
         self.setup_allowlist = set(setup_allowlist) if setup_allowlist is not None else None
+        self.runner_mode = bool(runner_mode)
         env_cap = os.getenv("P3_MAX_BOOK_RISK_USD")
         self.max_engine_risk_usd = float(max_engine_risk_usd) if max_engine_risk_usd is not None else (float(env_cap) if env_cap else float(HARD_CAP_USD))
         self.live_shelf_fetch = (mt5_mod is None) if live_shelf_fetch is None else bool(live_shelf_fetch)
@@ -1279,8 +1359,8 @@ class LiqFpLiveEngine:
 
         committed_usd, equity_usd, existing_pos, existing_orders = self.committed_book_risk_usd()
         setup_fam = str(setup.get("setup_type", "WALL_LIM"))
-        # XAUUSDT strictly Shadow Observe until VAL sample matures cleanly
-        if (setup.get("sym") == "XAUUSDT" or msym.startswith("XAU")) and not dry:
+        # XAUUSDT stays Shadow Observe in legacy non-runner profile until explicitly enabled
+        if (setup.get("sym") == "XAUUSDT" or msym.startswith("XAU")) and not dry and not self.runner_mode:
             return False, "SHADOW_OBSERVE_ONLY_XAUUSDT"
 
         # Orthogonal Multi-Entry Rule (Q2): max 2 active legs per symbol, distinct setup families ONLY
@@ -1293,6 +1373,23 @@ class LiqFpLiveEngine:
             return False, f"MAX_PER_SYM_REACHED_{msym}"
         if any(str((pos_trail_map.get(str(x.get("ticket", ""))) or {}).get("setup_type", "WALL_LIM")) == setup_fam for x in sym_active):
             return False, f"DUPLICATE_SETUP_FAMILY_{msym}_{setup_fam}"
+
+        # Sector-balanced correlation guard when sector taxonomy is active
+        setup_sector = str((self.universe.get(str(setup.get("sym", ""))) or {}).get("sector") or "")
+        if setup_sector and setup_sector in SECTOR_CAPS:
+            mt5_to_sector: dict[str, str] = {}
+            for _uk, _us in self.universe.items():
+                _sec = str(_us.get("sector") or "")
+                if _sec:
+                    mt5_to_sector[str(_us.get("mt5", ""))] = _sec
+                    for _c in (_us.get("mt5_candidates") or []):
+                        mt5_to_sector[str(_c)] = _sec
+            sector_cnt = sum(
+                1 for x in (existing_pos + existing_orders)
+                if mt5_to_sector.get(str(x.get("symbol", ""))) == setup_sector
+            )
+            if sector_cnt >= SECTOR_CAPS[setup_sector]:
+                return False, f"SECTOR_CAP_REACHED_{setup_sector}_{sector_cnt}"
 
         eq_cap = min(float(HARD_CAP_USD), equity_usd * 0.01)
         engine_committed = sum(
@@ -1474,7 +1571,11 @@ class LiqFpLiveEngine:
                     last_cts = cur_tf_cts
                     fav_px = float(tq.get("low") if is_short else tq.get("high")) or cur_px
 
-            if "chandelier" in t_rule.lower():
+            if "step_lock" in t_rule.lower():
+                new_sl_raw, max_r, new_best, phase = compute_step_lock_runner_sl(
+                    side, entry, orig_sl, cur_sl, best_px, closed_atr, fav_px, max_r_seen=prev_max_r,
+                )
+            elif "chandelier" in t_rule.lower():
                 new_sl_raw, max_r, new_best, phase = compute_chandelier_trail_sl(
                     side, entry, orig_sl, cur_sl, best_px, closed_atr, fav_px, max_r_seen=prev_max_r,
                 )
@@ -1485,7 +1586,7 @@ class LiqFpLiveEngine:
 
             new_sl = round(new_sl_raw, digits)
             # Q-9: Hold stop instead of parking inside an active 1H/4H liquidation wall band
-            if "chandelier" in t_rule.lower() and z_map and bsym in z_map:
+            if ("chandelier" in t_rule.lower() or "step_lock" in t_rule.lower()) and z_map and bsym in z_map:
                 z_obj = z_map[bsym]
                 w_key = "topShorts" if is_short else "topLongs"
                 walls_cands = []
@@ -1655,11 +1756,15 @@ class LiqFpLiveEngine:
         except Exception:
             mdl = None
         is_v3 = bool(mdl is not None and mdl.get("version") == "liq_fp_ensemble_v3")
-        tf_map = ASSET_TFS_V3 if is_v3 else (
-            {"BTCUSDT": [("4H", 14400), ("1H", 3600)], "ETHUSDT": [("4H", 14400), ("1H", 3600)], "SOLUSDT": [("4H", 14400), ("1H", 3600)], "XAUUSDT": [("4H", 14400)]}
-            if (self.setup_allowlist and self.setup_allowlist <= {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"})
-            else ASSET_TFS
-        )
+        pure_runner_setups = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT", "EMA_SHELF_LIQ_BOUNCE"}
+        is_pure_mode = bool(self.setup_allowlist and self.setup_allowlist <= pure_runner_setups)
+        if is_pure_mode or len(self.universe) > len(ASSET_TFS_V3):
+            tf_map = {
+                s_k: ([("4H", 14400)] if s_k in ("XAUUSDT", "XAGUSDT", "XPTUSDT", "CLUSDT") else [("4H", 14400), ("1H", 3600)])
+                for s_k in self.universe
+            }
+        else:
+            tf_map = ASSET_TFS_V3 if is_v3 else ASSET_TFS
         setups: list[dict[str, Any]] = []
         regimes: dict[str, str] = {}
         last_bars = self.state.get("last_bar_ts") or {}
@@ -1688,7 +1793,7 @@ class LiqFpLiveEngine:
             btc_4h = []
 
         for bsym, spec in self.universe.items():
-            msym = spec["mt5"]
+            msym = _resolve_mt5_symbol(self.mt5, spec) if (self.mt5 is not None and acc_match) else str(spec.get("mt5", bsym))
             sp_bps = float(spec["default_sp_bps"])
             try:
                 if self.mt5 is not None and acc_match:
@@ -1731,12 +1836,14 @@ class LiqFpLiveEngine:
                         bsym, tf_sec, bars, oi_vals,
                         now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=equity or 2466.0,
                     )]
-                elif is_v3 or (mdl is None and self.setup_allowlist and self.setup_allowlist <= {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"}):
+                elif is_v3 or (mdl is None and is_pure_mode):
                     cands = evaluate_closed_candidates_v3(
                         bsym, tf_sec, bars, oi_vals,
                         now_ts=now, sp_bps=sp_bps, htf_bars=htf,
                         btc_ref=(None if bsym == "BTCUSDT" else btc_ref),
                         bundle=mdl, equity_usd=equity or 2500.0,
+                        runner_mode=self.runner_mode,
+                        universe_map=self.universe,
                     )
                 else:
                     cands = evaluate_closed_candidates_multi_tf(
