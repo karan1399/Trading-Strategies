@@ -969,9 +969,16 @@ def fetch_closed_tf_bars_and_oi(
     ff = BINANCE_FP_DIR / f"{bsym}_funding_8h.parquet"
 
     bars_map: dict[int, dict[str, Any]] = {}
+    cache_fp = BINANCE_FP_DIR / "cache" / f"{bsym}_{'2h' if tf_sec == 7200 else '4h'}.parquet"
     max_t_pq = 0
     if kf.exists():
         max_t_pq = int(con.execute(f'SELECT MAX(bar_1m) FROM "{kf}"').fetchone()[0] or 0)
+    elif cache_fp.exists():
+        max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{cache_fp}"').fetchone()[0] or 0)
+    elif mf.exists():
+        max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{mf}"').fetchone()[0] or 0)
+    elif ff.exists():
+        max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{ff}"').fetchone()[0] or 0)
     anchor_pq = min(cutoff, max_t_pq) if max_t_pq > 0 else cutoff
     min_t = max(0, anchor_pq - days * 86400)
 
@@ -995,7 +1002,6 @@ def fetch_closed_tf_bars_and_oi(
             }
 
     # Overlay CoinGlass Footprint cached features (4H/2H) cleanly for exact train/live alignment
-    cache_fp = BINANCE_FP_DIR / "cache" / f"{bsym}_{'2h' if tf_sec == 7200 else '4h'}.parquet"
     if tf_sec in (7200, 14400) and cache_fp.exists():
         try:
             fp_cols = (
@@ -1025,6 +1031,25 @@ def fetch_closed_tf_bars_and_oi(
                     "vwz48": float(r.vwz48) if r.vwz48 == r.vwz48 else None,
                 })
                 bars_map[bt] = cur
+        except Exception:
+            pass
+    elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_fp.exists():
+        # Synthesize HTF (e.g. D1 = 86400s) from tracked 4H footprint cache when 1m parquet is absent
+        try:
+            drows = con.execute(f"""
+                SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
+                       FIRST(o ORDER BY ts), MAX(h), MIN(l), LAST(c ORDER BY ts),
+                       SUM(v * c), SUM(v), SUM(bv)
+                FROM "{cache_fp}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
+            """).fetchall()
+            for r in drows:
+                bts = int(r[0])
+                bars_map[bts] = {
+                    "ts": bts, "close_ts": bts + tf_sec, "time": bts,
+                    "o": float(r[1]), "h": float(r[2]), "l": float(r[3]), "c": float(r[4]),
+                    "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]),
+                    "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
+                }
         except Exception:
             pass
 
@@ -2122,6 +2147,7 @@ def simulate_replay(
                 continue
             arr = compute_unified_arrays(bars, ois, btc_ref=(None if sym == "BTCUSDT" else btc_ref), tf_sec=tf_sec) if is_v3 else compute_tf_arrays(bars, ois)
             snaps = arr["piv_walls"] if is_v3 else compute_causal_walls_4h(bars, ois)[1]
+            synth_wt = predict_tf_direct_liquidations(bars, ois, tf_sec=tf_sec, oi_is_coin=True) if is_v3 else None
 
             bars_per_day = max(1, 86400 // tf_sec)
             start_i = max(250, len(bars) - days * bars_per_day)
@@ -2136,9 +2162,22 @@ def simulate_replay(
                 walls = snaps[i] or []
                 px = float(arr["cl"][i])
 
+                wt_cands_i: list[dict[str, Any]] = []
                 if is_v3:
                     d, regime, poc_trap_i, raw_v3 = _extract_v3_setups_at(sym, tf_name, tf_sec, bars, arr, i, sp_frac)
-                    cands_i = [(f, w, e, m == "MARKET", t, sp_p) for f, sp_p, w, e, m, t in raw_v3]
+                    cands_i = [(f, w, e, m == "MARKET", t, sp_p, None) for f, sp_p, w, e, m, t in raw_v3]
+                    if synth_wt is not None:
+                        wt_cands_i = extract_wt_liq_cont_setups_at(sym, tf_name, tf_sec, bars, synth_wt, i, sp_frac)
+                        for wc in wt_cands_i:
+                            cands_i.append((
+                                wc["setup_type"],
+                                {"price": float(wc["entry"]), "side": wc["side"], "norm": float(wc["norm"]), "born": i},
+                                float(wc["entry"]),
+                                wc["order_type"] == "MARKET",
+                                int(wc.get("ttl_h", 24)) * 3600,
+                                float(wc["sl_pct"]),
+                                wc,
+                            ))
                 else:
                     d = -1 if px < float(arr["e233"][i]) else 1
                     regime = "long" if d == 1 else "short"
@@ -2155,11 +2194,11 @@ def simulate_replay(
                     if tf_name == "4H":
                         wlist = [w for w in walls if w["side"] == regime and float(w.get("norm", 0.0)) >= 0.50]
                         if wlist and 0.004 <= d * (px - float(wlist[0]["price"])) / max(px, 1e-12) <= 0.06:
-                            cands_i.append(("WALL_LIM", wlist[0], float(wlist[0]["price"]), False, ttl_sec, sl_pct))
+                            cands_i.append(("WALL_LIM", wlist[0], float(wlist[0]["price"]), False, ttl_sec, sl_pct, None))
                     if tf_name in ("4H", "1H") and (d * bd_pct > 0.05) and (doi6 > 0.002):
                         for wo in (snaps[i - 1] or []):
                             if wo["side"] == opp_reg and ((d == -1 and float(bars[i]["l"]) <= float(wo["price"])) or (d == 1 and float(bars[i]["h"]) >= float(wo["price"]))):
-                                cands_i.append(("CASCADE_MOM", wo, px, True, tf_sec, sl_pct)); break
+                                cands_i.append(("CASCADE_MOM", wo, px, True, tf_sec, sl_pct, None)); break
                     if tf_name in ("15m", "1H"):
                         b_prev = bars[i - 1]
                         pv_vol = max(float(b_prev.get("vol", 0.0) or 0.0), 1e-12)
@@ -2169,7 +2208,7 @@ def simulate_replay(
                         ):
                             ent_t = (px + 0.35 * (float(b_prev["h"]) - px)) if d == -1 else (px - 0.35 * (px - float(b_prev["l"])))
                             nw = [w for w in walls if w["side"] == regime and abs(float(w["price"]) - ent_t) / max(ent_t, 1e-12) <= 0.015]
-                            cands_i.append(("FP_TRAP", {"price": ent_t, "side": regime, "norm": float(nw[0]["norm"]) if nw else 0.40, "born": i}, ent_t, False, tf_sec * 4, sl_pct))
+                            cands_i.append(("FP_TRAP", {"price": ent_t, "side": regime, "norm": float(nw[0]["norm"]) if nw else 0.40, "born": i}, ent_t, False, tf_sec * 4, sl_pct, None))
 
                 if not cands_i:
                     if i == len(bars) - 1:
@@ -2191,30 +2230,45 @@ def simulate_replay(
                 mtf_s = 1.0 if (h_idx >= 235 and ((d > 0 and htf_cl[h_idx] > htf_e[h_idx]) or (d < 0 and htf_cl[h_idx] < htf_e[h_idx]))) else -1.0
                 ext = [] if is_v3 else extract_1m_fp_extras(bars, arr, i, d, tf_sec)
 
-                for styp, chosen, entry, is_mkt, c_ttl, sl_p_i in cands_i:
-                    sl_px = entry * (1.0 - d * sl_p_i)
-                    tp_px = entry * (1.0 + d * r_mult * sl_p_i)
-                    if is_v3:
-                        vec36, seq16 = extract_unified_features_at(arr, i, d, chosen, sl_p_i, sp_frac, mtf_stack=mtf_s)
+                for styp, chosen, entry, is_mkt, c_ttl, sl_p_i, wc_override in cands_i:
+                    cand_regime = str(wc_override["side"]) if wc_override is not None else regime
+                    cand_d = 1 if cand_regime == "long" else -1
+                    cand_rmult = float(wc_override["r_mult"]) if wc_override is not None else r_mult
+                    cand_trail = str(wc_override["trail_rule"]) if wc_override is not None else exit_mode
+                    sl_px = float(wc_override["sl"]) if wc_override is not None else entry * (1.0 - cand_d * sl_p_i)
+                    tp_px = float(wc_override["tp"]) if wc_override is not None else entry * (1.0 + cand_d * cand_rmult * sl_p_i)
+                    if wc_override is not None:
+                        sc = {
+                            "expected_r": float(wc_override["expected_r"]),
+                            "er_thr": float(wc_override["er_thr"]),
+                            "ml_pass": bool(wc_override.get("ml_pass", True)),
+                            "confluence_votes": int(wc_override["confluence_votes"]),
+                            "total_models": int(wc_override["total_models"]),
+                            "per_model": wc_override["per_model"],
+                        }
+                        tgt_usd, _, _ = compute_er_target_risk_usd(2500.0, sc["expected_r"], sc["er_thr"], 0.0)
+                        ml_kw = {**sc, "ml_prob": sc["expected_r"], "ml_thr": sc["er_thr"], "vwz2d_c": round(float(arr["vwz2d_c"][i]), 3), "z_doi1": round(float(arr["z_doi1"][i]), 3), "vpin_rk": round(float(arr["vpin_rk"][i]), 3), "poc_trap": round(poc_trap_i, 3)}
+                    elif is_v3:
+                        vec36, seq16 = extract_unified_features_at(arr, i, cand_d, chosen, sl_p_i, sp_frac, mtf_stack=mtf_s)
                         sc = score_setup_v3(vec36, seq16, mdl, setup_type=styp)
                         tgt_usd, _, _ = compute_er_target_risk_usd(2500.0, sc["expected_r"], sc["er_thr"], 0.0)
                         ml_kw = {**sc, "ml_prob": sc["expected_r"], "ml_thr": sc["er_thr"], "vwz2d_c": round(float(arr["vwz2d_c"][i]), 3), "z_doi1": round(float(arr["z_doi1"][i]), 3), "vpin_rk": round(float(arr["vpin_rk"][i]), 3), "poc_trap": round(poc_trap_i, 3)}
                     else:
-                        f22 = extract_feature_vector(arr, i, d, chosen, sl_p_i, sp_frac, mtf_stack=mtf_s)
+                        f22 = extract_feature_vector(arr, i, cand_d, chosen, sl_p_i, sp_frac, mtf_stack=mtf_s)
                         sc = score_setup(f22 + ext, mdl, setup_type=styp) if mdl is not None else {"ml_prob": 0.65, "ml_thr": 0.40, "ml_pass": True}
                         tgt_usd, _, _ = compute_target_risk_usd(2500.0, sc["ml_prob"], sc["ml_thr"], 0.0)
                         ml_kw = sc
 
                     sig_row = {
                         "ts": cts_i, "bar_ts": bts_i, "sym": sym, "mt5_symbol": meta["mt5"],
-                        "tf": tf_name, "tf_sec": tf_sec, "setup_type": styp, "side": regime,
-                        "entry": entry, "sl": sl_px, "tp": tp_px, "r_mult": r_mult,
+                        "tf": tf_name, "tf_sec": tf_sec, "setup_type": styp, "side": cand_regime,
+                        "entry": entry, "sl": sl_px, "tp": tp_px, "r_mult": cand_rmult,
                         "norm": float(chosen["norm"]), **ml_kw, "target_risk_usd": tgt_usd,
-                        "trail_rule": exit_mode, "shadow_observe": is_shadow,
+                        "trail_rule": cand_trail, "shadow_observe": is_shadow,
                         "status": "SHADOW_OBSERVE" if (is_shadow and sc["ml_pass"]) else ("SIM_ML_STAGED" if sc["ml_pass"] else "SIM_ML_FILTERED"),
                     }
                     if i == len(bars) - 1:
-                        latest_setups.append({**sig_row, "close": px, "ema233": round(float(arr["e233"][i]), 6), "regime": regime, "sl_pct": round(sl_p_i, 5), "walls_count": len(walls), "top_walls": walls[:3], "status": "SHADOW_OBSERVE" if (is_shadow and sc["ml_pass"]) else "READY_SETUP"})
+                        latest_setups.append({**sig_row, "close": px, "ema233": round(float(arr["e233"][i]), 6), "regime": cand_regime, "sl_pct": round(sl_p_i, 5), "walls_count": len(walls), "top_walls": walls[:3], "status": "SHADOW_OBSERVE" if (is_shadow and sc["ml_pass"]) else "READY_SETUP"})
                     if bts_i < busy_until:
                         continue
                     all_signals.append(sig_row)
@@ -2226,7 +2280,7 @@ def simulate_replay(
                                 if int(bars[k]["ts"]) > cts_i + c_ttl:
                                     break
                                 hi, lo = float(bars[k]["h"]), float(bars[k]["l"])
-                                if (regime == "short" and hi >= entry) or (regime == "long" and lo <= entry):
+                                if (cand_regime == "short" and hi >= entry) or (cand_regime == "long" and lo <= entry):
                                     filled = True; fill_k = k; break
                         if filled and fill_k >= 0:
                             cur_sl = sl_px; max_r = 0.0; best_p = entry; risk_d = abs(entry - sl_px); ret_r = None
@@ -2235,25 +2289,25 @@ def simulate_replay(
                             for k in range(fill_k, len(bars)):
                                 b_ts = int(bars[k]["ts"])
                                 if b_ts - f_ts > max_hold_sec:
-                                    ret_r = ((float(bars[k]["c"]) - entry) * d) / max(risk_d, 1e-9) - (sp_frac / max(sl_p_i, 1e-9))
+                                    ret_r = ((float(bars[k]["c"]) - entry) * cand_d) / max(risk_d, 1e-9) - (sp_frac / max(sl_p_i, 1e-9))
                                     ex_ts = int(bars[k]["close_ts"]); break
                                 hi, lo = float(bars[k]["h"]), float(bars[k]["l"])
                                 if k > fill_k:
-                                    if regime == "short":
+                                    if cand_regime == "short":
                                         if hi >= cur_sl:
                                             ret_r = (entry - cur_sl) / max(risk_d, 1e-9) - (sp_frac / max(sl_p_i, 1e-9)); ex_ts = int(bars[k]["close_ts"]); break
                                         if lo <= tp_px:
-                                            ret_r = r_mult - (sp_frac / max(sl_p_i, 1e-9)); ex_ts = int(bars[k]["close_ts"]); break
+                                            ret_r = cand_rmult - (sp_frac / max(sl_p_i, 1e-9)); ex_ts = int(bars[k]["close_ts"]); break
                                     else:
                                         if lo <= cur_sl:
                                             ret_r = (cur_sl - entry) / max(risk_d, 1e-9) - (sp_frac / max(sl_p_i, 1e-9)); ex_ts = int(bars[k]["close_ts"]); break
                                         if hi >= tp_px:
-                                            ret_r = r_mult - (sp_frac / max(sl_p_i, 1e-9)); ex_ts = int(bars[k]["close_ts"]); break
-                                if "CHANDELIER" in exit_mode.upper():
-                                    fav_p = lo if regime == "short" else hi
-                                    cur_sl, max_r, best_p, _ = compute_chandelier_trail_sl(regime, entry, sl_px, cur_sl, best_p, float(arr["atr14"][k]), fav_p, max_r_seen=max_r)
+                                            ret_r = cand_rmult - (sp_frac / max(sl_p_i, 1e-9)); ex_ts = int(bars[k]["close_ts"]); break
+                                if "CHANDELIER" in cand_trail.upper():
+                                    fav_p = lo if cand_regime == "short" else hi
+                                    cur_sl, max_r, best_p, _ = compute_chandelier_trail_sl(cand_regime, entry, sl_px, cur_sl, best_p, float(arr["atr14"][k]), fav_p, max_r_seen=max_r)
                                 else:
-                                    cur_sl, max_r, _ = compute_be15_trail_sl(regime, entry, sl_px, cur_sl, hi, lo, max_r)
+                                    cur_sl, max_r, _ = compute_be15_trail_sl(cand_regime, entry, sl_px, cur_sl, hi, lo, max_r)
                             busy_until = ex_ts
                             sim_trades.append({**sig_row, "_resolved_r": ret_r})
 

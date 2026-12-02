@@ -449,6 +449,14 @@ export function mountLegendCharts(
                   ctx.restore();
                 }
 
+                // Shared 2D collision registry across Signal Pills (SDIV/EXH/ABS/TRAP), Key Levels, PINs, Whales, & Icebergs
+                const usedBeamBoxes: { x0: number; x1: number; y: number; halfH?: number }[] = [];
+                const boxesOverlap = (x0: number, x1: number, y: number, halfH: number, padX = 4, padY = 2) =>
+                  usedBeamBoxes.some((b) => {
+                    const bh = b.halfH ?? 9;
+                    return !(x1 + padX < b.x0 || x0 - padX > b.x1) && Math.abs(b.y - y) < (halfH + bh + padY);
+                  });
+
                 // 3b. Rounded Signal Pill Badges
                 if (s.showSignals && s.sigData?.signals?.length && visCount <= 135) {
                   const candles = d.candles;
@@ -502,6 +510,7 @@ export function mountLegendCharts(
                     }
                     if (py < 12 || py > H - 12) continue;
                     boxes.push({ x0, x1, y: py });
+                    usedBeamBoxes.push({ x0, x1, y: py, halfH: ph / 2 + 1 });
                     ctx.fillStyle = bgCol;
                     ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 4); ctx.fill();
                     ctx.fillStyle = "#060913";
@@ -582,6 +591,7 @@ export function mountLegendCharts(
                     const tw = ctx.measureText(tag).width;
                     const boxY = aboveLine ? Math.max(6, yk - 14) : Math.min(H - 16, yk + 3);
                     const tx = boxY < 86 ? Math.max(280, Math.min(wallMaxX - tw - 10, wallMaxX * 0.62)) : 12;
+                    usedBeamBoxes.push({ x0: tx - 3, x1: tx + tw + 3, y: boxY + 6.5, halfH: 7 });
                     ctx.fillStyle = "rgba(6, 9, 19, 0.82)"; ctx.fillRect(tx - 3, boxY, tw + 6, 13);
                     ctx.fillStyle = color; ctx.textAlign = "left"; ctx.textBaseline = "middle";
                     ctx.fillText(tag, tx, boxY + 6.5);
@@ -602,7 +612,6 @@ export function mountLegendCharts(
                   if (seenPin.has(k) || hit.sym !== s.sym) continue;
                   drawTargets.push({ key: k, price: hit.price, side: hit.side, label: `${hit.label} HIT ${hit.hitUtc}`, usd: hit.usd, isHit: true, isPinned: false });
                 }
-                const usedBeamBoxes: { x0: number; x1: number; y: number }[] = [];
                 if (drawTargets.length) {
                   ctx.save(); ctx.font = "700 10px ui-monospace, monospace"; ctx.textBaseline = "middle";
                   for (const t of drawTargets) {
@@ -617,7 +626,7 @@ export function mountLegendCharts(
                     const tag = `PIN · ${t.label}`;
                     const tw = ctx.measureText(tag).width;
                     const tx = Math.max(12, wallMaxX - tw - 20);
-                    usedBeamBoxes.push({ x0: tx, x1: tx + tw + 12, y: yk });
+                    usedBeamBoxes.push({ x0: tx, x1: tx + tw + 12, y: yk, halfH: 9 });
                     ctx.fillStyle = "rgba(6, 9, 19, 0.94)";
                     ctx.beginPath(); ctx.roundRect(tx, yk - 8.5, tw + 10, 17, 4); ctx.fill();
                     ctx.strokeStyle = beamCol; ctx.lineWidth = 1.0; ctx.stroke();
@@ -627,7 +636,7 @@ export function mountLegendCharts(
                   ctx.restore();
                 }
 
-                // 7. Live Hyperliquid / Hyperdash Whale Resting Orders (Clean Horizontal Price Lines Only — Zero Bubbles)
+                // 7. Live Hyperliquid / Hyperdash Whale Resting Orders (Viewport-Adaptive & De-Conflicted vs SDIV/EXH/Icebergs)
                 if (s.showWhaleOrders && s.whalesData?.orders?.length) {
                   const filt = s.whalesData.orders.filter((w) => {
                     if (w.sym !== s.sym) return false;
@@ -635,62 +644,113 @@ export function mountLegendCharts(
                     if (w.styleTag === "TPSL") return false;
                     if (s.whalesFilter === "named" && !w.hasName) return false;
                     if (s.whalesFilter === "dir" && w.styleTag !== "DIR") return false;
+                    if (s.whalesFilter === "smart" && (w.styleTag !== "DIR" || !(w.isSmartMoney || w.allTimePnlUsd > 0))) return false;
                     return true;
                   });
                   // Aggregate multiple clips at the same (side, price) so one crisp horizontal beam shows combined size
-                  const aggMap = new Map<string, { price: number; side: "buy" | "sell"; usd: number; count: number; who: string }>();
+                  const aggMap = new Map<string, { price: number; side: "buy" | "sell"; usd: number; count: number; who: string; isSmart: boolean }>();
                   for (const wo of filt) {
                     const gk = `${wo.side}:${wo.price.toFixed(6)}`;
                     const cur = aggMap.get(gk);
                     if (cur) {
                       cur.usd += wo.usd;
                       cur.count += 1;
+                      cur.isSmart = cur.isSmart || Boolean(wo.isSmartMoney);
                     } else {
                       aggMap.set(gk, {
                         price: wo.price,
                         side: wo.side,
                         usd: wo.usd,
                         count: 1,
-                        who: wo.displayName.length > 14 ? `${wo.displayName.slice(0, 13)}…` : wo.displayName,
+                        who: wo.displayName,
+                        isSmart: Boolean(wo.isSmartMoney),
                       });
                     }
                   }
                   const allAgg = Array.from(aggMap.values()).sort((a, b) => b.usd - a.usd);
+                  const maxPerSide = wallMaxX < 380 ? 1 : 2;
                   const whaleBeams = [
-                    ...allAgg.filter((r) => r.side === "buy").slice(0, 2),
-                    ...allAgg.filter((r) => r.side === "sell").slice(0, 2),
+                    ...allAgg.filter((r) => r.side === "buy").slice(0, maxPerSide),
+                    ...allAgg.filter((r) => r.side === "sell").slice(0, maxPerSide),
                   ];
                   if (whaleBeams.length) {
                     ctx.save();
-                    ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+                    const isUltraNarrow = wallMaxX < 380;
+                    const isCompactSplit = wallMaxX < 560;
+                    ctx.font = `700 ${isUltraNarrow ? "9px" : "9.5px"} ui-monospace, Menlo, Consolas, monospace`;
                     ctx.textBaseline = "middle";
-                    const placedLabelY: number[] = [];
                     for (const wb of whaleBeams) {
                       const rawY = p2y(wb.price);
                       if (rawY === null || rawY < 10 || rawY > H - 10) continue;
                       const isBuy = wb.side === "buy";
                       const col = isBuy ? "#00f5d4" : "#fb7185";
-                      ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.58)" : "rgba(251, 113, 133, 0.58)";
+                      ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.56)" : "rgba(251, 113, 133, 0.56)";
                       ctx.setLineDash([4, 4]);
                       ctx.lineWidth = 1.1;
                       ctx.beginPath(); ctx.moveTo(0, rawY); ctx.lineTo(wallMaxX, rawY); ctx.stroke();
                       ctx.setLineDash([]);
 
-                      if (placedLabelY.some((py) => Math.abs(py - rawY) < 18)) continue;
-                      const cntTxt = wb.count > 1 ? ` (${wb.count}x)` : "";
-                      const tag = `HL ${isBuy ? "BID" : "ASK"} ${fmtUsd(wb.usd)}${cntTxt} · ${wb.who}`;
+                      const cntTxt = wb.count > 1 && !isUltraNarrow ? ` (${wb.count}x)` : "";
+                      const whoShort = isCompactSplit
+                        ? (wb.who.length > 9 ? `${wb.who.slice(0, 8)}…` : wb.who)
+                        : (wb.who.length > 14 ? `${wb.who.slice(0, 13)}…` : wb.who);
+                      const tag = isUltraNarrow
+                        ? `HL ${isBuy ? "B" : "S"} ${fmtUsd(wb.usd)}`
+                        : `HL ${isBuy ? "BID" : "ASK"} ${fmtUsd(wb.usd)}${cntTxt} · ${whoShort}`;
                       const tw = ctx.measureText(tag).width;
-                      const boxW = tw + 10, boxH = 15;
-                      const tx = Math.max(12, Math.min(wallMaxX - boxW - 14, 14));
-                      const hitOther = usedBeamBoxes.some((b) => !(tx + boxW + 4 < b.x0 || tx - 4 > b.x1) && Math.abs(b.y - rawY) < 18);
-                      if (hitOther) continue;
-                      placedLabelY.push(rawY);
-                      usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: rawY });
+                      const boxW = tw + 10, boxH = 15, halfH = boxH / 2 + 1;
+                      const maxTx = Math.max(10, wallMaxX - boxW - 14);
+                      const candXList = Array.from(
+                        new Set(
+                          [
+                            12,
+                            Math.min(maxTx, Math.max(12, Math.round(wallMaxX * 0.34))),
+                            Math.min(maxTx, Math.max(12, Math.round(wallMaxX * 0.62))),
+                          ].filter((xv) => xv + boxW <= wallMaxX - 6),
+                        ),
+                      );
+                      const yOffsets = [0, -16, 16, -32, 32];
+                      let chosenX: number | null = null;
+                      let chosenY: number | null = null;
+                      for (const dy of yOffsets) {
+                        const py = rawY + dy;
+                        if (py < 12 || py > H - 12) continue;
+                        if (rawY < 86 && py < 86 && candXList[0] === 12 && candXList.length > 1) {
+                          // Avoid top-left Legend HUD overlay zone when split pane is short
+                          for (const cx of candXList.slice(1).concat(candXList.slice(0, 1))) {
+                            if (!boxesOverlap(cx, cx + boxW, py, halfH, 5, 2)) {
+                              chosenX = cx;
+                              chosenY = py;
+                              break;
+                            }
+                          }
+                        } else {
+                          for (const cx of candXList) {
+                            if (!boxesOverlap(cx, cx + boxW, py, halfH, 5, 2)) {
+                              chosenX = cx;
+                              chosenY = py;
+                              break;
+                            }
+                          }
+                        }
+                        if (chosenX !== null && chosenY !== null) break;
+                      }
+                      if (chosenX === null || chosenY === null) continue;
+                      usedBeamBoxes.push({ x0: chosenX, x1: chosenX + boxW, y: chosenY, halfH });
+
+                      if (Math.abs(chosenY - rawY) > 2) {
+                        ctx.strokeStyle = col;
+                        ctx.lineWidth = 0.85;
+                        ctx.beginPath();
+                        ctx.moveTo(Math.max(4, chosenX - 5), rawY);
+                        ctx.lineTo(chosenX, chosenY);
+                        ctx.stroke();
+                      }
                       ctx.fillStyle = "rgba(6, 9, 19, 0.92)";
-                      ctx.beginPath(); ctx.roundRect(tx, rawY - boxH / 2, boxW, boxH, 4); ctx.fill();
+                      ctx.beginPath(); ctx.roundRect(chosenX, chosenY - boxH / 2, boxW, boxH, 4); ctx.fill();
                       ctx.strokeStyle = col; ctx.lineWidth = 0.9; ctx.stroke();
                       ctx.fillStyle = col; ctx.textAlign = "left";
-                      ctx.fillText(tag, tx + 5, rawY + 0.5);
+                      ctx.fillText(tag, chosenX + 5, chosenY + 0.5);
                     }
                     ctx.restore();
                   }
@@ -751,16 +811,16 @@ export function mountLegendCharts(
                       ctx.lineWidth = cl.active ? 1.3 : 0.9;
                       ctx.beginPath(); ctx.moveTo(xStart, rawY); ctx.lineTo(tx, rawY); ctx.stroke(); ctx.setLineDash([]);
 
-                      // Vertical slot stepping so multiple icebergs never overlap each other or PIN lines!
+                      // Vertical slot stepping so multiple icebergs never overlap each other, Whale beams, SDIV/EXH, or PIN lines!
                       let pillY = rawY;
-                      for (let stepTry = 0; stepTry < 6; stepTry++) {
-                        const hit = usedBeamBoxes.some((b) => !(tx + boxW + 4 < b.x0 || tx - 4 > b.x1) && Math.abs(b.y - pillY) < 19);
+                      for (let stepTry = 0; stepTry < 8; stepTry++) {
+                        const hit = boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 4, 2);
                         if (!hit) break;
                         const delta = (Math.floor(stepTry / 2) + 1) * 19;
                         pillY = stepTry % 2 === 0 ? rawY - delta : rawY + delta;
                       }
-                      if (pillY < 10 || pillY > H - 10) continue;
-                      usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: pillY });
+                      if (pillY < 10 || pillY > H - 10 || boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 2, 1)) continue;
+                      usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: pillY, halfH: boxH / 2 + 1 });
 
                       // Crisp leader connector if stepped
                       if (Math.abs(pillY - rawY) > 2) {

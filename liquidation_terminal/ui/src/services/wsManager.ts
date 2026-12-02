@@ -683,6 +683,7 @@ export async function loadWhales() {
   const scope = s.whalesScope || "sym";
   const minUsd = Math.max(1000, Number(s.whalesMinUsd || 25000));
   const namedOnly = s.whalesFilter === "named" ? "1" : "0";
+  const smartOnly = s.whalesFilter === "smart" ? "1" : "0";
   const custom = s.customWhaleRaw || "";
   useTerminalStore.setState({ whalesLoading: true });
   try {
@@ -692,6 +693,7 @@ export async function loadWhales() {
       `&min_usd=${minUsd}` +
       `&limit=120` +
       `&named_only=${namedOnly}` +
+      `&smart_only=${smartOnly}` +
       `&custom=${encodeURIComponent(custom)}`;
     const resp = await fetch(url, { signal: whalesAbort.signal });
     const j = await resp.json();

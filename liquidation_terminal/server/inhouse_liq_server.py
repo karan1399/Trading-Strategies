@@ -460,10 +460,11 @@ class LiqHandler(BaseHTTPRequestHandler):
             except ValueError:
                 min_usd = 25000.0
             named_only = str(qs.get("named_only", ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            smart_only = str(qs.get("smart_only", ["0"])[0]).strip().lower() in ("1", "true", "yes")
             custom_raw = str(qs.get("custom", [""])[0])
             try:
                 payload = CACHE.get_or_build(
-                    ("whales", sym, scope, limit, int(min_usd), named_only, custom_raw[:256]),
+                    ("whales", sym, scope, limit, int(min_usd), named_only, smart_only, custom_raw[:256]),
                     ttl_s=10.0,
                     builder=lambda: fetch_live_whale_orders(
                         sym=sym,
@@ -471,6 +472,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                         min_usd=min_usd,
                         limit=limit,
                         named_only=named_only,
+                        smart_only=smart_only,
                         custom_raw=custom_raw,
                     ),
                 )

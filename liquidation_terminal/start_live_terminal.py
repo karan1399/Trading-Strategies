@@ -50,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
 def ensure_ui_built() -> None:
     ui_dir = PKG_ROOT / "ui"
     dist_js = ui_dir / "dist" / "app.js"
+    dist_css = ui_dir / "dist" / "app.css"
     watch_paths = list((ui_dir / "src").rglob("*")) + [
         ui_dir / "input.css",
         ui_dir / "index.html",
@@ -58,7 +59,13 @@ def ensure_ui_built() -> None:
         (p.stat().st_mtime for p in watch_paths if p.is_file()),
         default=0.0,
     )
-    if (not dist_js.exists()) or dist_js.stat().st_mtime < newest_src:
+    needs_build = (
+        (not dist_js.exists())
+        or (not dist_css.exists())
+        or dist_js.stat().st_mtime < newest_src
+        or dist_css.stat().st_mtime < newest_src
+    )
+    if needs_build:
         print("[Launcher] Building Legend UI bundle...", flush=True)
         subprocess.run(["node", str(ui_dir / "build.mjs")], cwd=str(ROOT), check=True)
 

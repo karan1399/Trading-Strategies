@@ -21753,6 +21753,7 @@ async function loadWhales() {
     const scope = s.whalesScope || "sym";
     const minUsd = Math.max(1000, Number(s.whalesMinUsd || 25000));
     const namedOnly = s.whalesFilter === "named" ? "1" : "0";
+    const smartOnly = s.whalesFilter === "smart" ? "1" : "0";
     const custom = s.customWhaleRaw || "";
     useTerminalStore.setState({ whalesLoading: true });
     try {
@@ -21761,6 +21762,7 @@ async function loadWhales() {
             `&min_usd=${minUsd}` +
             `&limit=120` +
             `&named_only=${namedOnly}` +
+            `&smart_only=${smartOnly}` +
             `&custom=${encodeURIComponent(custom)}`;
         const resp = await fetch(url, { signal: whalesAbort.signal });
         const j = await resp.json();
@@ -22322,6 +22324,12 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                         }
                                         ctx.restore();
                                     }
+                                    // Shared 2D collision registry across Signal Pills (SDIV/EXH/ABS/TRAP), Key Levels, PINs, Whales, & Icebergs
+                                    const usedBeamBoxes = [];
+                                    const boxesOverlap = (x0, x1, y, halfH, padX = 4, padY = 2) => usedBeamBoxes.some((b) => {
+                                        const bh = b.halfH ?? 9;
+                                        return !(x1 + padX < b.x0 || x0 - padX > b.x1) && Math.abs(b.y - y) < (halfH + bh + padY);
+                                    });
                                     // 3b. Rounded Signal Pill Badges
                                     if (s.showSignals && s.sigData?.signals?.length && visCount <= 135) {
                                         const candles = d.candles;
@@ -22383,6 +22391,7 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                             if (py < 12 || py > H - 12)
                                                 continue;
                                             boxes.push({ x0, x1, y: py });
+                                            usedBeamBoxes.push({ x0, x1, y: py, halfH: ph / 2 + 1 });
                                             ctx.fillStyle = bgCol;
                                             ctx.beginPath();
                                             ctx.roundRect(x0, py - ph / 2, pw, ph, 4);
@@ -22480,6 +22489,7 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                             const tw = ctx.measureText(tag).width;
                                             const boxY = aboveLine ? Math.max(6, yk - 14) : Math.min(H - 16, yk + 3);
                                             const tx = boxY < 86 ? Math.max(280, Math.min(wallMaxX - tw - 10, wallMaxX * 0.62)) : 12;
+                                            usedBeamBoxes.push({ x0: tx - 3, x1: tx + tw + 3, y: boxY + 6.5, halfH: 7 });
                                             ctx.fillStyle = "rgba(6, 9, 19, 0.82)";
                                             ctx.fillRect(tx - 3, boxY, tw + 6, 13);
                                             ctx.fillStyle = color;
@@ -22503,7 +22513,6 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                             continue;
                                         drawTargets.push({ key: k, price: hit.price, side: hit.side, label: `${hit.label} HIT ${hit.hitUtc}`, usd: hit.usd, isHit: true, isPinned: false });
                                     }
-                                    const usedBeamBoxes = [];
                                     if (drawTargets.length) {
                                         ctx.save();
                                         ctx.font = "700 10px ui-monospace, monospace";
@@ -22526,7 +22535,7 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                             const tag = `PIN · ${t.label}`;
                                             const tw = ctx.measureText(tag).width;
                                             const tx = Math.max(12, wallMaxX - tw - 20);
-                                            usedBeamBoxes.push({ x0: tx, x1: tx + tw + 12, y: yk });
+                                            usedBeamBoxes.push({ x0: tx, x1: tx + tw + 12, y: yk, halfH: 9 });
                                             ctx.fillStyle = "rgba(6, 9, 19, 0.94)";
                                             ctx.beginPath();
                                             ctx.roundRect(tx, yk - 8.5, tw + 10, 17, 4);
@@ -22540,7 +22549,7 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                         }
                                         ctx.restore();
                                     }
-                                    // 7. Live Hyperliquid / Hyperdash Whale Resting Orders (Clean Horizontal Price Lines Only — Zero Bubbles)
+                                    // 7. Live Hyperliquid / Hyperdash Whale Resting Orders (Viewport-Adaptive & De-Conflicted vs SDIV/EXH/Icebergs)
                                     if (s.showWhaleOrders && s.whalesData?.orders?.length) {
                                         const filt = s.whalesData.orders.filter((w) => {
                                             if (w.sym !== s.sym)
@@ -22553,6 +22562,8 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                                 return false;
                                             if (s.whalesFilter === "dir" && w.styleTag !== "DIR")
                                                 return false;
+                                            if (s.whalesFilter === "smart" && (w.styleTag !== "DIR" || !(w.isSmartMoney || w.allTimePnlUsd > 0)))
+                                                return false;
                                             return true;
                                         });
                                         // Aggregate multiple clips at the same (side, price) so one crisp horizontal beam shows combined size
@@ -22563,6 +22574,7 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                             if (cur) {
                                                 cur.usd += wo.usd;
                                                 cur.count += 1;
+                                                cur.isSmart = cur.isSmart || Boolean(wo.isSmartMoney);
                                             }
                                             else {
                                                 aggMap.set(gk, {
@@ -22570,27 +22582,30 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                                     side: wo.side,
                                                     usd: wo.usd,
                                                     count: 1,
-                                                    who: wo.displayName.length > 14 ? `${wo.displayName.slice(0, 13)}…` : wo.displayName,
+                                                    who: wo.displayName,
+                                                    isSmart: Boolean(wo.isSmartMoney),
                                                 });
                                             }
                                         }
                                         const allAgg = Array.from(aggMap.values()).sort((a, b) => b.usd - a.usd);
+                                        const maxPerSide = wallMaxX < 380 ? 1 : 2;
                                         const whaleBeams = [
-                                            ...allAgg.filter((r) => r.side === "buy").slice(0, 2),
-                                            ...allAgg.filter((r) => r.side === "sell").slice(0, 2),
+                                            ...allAgg.filter((r) => r.side === "buy").slice(0, maxPerSide),
+                                            ...allAgg.filter((r) => r.side === "sell").slice(0, maxPerSide),
                                         ];
                                         if (whaleBeams.length) {
                                             ctx.save();
-                                            ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+                                            const isUltraNarrow = wallMaxX < 380;
+                                            const isCompactSplit = wallMaxX < 560;
+                                            ctx.font = `700 ${isUltraNarrow ? "9px" : "9.5px"} ui-monospace, Menlo, Consolas, monospace`;
                                             ctx.textBaseline = "middle";
-                                            const placedLabelY = [];
                                             for (const wb of whaleBeams) {
                                                 const rawY = p2y(wb.price);
                                                 if (rawY === null || rawY < 10 || rawY > H - 10)
                                                     continue;
                                                 const isBuy = wb.side === "buy";
                                                 const col = isBuy ? "#00f5d4" : "#fb7185";
-                                                ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.58)" : "rgba(251, 113, 133, 0.58)";
+                                                ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.56)" : "rgba(251, 113, 133, 0.56)";
                                                 ctx.setLineDash([4, 4]);
                                                 ctx.lineWidth = 1.1;
                                                 ctx.beginPath();
@@ -22598,28 +22613,71 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                                 ctx.lineTo(wallMaxX, rawY);
                                                 ctx.stroke();
                                                 ctx.setLineDash([]);
-                                                if (placedLabelY.some((py) => Math.abs(py - rawY) < 18))
-                                                    continue;
-                                                const cntTxt = wb.count > 1 ? ` (${wb.count}x)` : "";
-                                                const tag = `HL ${isBuy ? "BID" : "ASK"} ${fmtUsd(wb.usd)}${cntTxt} · ${wb.who}`;
+                                                const cntTxt = wb.count > 1 && !isUltraNarrow ? ` (${wb.count}x)` : "";
+                                                const whoShort = isCompactSplit
+                                                    ? (wb.who.length > 9 ? `${wb.who.slice(0, 8)}…` : wb.who)
+                                                    : (wb.who.length > 14 ? `${wb.who.slice(0, 13)}…` : wb.who);
+                                                const tag = isUltraNarrow
+                                                    ? `HL ${isBuy ? "B" : "S"} ${fmtUsd(wb.usd)}`
+                                                    : `HL ${isBuy ? "BID" : "ASK"} ${fmtUsd(wb.usd)}${cntTxt} · ${whoShort}`;
                                                 const tw = ctx.measureText(tag).width;
-                                                const boxW = tw + 10, boxH = 15;
-                                                const tx = Math.max(12, Math.min(wallMaxX - boxW - 14, 14));
-                                                const hitOther = usedBeamBoxes.some((b) => !(tx + boxW + 4 < b.x0 || tx - 4 > b.x1) && Math.abs(b.y - rawY) < 18);
-                                                if (hitOther)
+                                                const boxW = tw + 10, boxH = 15, halfH = boxH / 2 + 1;
+                                                const maxTx = Math.max(10, wallMaxX - boxW - 14);
+                                                const candXList = Array.from(new Set([
+                                                    12,
+                                                    Math.min(maxTx, Math.max(12, Math.round(wallMaxX * 0.34))),
+                                                    Math.min(maxTx, Math.max(12, Math.round(wallMaxX * 0.62))),
+                                                ].filter((xv) => xv + boxW <= wallMaxX - 6)));
+                                                const yOffsets = [0, -16, 16, -32, 32];
+                                                let chosenX = null;
+                                                let chosenY = null;
+                                                for (const dy of yOffsets) {
+                                                    const py = rawY + dy;
+                                                    if (py < 12 || py > H - 12)
+                                                        continue;
+                                                    if (rawY < 86 && py < 86 && candXList[0] === 12 && candXList.length > 1) {
+                                                        // Avoid top-left Legend HUD overlay zone when split pane is short
+                                                        for (const cx of candXList.slice(1).concat(candXList.slice(0, 1))) {
+                                                            if (!boxesOverlap(cx, cx + boxW, py, halfH, 5, 2)) {
+                                                                chosenX = cx;
+                                                                chosenY = py;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    else {
+                                                        for (const cx of candXList) {
+                                                            if (!boxesOverlap(cx, cx + boxW, py, halfH, 5, 2)) {
+                                                                chosenX = cx;
+                                                                chosenY = py;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (chosenX !== null && chosenY !== null)
+                                                        break;
+                                                }
+                                                if (chosenX === null || chosenY === null)
                                                     continue;
-                                                placedLabelY.push(rawY);
-                                                usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: rawY });
+                                                usedBeamBoxes.push({ x0: chosenX, x1: chosenX + boxW, y: chosenY, halfH });
+                                                if (Math.abs(chosenY - rawY) > 2) {
+                                                    ctx.strokeStyle = col;
+                                                    ctx.lineWidth = 0.85;
+                                                    ctx.beginPath();
+                                                    ctx.moveTo(Math.max(4, chosenX - 5), rawY);
+                                                    ctx.lineTo(chosenX, chosenY);
+                                                    ctx.stroke();
+                                                }
                                                 ctx.fillStyle = "rgba(6, 9, 19, 0.92)";
                                                 ctx.beginPath();
-                                                ctx.roundRect(tx, rawY - boxH / 2, boxW, boxH, 4);
+                                                ctx.roundRect(chosenX, chosenY - boxH / 2, boxW, boxH, 4);
                                                 ctx.fill();
                                                 ctx.strokeStyle = col;
                                                 ctx.lineWidth = 0.9;
                                                 ctx.stroke();
                                                 ctx.fillStyle = col;
                                                 ctx.textAlign = "left";
-                                                ctx.fillText(tag, tx + 5, rawY + 0.5);
+                                                ctx.fillText(tag, chosenX + 5, chosenY + 0.5);
                                             }
                                             ctx.restore();
                                         }
@@ -22682,18 +22740,18 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                                 ctx.lineTo(tx, rawY);
                                                 ctx.stroke();
                                                 ctx.setLineDash([]);
-                                                // Vertical slot stepping so multiple icebergs never overlap each other or PIN lines!
+                                                // Vertical slot stepping so multiple icebergs never overlap each other, Whale beams, SDIV/EXH, or PIN lines!
                                                 let pillY = rawY;
-                                                for (let stepTry = 0; stepTry < 6; stepTry++) {
-                                                    const hit = usedBeamBoxes.some((b) => !(tx + boxW + 4 < b.x0 || tx - 4 > b.x1) && Math.abs(b.y - pillY) < 19);
+                                                for (let stepTry = 0; stepTry < 8; stepTry++) {
+                                                    const hit = boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 4, 2);
                                                     if (!hit)
                                                         break;
                                                     const delta = (Math.floor(stepTry / 2) + 1) * 19;
                                                     pillY = stepTry % 2 === 0 ? rawY - delta : rawY + delta;
                                                 }
-                                                if (pillY < 10 || pillY > H - 10)
+                                                if (pillY < 10 || pillY > H - 10 || boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 2, 1))
                                                     continue;
-                                                usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: pillY });
+                                                usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: pillY, halfH: boxH / 2 + 1 });
                                                 // Crisp leader connector if stepped
                                                 if (Math.abs(pillY - rawY) > 2) {
                                                     ctx.strokeStyle = col;
@@ -44190,6 +44248,12 @@ function venueShort(v) {
         default: return v.toUpperCase().slice(0, 4);
     }
 }
+function fmtSignedUsd(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || Math.abs(n) < 1)
+        return "$0";
+    return `${n >= 0 ? "+" : "-"}${fmtUsd(Math.abs(n))}`;
+}
 const RightOrderFlowDock = ({ chartCtrl }) => {
     const s = useTerminalStore();
     const [domDepthMode, setDomDepthMode] = (0,react.useState)("usd");
@@ -44274,6 +44338,8 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
                 return false;
             if (s.whalesFilter === "dir" && w.styleTag !== "DIR")
                 return false;
+            if (s.whalesFilter === "smart" && (w.styleTag !== "DIR" || !(w.isSmartMoney || w.allTimePnlUsd > 0)))
+                return false;
             return true;
         });
     }, [s.whalesData, s.whalesMinUsd, s.whalesFilter]);
@@ -44281,6 +44347,8 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
         const rows = s.whalesData?.wallets || [];
         return rows.filter((w) => {
             if (s.whalesFilter === "named" && !w.hasName)
+                return false;
+            if (s.whalesFilter === "smart" && !(w.isSmartMoney || w.allTimePnlUsd > 0))
                 return false;
             return true;
         });
@@ -44407,20 +44475,23 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
                                     }, className: "relative flex items-center justify-between px-2 py-[2.5px] rounded cursor-pointer hover:bg-white/[0.04] overflow-hidden", children: [(0,jsx_runtime.jsx)("div", { className: "absolute right-0 top-0 bottom-0 bg-[#ff3b6b]/20", style: { width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` } }), (0,jsx_runtime.jsx)("span", { className: "relative z-10 font-bold text-[#ff8aa6]", children: fmtPx(lvl.price) }), domDepthMode === "usd" ? ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-2", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#eef4ff] font-bold", children: fmtUsd(lvl.totalUsd) }), (0,jsx_runtime.jsx)("span", { className: "text-[#64789c] w-12 text-right", children: fmtUsd(lvl.cumUsd) })] })) : ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: ["BN ", fmtUsd(lvl.bnUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["OK ", fmtUsd(lvl.okxUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["BY ", fmtUsd(lvl.bybUsd)] })] }))] }, `a-${lvl.price}`))), (0,jsx_runtime.jsxs)("div", { className: "my-1 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/30 flex items-center justify-between text-[10.5px]", children: [(0,jsx_runtime.jsxs)("span", { className: "font-bold text-[#eef4ff]", children: ["MID $", fmtPx(dom.midPrice)] }), (0,jsx_runtime.jsxs)("span", { className: "text-sky-300", children: ["Spread ", dom.spreadBps.toFixed(2), " bps"] })] }), dom.bids.slice(0, 14).map((lvl) => ((0,jsx_runtime.jsxs)("div", { onClick: () => {
                                         s.pinLevel(`dom:${lvl.price}`, lvl.price, "long", "DOM BID WALL", lvl.totalUsd, ["L2"]);
                                         chartCtrl.current?.redraw();
-                                    }, className: "relative flex items-center justify-between px-2 py-[2.5px] rounded cursor-pointer hover:bg-white/[0.04] overflow-hidden", children: [(0,jsx_runtime.jsx)("div", { className: "absolute right-0 top-0 bottom-0 bg-[#00e5a8]/20", style: { width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` } }), (0,jsx_runtime.jsx)("span", { className: "relative z-10 font-bold text-[#00e5a8]", children: fmtPx(lvl.price) }), domDepthMode === "usd" ? ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-2", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#eef4ff] font-bold", children: fmtUsd(lvl.totalUsd) }), (0,jsx_runtime.jsx)("span", { className: "text-[#64789c] w-12 text-right", children: fmtUsd(lvl.cumUsd) })] })) : ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: ["BN ", fmtUsd(lvl.bnUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["OK ", fmtUsd(lvl.okxUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["BY ", fmtUsd(lvl.bybUsd)] })] }))] }, `b-${lvl.price}`)))] })) })] }), (0,jsx_runtime.jsxs)("div", { id: "liveWhalesSection", className: `${s.sideTab === "whales" ? "flex" : "hidden"} flex-col flex-1 min-h-0`, children: [(0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "min-w-0 flex items-center gap-1.5", children: [(0,jsx_runtime.jsx)("span", { className: "text-[11px] font-bold text-[#eef4ff] truncate", children: "HL / Hyperdash Whales" }), (0,jsx_runtime.jsx)("span", { className: "text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30", children: s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--" })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "inline-flex rounded-md bg-[#060913]/90 border border-sky-400/[0.14] p-0.5 text-[9.5px] font-semibold", children: [(0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ whalesView: "orders" }), className: `px-1.5 py-0.5 rounded ${s.whalesView === "orders" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "Orders" }), (0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ whalesView: "wallets" }), className: `px-1.5 py-0.5 rounded ${s.whalesView === "wallets" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "Wallets" })] }), (0,jsx_runtime.jsx)("button", { onClick: () => void loadWhales(), title: "Refresh Live Hyperliquid Whale Orders", className: "p-1 rounded bg-[#060913]/80 border border-sky-400/[0.12] text-[#9db0d1] hover:text-[#eef4ff]", children: (0,jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${s.whalesLoading ? "animate-spin text-teal-300" : ""}` }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "grid grid-cols-5 gap-1 text-[9.5px] font-bold", children: [(0,jsx_runtime.jsx)("button", { onClick: () => {
+                                    }, className: "relative flex items-center justify-between px-2 py-[2.5px] rounded cursor-pointer hover:bg-white/[0.04] overflow-hidden", children: [(0,jsx_runtime.jsx)("div", { className: "absolute right-0 top-0 bottom-0 bg-[#00e5a8]/20", style: { width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` } }), (0,jsx_runtime.jsx)("span", { className: "relative z-10 font-bold text-[#00e5a8]", children: fmtPx(lvl.price) }), domDepthMode === "usd" ? ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-2", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#eef4ff] font-bold", children: fmtUsd(lvl.totalUsd) }), (0,jsx_runtime.jsx)("span", { className: "text-[#64789c] w-12 text-right", children: fmtUsd(lvl.cumUsd) })] })) : ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: ["BN ", fmtUsd(lvl.bnUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["OK ", fmtUsd(lvl.okxUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["BY ", fmtUsd(lvl.bybUsd)] })] }))] }, `b-${lvl.price}`)))] })) })] }), (0,jsx_runtime.jsxs)("div", { id: "liveWhalesSection", className: `${s.sideTab === "whales" ? "flex" : "hidden"} flex-col flex-1 min-h-0`, children: [(0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "min-w-0 flex items-center gap-1.5", children: [(0,jsx_runtime.jsx)("span", { className: "text-[11px] font-bold text-[#eef4ff] truncate", children: "HL / Hyperdash Whales" }), (0,jsx_runtime.jsx)("span", { className: "text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30", children: s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--" })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "inline-flex rounded-md bg-[#060913]/90 border border-sky-400/[0.14] p-0.5 text-[9.5px] font-semibold", children: [(0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ whalesView: "orders" }), className: `px-1.5 py-0.5 rounded ${s.whalesView === "orders" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "Orders" }), (0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ whalesView: "wallets" }), className: `px-1.5 py-0.5 rounded ${s.whalesView === "wallets" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "Wallets" })] }), (0,jsx_runtime.jsx)("button", { onClick: () => void loadWhales(), title: "Refresh Live Hyperliquid Whale Orders", className: "p-1 rounded bg-[#060913]/80 border border-sky-400/[0.12] text-[#9db0d1] hover:text-[#eef4ff]", children: (0,jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${s.whalesLoading ? "animate-spin text-teal-300" : ""}` }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "grid grid-cols-6 gap-1 text-[9px] font-bold", children: [(0,jsx_runtime.jsx)("button", { onClick: () => {
                                             const nxt = s.whalesScope === "sym" ? "all" : "sym";
                                             s.setFilterState({ whalesScope: nxt });
                                             window.setTimeout(() => void loadWhales(), 10);
-                                        }, className: `col-span-2 py-1 rounded border transition ${s.whalesScope === "sym"
+                                        }, className: `col-span-2 py-1 px-1 rounded border truncate transition ${s.whalesScope === "sym"
                                             ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
-                                            : "bg-amber-400/15 text-amber-200 border-amber-400/40"}`, title: "Toggle Active Coin vs Multi-Coin Top Whale Orders", children: s.whalesScope === "sym" ? s.whalesData?.hlCoin || s.sym : "ALL COINS" }), ["all", "named", "dir"].map((fk) => ((0,jsx_runtime.jsx)("button", { onClick: () => {
+                                            : "bg-amber-400/15 text-amber-200 border-amber-400/40"}`, title: "Toggle Active Coin vs Multi-Coin Top Whale Orders", children: s.whalesScope === "sym" ? s.whalesData?.hlCoin || s.sym : "ALL COINS" }), ["all", "named", "dir", "smart"].map((fk) => ((0,jsx_runtime.jsx)("button", { onClick: () => {
+                                            const prevFk = s.whalesFilter;
                                             s.setFilterState({ whalesFilter: fk });
-                                            if (fk === "named" || s.whalesFilter === "named") {
+                                            if (fk === "named" || prevFk === "named" || fk === "smart" || prevFk === "smart") {
                                                 window.setTimeout(() => void loadWhales(), 10);
                                             }
                                         }, className: `py-1 rounded border uppercase transition ${s.whalesFilter === fk
-                                            ? "bg-teal-400/20 text-teal-200 border-teal-400/45"
-                                            : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"}`, children: fk }, fk)))] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1.5", children: [(0,jsx_runtime.jsxs)("select", { id: "whalesThreshSel", value: s.whalesMinUsd, onChange: (e) => {
+                                            ? fk === "smart"
+                                                ? "bg-emerald-400/20 text-emerald-200 border-emerald-400/45"
+                                                : "bg-teal-400/20 text-teal-200 border-teal-400/45"
+                                            : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"}`, title: fk === "smart" ? "Filter to Verified Profitable Smart-Money Directional Whales" : undefined, children: fk }, fk)))] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1.5", children: [(0,jsx_runtime.jsxs)("select", { id: "whalesThreshSel", value: s.whalesMinUsd, onChange: (e) => {
                                             const val = Number(e.target.value);
                                             try {
                                                 localStorage.setItem("whalesMinUsd", String(val));
@@ -44450,16 +44521,20 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
                             return ((0,jsx_runtime.jsxs)("div", { onClick: () => {
                                     s.pinLevel(`hl:${wo.id}`, wo.price, isBuy ? "long" : "short", `WHALE ${wo.displayName} ${isBuy ? "BID" : "ASK"}`, wo.usd, [wo.styleTag]);
                                     chartCtrl.current?.redraw();
-                                }, className: "px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] hover:border-teal-400/45 cursor-pointer space-y-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 min-w-0", children: [(0,jsx_runtime.jsx)("span", { className: `px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[145px] ${wo.hasName
+                                }, className: "px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] hover:border-teal-400/45 cursor-pointer space-y-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 min-w-0", children: [(0,jsx_runtime.jsx)("span", { className: `px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[132px] ${wo.hasName
                                                             ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
-                                                            : "bg-slate-500/20 text-slate-200 border border-slate-400/30"}`, title: `${wo.displayName} (${wo.address}) · Equity ${fmtUsd(wo.accountValueUsd)}`, children: wo.displayName }), !wo.hasName && ((0,jsx_runtime.jsx)("span", { className: "text-[8px] px-1 rounded bg-white/[0.04] text-[#64789c]", children: "WALLET" })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[8.5px] font-bold ${wo.styleTag === "DIR"
+                                                            : "bg-slate-500/20 text-slate-200 border border-slate-400/30"}`, title: `${wo.displayName} (${wo.address}) · Equity ${fmtUsd(wo.accountValueUsd)} · All-Time PnL ${fmtSignedUsd(wo.allTimePnlUsd)}`, children: wo.displayName }), wo.tierTag && (wo.tierTag === "APEX" || wo.tierTag === "PRO" || wo.tierTag === "DEGEN") && ((0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[8px] font-bold ${wo.tierTag === "APEX"
+                                                            ? "bg-emerald-400/20 text-emerald-200 border border-emerald-400/35"
+                                                            : wo.tierTag === "PRO"
+                                                                ? "bg-cyan-400/15 text-cyan-200 border border-cyan-400/30"
+                                                                : "bg-rose-500/20 text-rose-300 border border-rose-400/35"}`, children: wo.tierTag })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[8.5px] font-bold ${wo.styleTag === "DIR"
                                                             ? "bg-amber-400/15 text-amber-300 border border-amber-400/30"
                                                             : wo.styleTag === "MM"
                                                                 ? "bg-sky-400/15 text-sky-300 border border-sky-400/30"
-                                                                : "bg-fuchsia-400/15 text-fuchsia-300 border border-fuchsia-400/30"}`, children: wo.styleTag })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0 text-[#64789c]", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#9db0d1]", children: ["Eq ", fmtUsd(wo.accountValueUsd)] }), (0,jsx_runtime.jsx)("button", { onClick: (e) => handleCopyWallet(wo.address, e), title: `Copy wallet ${wo.address}`, className: "p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]", children: copiedAddr === wo.address ? (0,jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 text-[#00e5a8]" }) : (0,jsx_runtime.jsx)(Copy, { className: "w-2.5 h-2.5" }) }), (0,jsx_runtime.jsx)("a", { href: wo.hyperdashUrl, target: "_blank", rel: "noreferrer", onClick: (e) => e.stopPropagation(), title: "Inspect Whale on Hyperdash", className: "p-0.5 rounded hover:bg-white/10 hover:text-cyan-300", children: (0,jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 min-w-0", children: [s.whalesScope === "all" && ((0,jsx_runtime.jsx)("span", { className: "text-[9.5px] font-bold text-amber-300", children: wo.sym })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[9px] font-bold ${isBuy ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff8aa6]"}`, children: isBuy ? "BUY" : "SELL" }), (0,jsx_runtime.jsxs)("span", { className: "text-[#eef4ff] font-bold", children: ["@", fmtPx(wo.price)] }), wo.distPct != null && ((0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#64789c]", children: ["(", wo.distPct >= 0 ? "+" : "", wo.distPct.toFixed(2), "%)"] }))] }), (0,jsx_runtime.jsx)("span", { className: `font-bold shrink-0 ${isBuy ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`, children: fmtUsd(wo.usd) })] }), wo.posSide && wo.posUsd != null && ((0,jsx_runtime.jsxs)("div", { className: "text-[9px] text-[#9db0d1] flex items-center justify-between border-t border-white/[0.05] pt-0.5", children: [(0,jsx_runtime.jsxs)("span", { children: ["Pos:", " ", (0,jsx_runtime.jsxs)("b", { className: wo.posSide === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: [wo.posSide.toUpperCase(), " ", fmtUsd(wo.posUsd)] }), " ", wo.posEntryPx ? `@ ${fmtPx(wo.posEntryPx)}` : ""] }), wo.posLiqPx ? (0,jsx_runtime.jsxs)("span", { className: "text-amber-300/85", children: ["Liq ", fmtPx(wo.posLiqPx)] }) : null] }))] }, wo.id));
+                                                                : "bg-fuchsia-400/15 text-fuchsia-300 border border-fuchsia-400/30"}`, children: wo.styleTag })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0 text-[#64789c]", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#9db0d1]", children: ["Eq ", fmtUsd(wo.accountValueUsd)] }), (0,jsx_runtime.jsx)("button", { onClick: (e) => handleCopyWallet(wo.address, e), title: `Copy wallet ${wo.address}`, className: "p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]", children: copiedAddr === wo.address ? (0,jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 text-[#00e5a8]" }) : (0,jsx_runtime.jsx)(Copy, { className: "w-2.5 h-2.5" }) }), (0,jsx_runtime.jsx)("a", { href: wo.hyperdashUrl, target: "_blank", rel: "noreferrer", onClick: (e) => e.stopPropagation(), title: "Inspect Whale on Hyperdash", className: "p-0.5 rounded hover:bg-white/10 hover:text-cyan-300", children: (0,jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 min-w-0", children: [s.whalesScope === "all" && ((0,jsx_runtime.jsx)("span", { className: "text-[9.5px] font-bold text-amber-300", children: wo.sym })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[9px] font-bold ${isBuy ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff8aa6]"}`, children: isBuy ? "BUY" : "SELL" }), (0,jsx_runtime.jsxs)("span", { className: "text-[#eef4ff] font-bold", children: ["@", fmtPx(wo.price)] }), wo.distPct != null && ((0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#64789c]", children: ["(", wo.distPct >= 0 ? "+" : "", wo.distPct.toFixed(2), "%)"] }))] }), (0,jsx_runtime.jsx)("span", { className: `font-bold shrink-0 ${isBuy ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`, children: fmtUsd(wo.usd) })] }), (wo.allTimePnlUsd !== 0 || (wo.marginUsedPct ?? 0) > 0 || (wo.effLeverage ?? 0) > 0) && ((0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[8.5px] text-[#64789c]", children: [(0,jsx_runtime.jsxs)("span", { children: ["All-Time:", " ", (0,jsx_runtime.jsx)("b", { className: wo.allTimePnlUsd >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: fmtSignedUsd(wo.allTimePnlUsd) })] }), (0,jsx_runtime.jsxs)("span", { children: [(wo.effLeverage ?? 0) > 0 ? `${wo.effLeverage.toFixed(1)}x` : "", (wo.marginUsedPct ?? 0) > 0 ? ` · Mrg ${wo.marginUsedPct.toFixed(0)}%` : "", wo.winPosPct != null ? ` · Win ${wo.winPosPct.toFixed(0)}%` : ""] })] })), wo.posSide && wo.posUsd != null && ((0,jsx_runtime.jsxs)("div", { className: "text-[9px] text-[#9db0d1] flex items-center justify-between border-t border-white/[0.05] pt-0.5", children: [(0,jsx_runtime.jsxs)("span", { children: ["Pos:", " ", (0,jsx_runtime.jsxs)("b", { className: wo.posSide === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: [wo.posSide.toUpperCase(), " ", fmtUsd(wo.posUsd)] }), " ", wo.posEntryPx ? `@ ${fmtPx(wo.posEntryPx)}` : ""] }), wo.posLiqPx ? (0,jsx_runtime.jsxs)("span", { className: "text-amber-300/85", children: ["Liq ", fmtPx(wo.posLiqPx)] }) : null] }))] }, wo.id));
                         }))) : filteredWhaleWallets.length === 0 ? ((0,jsx_runtime.jsx)("div", { className: "py-8 text-center text-[#64789c] font-sans text-[11px]", children: "No active Hyperliquid wallets found with matching orders or positions." })) : (filteredWhaleWallets.slice(0, 60).map((w) => ((0,jsx_runtime.jsxs)("div", { className: "px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] space-y-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 min-w-0", children: [(0,jsx_runtime.jsx)("span", { className: `px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[155px] ${w.hasName
                                                         ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
-                                                        : "bg-slate-500/20 text-slate-200 border border-slate-400/30"}`, children: w.displayName }), (0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#9db0d1]", children: ["Eq ", fmtUsd(w.accountValueUsd)] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0 text-[#64789c]", children: [(0,jsx_runtime.jsx)("button", { onClick: (e) => handleCopyWallet(w.address, e), title: `Copy wallet ${w.address}`, className: "p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]", children: copiedAddr === w.address ? (0,jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 text-[#00e5a8]" }) : (0,jsx_runtime.jsx)(Copy, { className: "w-2.5 h-2.5" }) }), (0,jsx_runtime.jsx)("a", { href: w.hyperdashUrl, target: "_blank", rel: "noreferrer", title: "Open on Hyperdash", className: "p-0.5 rounded hover:bg-white/10 hover:text-cyan-300", children: (0,jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[9.5px]", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#64789c]", children: [w.orderCount, " resting orders"] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#00e5a8]", children: ["B ", fmtUsd(w.buyOrdersUsd)] }), (0,jsx_runtime.jsxs)("span", { className: "text-[#ff8aa6]", children: ["S ", fmtUsd(w.sellOrdersUsd)] })] })] }), w.positions.length > 0 && ((0,jsx_runtime.jsx)("div", { className: "space-y-0.5 border-t border-white/[0.05] pt-1", children: w.positions.slice(0, 3).map((p) => ((0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: [(0,jsx_runtime.jsx)("b", { className: "text-[#eef4ff]", children: p.sym }), " ", (0,jsx_runtime.jsxs)("span", { className: p.side === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: [p.side.toUpperCase(), " ", fmtUsd(p.usd)] })] }), (0,jsx_runtime.jsxs)("span", { children: ["@", fmtPx(p.entryPx), p.liqPx ? ` · Liq ${fmtPx(p.liqPx)}` : ""] })] }, `${w.address}:${p.coin}`))) }))] }, w.address)))) })] }), (0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0", children: [(0,jsx_runtime.jsxs)("span", { className: "inline-flex items-center gap-1", children: [(0,jsx_runtime.jsx)(Activity, { className: "w-3 h-3 text-[#00e5a8]" }), (0,jsx_runtime.jsx)("span", { children: "4-Venue Sync" })] }), s.gexData?.available ? ((0,jsx_runtime.jsxs)("span", { className: s.gexData.regime?.startsWith("POSITIVE") ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: ["GEX ", s.gexData.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL", " Flip $", fmtPx(s.gexData.gammaFlipPrice || 0)] })) : ((0,jsx_runtime.jsx)("span", { children: "Zero Mock Telemetry" }))] })] }));
+                                                        : "bg-slate-500/20 text-slate-200 border border-slate-400/30"}`, children: w.displayName }), (0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#9db0d1]", children: ["Eq ", fmtUsd(w.accountValueUsd)] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0 text-[#64789c]", children: [(0,jsx_runtime.jsx)("button", { onClick: (e) => handleCopyWallet(w.address, e), title: `Copy wallet ${w.address}`, className: "p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]", children: copiedAddr === w.address ? (0,jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 text-[#00e5a8]" }) : (0,jsx_runtime.jsx)(Copy, { className: "w-2.5 h-2.5" }) }), (0,jsx_runtime.jsx)("a", { href: w.hyperdashUrl, target: "_blank", rel: "noreferrer", title: "Open on Hyperdash", className: "p-0.5 rounded hover:bg-white/10 hover:text-cyan-300", children: (0,jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[9.5px]", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#64789c]", children: [w.orderCount, " resting", w.allTimePnlUsd !== 0 ? ((0,jsx_runtime.jsxs)(jsx_runtime.Fragment, { children: [" · PnL ", (0,jsx_runtime.jsx)("b", { className: w.allTimePnlUsd >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: fmtSignedUsd(w.allTimePnlUsd) })] })) : null] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#00e5a8]", children: ["B ", fmtUsd(w.buyOrdersUsd)] }), (0,jsx_runtime.jsxs)("span", { className: "text-[#ff8aa6]", children: ["S ", fmtUsd(w.sellOrdersUsd)] })] })] }), ((w.marginUsedPct ?? 0) > 0 || (w.openPosCount ?? 0) > 0) && ((0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[8.5px] text-[#64789c]", children: [(0,jsx_runtime.jsxs)("span", { children: [(w.effLeverage ?? 0) > 0 ? `Lev ${w.effLeverage.toFixed(1)}x` : "Spot/1x", (w.marginUsedPct ?? 0) > 0 ? ` · Margin ${w.marginUsedPct.toFixed(0)}%` : ""] }), (w.openPosCount ?? 0) > 0 && ((0,jsx_runtime.jsxs)("span", { children: ["Win ", w.winPosCount ?? 0, "/", w.openPosCount, w.totalUpnlUsd ? ` (${fmtSignedUsd(w.totalUpnlUsd)})` : ""] }))] })), w.positions.length > 0 && ((0,jsx_runtime.jsx)("div", { className: "space-y-0.5 border-t border-white/[0.05] pt-1", children: w.positions.slice(0, 3).map((p) => ((0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: [(0,jsx_runtime.jsx)("b", { className: "text-[#eef4ff]", children: p.sym }), " ", (0,jsx_runtime.jsxs)("span", { className: p.side === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: [p.side.toUpperCase(), " ", fmtUsd(p.usd)] })] }), (0,jsx_runtime.jsxs)("span", { children: ["@", fmtPx(p.entryPx), p.liqPx ? ` · Liq ${fmtPx(p.liqPx)}` : ""] })] }, `${w.address}:${p.coin}`))) }))] }, w.address)))) })] }), (0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0", children: [(0,jsx_runtime.jsxs)("span", { className: "inline-flex items-center gap-1", children: [(0,jsx_runtime.jsx)(Activity, { className: "w-3 h-3 text-[#00e5a8]" }), (0,jsx_runtime.jsx)("span", { children: "4-Venue Sync" })] }), s.gexData?.available ? ((0,jsx_runtime.jsxs)("span", { className: s.gexData.regime?.startsWith("POSITIVE") ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: ["GEX ", s.gexData.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL", " Flip $", fmtPx(s.gexData.gammaFlipPrice || 0)] })) : ((0,jsx_runtime.jsx)("span", { children: "Zero Mock Telemetry" }))] })] }));
 };
 
 ;// ./node_modules/lucide-react/dist/esm/icons/command.js

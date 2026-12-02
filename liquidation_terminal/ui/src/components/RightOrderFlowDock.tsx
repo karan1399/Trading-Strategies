@@ -52,6 +52,12 @@ function venueShort(v: string): string {
   }
 }
 
+function fmtSignedUsd(v: number | undefined | null): string {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || Math.abs(n) < 1) return "$0";
+  return `${n >= 0 ? "+" : "-"}${fmtUsd(Math.abs(n))}`;
+}
+
 export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
   const s = useTerminalStore();
   const [domDepthMode, setDomDepthMode] = useState<"usd" | "venues">("usd");
@@ -128,6 +134,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
       if (w.usd < s.whalesMinUsd) return false;
       if (s.whalesFilter === "named" && !w.hasName) return false;
       if (s.whalesFilter === "dir" && w.styleTag !== "DIR") return false;
+      if (s.whalesFilter === "smart" && (w.styleTag !== "DIR" || !(w.isSmartMoney || w.allTimePnlUsd > 0))) return false;
       return true;
     });
   }, [s.whalesData, s.whalesMinUsd, s.whalesFilter]);
@@ -136,6 +143,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
     const rows = s.whalesData?.wallets || [];
     return rows.filter((w) => {
       if (s.whalesFilter === "named" && !w.hasName) return false;
+      if (s.whalesFilter === "smart" && !(w.isSmartMoney || w.allTimePnlUsd > 0)) return false;
       return true;
     });
   }, [s.whalesData, s.whalesFilter]);
@@ -808,14 +816,14 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
             </div>
           </div>
 
-          <div className="grid grid-cols-5 gap-1 text-[9.5px] font-bold">
+          <div className="grid grid-cols-6 gap-1 text-[9px] font-bold">
             <button
               onClick={() => {
                 const nxt = s.whalesScope === "sym" ? "all" : "sym";
                 s.setFilterState({ whalesScope: nxt });
                 window.setTimeout(() => void loadWhales(), 10);
               }}
-              className={`col-span-2 py-1 rounded border transition ${
+              className={`col-span-2 py-1 px-1 rounded border truncate transition ${
                 s.whalesScope === "sym"
                   ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
                   : "bg-amber-400/15 text-amber-200 border-amber-400/40"
@@ -825,20 +833,24 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
               {s.whalesScope === "sym" ? s.whalesData?.hlCoin || s.sym : "ALL COINS"}
             </button>
 
-            {(["all", "named", "dir"] as const).map((fk) => (
+            {(["all", "named", "dir", "smart"] as const).map((fk) => (
               <button
                 key={fk}
                 onClick={() => {
+                  const prevFk = s.whalesFilter;
                   s.setFilterState({ whalesFilter: fk });
-                  if (fk === "named" || s.whalesFilter === "named") {
+                  if (fk === "named" || prevFk === "named" || fk === "smart" || prevFk === "smart") {
                     window.setTimeout(() => void loadWhales(), 10);
                   }
                 }}
                 className={`py-1 rounded border uppercase transition ${
                   s.whalesFilter === fk
-                    ? "bg-teal-400/20 text-teal-200 border-teal-400/45"
+                    ? fk === "smart"
+                      ? "bg-emerald-400/20 text-emerald-200 border-emerald-400/45"
+                      : "bg-teal-400/20 text-teal-200 border-teal-400/45"
                     : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"
                 }`}
+                title={fk === "smart" ? "Filter to Verified Profitable Smart-Money Directional Whales" : undefined}
               >
                 {fk}
               </button>
@@ -986,17 +998,25 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                     <div className="flex items-center justify-between gap-1">
                       <div className="flex items-center gap-1 min-w-0">
                         <span
-                          className={`px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[145px] ${
+                          className={`px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[132px] ${
                             wo.hasName
                               ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
                               : "bg-slate-500/20 text-slate-200 border border-slate-400/30"
                           }`}
-                          title={`${wo.displayName} (${wo.address}) · Equity ${fmtUsd(wo.accountValueUsd)}`}
+                          title={`${wo.displayName} (${wo.address}) · Equity ${fmtUsd(wo.accountValueUsd)} · All-Time PnL ${fmtSignedUsd(wo.allTimePnlUsd)}`}
                         >
                           {wo.displayName}
                         </span>
-                        {!wo.hasName && (
-                          <span className="text-[8px] px-1 rounded bg-white/[0.04] text-[#64789c]">WALLET</span>
+                        {wo.tierTag && (wo.tierTag === "APEX" || wo.tierTag === "PRO" || wo.tierTag === "DEGEN") && (
+                          <span className={`px-1 py-[1px] rounded text-[8px] font-bold ${
+                            wo.tierTag === "APEX"
+                              ? "bg-emerald-400/20 text-emerald-200 border border-emerald-400/35"
+                              : wo.tierTag === "PRO"
+                              ? "bg-cyan-400/15 text-cyan-200 border border-cyan-400/30"
+                              : "bg-rose-500/20 text-rose-300 border border-rose-400/35"
+                          }`}>
+                            {wo.tierTag}
+                          </span>
                         )}
                         <span className={`px-1 py-[1px] rounded text-[8.5px] font-bold ${
                           wo.styleTag === "DIR"
@@ -1053,6 +1073,22 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                         {fmtUsd(wo.usd)}
                       </span>
                     </div>
+
+                    {(wo.allTimePnlUsd !== 0 || (wo.marginUsedPct ?? 0) > 0 || (wo.effLeverage ?? 0) > 0) && (
+                      <div className="flex items-center justify-between text-[8.5px] text-[#64789c]">
+                        <span>
+                          All-Time:{" "}
+                          <b className={wo.allTimePnlUsd >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
+                            {fmtSignedUsd(wo.allTimePnlUsd)}
+                          </b>
+                        </span>
+                        <span>
+                          {(wo.effLeverage ?? 0) > 0 ? `${wo.effLeverage!.toFixed(1)}x` : ""}
+                          {(wo.marginUsedPct ?? 0) > 0 ? ` · Mrg ${wo.marginUsedPct!.toFixed(0)}%` : ""}
+                          {wo.winPosPct != null ? ` · Win ${wo.winPosPct.toFixed(0)}%` : ""}
+                        </span>
+                      </div>
+                    )}
 
                     {wo.posSide && wo.posUsd != null && (
                       <div className="text-[9px] text-[#9db0d1] flex items-center justify-between border-t border-white/[0.05] pt-0.5">
@@ -1114,12 +1150,36 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                 </div>
 
                 <div className="flex items-center justify-between text-[9.5px]">
-                  <span className="text-[#64789c]">{w.orderCount} resting orders</span>
+                  <span className="text-[#64789c]">
+                    {w.orderCount} resting
+                    {w.allTimePnlUsd !== 0 ? (
+                      <>
+                        {" · PnL "}
+                        <b className={w.allTimePnlUsd >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
+                          {fmtSignedUsd(w.allTimePnlUsd)}
+                        </b>
+                      </>
+                    ) : null}
+                  </span>
                   <div className="flex items-center gap-2">
                     <span className="text-[#00e5a8]">B {fmtUsd(w.buyOrdersUsd)}</span>
                     <span className="text-[#ff8aa6]">S {fmtUsd(w.sellOrdersUsd)}</span>
                   </div>
                 </div>
+                {((w.marginUsedPct ?? 0) > 0 || (w.openPosCount ?? 0) > 0) && (
+                  <div className="flex items-center justify-between text-[8.5px] text-[#64789c]">
+                    <span>
+                      {(w.effLeverage ?? 0) > 0 ? `Lev ${w.effLeverage!.toFixed(1)}x` : "Spot/1x"}
+                      {(w.marginUsedPct ?? 0) > 0 ? ` · Margin ${w.marginUsedPct!.toFixed(0)}%` : ""}
+                    </span>
+                    {(w.openPosCount ?? 0) > 0 && (
+                      <span>
+                        Win {w.winPosCount ?? 0}/{w.openPosCount}
+                        {w.totalUpnlUsd ? ` (${fmtSignedUsd(w.totalUpnlUsd)})` : ""}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {w.positions.length > 0 && (
                   <div className="space-y-0.5 border-t border-white/[0.05] pt-1">

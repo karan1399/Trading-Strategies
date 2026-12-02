@@ -116,7 +116,7 @@ export interface TerminalState {
   whalesData: WhalesPayload | null;
   whalesLoading: boolean;
   whalesScope: "sym" | "all";
-  whalesFilter: "all" | "named" | "dir";
+  whalesFilter: "all" | "named" | "dir" | "smart";
   whalesView: "orders" | "wallets";
   whalesMinUsd: number;
   customWhaleRaw: string;

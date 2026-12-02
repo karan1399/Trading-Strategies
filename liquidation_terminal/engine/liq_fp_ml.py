@@ -397,6 +397,27 @@ def compute_target_risk_usd(
     return round(min(raw_target, headroom), 2), round(headroom, 2), round(conv, 4)
 
 
+def _patch_sklearn_estimator_compat(obj: Any, _seen: set[int] | None = None) -> None:
+    if obj is None:
+        return
+    seen = _seen if _seen is not None else set()
+    oid = id(obj)
+    if oid in seen:
+        return
+    seen.add(oid)
+    if type(obj).__name__ == "LogisticRegression" and not hasattr(obj, "multi_class"):
+        obj.multi_class = "auto"
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _patch_sklearn_estimator_compat(v, seen)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _patch_sklearn_estimator_compat(v, seen)
+    elif hasattr(obj, "steps"):
+        for _, step_obj in getattr(obj, "steps", []):
+            _patch_sklearn_estimator_compat(step_obj, seen)
+
+
 def load_ensemble(model_path: Path = DEFAULT_MODEL_PATH) -> dict[str, Any] | None:
     """Load serialized LR+LightGBM ensemble artifact with process-local caching."""
     key = str(Path(model_path).resolve())
@@ -407,6 +428,7 @@ def load_ensemble(model_path: Path = DEFAULT_MODEL_PATH) -> dict[str, Any] | Non
         return None
     with open(p, "rb") as fh:
         bundle = pickle.load(fh)
+    _patch_sklearn_estimator_compat(bundle)
     _MODEL_CACHE[key] = bundle
     return bundle
 

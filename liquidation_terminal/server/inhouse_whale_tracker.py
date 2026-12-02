@@ -22,6 +22,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
+from requests.adapters import HTTPAdapter
+
 PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LB_CACHE_PATH = PKG_ROOT / "data" / "hl_leaderboard_cache.json"
 
@@ -30,8 +32,11 @@ HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _SESSION = requests.Session()
+_HTTP_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+_SESSION.mount("https://", _HTTP_ADAPTER)
+_SESSION.mount("http://", _HTTP_ADAPTER)
 _SESSION.headers.update({
-    "User-Agent": "CG-Terminal-3057/1.0",
+    "User-Agent": "CG-Terminal-3057/1.1",
     "Accept": "application/json",
     "Accept-Encoding": "gzip, deflate",
 })
@@ -80,12 +85,17 @@ _XYZ_COIN_MAP: Dict[str, str] = {
     "SILVER": "xyz:SILVER",
     "XPT": "xyz:PLATINUM",
     "PLATINUM": "xyz:PLATINUM",
+    "XPD": "xyz:PALLADIUM",
+    "PALLADIUM": "xyz:PALLADIUM",
+    "COPPER": "xyz:COPPER",
+    "HG": "xyz:COPPER",
     "CL": "xyz:CL",
     "USO": "xyz:CL",
     "WTI": "xyz:CL",
     "UKO": "xyz:BRENTOIL",
     "BRENTOIL": "xyz:BRENTOIL",
     "NATGAS": "xyz:NATGAS",
+    "NG": "xyz:NATGAS",
     "SPX500": "xyz:SP500",
     "SP500": "xyz:SP500",
     "NDX100": "xyz:XYZ100",
@@ -114,6 +124,8 @@ _REVERSE_HL_COIN: Dict[str, str] = {
     "xyz:GOLD": "XAU",
     "xyz:SILVER": "XAG",
     "xyz:PLATINUM": "XPT",
+    "xyz:PALLADIUM": "XPD",
+    "xyz:COPPER": "COPPER",
     "xyz:CL": "CL",
     "xyz:BRENTOIL": "UKO",
     "xyz:SP500": "SPX500",
@@ -123,6 +135,10 @@ _REVERSE_HL_COIN: Dict[str, str] = {
 _LB_LOCK = threading.Lock()
 _LB_MEMORY: Dict[str, Any] = {"fetchedAt": 0.0, "wallets": []}
 _LB_REFRESHING = False
+
+_STATE_CACHE_LOCK = threading.Lock()
+_MIDS_CACHE: Dict[str, Tuple[float, Dict[str, float]]] = {}
+_WALLET_DEX_CACHE: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]], Dict[str, Any]]] = {}
 
 
 def resolve_hl_coin(sym: str) -> Tuple[str, str]:
@@ -189,10 +205,34 @@ def _http_post_info(payload: Dict[str, Any], timeout: float = 7.0) -> Any:
 
 
 def _window_perf(row: Dict[str, Any], name: str) -> Tuple[float, float]:
+    pnl, vlm, _ = _window_perf_ext(row, name)
+    return pnl, vlm
+
+
+def _window_perf_ext(row: Dict[str, Any], name: str) -> Tuple[float, float, float]:
     for w_name, vals in row.get("windowPerformances") or []:
         if w_name == name and isinstance(vals, dict):
-            return float(vals.get("pnl") or 0.0), float(vals.get("vlm") or 0.0)
-    return 0.0, 0.0
+            return (
+                float(vals.get("pnl") or 0.0),
+                float(vals.get("vlm") or 0.0),
+                float(vals.get("roi") or 0.0) * 100.0,
+            )
+    return 0.0, 0.0, 0.0
+
+
+def classify_whale_tier(account_value_usd: float, all_time_pnl_usd: float, roi_all_time_pct: float = 0.0) -> Tuple[bool, str]:
+    """Classify verified Hyperliquid/Hyperdash wallet into Smart-Money status & conviction tier."""
+    if all_time_pnl_usd >= 1_000_000.0 and (roi_all_time_pct >= 0.0 or account_value_usd >= 500_000.0):
+        return True, "APEX"
+    if all_time_pnl_usd >= 100_000.0 and roi_all_time_pct > -10.0:
+        return True, "PRO"
+    if all_time_pnl_usd > 0.0 and roi_all_time_pct >= 5.0 and account_value_usd >= 250_000.0:
+        return True, "SMART"
+    if all_time_pnl_usd <= -250_000.0:
+        return False, "DEGEN"
+    if account_value_usd >= 1_000_000.0:
+        return bool(all_time_pnl_usd > 0.0), "WHALE"
+    return bool(all_time_pnl_usd >= 50_000.0), "TRADER"
 
 
 def _select_active_leaderboard_wallets(rows: Iterable[Dict[str, Any]], max_named: int = 24, max_unnamed: int = 12) -> List[Dict[str, Any]]:
@@ -206,14 +246,17 @@ def _select_active_leaderboard_wallets(rows: Iterable[Dict[str, Any]], max_named
             continue
         seen.add(addr)
         eq = float(row.get("accountValue") or 0.0)
-        day_pnl, day_vlm = _window_perf(row, "day")
-        month_pnl, month_vlm = _window_perf(row, "month")
-        all_pnl, _ = _window_perf(row, "allTime")
+        day_pnl, day_vlm, _ = _window_perf_ext(row, "day")
+        week_pnl, _week_vlm, _ = _window_perf_ext(row, "week")
+        month_pnl, month_vlm, _ = _window_perf_ext(row, "month")
+        all_pnl, _all_vlm, all_roi_pct = _window_perf_ext(row, "allTime")
         dname = re.sub(r"[\r\n\t]+", " ", str(row.get("displayName") or "")).strip()[:40]
 
         if eq < 150_000.0 or day_vlm < 150_000.0:
             continue
 
+        is_smart, tier_tag = classify_whale_tier(eq, all_pnl, all_roi_pct)
+        smart_bonus = 2_500_000.0 if is_smart else 0.0
         item = {
             "address": addr,
             "displayName": dname,
@@ -222,10 +265,14 @@ def _select_active_leaderboard_wallets(rows: Iterable[Dict[str, Any]], max_named
             "accountValueUsd": round(eq, 2),
             "dayVlmUsd": round(day_vlm, 2),
             "dayPnlUsd": round(day_pnl, 2),
+            "weekPnlUsd": round(week_pnl, 2),
             "monthPnlUsd": round(month_pnl, 2),
             "monthVlmUsd": round(month_vlm, 2),
             "allTimePnlUsd": round(all_pnl, 2),
-            "score": round(0.35 * min(eq, 100_000_000.0) + 0.65 * min(day_vlm, 500_000_000.0), 2),
+            "roiAllTimePct": round(all_roi_pct, 2),
+            "isSmartMoney": is_smart,
+            "tierTag": tier_tag,
+            "score": round(0.35 * min(eq, 100_000_000.0) + 0.65 * min(day_vlm, 500_000_000.0) + smart_bonus, 2),
         }
         if dname:
             named_cands.append(item)
@@ -239,18 +286,25 @@ def _select_active_leaderboard_wallets(rows: Iterable[Dict[str, Any]], max_named
     selected_addrs = {w["address"] for w in selected}
     for seed_addr, meta in KNOWN_WALLET_SEEDS.items():
         if seed_addr not in selected_addrs:
+            s_eq = float(meta.get("accountValueUsd") or 0.0)
+            s_pnl = float(meta.get("allTimePnlUsd") or 0.0)
+            s_smart, s_tier = classify_whale_tier(s_eq, s_pnl, 0.0)
             selected.append({
                 "address": seed_addr,
                 "displayName": str(meta["name"]),
                 "hasName": True,
                 "nameSource": str(meta.get("source") or "verified_seed"),
-                "accountValueUsd": float(meta.get("accountValueUsd") or 0.0),
+                "accountValueUsd": s_eq,
                 "dayVlmUsd": float(meta.get("dayVlmUsd") or 0.0),
                 "dayPnlUsd": 0.0,
+                "weekPnlUsd": 0.0,
                 "monthPnlUsd": 0.0,
                 "monthVlmUsd": 0.0,
-                "allTimePnlUsd": float(meta.get("allTimePnlUsd") or 0.0),
-                "score": float(meta.get("accountValueUsd") or 0.0),
+                "allTimePnlUsd": s_pnl,
+                "roiAllTimePct": 0.0,
+                "isSmartMoney": s_smart,
+                "tierTag": s_tier,
+                "score": s_eq,
             })
     return selected
 
@@ -343,7 +397,18 @@ def get_tracked_wallets(
     elif (now_s - fetched_at) > ttl_sec:
         _trigger_async_lb_refresh(cache_path, ttl_sec)
 
-    by_addr = {w["address"]: dict(w) for w in wallets}
+    by_addr: Dict[str, Dict[str, Any]] = {}
+    for w in wallets:
+        wc = dict(w)
+        if "isSmartMoney" not in wc or "tierTag" not in wc:
+            sm_flag, sm_tier = classify_whale_tier(
+                float(wc.get("accountValueUsd") or 0.0),
+                float(wc.get("allTimePnlUsd") or 0.0),
+                float(wc.get("roiAllTimePct") or 0.0),
+            )
+            wc["isSmartMoney"] = sm_flag
+            wc["tierTag"] = sm_tier
+        by_addr[wc["address"]] = wc
     for cw in custom_wallets or []:
         caddr = cw["address"]
         clbl = cw.get("label") or ""
@@ -372,7 +437,41 @@ def get_tracked_wallets(
     return list(by_addr.values()), age_s
 
 
-def _fetch_wallet_dex_state(addr: str, dex: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def _fetch_dex_mids(dex_q: str, ttl_s: float = 3.0) -> Dict[str, float]:
+    now_s = time.time()
+    m_key = f"{id(_http_post_info)}:{dex_q}"
+    with _STATE_CACHE_LOCK:
+        cached = _MIDS_CACHE.get(m_key)
+        if cached and (now_s - cached[0]) < ttl_s:
+            return dict(cached[1])
+    out: Dict[str, float] = {}
+    try:
+        payload: Dict[str, Any] = {"type": "allMids"}
+        if dex_q == "xyz":
+            payload["dex"] = "xyz"
+        raw_mids = _http_post_info(payload, timeout=5.0)
+        if isinstance(raw_mids, dict):
+            for k, v in raw_mids.items():
+                try:
+                    out[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
+    except Exception:
+        return {}
+    if out:
+        with _STATE_CACHE_LOCK:
+            _MIDS_CACHE[m_key] = (now_s, dict(out))
+    return out
+
+
+def _fetch_wallet_dex_state(addr: str, dex: str, state_ttl_s: float = 7.5) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    now_s = time.time()
+    ck = (f"{id(_http_post_info)}:{addr}", dex)
+    with _STATE_CACHE_LOCK:
+        cached = _WALLET_DEX_CACHE.get(ck)
+        if cached and (now_s - cached[0]) < state_ttl_s:
+            return list(cached[1]), dict(cached[2])
+
     req_orders: Dict[str, Any] = {"type": "frontendOpenOrders", "user": addr}
     req_state: Dict[str, Any] = {"type": "clearinghouseState", "user": addr}
     if dex == "xyz":
@@ -388,7 +487,41 @@ def _fetch_wallet_dex_state(addr: str, dex: str) -> Tuple[List[Dict[str, Any]], 
         state_raw = {}
     orders = orders_raw if isinstance(orders_raw, list) else []
     state = state_raw if isinstance(state_raw, dict) else {}
+    if orders or state:
+        with _STATE_CACHE_LOCK:
+            _WALLET_DEX_CACHE[ck] = (now_s, orders, state)
     return orders, state
+
+
+def classify_order_style(
+    is_tpsl: bool,
+    coin_stats: Dict[str, Any],
+    pos_ctx: Optional[Dict[str, Any]],
+) -> Tuple[bool, str]:
+    """
+    Distinguish true two-sided Market Makers (`MM`) from conviction Directional (`DIR`) whales.
+    A whale holding a dominant net position (`pos_usd >= 1.5 * total_resting_usd`) with <=2 wide
+    scale-in / scale-out limits (`inside_spread_pct >= 1.2%`) remains `DIR` rather than `MM`.
+    """
+    if is_tpsl:
+        return False, "TPSL"
+    b_usd = float(coin_stats.get("buy_usd") or 0.0)
+    s_usd = float(coin_stats.get("sell_usd") or 0.0)
+    mx_side = max(b_usd, s_usd)
+    mn_side = min(b_usd, s_usd)
+    if mx_side <= 0.0 or mn_side < 0.25 * mx_side:
+        return False, "DIR"
+
+    b_cnt = int(coin_stats.get("buy_cnt") or 0)
+    s_cnt = int(coin_stats.get("sell_cnt") or 0)
+    max_bid = float(coin_stats.get("max_bid") or 0.0)
+    min_ask = float(coin_stats.get("min_ask") or 0.0)
+    inside_sp_pct = ((min_ask - max_bid) / max_bid * 100.0) if (max_bid > 0.0 and min_ask > max_bid) else 0.0
+    pos_usd = float((pos_ctx or {}).get("usd") or 0.0)
+
+    if pos_usd >= 1.5 * (b_usd + s_usd) and max(b_cnt, s_cnt) <= 2 and inside_sp_pct >= 1.20:
+        return False, "DIR"
+    return True, "MM"
 
 
 def fetch_live_whale_orders(
@@ -397,6 +530,7 @@ def fetch_live_whale_orders(
     min_usd: float = 25000.0,
     limit: int = 120,
     named_only: bool = False,
+    smart_only: bool = False,
     custom_raw: str = "",
     cache_path: Path = DEFAULT_LB_CACHE_PATH,
 ) -> Dict[str, Any]:
@@ -414,58 +548,82 @@ def fetch_live_whale_orders(
     wallets, lb_age = get_tracked_wallets(cache_path=cache_path, custom_wallets=custom_list)
     if named_only:
         wallets = [w for w in wallets if w.get("hasName")]
+    if smart_only:
+        wallets = [
+            w for w in wallets
+            if w.get("isCustom")
+            or bool(w.get("isSmartMoney"))
+            or float(w.get("allTimePnlUsd") or 0.0) > 0.0
+        ]
 
-    # Fetch live mid prices cleanly for distance-% calculations
-    mids_map: Dict[str, float] = {}
-    for dex_q in (["main", "xyz"] if (scope_norm == "all" or dex == "xyz") else ["main"]):
-        try:
-            payload: Dict[str, Any] = {"type": "allMids"}
-            if dex_q == "xyz":
-                payload["dex"] = "xyz"
-            raw_mids = _http_post_info(payload, timeout=5.0)
-            if isinstance(raw_mids, dict):
-                for k, v in raw_mids.items():
-                    try:
-                        mids_map[str(k)] = float(v)
-                    except (TypeError, ValueError):
-                        pass
-        except Exception:
-            pass
-
+    dex_mids_needed = ["main", "xyz"] if (scope_norm == "all" or dex == "xyz") else ["main"]
     query_dexes = ["xyz"] if (scope_norm == "sym" and dex == "xyz") else (["main", "xyz"] if scope_norm == "all" else ["main"])
     jobs: List[Tuple[Dict[str, Any], str]] = []
     for w in wallets:
         jobs.append((w, query_dexes[0]))
-        if len(query_dexes) > 1 and (w.get("isCustom") or w.get("accountValueUsd", 0.0) >= 1_000_000.0):
+        if len(query_dexes) > 1 and (w.get("isCustom") or w.get("accountValueUsd", 0.0) >= 500_000.0):
             jobs.append((w, "xyz"))
 
-    def _run_job(item: Tuple[Dict[str, Any], str]) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+    def _run_job(item: Tuple[Dict[str, Any], str]) -> Tuple[Dict[str, Any], str, List[Dict[str, Any]], Dict[str, Any]]:
         w, d = item
         ords, st = _fetch_wallet_dex_state(w["address"], d)
-        return w, ords, st
+        return w, d, ords, st
 
+    mids_map: Dict[str, float] = {}
     wallet_orders_map: Dict[str, List[Dict[str, Any]]] = {}
     wallet_states_map: Dict[str, Dict[str, Any]] = {}
     wallet_meta_map: Dict[str, Dict[str, Any]] = {w["address"]: w for w in wallets}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-        for w, ords, st in ex.map(_run_job, jobs):
-            addr = w["address"]
-            wallet_orders_map.setdefault(addr, []).extend(ords)
-            if st:
-                prev_st = wallet_states_map.get(addr) or {}
-                merged_ap = list(prev_st.get("assetPositions") or []) + list(st.get("assetPositions") or [])
-                msum = st.get("marginSummary") or prev_st.get("marginSummary") or {}
-                wallet_states_map[addr] = {"marginSummary": msum, "assetPositions": merged_ap}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        mids_futs = {d_q: ex.submit(_fetch_dex_mids, d_q) for d_q in dex_mids_needed}
+        job_iter = list(ex.map(_run_job, jobs))
+        for _dq, mf in mids_futs.items():
+            try:
+                mids_map.update(mf.result())
+            except Exception:
+                pass
+
+    for w, d, ords, st in job_iter:
+        addr = w["address"]
+        wallet_orders_map.setdefault(addr, []).extend(ords)
+        if st:
+            prev_st = wallet_states_map.get(addr) or {
+                "accountValueSum": 0.0,
+                "marginUsedSum": 0.0,
+                "ntlPosSum": 0.0,
+                "assetPositions": [],
+            }
+            msum = st.get("marginSummary") or {}
+            prev_st["accountValueSum"] = float(prev_st.get("accountValueSum") or 0.0) + float(msum.get("accountValue") or 0.0)
+            prev_st["marginUsedSum"] = float(prev_st.get("marginUsedSum") or 0.0) + float(msum.get("totalMarginUsed") or 0.0)
+            prev_st["ntlPosSum"] = float(prev_st.get("ntlPosSum") or 0.0) + float(msum.get("totalNtlPos") or 0.0)
+            prev_st["marginSummary"] = msum if (d == "main" or not prev_st.get("marginSummary")) else prev_st["marginSummary"]
+            prev_st["assetPositions"] = list(prev_st.get("assetPositions") or []) + list(st.get("assetPositions") or [])
+            wallet_states_map[addr] = prev_st
 
     all_order_rows: List[Dict[str, Any]] = []
     wallet_summaries: List[Dict[str, Any]] = []
 
     for addr, meta in wallet_meta_map.items():
         st = wallet_states_map.get(addr) or {}
-        live_eq = float(((st.get("marginSummary") or {}).get("accountValue")) or meta.get("accountValueUsd") or 0.0)
+        lb_eq = float(meta.get("accountValueUsd") or 0.0)
+        dex_eq_sum = float(st.get("accountValueSum") or ((st.get("marginSummary") or {}).get("accountValue")) or 0.0)
+        # Preserve full cross-DEX leaderboard equity when only querying xyz HIP-3 sub-margin
+        live_eq = max(dex_eq_sum, lb_eq) if (dex == "xyz" and scope_norm == "sym") else (dex_eq_sum if dex_eq_sum > 0.0 else lb_eq)
+        margin_used_usd = float(st.get("marginUsedSum") or ((st.get("marginSummary") or {}).get("totalMarginUsed")) or 0.0)
+        ntl_pos_usd = float(st.get("ntlPosSum") or ((st.get("marginSummary") or {}).get("totalNtlPos")) or 0.0)
+        margin_used_pct = round(min(100.0, (margin_used_usd / live_eq) * 100.0), 1) if live_eq > 0.0 else 0.0
+
+        all_pnl = float(meta.get("allTimePnlUsd") or 0.0)
+        roi_all_pct = float(meta.get("roiAllTimePct") or 0.0)
+        is_smart, tier_tag = classify_whale_tier(live_eq, all_pnl, roi_all_pct)
+
         pos_by_coin: Dict[str, Dict[str, Any]] = {}
         open_positions: List[Dict[str, Any]] = []
+        win_pos_cnt = 0
+        tot_pos_cnt = 0
+        tot_upnl_usd = 0.0
+        sum_pos_usd = 0.0
 
         for ap in st.get("assetPositions") or []:
             pos = ap.get("position") if isinstance(ap, dict) else None
@@ -481,6 +639,11 @@ def fetch_live_whale_orders(
             upnl = float(pos.get("unrealizedPnl") or 0.0)
             lev_raw = pos.get("leverage")
             lev = float(lev_raw.get("value") or 0.0) if isinstance(lev_raw, dict) else float(lev_raw or 0.0)
+            tot_pos_cnt += 1
+            if upnl > 0.0:
+                win_pos_cnt += 1
+            tot_upnl_usd += upnl
+            sum_pos_usd += pos_val
             p_info = {
                 "coin": coin,
                 "sym": normalize_terminal_sym(coin),
@@ -496,6 +659,9 @@ def fetch_live_whale_orders(
             if scope_norm == "all" or coin == hl_coin:
                 open_positions.append(p_info)
 
+        eff_lev = round((max(ntl_pos_usd, sum_pos_usd) / live_eq), 2) if live_eq > 0.0 else 0.0
+        win_pos_pct = round((win_pos_cnt / tot_pos_cnt) * 100.0, 1) if tot_pos_cnt > 0 else None
+
         raw_ords = wallet_orders_map.get(addr) or []
         by_coin_sides: Dict[str, Dict[str, float]] = {}
         for o in raw_ords:
@@ -508,9 +674,19 @@ def fetch_live_whale_orders(
             sz = float(o.get("sz") or 0.0)
             if px <= 0 or sz <= 0:
                 continue
-            side_k = "buy" if str(o.get("side") or "").upper() == "B" else "sell"
-            bucket = by_coin_sides.setdefault(c, {"buy": 0.0, "sell": 0.0})
-            bucket[side_k] += px * sz
+            is_b = str(o.get("side") or "").upper() == "B"
+            bucket = by_coin_sides.setdefault(
+                c,
+                {"buy_usd": 0.0, "sell_usd": 0.0, "buy_cnt": 0.0, "sell_cnt": 0.0, "max_bid": 0.0, "min_ask": 0.0},
+            )
+            if is_b:
+                bucket["buy_usd"] += px * sz
+                bucket["buy_cnt"] += 1.0
+                bucket["max_bid"] = max(bucket["max_bid"], px)
+            else:
+                bucket["sell_usd"] += px * sz
+                bucket["sell_cnt"] += 1.0
+                bucket["min_ask"] = px if bucket["min_ask"] <= 0.0 else min(bucket["min_ask"], px)
 
         disp_name = str(meta.get("displayName") or "").strip()
         has_name = bool(disp_name)
@@ -543,11 +719,10 @@ def fetch_live_whale_orders(
 
             side = "buy" if str(o.get("side") or "").upper() == "B" else "sell"
             is_tpsl = bool(o.get("reduceOnly") or o.get("isPositionTpsl") or o.get("isTrigger"))
-            coin_bal = by_coin_sides.get(c, {"buy": 0.0, "sell": 0.0})
-            mx_side = max(coin_bal["buy"], coin_bal["sell"])
-            mn_side = min(coin_bal["buy"], coin_bal["sell"])
-            is_two_sided = bool(mx_side > 0 and mn_side >= 0.20 * mx_side)
-            style_tag = "TPSL" if is_tpsl else ("MM" if is_two_sided else "DIR")
+            p_ctx = pos_by_coin.get(c)
+            is_two_sided, style_tag = classify_order_style(is_tpsl, by_coin_sides.get(c) or {}, p_ctx)
+            if smart_only and style_tag != "DIR":
+                continue
 
             mid_px = float(mids_map.get(c) or 0.0)
             dist_pct = round(((eff_px - mid_px) / mid_px) * 100.0, 2) if mid_px > 0 else None
@@ -558,7 +733,6 @@ def fetch_live_whale_orders(
                 w_sell_usd += usd
             w_matching_ords += 1
 
-            p_ctx = pos_by_coin.get(c)
             all_order_rows.append({
                 "id": f"hl:{addr}:{o.get('oid') or int(eff_px * 100)}:{side}",
                 "address": addr,
@@ -569,7 +743,13 @@ def fetch_live_whale_orders(
                 "hyperdashUrl": hd_url,
                 "accountValueUsd": round(live_eq, 2),
                 "dayVlmUsd": round(float(meta.get("dayVlmUsd") or 0.0), 2),
-                "allTimePnlUsd": round(float(meta.get("allTimePnlUsd") or 0.0), 2),
+                "allTimePnlUsd": round(all_pnl, 2),
+                "roiAllTimePct": round(roi_all_pct, 2),
+                "marginUsedPct": margin_used_pct,
+                "effLeverage": eff_lev,
+                "winPosPct": win_pos_pct,
+                "isSmartMoney": is_smart,
+                "tierTag": tier_tag,
                 "coin": c,
                 "sym": normalize_terminal_sym(c),
                 "side": side,
@@ -604,17 +784,36 @@ def fetch_live_whale_orders(
                 "hyperdashUrl": hd_url,
                 "accountValueUsd": round(live_eq, 2),
                 "dayVlmUsd": round(float(meta.get("dayVlmUsd") or 0.0), 2),
-                "allTimePnlUsd": round(float(meta.get("allTimePnlUsd") or 0.0), 2),
+                "allTimePnlUsd": round(all_pnl, 2),
+                "roiAllTimePct": round(roi_all_pct, 2),
+                "marginUsedPct": margin_used_pct,
+                "effLeverage": eff_lev,
+                "winPosCount": win_pos_cnt,
+                "openPosCount": tot_pos_cnt,
+                "winPosPct": win_pos_pct,
+                "totalUpnlUsd": round(tot_upnl_usd, 2),
+                "isSmartMoney": is_smart,
+                "tierTag": tier_tag,
                 "orderCount": w_matching_ords,
                 "buyOrdersUsd": round(w_buy_usd, 2),
                 "sellOrdersUsd": round(w_sell_usd, 2),
                 "positions": open_positions[:8],
             })
 
-    # Prioritize non-TP/SL resting limit orders first, then largest USD notional
-    all_order_rows.sort(key=lambda r: (1 if r["styleTag"] != "TPSL" else 0, r["usd"]), reverse=True)
+    # Prioritize non-TP/SL resting limit orders first, then Smart-Money DIR orders, then largest USD notional
+    all_order_rows.sort(
+        key=lambda r: (
+            1 if r["styleTag"] != "TPSL" else 0,
+            1 if (r.get("isSmartMoney") and r["styleTag"] == "DIR") else 0,
+            r["usd"],
+        ),
+        reverse=True,
+    )
     all_order_rows = all_order_rows[:max_rows]
-    wallet_summaries.sort(key=lambda w: (w["orderCount"] > 0, w["buyOrdersUsd"] + w["sellOrdersUsd"], w["accountValueUsd"]), reverse=True)
+    wallet_summaries.sort(
+        key=lambda w: (w["orderCount"] > 0, bool(w.get("isSmartMoney")), w["buyOrdersUsd"] + w["sellOrdersUsd"], w["accountValueUsd"]),
+        reverse=True,
+    )
 
     buy_tot = round(sum(r["usd"] for r in all_order_rows if r["side"] == "buy"), 2)
     sell_tot = round(sum(r["usd"] for r in all_order_rows if r["side"] == "sell"), 2)
@@ -628,7 +827,9 @@ def fetch_live_whale_orders(
         "midPrice": round(float(mids_map.get(hl_coin) or 0.0), 6) if mids_map.get(hl_coin) else None,
         "trackedWallets": len(wallet_meta_map),
         "namedWallets": sum(1 for w in wallet_meta_map.values() if w.get("hasName")),
+        "smartWallets": sum(1 for w in wallet_meta_map.values() if w.get("isSmartMoney")),
         "activeWalletsWithOrders": sum(1 for w in wallet_summaries if w["orderCount"] > 0),
+        "smartMoneyOrdersCount": sum(1 for r in all_order_rows if r.get("isSmartMoney") and r.get("styleTag") == "DIR"),
         "count": len(all_order_rows),
         "buyOrdersUsd": buy_tot,
         "sellOrdersUsd": sell_tot,

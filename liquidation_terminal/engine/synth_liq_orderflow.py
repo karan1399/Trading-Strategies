@@ -114,26 +114,55 @@ def build_causal_leverage_pool(
     if n == 0:
         return sim_l, sim_s
 
-    lo_b = math.log(1.0)
-    hi_b = math.log(500_000.0)
+    raw_c = _finite_arr(c, 1.0)
+    raw_l = _finite_arr(l, raw_c)
+    min_pos_px = float(np.min(np.where(raw_l > 0.0, raw_l, 1.0)))
+    # Preserve exact [1.0, 500_000.0] log grid for >= $1 assets while supporting sub-$1 alts cleanly
+    px_floor = 1.0 if min_pos_px >= 1.0 else max(min_pos_px * 0.25, 1e-8)
+    lo_b = math.log(px_floor)
+    hi_b = math.log(500_000.0) if px_floor >= 1.0 else math.log(max(float(np.max(raw_c)) * 8.0, px_floor * 500_000.0))
     n_bins = 1600
     step_b = (hi_b - lo_b) / n_bins
+    inv_step_b = 1.0 / step_b
     pool_l = np.zeros(n_bins, dtype=np.float64)
     pool_s = np.zeros(n_bins, dtype=np.float64)
-    tiers = ((0.12, 0.0085), (0.25, 0.0175), (0.35, 0.0360), (0.28, 0.0780))
 
-    c_safe = np.maximum(_finite_arr(c, 1.0), 1.0)
+    c_safe = np.maximum(raw_c, px_floor)
     h_safe = np.maximum(_finite_arr(h, c_safe), c_safe)
-    l_safe = np.clip(_finite_arr(l, c_safe), 1.0, h_safe)
-    o_safe = np.maximum(_finite_arr(o, c_safe), 1.0)
+    l_safe = np.clip(raw_l, px_floor, h_safe)
+    o_safe = np.maximum(_finite_arr(o, c_safe), px_floor)
     qv_safe = np.maximum(_finite_arr(qvol, 0.0), 0.0)
     oi_safe = np.maximum(_finite_arr(oi_usd, qv_safe * 5.0), 1.0)
 
+    # Vectorize log-bin indexing, turnover decay, and leverage-tier seed values outside the causal loop
+    pc_arr = np.empty(n, dtype=np.float64)
+    pc_arr[0] = o_safe[0]
+    if n > 1:
+        pc_arr[1:] = c_safe[:-1]
+    il_arr = np.clip(((np.log(l_safe) - lo_b) * inv_step_b).astype(np.int64), 0, n_bins - 1)
+    ih_arr = np.clip(((np.log(h_safe) - lo_b) * inv_step_b).astype(np.int64), 0, n_bins - 1)
+    ipc_arr = np.clip(((np.log(pc_arr) - lo_b) * inv_step_b).astype(np.int64), 0, n_bins - 1)
+    decay_arr = np.clip(np.exp(-0.35 * qv_safe / np.maximum(oi_safe, 1.0)), 0.75, 0.997)
+    doi_pos_arr = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        doi_pos_arr[1:] = np.maximum(0.0, oi_safe[1:] - oi_safe[:-1])
+    add_arr = 0.015 * qv_safe + 0.45 * doi_pos_arr
+
+    tier_w = (0.12, 0.25, 0.35, 0.28)
+    tier_d = (0.0085, 0.0175, 0.0360, 0.0780)
+    bl_tiers = [
+        np.clip(((np.log(np.maximum(c_safe * (1.0 - dist), px_floor)) - lo_b) * inv_step_b).astype(np.int64), 0, n_bins - 1)
+        for dist in tier_d
+    ]
+    bs_tiers = [
+        np.clip(((np.log(np.maximum(c_safe * (1.0 + dist), px_floor)) - lo_b) * inv_step_b).astype(np.int64), 0, n_bins - 1)
+        for dist in tier_d
+    ]
+
     for i in range(n):
-        pc = c_safe[i - 1] if i > 0 else o_safe[0]
-        il = int(np.clip((math.log(l_safe[i]) - lo_b) / step_b, 0, n_bins - 1))
-        ih = int(np.clip((math.log(h_safe[i]) - lo_b) / step_b, 0, n_bins - 1))
-        ipc = int(np.clip((math.log(pc) - lo_b) / step_b, 0, n_bins - 1))
+        il = int(il_arr[i])
+        ih = int(ih_arr[i])
+        ipc = int(ipc_arr[i])
 
         if il <= ipc:
             sim_l[i] = float(pool_l[il : ipc + 1].sum())
@@ -142,17 +171,15 @@ def build_causal_leverage_pool(
             sim_s[i] = float(pool_s[ipc : ih + 1].sum())
             pool_s[ipc : ih + 1] *= 0.10
 
-        decay = float(np.clip(math.exp(-0.35 * qv_safe[i] / max(oi_safe[i], 1.0)), 0.75, 0.997))
+        decay = float(decay_arr[i])
         pool_l *= decay
         pool_s *= decay
-        doi_pos = max(0.0, oi_safe[i] - (oi_safe[i - 1] if i > 0 else oi_safe[i]))
-        add_val = 0.015 * qv_safe[i] + 0.45 * doi_pos
+        add_val = float(add_arr[i])
         if add_val > 0.0:
-            for w, dist in tiers:
-                bl = int(np.clip((math.log(max(c_safe[i] * (1.0 - dist), 1.0)) - lo_b) / step_b, 0, n_bins - 1))
-                bs = int(np.clip((math.log(max(c_safe[i] * (1.0 + dist), 1.0)) - lo_b) / step_b, 0, n_bins - 1))
-                pool_l[bl] += add_val * w
-                pool_s[bs] += add_val * w
+            for ti, w in enumerate(tier_w):
+                vw = add_val * w
+                pool_l[bl_tiers[ti][i]] += vw
+                pool_s[bs_tiers[ti][i]] += vw
 
     return sim_l, sim_s
 
@@ -227,7 +254,9 @@ def compute_orderflow_liq_features(
 
     # 1. Open Interest Normalization (graceful fallback if OI missing or zero)
     raw_oi = df["oi_c"].to_numpy(dtype=np.float64) if "oi_c" in df.columns else (
-        df["oi"].to_numpy(dtype=np.float64) if "oi" in df.columns else np.full(len(df), np.nan)
+        df["oi"].to_numpy(dtype=np.float64) if "oi" in df.columns else (
+            df["oi_coin"].to_numpy(dtype=np.float64) if "oi_coin" in df.columns else np.full(len(df), np.nan)
+        )
     )
     if oi_is_coin:
         raw_oi = raw_oi * c
@@ -247,7 +276,11 @@ def compute_orderflow_liq_features(
     tbv_q = (
         np.clip(_finite_arr(df["tbv"].to_numpy(dtype=np.float64) * c, qv * 0.5), 0.0, qv)
         if "tbv" in df.columns
-        else qv * 0.5
+        else (
+            np.clip(_finite_arr(df["tbv_qvol"].to_numpy(dtype=np.float64), qv * 0.5), 0.0, qv)
+            if "tbv_qvol" in df.columns
+            else qv * 0.5
+        )
     )
     bar_sell_exc = np.maximum(0.0, qv - 2.0 * tbv_q)
     bar_buy_exc = np.maximum(0.0, 2.0 * tbv_q - qv)
@@ -666,12 +699,46 @@ def predict_side_from_bundle(
     return np.maximum(0.0, pred_eq), np.maximum(0.0, pred_algo)
 
 
+_ORDERFLOW_BUNDLE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _patch_sklearn_compat(obj: Any, _seen: set[int] | None = None) -> None:
+    """Backfill attributes removed in scikit-learn 1.8 (e.g. LogisticRegression.multi_class) when run under 1.6/1.7."""
+    if obj is None:
+        return
+    seen = _seen if _seen is not None else set()
+    oid = id(obj)
+    if oid in seen:
+        return
+    seen.add(oid)
+    cls_name = type(obj).__name__
+    if cls_name == "LogisticRegression" and not hasattr(obj, "multi_class"):
+        obj.multi_class = "auto"
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _patch_sklearn_compat(v, seen)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _patch_sklearn_compat(v, seen)
+    elif hasattr(obj, "steps"):
+        for _, step_obj in getattr(obj, "steps", []):
+            _patch_sklearn_compat(step_obj, seen)
+
+
 def load_orderflow_bundle(model_path: str | Path = DEFAULT_ORDERFLOW_MODEL_PATH) -> dict[str, Any] | None:
     p = Path(model_path)
     if not p.exists():
         return None
+    key = str(p.resolve())
+    cached = _ORDERFLOW_BUNDLE_CACHE.get(key)
+    if cached is not None:
+        return cached
     with p.open("rb") as fh:
-        return pickle.load(fh)
+        bundle = pickle.load(fh)
+    _patch_sklearn_compat(bundle)
+    if isinstance(bundle, dict):
+        _ORDERFLOW_BUNDLE_CACHE[key] = bundle
+    return bundle
 
 
 def load_orderflow_bundle_for_symbol(symbol: str) -> dict[str, Any] | None:

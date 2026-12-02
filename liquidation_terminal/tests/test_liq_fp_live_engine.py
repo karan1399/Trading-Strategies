@@ -2061,6 +2061,127 @@ def test_hyperliquid_whales_tracker_and_named_fallback(monkeypatch, tmp_path):
     assert any(o["displayName"] == "GoldWhaleX" and o["sym"] == "XAU" and o["usd"] == 184000.0 for o in res_xau["orders"])
 
 
+def test_whale_smart_money_tier_and_directional_scale_out_vs_mm(monkeypatch, tmp_path):
+    import liquidation_terminal.server.inhouse_whale_tracker as wt
+
+    monkeypatch.setattr(wt, "_LB_MEMORY", {"fetchedAt": 0.0, "wallets": []})
+    cache_file = tmp_path / "hl_lb_smart.json"
+    addr_smart = "0xaaaa00000000000000000000000000000000aaaa"
+    addr_degen = "0xbbbb00000000000000000000000000000000bbbb"
+
+    # Extended HIP-3 mappings
+    assert wt.resolve_hl_coin("COPPER") == ("xyz:COPPER", "xyz")
+    assert wt.resolve_hl_coin("XPD") == ("xyz:PALLADIUM", "xyz")
+    assert wt.normalize_terminal_sym("xyz:COPPER") == "COPPER"
+
+    def fake_get(url: str, timeout: float = 20.0):
+        return {
+            "leaderboardRows": [
+                {
+                    "ethAddress": addr_smart,
+                    "displayName": "SmartApexFund",
+                    "accountValue": "12000000",
+                    "windowPerformances": [
+                        ["day", {"pnl": "90000", "vlm": "25000000", "roi": "0.008"}],
+                        ["allTime", {"pnl": "9500000", "vlm": "800000000", "roi": "0.79"}],
+                    ],
+                },
+                {
+                    "ethAddress": addr_degen,
+                    "displayName": "UnprofitableGrid",
+                    "accountValue": "4000000",
+                    "windowPerformances": [
+                        ["day", {"pnl": "-80000", "vlm": "60000000", "roi": "-0.02"}],
+                        ["allTime", {"pnl": "-3500000", "vlm": "900000000", "roi": "-0.45"}],
+                    ],
+                },
+            ]
+        }
+
+    def fake_post(payload: dict, timeout: float = 7.0):
+        tp = payload.get("type")
+        if tp == "allMids":
+            return {"BTC": "90000.0"}
+        u = str(payload.get("user") or "").lower()
+        if tp == "frontendOpenOrders":
+            if u == addr_smart:
+                # Conviction whale: $9M BTC long position with 1 wide dip buy @ 88,000 and 1 wide TP limit @ 94,000 (~6.8% spread)
+                return [
+                    {"coin": "BTC", "side": "B", "limitPx": "88000.0", "sz": "10.0", "origSz": "10.0", "oid": 1, "reduceOnly": False, "isTrigger": False, "isPositionTpsl": False},
+                    {"coin": "BTC", "side": "A", "limitPx": "94000.0", "sz": "5.0", "origSz": "5.0", "oid": 2, "reduceOnly": False, "isTrigger": False, "isPositionTpsl": False},
+                ]
+            if u == addr_degen:
+                # Tight 2-sided MM ladder without dominant net position
+                return [
+                    {"coin": "BTC", "side": "B", "limitPx": "89950.0", "sz": "5.0", "origSz": "5.0", "oid": 3, "reduceOnly": False, "isTrigger": False, "isPositionTpsl": False},
+                    {"coin": "BTC", "side": "A", "limitPx": "90050.0", "sz": "5.0", "origSz": "5.0", "oid": 4, "reduceOnly": False, "isTrigger": False, "isPositionTpsl": False},
+                ]
+            return []
+        if tp == "clearinghouseState":
+            if u == addr_smart:
+                return {
+                    "marginSummary": {"accountValue": "12000000", "totalMarginUsed": "2400000", "totalNtlPos": "9000000"},
+                    "assetPositions": [{"position": {"coin": "BTC", "szi": "100.0", "positionValue": "9000000.0", "entryPx": "87000.0", "liquidationPx": "65000.0", "unrealizedPnl": "300000.0", "leverage": 5}}],
+                }
+            if u == addr_degen:
+                return {"marginSummary": {"accountValue": "4000000", "totalMarginUsed": "200000", "totalNtlPos": "0"}, "assetPositions": []}
+            return {"marginSummary": {"accountValue": "1000000"}, "assetPositions": []}
+        raise AssertionError(f"Unexpected payload: {payload}")
+
+    monkeypatch.setattr(wt, "_http_get_json", fake_get)
+    monkeypatch.setattr(wt, "_http_post_info", fake_post)
+
+    res_all = wt.fetch_live_whale_orders(sym="BTC", scope="sym", min_usd=25000.0, cache_path=cache_file)
+    smart_ords = [o for o in res_all["orders"] if o["address"] == addr_smart]
+    degen_ords = [o for o in res_all["orders"] if o["address"] == addr_degen]
+    assert len(smart_ords) == 2
+    assert all(o["styleTag"] == "DIR" and o["isSmartMoney"] is True and o["tierTag"] == "APEX" for o in smart_ords)
+    assert smart_ords[0]["marginUsedPct"] == 20.0
+    assert smart_ords[0]["effLeverage"] == 0.75
+    assert all(o["styleTag"] == "MM" and o["tierTag"] == "DEGEN" for o in degen_ords)
+
+    res_smart = wt.fetch_live_whale_orders(sym="BTC", scope="sym", min_usd=25000.0, smart_only=True, cache_path=cache_file)
+    assert all(o["address"] != addr_degen and o["styleTag"] == "DIR" for o in res_smart["orders"])
+
+
+def test_sub_dollar_causal_leverage_pool_and_crossed_dom_spread(monkeypatch):
+    import numpy as np
+    from liquidation_terminal.engine.synth_liq_orderflow import build_causal_leverage_pool
+    import liquidation_terminal.server.inhouse_liq_engine as eng
+
+    # Sub-$1 coin (e.g. DOGE @ $0.18) must produce positive swept pool values on sharp drops rather than collapsing to $1.0 floor
+    n = 40
+    o = np.full(n, 0.20)
+    h = np.full(n, 0.205)
+    l = np.full(n, 0.198)
+    c = np.full(n, 0.20)
+    qv = np.full(n, 5_000_000.0)
+    oi = np.full(n, 50_000_000.0)
+    l[-1] = 0.165
+    c[-1] = 0.170
+    sim_l, sim_s = build_causal_leverage_pool(o, h, l, c, qv, oi)
+    assert sim_l[-1] > 0.0
+
+    # Cross-venue DOM snapshot with Venue A bid ($100.05) > Venue B ask ($100.02) must never emit negative spreadBps
+    monkeypatch.setattr(
+        eng,
+        "_fetch_multi_venue_market_data",
+        lambda sym, need_trades=False, need_depth=True: {
+            "binStep": 0.01,
+            "midPrice": 100.03,
+            "rawBooks": {
+                "binance": {"buy": [(100.05, 10.0, 1000.5)], "sell": [(100.07, 10.0, 1000.7)]},
+                "okx": {"buy": [(100.00, 10.0, 1000.0)], "sell": [(100.02, 10.0, 1000.2)]},
+            },
+            "venueTrades": {},
+            "depthMaps": {},
+        },
+    )
+    dom = eng.fetch_live_dom_snapshot("SOL", levels=10)
+    assert dom["spreadBps"] >= 0.0
+
+
+
 
 
 

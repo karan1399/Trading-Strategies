@@ -309,8 +309,8 @@ def build_asset_tf_table(
     df["taker_delta_usd"] = 2.0 * df["tbv_qvol"] - df["qvol"]
     df["taker_delta_pct"] = np.where(df["qvol"] > 0, df["taker_delta_usd"] / df["qvol"] * 100.0, 0.0)
     oi_eff = df["oi_c"].fillna(df["oi_usd"]).replace(0, np.nan)
-    df["oi_chg_1b"] = (oi_eff.pct_change(1) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    df["oi_chg_3b"] = (oi_eff.pct_change(3) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    df["oi_chg_1b"] = (oi_eff.pct_change(1, fill_method=None) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    df["oi_chg_3b"] = (oi_eff.pct_change(3, fill_method=None) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
     fp_b = df["fp_b_imb_usd"].fillna(0.0)
     fp_s = df["fp_s_imb_usd"].fillna(0.0)
     df["fp_imb_ratio"] = np.where((fp_b + fp_s) > 0, (fp_b - fp_s) / (fp_b + fp_s), 0.0)

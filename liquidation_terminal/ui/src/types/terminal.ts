@@ -146,6 +146,12 @@ export interface WhaleOrderRow {
   accountValueUsd: number;
   dayVlmUsd: number;
   allTimePnlUsd: number;
+  roiAllTimePct?: number;
+  marginUsedPct?: number;
+  effLeverage?: number;
+  winPosPct?: number | null;
+  isSmartMoney?: boolean;
+  tierTag?: "APEX" | "PRO" | "SMART" | "WHALE" | "DEGEN" | "TRADER" | string;
   coin: string;
   sym: string;
   side: "buy" | "sell";
@@ -179,6 +185,15 @@ export interface WhaleWalletSummary {
   accountValueUsd: number;
   dayVlmUsd: number;
   allTimePnlUsd: number;
+  roiAllTimePct?: number;
+  marginUsedPct?: number;
+  effLeverage?: number;
+  winPosCount?: number;
+  openPosCount?: number;
+  winPosPct?: number | null;
+  totalUpnlUsd?: number;
+  isSmartMoney?: boolean;
+  tierTag?: string;
   orderCount: number;
   buyOrdersUsd: number;
   sellOrdersUsd: number;
@@ -194,7 +209,9 @@ export interface WhalesPayload {
   midPrice: number | null;
   trackedWallets: number;
   namedWallets: number;
+  smartWallets?: number;
   activeWalletsWithOrders: number;
+  smartMoneyOrdersCount?: number;
   count: number;
   buyOrdersUsd: number;
   sellOrdersUsd: number;
