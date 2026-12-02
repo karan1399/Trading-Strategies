@@ -377,7 +377,7 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
               ["signals", `Signals & FIN 0x (${signals.length})`],
               ["walls", `Liq Wall Ledger (${walls.length})`],
               ["conf", `Multi-TF Conf & GEX`],
-              ["icebergs", `Icebergs & Deep Audit (${s.iceEvents.length})`],
+              ["icebergs", `Icebergs Audit (${s.iceEvents.length})`],
               ["live", `ML Live Engine (${(le.active_setups || []).length})`],
             ] as const).map(([id, label]) => (
               <button

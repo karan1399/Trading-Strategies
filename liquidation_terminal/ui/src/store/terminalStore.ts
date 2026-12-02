@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import {
-  DeepTradeEvent,
   DomSnapshot,
   FpBarEntry,
   FpSignal,
@@ -11,6 +10,7 @@ import {
   IcebergOrderEvent,
   LadderPreview,
   LiqTapeEvent,
+  WhalesPayload,
 } from "../types/terminal";
 import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
 import { playBigLiqChime } from "../services/audioAlerts";
@@ -40,14 +40,14 @@ export interface TerminalState {
   showKeyLevels: boolean;
   showSignals: boolean;
   showIcebergs: boolean;
-  showDeepTrades: boolean;
+  showWhaleOrders: boolean;
   showVwap: boolean;
   showGex: boolean;
   showEmaRibbon: boolean;
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "deep";
+  sideTab: "liq" | "ice" | "dom" | "whales";
   drawerOpen: boolean;
   drawerTall: boolean;
   studioTab: "signals" | "walls" | "conf" | "icebergs" | "live";
@@ -112,10 +112,14 @@ export interface TerminalState {
   iceSeeded: boolean;
   bigIceBanner: { text: string; isBuy: boolean } | null;
 
-  // Deep Trades slice
-  deepTrades: DeepTradeEvent[];
-  deepVenue: VenueFilter;
-  deepThreshUsd: number;
+  // Live Hyperliquid / Hyperdash Whales slice
+  whalesData: WhalesPayload | null;
+  whalesLoading: boolean;
+  whalesScope: "sym" | "all";
+  whalesFilter: "all" | "named" | "dir";
+  whalesView: "orders" | "wallets";
+  whalesMinUsd: number;
+  customWhaleRaw: string;
 
   // Actions
   setSym: (sym: string) => void;
@@ -128,8 +132,8 @@ export interface TerminalState {
   setHeatPalette: (p: "deepcharts" | "neon" | "classic") => void;
   setChartType: (ct: "candles" | "footprint" | "fp_liq") => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
-  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showDeepTrades" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode") => void;
-  setSideTab: (tab: "liq" | "ice" | "dom" | "deep") => void;
+  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode") => void;
+  setSideTab: (tab: "liq" | "ice" | "dom" | "whales") => void;
   setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "live") => void;
   setDrawerTall: (tall: boolean) => void;
   setCommandOpen: (open: boolean) => void;
@@ -144,7 +148,6 @@ export interface TerminalState {
 
   addLiqTapeEvents: (items: LiqTapeEvent[], isRealtimeWs?: boolean, forcePrintText?: string | null) => void;
   addIcebergEvents: (items: IcebergOrderEvent[], allowAlert?: boolean) => void;
-  addDeepTrades: (items: DeepTradeEvent[]) => void;
   showLadderPreview: (lad: LadderPreview, title: string, modeLbl: string, finNote: string | null) => void;
 }
 
@@ -174,7 +177,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   showKeyLevels: true,
   showSignals: true,
   showIcebergs: true,
-  showDeepTrades: true,
+  showWhaleOrders: true,
   showVwap: true,
   showGex: true,
   showEmaRibbon: true,
@@ -244,9 +247,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   iceSeeded: false,
   bigIceBanner: null,
 
-  deepTrades: [],
-  deepVenue: "all",
-  deepThreshUsd: Number(lsGet("deepThreshUsd", "25000")),
+  whalesData: null,
+  whalesLoading: false,
+  whalesScope: "sym",
+  whalesFilter: "all",
+  whalesView: "orders",
+  whalesMinUsd: Number(lsGet("whalesMinUsd", "25000")),
+  customWhaleRaw: lsGet("customWhaleRaw", ""),
 
   setSym: (sym) => {
     const clean = sym.trim().toUpperCase().replace(/USDT$/, "");
@@ -271,7 +278,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       lastCandleOpen: null,
       iceEvents: [],
       iceSeeded: false,
-      deepTrades: [],
+      whalesData: null,
       liveDelta: 0,
       ladderView: { modeLbl: "LIVE BAR", subtitle: `${clean} loading ladder...`, finNote: null, rows: [] },
     });
@@ -537,22 +544,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     if (latestBig && s.iceSoundOn) {
       playBigLiqChime(latestBig.side === "buy" ? "short" : "long", latestBig.totalUsd, s.iceSoundOn, false);
     }
-  },
-
-  addDeepTrades: (items) => {
-    const s = get();
-    const map = new Map<string, DeepTradeEvent>();
-    for (const d of s.deepTrades) {
-      if (d.sym === s.sym) map.set(d.id, d);
-    }
-    for (const item of items) {
-      if (!item || item.sym !== s.sym || item.usd <= 0 || item.price <= 0) continue;
-      map.set(item.id, item);
-    }
-    const rows = Array.from(map.values())
-      .sort((a, b) => b.t - a.t || b.usd - a.usd)
-      .slice(0, 160);
-    set({ deepTrades: rows });
   },
 
   showLadderPreview: (lad, subtitle, modeLbl, finNote) => {

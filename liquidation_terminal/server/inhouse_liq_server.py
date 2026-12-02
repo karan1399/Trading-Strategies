@@ -41,6 +41,7 @@ from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     fetch_live_liq_tape,
 )
 from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study  # noqa: E402
+from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders  # noqa: E402
 from liquidation_terminal.engine.liq_fp_live_engine import CORE_UNIVERSE, DEFAULT_STATE_PATH  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 
@@ -440,6 +441,38 @@ class LiqHandler(BaseHTTPRequestHandler):
                     ("gex", sym),
                     ttl_s=25.0,
                     builder=lambda: fetch_live_gex_levels(sym=sym),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/whales":
+            scope = str(qs.get("scope", ["sym"])[0]).lower()
+            if scope not in ("sym", "all"):
+                scope = "sym"
+            try:
+                limit = int(qs.get("limit", ["120"])[0])
+            except ValueError:
+                limit = 120
+            try:
+                min_usd = float(qs.get("min_usd", ["25000"])[0])
+            except ValueError:
+                min_usd = 25000.0
+            named_only = str(qs.get("named_only", ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            custom_raw = str(qs.get("custom", [""])[0])
+            try:
+                payload = CACHE.get_or_build(
+                    ("whales", sym, scope, limit, int(min_usd), named_only, custom_raw[:256]),
+                    ttl_s=10.0,
+                    builder=lambda: fetch_live_whale_orders(
+                        sym=sym,
+                        scope=scope,
+                        min_usd=min_usd,
+                        limit=limit,
+                        named_only=named_only,
+                        custom_raw=custom_raw,
+                    ),
                 )
                 self._send_json(200, payload)
             except Exception as exc:

@@ -19,6 +19,7 @@ liquidation_terminal/
 ├── server/
 │   ├── inhouse_liq_server.py              # Multi-threaded HTTP + API server (:3057)
 │   ├── inhouse_liq_engine.py              # Model 1/2/3 liquidation heatmap + Legend key-level solver
+│   ├── inhouse_whale_tracker.py           # Live Hyperliquid / Hyperdash whale resting orders & positions
 │   └── inhouse_fp_signals.py              # Footprint signal detector (absorption, trap, exhaustion, div)
 ├── models/
 │   ├── liq_fp_ensemble_v1.pkl             # P3 v1 ensemble model

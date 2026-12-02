@@ -3,11 +3,11 @@ import {
   Activity,
   BarChart2,
   CandlestickChart,
-  CircleDot,
   Crosshair,
   Grid3X3,
   Layers,
   Maximize,
+  Radar,
   Snowflake,
   Trash2,
   Zap,
@@ -82,11 +82,12 @@ export const LeftToolRail: React.FC<Props> = ({ chartCtrl }) => {
         <Snowflake className="w-4 h-4 text-cyan-300" />
       </button>
       <button
-        className={`rail-btn ${s.showDeepTrades ? "active" : ""}`}
-        title="Toggle Deep Trades Whale Bubbles"
-        onClick={() => s.toggleFlag("showDeepTrades")}
+        id="railWhalesBtn"
+        className={`rail-btn ${s.showWhaleOrders ? "active" : ""}`}
+        title="Toggle Live Hyperliquid Whale Order Lines"
+        onClick={() => s.toggleFlag("showWhaleOrders")}
       >
-        <CircleDot className="w-4 h-4 text-[#00e5a8]" />
+        <Radar className="w-4 h-4 text-[#00e5a8]" />
       </button>
       <button
         id="railSubBtn"

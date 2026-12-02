@@ -20267,7 +20267,7 @@ const Sparkles = createLucideIcon("sparkles", sparkles_iconNode);
 
 //# sourceMappingURL=sparkles.js.map
 
-;// ./node_modules/lucide-react/dist/esm/icons/waves.js
+;// ./node_modules/lucide-react/dist/esm/icons/radar.js
 /**
  * @license lucide-react v0.525.0 - ISC
  *
@@ -20277,33 +20277,20 @@ const Sparkles = createLucideIcon("sparkles", sparkles_iconNode);
 
 
 
-const waves_iconNode = [
-  [
-    "path",
-    {
-      d: "M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1",
-      key: "knzxuh"
-    }
-  ],
-  [
-    "path",
-    {
-      d: "M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1",
-      key: "2jd2cc"
-    }
-  ],
-  [
-    "path",
-    {
-      d: "M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1",
-      key: "rd2r6e"
-    }
-  ]
+const radar_iconNode = [
+  ["path", { d: "M19.07 4.93A10 10 0 0 0 6.99 3.34", key: "z3du51" }],
+  ["path", { d: "M4 6h.01", key: "oypzma" }],
+  ["path", { d: "M2.29 9.62A10 10 0 1 0 21.31 8.35", key: "qzzz0" }],
+  ["path", { d: "M16.24 7.76A6 6 0 1 0 8.23 16.67", key: "1yjesh" }],
+  ["path", { d: "M12 18h.01", key: "mhygvu" }],
+  ["path", { d: "M17.99 11.66A6 6 0 0 1 15.77 16.67", key: "1u2y91" }],
+  ["circle", { cx: "12", cy: "12", r: "2", key: "1c9p78" }],
+  ["path", { d: "m13.41 10.59 5.66-5.66", key: "mhq4k0" }]
 ];
-const Waves = createLucideIcon("waves", waves_iconNode);
+const Radar = createLucideIcon("radar", radar_iconNode);
 
 
-//# sourceMappingURL=waves.js.map
+//# sourceMappingURL=radar.js.map
 
 ;// ./node_modules/lucide-react/dist/esm/icons/pause.js
 /**
@@ -20654,7 +20641,7 @@ const useTerminalStore = create((set, get) => ({
     showKeyLevels: true,
     showSignals: true,
     showIcebergs: true,
-    showDeepTrades: true,
+    showWhaleOrders: true,
     showVwap: true,
     showGex: true,
     showEmaRibbon: true,
@@ -20715,9 +20702,13 @@ const useTerminalStore = create((set, get) => ({
     iceSoundOn: lsGet("iceSoundOn", "1") !== "0",
     iceSeeded: false,
     bigIceBanner: null,
-    deepTrades: [],
-    deepVenue: "all",
-    deepThreshUsd: Number(lsGet("deepThreshUsd", "25000")),
+    whalesData: null,
+    whalesLoading: false,
+    whalesScope: "sym",
+    whalesFilter: "all",
+    whalesView: "orders",
+    whalesMinUsd: Number(lsGet("whalesMinUsd", "25000")),
+    customWhaleRaw: lsGet("customWhaleRaw", ""),
     setSym: (sym) => {
         const clean = sym.trim().toUpperCase().replace(/USDT$/, "");
         if (!clean)
@@ -20742,7 +20733,7 @@ const useTerminalStore = create((set, get) => ({
             lastCandleOpen: null,
             iceEvents: [],
             iceSeeded: false,
-            deepTrades: [],
+            whalesData: null,
             liveDelta: 0,
             ladderView: { modeLbl: "LIVE BAR", subtitle: `${clean} loading ladder...`, finNote: null, rows: [] },
         });
@@ -21008,23 +20999,6 @@ const useTerminalStore = create((set, get) => ({
             playBigLiqChime(latestBig.side === "buy" ? "short" : "long", latestBig.totalUsd, s.iceSoundOn, false);
         }
     },
-    addDeepTrades: (items) => {
-        const s = get();
-        const map = new Map();
-        for (const d of s.deepTrades) {
-            if (d.sym === s.sym)
-                map.set(d.id, d);
-        }
-        for (const item of items) {
-            if (!item || item.sym !== s.sym || item.usd <= 0 || item.price <= 0)
-                continue;
-            map.set(item.id, item);
-        }
-        const rows = Array.from(map.values())
-            .sort((a, b) => b.t - a.t || b.usd - a.usd)
-            .slice(0, 160);
-        set({ deepTrades: rows });
-    },
     showLadderPreview: (lad, subtitle, modeLbl, finNote) => {
         const combined = [...(lad.topRows || [])];
         if (lad.botRows?.length) {
@@ -21109,7 +21083,7 @@ let sigAbort = null;
 let fpAbort = null;
 let confAbort = null;
 let iceAbort = null;
-let deepAbort = null;
+let whalesAbort = null;
 let domAbort = null;
 let chartSeq = 0;
 let lastFpSpanKey = "";
@@ -21188,28 +21162,6 @@ function ingestRealtimeIcebergTrade(venue, sym, passiveSide, px, qty, tMs) {
     if (sym !== s.sym || !(px > 0) || !(qty > 0))
         return;
     const usd = px * qty;
-    // Deep Trade sub-second ingestion (aggressive sweep/block print)
-    if (usd >= s.deepThreshUsd) {
-        const aggrSide = passiveSide === "buy" ? "sell" : "buy";
-        const step = niceIcebergStep(px);
-        const bpx = Number((Math.round(px / step) * step).toFixed(8));
-        const depthUsd = liveBookDepth.get(`${venue}:${sym}:${passiveSide}:${bpx}`) || 0;
-        const dt = {
-            id: `dt:${venue}:${sym}:${tMs}:${aggrSide}:${Math.round(usd)}`,
-            t: tMs,
-            sym,
-            venue,
-            side: aggrSide,
-            passiveSide,
-            price: px,
-            qty,
-            usd: Number(usd.toFixed(2)),
-            clipMult: 0,
-            depthUsd: Number(depthUsd.toFixed(2)),
-            tag: depthUsd > 0 ? "ABSORBED" : "SWEEP",
-        };
-        s.addDeepTrades([dt]);
-    }
     const step = niceIcebergStep(px);
     const bpx = Number((Math.round(px / step) * step).toFixed(8));
     const bkey = `${venue}:${sym}:${passiveSide}:${bpx}`;
@@ -21792,22 +21744,39 @@ async function loadDomSnapshot() {
     }
     catch { }
 }
-async function loadDeepTrades() {
+async function loadWhales() {
     const s = useTerminalStore.getState();
-    if (deepAbort)
-        deepAbort.abort();
-    deepAbort = new AbortController();
+    if (whalesAbort)
+        whalesAbort.abort();
+    whalesAbort = new AbortController();
     const reqSym = s.sym;
-    const minUsd = Math.max(5000, Number(s.deepThreshUsd || 25000));
+    const scope = s.whalesScope || "sym";
+    const minUsd = Math.max(1000, Number(s.whalesMinUsd || 25000));
+    const namedOnly = s.whalesFilter === "named" ? "1" : "0";
+    const custom = s.customWhaleRaw || "";
+    useTerminalStore.setState({ whalesLoading: true });
     try {
-        const resp = await fetch(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: deepAbort.signal });
+        const url = `/api/liq/whales?sym=${encodeURIComponent(reqSym)}` +
+            `&scope=${encodeURIComponent(scope)}` +
+            `&min_usd=${minUsd}` +
+            `&limit=120` +
+            `&named_only=${namedOnly}` +
+            `&custom=${encodeURIComponent(custom)}`;
+        const resp = await fetch(url, { signal: whalesAbort.signal });
         const j = await resp.json();
-        if (j?.ok && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
-            useTerminalStore.getState().addDeepTrades(j.events);
+        if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+            useTerminalStore.setState({ whalesData: j, whalesLoading: false });
             _chartHooks?.onRedrawOverlay();
         }
+        else {
+            useTerminalStore.setState({ whalesLoading: false });
+        }
     }
-    catch { }
+    catch (err) {
+        if (err?.name !== "AbortError") {
+            useTerminalStore.setState({ whalesLoading: false });
+        }
+    }
 }
 let gexAbort = null;
 async function loadGexLevels() {
@@ -21841,7 +21810,7 @@ async function loadAll(fit = false) {
         loadLiqTape(),
         loadIcebergs(),
         loadDomSnapshot(),
-        loadDeepTrades(),
+        loadWhales(),
         loadGexLevels(),
     ];
     if (s.chartType !== "candles")
@@ -22571,7 +22540,90 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                                         }
                                         ctx.restore();
                                     }
-                                    // 7. Deep Trades rendered in dedicated Top-Z primitive (`DeepTradesTopPrimitive`) so glowing spheres never hide behind candles/walls.
+                                    // 7. Live Hyperliquid / Hyperdash Whale Resting Orders (Clean Horizontal Price Lines Only — Zero Bubbles)
+                                    if (s.showWhaleOrders && s.whalesData?.orders?.length) {
+                                        const filt = s.whalesData.orders.filter((w) => {
+                                            if (w.sym !== s.sym)
+                                                return false;
+                                            if (w.usd < s.whalesMinUsd)
+                                                return false;
+                                            if (w.styleTag === "TPSL")
+                                                return false;
+                                            if (s.whalesFilter === "named" && !w.hasName)
+                                                return false;
+                                            if (s.whalesFilter === "dir" && w.styleTag !== "DIR")
+                                                return false;
+                                            return true;
+                                        });
+                                        // Aggregate multiple clips at the same (side, price) so one crisp horizontal beam shows combined size
+                                        const aggMap = new Map();
+                                        for (const wo of filt) {
+                                            const gk = `${wo.side}:${wo.price.toFixed(6)}`;
+                                            const cur = aggMap.get(gk);
+                                            if (cur) {
+                                                cur.usd += wo.usd;
+                                                cur.count += 1;
+                                            }
+                                            else {
+                                                aggMap.set(gk, {
+                                                    price: wo.price,
+                                                    side: wo.side,
+                                                    usd: wo.usd,
+                                                    count: 1,
+                                                    who: wo.displayName.length > 14 ? `${wo.displayName.slice(0, 13)}…` : wo.displayName,
+                                                });
+                                            }
+                                        }
+                                        const allAgg = Array.from(aggMap.values()).sort((a, b) => b.usd - a.usd);
+                                        const whaleBeams = [
+                                            ...allAgg.filter((r) => r.side === "buy").slice(0, 2),
+                                            ...allAgg.filter((r) => r.side === "sell").slice(0, 2),
+                                        ];
+                                        if (whaleBeams.length) {
+                                            ctx.save();
+                                            ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+                                            ctx.textBaseline = "middle";
+                                            const placedLabelY = [];
+                                            for (const wb of whaleBeams) {
+                                                const rawY = p2y(wb.price);
+                                                if (rawY === null || rawY < 10 || rawY > H - 10)
+                                                    continue;
+                                                const isBuy = wb.side === "buy";
+                                                const col = isBuy ? "#00f5d4" : "#fb7185";
+                                                ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.58)" : "rgba(251, 113, 133, 0.58)";
+                                                ctx.setLineDash([4, 4]);
+                                                ctx.lineWidth = 1.1;
+                                                ctx.beginPath();
+                                                ctx.moveTo(0, rawY);
+                                                ctx.lineTo(wallMaxX, rawY);
+                                                ctx.stroke();
+                                                ctx.setLineDash([]);
+                                                if (placedLabelY.some((py) => Math.abs(py - rawY) < 18))
+                                                    continue;
+                                                const cntTxt = wb.count > 1 ? ` (${wb.count}x)` : "";
+                                                const tag = `HL ${isBuy ? "BID" : "ASK"} ${fmtUsd(wb.usd)}${cntTxt} · ${wb.who}`;
+                                                const tw = ctx.measureText(tag).width;
+                                                const boxW = tw + 10, boxH = 15;
+                                                const tx = Math.max(12, Math.min(wallMaxX - boxW - 14, 14));
+                                                const hitOther = usedBeamBoxes.some((b) => !(tx + boxW + 4 < b.x0 || tx - 4 > b.x1) && Math.abs(b.y - rawY) < 18);
+                                                if (hitOther)
+                                                    continue;
+                                                placedLabelY.push(rawY);
+                                                usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: rawY });
+                                                ctx.fillStyle = "rgba(6, 9, 19, 0.92)";
+                                                ctx.beginPath();
+                                                ctx.roundRect(tx, rawY - boxH / 2, boxW, boxH, 4);
+                                                ctx.fill();
+                                                ctx.strokeStyle = col;
+                                                ctx.lineWidth = 0.9;
+                                                ctx.stroke();
+                                                ctx.fillStyle = col;
+                                                ctx.textAlign = "left";
+                                                ctx.fillText(tag, tx + 5, rawY + 0.5);
+                                            }
+                                            ctx.restore();
+                                        }
+                                    }
                                     // 8. De-Conflicted Live Icebergs Overlay (Fixes overlapping badges cleanly!)
                                     if (s.showIcebergs && s.iceEvents.length) {
                                         const rawIce = s.iceEvents.filter((e) => e.sym === s.sym &&
@@ -22672,155 +22724,7 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
                 }];
         }
     }
-    class DeepTradesTopPrimitive {
-        _chart = null;
-        _series = null;
-        attached({ chart, series }) { this._chart = chart; this._series = series; }
-        paneViews() {
-            const self = this;
-            return [{
-                    zOrder() { return "top"; },
-                    renderer() {
-                        return {
-                            draw(target) {
-                                const s = useTerminalStore.getState();
-                                const d = s.data;
-                                if (!s.showDeepTrades || !self._chart || !self._series || !d?.candles?.length || !s.deepTrades.length)
-                                    return;
-                                target.useMediaCoordinateSpace((scope) => {
-                                    const ctx = scope.context;
-                                    const W = scope.mediaSize.width;
-                                    const H = scope.mediaSize.height;
-                                    const tsApi = self._chart.timeScale();
-                                    const p2y = (p) => self._series.priceToCoordinate(p);
-                                    const tfSec = Math.max(60, Number(d.barMinutes || 15) * 60);
-                                    const vis = tsApi.getVisibleLogicalRange();
-                                    const visCount = Math.max(6, vis ? vis.to - vis.from : 140);
-                                    const barW = Math.max(3, tsApi.width() / visCount);
-                                    const candles = d.candles;
-                                    const lastC = candles[candles.length - 1];
-                                    const lastCx = tsApi.timeToCoordinate(lastC.time);
-                                    const dtRows = s.deepTrades
-                                        .filter((dt) => dt.sym === s.sym && dt.usd >= s.deepThreshUsd && (s.deepVenue === "all" || dt.venue === s.deepVenue))
-                                        .sort((a, b) => b.usd - a.usd)
-                                        .slice(0, 24)
-                                        .sort((a, b) => a.usd - b.usd); // medium -> mega so mega clusters glow on top
-                                    if (!dtRows.length)
-                                        return;
-                                    const threshRef = Math.max(15000, s.deepThreshUsd || 25000);
-                                    const placed = [];
-                                    ctx.save();
-                                    for (let idx = 0; idx < dtRows.length; idx++) {
-                                        const dt = dtRows[idx];
-                                        const tSec = dt.t / 1000;
-                                        const barTs = Math.floor(tSec / tfSec) * tfSec;
-                                        let cx = tsApi.timeToCoordinate(barTs);
-                                        if (cx === null && lastCx !== null) {
-                                            const barDelta = Math.max(-2, Math.min(3, (tSec - Number(lastC.time)) / tfSec));
-                                            cx = lastCx + barDelta * barW;
-                                        }
-                                        const cy = p2y(dt.price);
-                                        if (cx === null || cy === null || !Number.isFinite(cx) || !Number.isFinite(cy))
-                                            continue;
-                                        // Spread dense prints within the bar slightly & decluster horizontally so spheres remain readable
-                                        const intraFrac = Math.max(-0.45, Math.min(0.45, ((tSec - barTs) / tfSec) - 0.5));
-                                        cx += intraFrac * Math.min(22, Math.max(8, barW * 0.9));
-                                        if (cx < -36 || cx > W - 8 || cy < -36 || cy > H + 36)
-                                            continue;
-                                        const magLog = Math.log10(Math.max(dt.usd / threshRef, 1));
-                                        const zVal = Number(dt.zScore ?? 2.4);
-                                        const zBoost = Math.max(0, Math.min(12, (zVal - 2.0) * 3.8));
-                                        const tierFloor = dt.instTier === "MEGA" ? 32 : dt.instTier === "WHALE" ? 22 : 15;
-                                        const rad = Math.max(tierFloor, Math.min(52, 16 + magLog * 18 + zBoost));
-                                        const nudges = [0, -28, 28, -54, 54, -80, 80];
-                                        let finalX = cx;
-                                        for (const nOff of nudges) {
-                                            const candX = cx + nOff;
-                                            if (candX < 18 || candX > W - 18)
-                                                continue;
-                                            const overlaps = placed.some((p) => Math.hypot(p.x - candX, p.y - cy) < Math.min(22, (p.r + rad) * 0.42));
-                                            if (!overlaps) {
-                                                finalX = candX;
-                                                break;
-                                            }
-                                        }
-                                        placed.push({ x: finalX, y: cy, r: rad });
-                                        const isBuy = dt.side === "buy";
-                                        const grad = ctx.createRadialGradient(finalX - rad * 0.24, cy - rad * 0.24, Math.max(2, rad * 0.08), finalX, cy, rad);
-                                        if (isBuy) {
-                                            grad.addColorStop(0.0, "rgba(0, 245, 212, 0.54)");
-                                            grad.addColorStop(0.55, "rgba(0, 216, 214, 0.28)");
-                                            grad.addColorStop(1.0, "rgba(0, 180, 216, 0.09)");
-                                        }
-                                        else {
-                                            grad.addColorStop(0.0, "rgba(240, 56, 255, 0.54)");
-                                            grad.addColorStop(0.55, "rgba(224, 64, 251, 0.28)");
-                                            grad.addColorStop(1.0, "rgba(139, 61, 255, 0.09)");
-                                        }
-                                        ctx.fillStyle = grad;
-                                        ctx.beginPath();
-                                        ctx.arc(finalX, cy, rad, 0, Math.PI * 2);
-                                        ctx.fill();
-                                        const coreCol = isBuy ? "#00f5d4" : "#f038ff";
-                                        if (dt.tag === "ABSORBED") {
-                                            ctx.lineWidth = 2.2;
-                                            ctx.strokeStyle = "#fbbf24";
-                                            ctx.beginPath();
-                                            ctx.arc(finalX, cy, rad, 0, Math.PI * 2);
-                                            ctx.stroke();
-                                            ctx.save();
-                                            ctx.setLineDash([3, 3]);
-                                            ctx.lineWidth = 1.4;
-                                            ctx.strokeStyle = coreCol;
-                                            ctx.beginPath();
-                                            ctx.arc(finalX, cy, Math.max(8, rad * 0.72), 0, Math.PI * 2);
-                                            ctx.stroke();
-                                            ctx.restore();
-                                        }
-                                        else {
-                                            ctx.lineWidth = dt.instTier === "MEGA" ? 2.2 : 1.6;
-                                            ctx.strokeStyle = coreCol;
-                                            ctx.beginPath();
-                                            ctx.arc(finalX, cy, rad, 0, Math.PI * 2);
-                                            ctx.stroke();
-                                            if ((dt.ticksCount ?? 1) >= 2) {
-                                                ctx.lineWidth = 1.0;
-                                                ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.48)" : "rgba(240, 56, 255, 0.48)";
-                                                ctx.beginPath();
-                                                ctx.arc(finalX, cy, rad + 3.5, 0, Math.PI * 2);
-                                                ctx.stroke();
-                                            }
-                                        }
-                                        if (rad >= 18) {
-                                            ctx.textAlign = "center";
-                                            ctx.textBaseline = "middle";
-                                            ctx.fillStyle = "rgba(248, 252, 255, 0.98)";
-                                            ctx.font = rad >= 30
-                                                ? "800 11px ui-monospace, Menlo, Consolas, monospace"
-                                                : "700 9.5px ui-monospace, Menlo, Consolas, monospace";
-                                            const usdLabel = fmtUsd(dt.usd);
-                                            if (rad >= 26 && (zVal > 0 || (dt.ticksCount ?? 1) > 1)) {
-                                                ctx.fillText(usdLabel, finalX, cy - 5);
-                                                ctx.fillStyle = dt.tag === "ABSORBED" ? "#fde68a" : (isBuy ? "#a5f3fc" : "#f5d0fe");
-                                                ctx.font = "700 8.5px ui-monospace, Menlo, Consolas, monospace";
-                                                const metaTxt = `${dt.tag === "ABSORBED" ? "ABS" : `Z${zVal.toFixed(1)}`}${(dt.ticksCount ?? 1) > 1 ? `·${dt.ticksCount}t` : ""}`;
-                                                ctx.fillText(metaTxt, finalX, cy + 6.5);
-                                            }
-                                            else {
-                                                ctx.fillText(usdLabel, finalX, cy);
-                                            }
-                                        }
-                                    }
-                                    ctx.restore();
-                                });
-                            },
-                        };
-                    },
-                }];
-        }
-    }
     candleSeries.attachPrimitive(new DeepChartsOverlayPrimitive());
-    candleSeries.attachPrimitive(new DeepTradesTopPrimitive());
     function resetAllScales(fitTime = false) {
         mainChart.priceScale("right").applyOptions({ autoScale: true, mode: 0 });
         candleSeries.priceScale().applyOptions({ autoScale: true });
@@ -23135,10 +23039,10 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
             st.showSignals !== prev.showSignals ||
             st.showIcebergs !== prev.showIcebergs ||
             st.iceEvents !== prev.iceEvents ||
-            st.showDeepTrades !== prev.showDeepTrades ||
-            st.deepTrades !== prev.deepTrades ||
-            st.deepThreshUsd !== prev.deepThreshUsd ||
-            st.deepVenue !== prev.deepVenue ||
+            st.showWhaleOrders !== prev.showWhaleOrders ||
+            st.whalesData !== prev.whalesData ||
+            st.whalesFilter !== prev.whalesFilter ||
+            st.whalesMinUsd !== prev.whalesMinUsd ||
             st.showGex !== prev.showGex ||
             st.gexData !== prev.gexData ||
             st.enabledSigTypes !== prev.enabledSigTypes ||
@@ -40472,7 +40376,7 @@ const BottomAnalyticsDrawer = ({ chartCtrl }) => {
                                 ["signals", `Signals & FIN 0x (${signals.length})`],
                                 ["walls", `Liq Wall Ledger (${walls.length})`],
                                 ["conf", `Multi-TF Conf & GEX`],
-                                ["icebergs", `Icebergs & Deep Audit (${s.iceEvents.length})`],
+                                ["icebergs", `Icebergs Audit (${s.iceEvents.length})`],
                                 ["live", `ML Live Engine (${(le.active_setups || []).length})`],
                             ].map(([id, label]) => ((0,jsx_runtime.jsx)("button", { onClick: () => s.setDrawer(true, id), className: `px-2.5 py-1 rounded-lg text-[11px] font-semibold transition border whitespace-nowrap ${s.studioTab === id
                                     ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
@@ -43902,7 +43806,7 @@ const CommandPaletteModal = () => {
         fn();
         s.setCommandOpen(false);
     };
-    return ((0,jsx_runtime.jsx)("div", { className: "fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-[#04070f]/75 backdrop-blur-sm", onClick: () => s.setCommandOpen(false), children: (0,jsx_runtime.jsx)("div", { className: "w-full max-w-[520px] rounded-2xl bg-[#0f172a]/95 border border-sky-400/30 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden", onClick: (e) => e.stopPropagation(), children: (0,jsx_runtime.jsxs)(_e, { label: "DeepCharts Command Palette", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2 px-3.5 py-2.5 border-b border-sky-400/[0.14]", children: [(0,jsx_runtime.jsx)(Search, { className: "w-4 h-4 text-cyan-300 shrink-0" }), (0,jsx_runtime.jsx)(_e.Input, { autoFocus: true, placeholder: "Switch symbol (BTC, XAU, SOL), timeframe, or side tab...", className: "w-full bg-transparent text-[13px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("kbd", { className: "px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-[#64789c]", children: "ESC" })] }), (0,jsx_runtime.jsxs)(_e.List, { className: "max-h-[340px] overflow-y-auto p-2 text-[12px] space-y-1", children: [(0,jsx_runtime.jsx)(_e.Empty, { className: "py-6 text-center text-[#64789c]", children: "No matching command or ticker." }), (0,jsx_runtime.jsx)(_e.Group, { heading: "Quick Switch Asset", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: SYMBOLS.map((sym) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `symbol ${sym}USDT ${sym}`, onSelect: () => closeAnd(() => { s.setSym(sym); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { className: "flex items-center gap-2 font-semibold", children: [(0,jsx_runtime.jsx)(TrendingUp, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " ", sym, "USDT Perpetual"] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-cyan-300", children: "Switch Chart" })] }, sym))) }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Timeframes & Chart Mode", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [["5m", "15m", "30m", "1h", "2h", "4h", "1d"].map((tf) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `timeframe ${tf}`, onSelect: () => closeAnd(() => { s.setTf(tf); loadAll(true); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { children: ["Timeframe: ", (0,jsx_runtime.jsx)("b", { children: tf.toUpperCase() })] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-[#9db0d1]", children: "Reload Bar Series" })] }, tf))), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint mode", onSelect: () => closeAnd(() => s.setChartType("footprint")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-cyan-300" }), " Switch to Footprint Ladder Candles"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart candles liq mode", onSelect: () => closeAnd(() => s.setChartType("candles")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-sky-300" }), " Switch to Candles + Thermal VolBook"] })] }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Order-Flow Dock & Analytics", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [(0,jsx_runtime.jsxs)(_e.Item, { value: "tab live icebergs side", onSelect: () => closeAnd(() => s.setSideTab("ice")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Snowflake, { className: "w-3.5 h-3.5 text-cyan-300" }), " Open Live Icebergs Scanner"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab volbook deepdom", onSelect: () => closeAnd(() => s.setSideTab("dom")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " Open VolBook DeepDOM Orderbook"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab deep trades whale", onSelect: () => closeAnd(() => s.setSideTab("deep")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Zap, { className: "w-3.5 h-3.5 text-amber-300" }), " Open Deep Trades Block Print Tape"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "drawer gex options confluence", onSelect: () => closeAnd(() => s.setDrawer(true, "conf")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-fuchsia-300" }), " Open Multi-TF Confluence & GEX Matrix"] })] })] })] }) }) }));
+    return ((0,jsx_runtime.jsx)("div", { className: "fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-[#04070f]/75 backdrop-blur-sm", onClick: () => s.setCommandOpen(false), children: (0,jsx_runtime.jsx)("div", { className: "w-full max-w-[520px] rounded-2xl bg-[#0f172a]/95 border border-sky-400/30 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden", onClick: (e) => e.stopPropagation(), children: (0,jsx_runtime.jsxs)(_e, { label: "DeepCharts Command Palette", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2 px-3.5 py-2.5 border-b border-sky-400/[0.14]", children: [(0,jsx_runtime.jsx)(Search, { className: "w-4 h-4 text-cyan-300 shrink-0" }), (0,jsx_runtime.jsx)(_e.Input, { autoFocus: true, placeholder: "Switch symbol (BTC, XAU, SOL), timeframe, or side tab...", className: "w-full bg-transparent text-[13px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("kbd", { className: "px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-[#64789c]", children: "ESC" })] }), (0,jsx_runtime.jsxs)(_e.List, { className: "max-h-[340px] overflow-y-auto p-2 text-[12px] space-y-1", children: [(0,jsx_runtime.jsx)(_e.Empty, { className: "py-6 text-center text-[#64789c]", children: "No matching command or ticker." }), (0,jsx_runtime.jsx)(_e.Group, { heading: "Quick Switch Asset", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: SYMBOLS.map((sym) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `symbol ${sym}USDT ${sym}`, onSelect: () => closeAnd(() => { s.setSym(sym); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { className: "flex items-center gap-2 font-semibold", children: [(0,jsx_runtime.jsx)(TrendingUp, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " ", sym, "USDT Perpetual"] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-cyan-300", children: "Switch Chart" })] }, sym))) }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Timeframes & Chart Mode", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [["5m", "15m", "30m", "1h", "2h", "4h", "1d"].map((tf) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `timeframe ${tf}`, onSelect: () => closeAnd(() => { s.setTf(tf); loadAll(true); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { children: ["Timeframe: ", (0,jsx_runtime.jsx)("b", { children: tf.toUpperCase() })] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-[#9db0d1]", children: "Reload Bar Series" })] }, tf))), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint mode", onSelect: () => closeAnd(() => s.setChartType("footprint")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-cyan-300" }), " Switch to Footprint Ladder Candles"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart candles liq mode", onSelect: () => closeAnd(() => s.setChartType("candles")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-sky-300" }), " Switch to Candles + Thermal VolBook"] })] }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Order-Flow Dock & Analytics", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [(0,jsx_runtime.jsxs)(_e.Item, { value: "tab live icebergs side", onSelect: () => closeAnd(() => s.setSideTab("ice")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Snowflake, { className: "w-3.5 h-3.5 text-cyan-300" }), " Open Live Icebergs Scanner"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab volbook deepdom", onSelect: () => closeAnd(() => s.setSideTab("dom")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " Open VolBook DeepDOM Orderbook"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab whales hyperliquid hyperdash", onSelect: () => closeAnd(() => s.setSideTab("whales")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Zap, { className: "w-3.5 h-3.5 text-amber-300" }), " Open Live Hyperliquid / Hyperdash Whale Orders"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "drawer gex options confluence", onSelect: () => closeAnd(() => s.setDrawer(true, "conf")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-fuchsia-300" }), " Open Multi-TF Confluence & GEX Matrix"] })] })] })] }) }) }));
 };
 
 ;// ./node_modules/lucide-react/dist/esm/icons/chart-candlestick.js
@@ -43970,25 +43874,6 @@ const ChartNoAxesColumn = createLucideIcon("chart-no-axes-column", chart_no_axes
 
 
 //# sourceMappingURL=chart-no-axes-column.js.map
-
-;// ./node_modules/lucide-react/dist/esm/icons/circle-dot.js
-/**
- * @license lucide-react v0.525.0 - ISC
- *
- * This source code is licensed under the ISC license.
- * See the LICENSE file in the root directory of this source tree.
- */
-
-
-
-const circle_dot_iconNode = [
-  ["circle", { cx: "12", cy: "12", r: "10", key: "1mglay" }],
-  ["circle", { cx: "12", cy: "12", r: "1", key: "41hilf" }]
-];
-const CircleDot = createLucideIcon("circle-dot", circle_dot_iconNode);
-
-
-//# sourceMappingURL=circle-dot.js.map
 
 ;// ./node_modules/lucide-react/dist/esm/icons/activity.js
 /**
@@ -44090,7 +43975,7 @@ const LeftToolRail = ({ chartCtrl }) => {
                     const nxt = s.chartType === "footprint" ? "fp_liq" : "footprint";
                     s.setChartType(nxt);
                     loadFootprintBars();
-                }, children: (0,jsx_runtime.jsx)(Grid3x3, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("div", { className: "w-5 h-px bg-sky-400/[0.12] my-0.5" }), (0,jsx_runtime.jsx)("button", { id: "railLevelsBtn", className: `rail-btn ${s.showKeyLevels ? "active" : ""}`, title: "Toggle Max Short / Max Long Key Levels (K)", onClick: () => s.toggleFlag("showKeyLevels"), children: (0,jsx_runtime.jsx)(Layers, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("button", { id: "railProfileBtn", className: `rail-btn ${s.showProfile ? "active" : ""}`, title: "Toggle Right-Axis Liquidation Profile (P)", onClick: () => s.toggleFlag("showProfile"), children: (0,jsx_runtime.jsx)(ChartNoAxesColumn, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("button", { id: "railSignalsBtn", className: `rail-btn ${s.showSignals ? "active" : ""}`, title: "Toggle Footprint & FIN Signals (S)", onClick: () => s.toggleFlag("showSignals"), children: (0,jsx_runtime.jsx)(Zap, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("button", { className: `rail-btn ${s.showIcebergs ? "active" : ""}`, title: "Toggle Live Iceberg Overlays (I)", onClick: () => s.toggleFlag("showIcebergs"), children: (0,jsx_runtime.jsx)(Snowflake, { className: "w-4 h-4 text-cyan-300" }) }), (0,jsx_runtime.jsx)("button", { className: `rail-btn ${s.showDeepTrades ? "active" : ""}`, title: "Toggle Deep Trades Whale Bubbles", onClick: () => s.toggleFlag("showDeepTrades"), children: (0,jsx_runtime.jsx)(CircleDot, { className: "w-4 h-4 text-[#00e5a8]" }) }), (0,jsx_runtime.jsx)("button", { id: "railSubBtn", className: `rail-btn ${s.subMode !== "off" ? "active" : ""}`, title: "Cycle Sub-Panes (Liq / WaveTrend / OI)", onClick: () => {
+                }, children: (0,jsx_runtime.jsx)(Grid3x3, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("div", { className: "w-5 h-px bg-sky-400/[0.12] my-0.5" }), (0,jsx_runtime.jsx)("button", { id: "railLevelsBtn", className: `rail-btn ${s.showKeyLevels ? "active" : ""}`, title: "Toggle Max Short / Max Long Key Levels (K)", onClick: () => s.toggleFlag("showKeyLevels"), children: (0,jsx_runtime.jsx)(Layers, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("button", { id: "railProfileBtn", className: `rail-btn ${s.showProfile ? "active" : ""}`, title: "Toggle Right-Axis Liquidation Profile (P)", onClick: () => s.toggleFlag("showProfile"), children: (0,jsx_runtime.jsx)(ChartNoAxesColumn, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("button", { id: "railSignalsBtn", className: `rail-btn ${s.showSignals ? "active" : ""}`, title: "Toggle Footprint & FIN Signals (S)", onClick: () => s.toggleFlag("showSignals"), children: (0,jsx_runtime.jsx)(Zap, { className: "w-4 h-4" }) }), (0,jsx_runtime.jsx)("button", { className: `rail-btn ${s.showIcebergs ? "active" : ""}`, title: "Toggle Live Iceberg Overlays (I)", onClick: () => s.toggleFlag("showIcebergs"), children: (0,jsx_runtime.jsx)(Snowflake, { className: "w-4 h-4 text-cyan-300" }) }), (0,jsx_runtime.jsx)("button", { id: "railWhalesBtn", className: `rail-btn ${s.showWhaleOrders ? "active" : ""}`, title: "Toggle Live Hyperliquid Whale Order Lines", onClick: () => s.toggleFlag("showWhaleOrders"), children: (0,jsx_runtime.jsx)(Radar, { className: "w-4 h-4 text-[#00e5a8]" }) }), (0,jsx_runtime.jsx)("button", { id: "railSubBtn", className: `rail-btn ${s.subMode !== "off" ? "active" : ""}`, title: "Cycle Sub-Panes (Liq / WaveTrend / OI)", onClick: () => {
                     const order = ["all", "liqs", "wt", "oicvd", "off"];
                     s.setSubMode(order[(order.indexOf(s.subMode) + 1) % order.length]);
                     requestAnimationFrame(() => chartCtrl.current?.resize());
@@ -44198,6 +44083,80 @@ const VolumeX = createLucideIcon("volume-x", volume_x_iconNode);
 
 //# sourceMappingURL=volume-x.js.map
 
+;// ./node_modules/lucide-react/dist/esm/icons/plus.js
+/**
+ * @license lucide-react v0.525.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */
+
+
+
+const plus_iconNode = [
+  ["path", { d: "M5 12h14", key: "1ays0h" }],
+  ["path", { d: "M12 5v14", key: "s699le" }]
+];
+const Plus = createLucideIcon("plus", plus_iconNode);
+
+
+//# sourceMappingURL=plus.js.map
+
+;// ./node_modules/lucide-react/dist/esm/icons/check.js
+/**
+ * @license lucide-react v0.525.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */
+
+
+
+const check_iconNode = [["path", { d: "M20 6 9 17l-5-5", key: "1gmf2c" }]];
+const Check = createLucideIcon("check", check_iconNode);
+
+
+//# sourceMappingURL=check.js.map
+
+;// ./node_modules/lucide-react/dist/esm/icons/copy.js
+/**
+ * @license lucide-react v0.525.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */
+
+
+
+const copy_iconNode = [
+  ["rect", { width: "14", height: "14", x: "8", y: "8", rx: "2", ry: "2", key: "17jyea" }],
+  ["path", { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2", key: "zix9uf" }]
+];
+const Copy = createLucideIcon("copy", copy_iconNode);
+
+
+//# sourceMappingURL=copy.js.map
+
+;// ./node_modules/lucide-react/dist/esm/icons/external-link.js
+/**
+ * @license lucide-react v0.525.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */
+
+
+
+const external_link_iconNode = [
+  ["path", { d: "M15 3h6v6", key: "1q9fwt" }],
+  ["path", { d: "M10 14 21 3", key: "gplh6r" }],
+  ["path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", key: "a6xqqp" }]
+];
+const ExternalLink = createLucideIcon("external-link", external_link_iconNode);
+
+
+//# sourceMappingURL=external-link.js.map
+
 ;// ./liquidation_terminal/ui/.build-tmp/components/RightOrderFlowDock.js
 
 
@@ -44234,6 +44193,10 @@ function venueShort(v) {
 const RightOrderFlowDock = ({ chartCtrl }) => {
     const s = useTerminalStore();
     const [domDepthMode, setDomDepthMode] = (0,react.useState)("usd");
+    const [copiedAddr, setCopiedAddr] = (0,react.useState)(null);
+    const [showAddWallet, setShowAddWallet] = (0,react.useState)(false);
+    const [walletAddrInput, setWalletAddrInput] = (0,react.useState)("");
+    const [walletNameInput, setWalletNameInput] = (0,react.useState)("");
     // Filtered liquidations
     const filteredLiqs = (0,react.useMemo)(() => {
         return s.liqTapeRows.filter((e) => {
@@ -44301,16 +44264,55 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
         }
         return { buyUsd, sellUsd, activeCount, byVenue };
     }, [filteredIce]);
-    // Filtered Deep Trades
-    const filteredDeep = (0,react.useMemo)(() => {
-        return s.deepTrades.filter((d) => {
-            if (s.deepVenue !== "all" && d.venue !== s.deepVenue)
+    // Filtered Hyperliquid / Hyperdash Whale Orders & Wallets
+    const filteredWhaleOrders = (0,react.useMemo)(() => {
+        const rows = s.whalesData?.orders || [];
+        return rows.filter((w) => {
+            if (w.usd < s.whalesMinUsd)
                 return false;
-            if (d.usd < s.deepThreshUsd)
+            if (s.whalesFilter === "named" && !w.hasName)
+                return false;
+            if (s.whalesFilter === "dir" && w.styleTag !== "DIR")
                 return false;
             return true;
         });
-    }, [s.deepTrades, s.deepVenue, s.deepThreshUsd]);
+    }, [s.whalesData, s.whalesMinUsd, s.whalesFilter]);
+    const filteredWhaleWallets = (0,react.useMemo)(() => {
+        const rows = s.whalesData?.wallets || [];
+        return rows.filter((w) => {
+            if (s.whalesFilter === "named" && !w.hasName)
+                return false;
+            return true;
+        });
+    }, [s.whalesData, s.whalesFilter]);
+    const handleCopyWallet = (addr, e) => {
+        e.stopPropagation();
+        try {
+            void navigator.clipboard?.writeText(addr);
+            setCopiedAddr(addr);
+            window.setTimeout(() => setCopiedAddr((cur) => (cur === addr ? null : cur)), 1400);
+        }
+        catch { }
+    };
+    const handleAddCustomWallet = (e) => {
+        e.preventDefault();
+        const addr = walletAddrInput.trim().toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(addr))
+            return;
+        const alias = walletNameInput.trim().replace(/[,:<>]/g, "");
+        const tok = alias ? `${addr}:${alias}` : addr;
+        const parts = (s.customWhaleRaw || "").split(",").map((x) => x.trim()).filter(Boolean).filter((x) => !x.toLowerCase().startsWith(addr));
+        const next = [tok, ...parts].slice(0, 12).join(",");
+        try {
+            localStorage.setItem("customWhaleRaw", next);
+        }
+        catch { }
+        s.setFilterState({ customWhaleRaw: next });
+        setWalletAddrInput("");
+        setWalletNameInput("");
+        setShowAddWallet(false);
+        void loadWhales();
+    };
     const ladderRows = s.ladderView.rows.slice(0, 14);
     const ladderMaxTot = (0,react.useMemo)(() => ladderRows.reduce((m, r) => Math.max(m, r.total), 1), [ladderRows]);
     const dom = s.domSnapshot;
@@ -44337,9 +44339,13 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
                             ? "bg-cyan-400/15 text-cyan-200 border-cyan-400/45 shadow-[0_0_10px_rgba(34,211,238,0.18)]"
                             : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"}`, children: [(0,jsx_runtime.jsx)(Snowflake, { className: "w-3 h-3 shrink-0" }), (0,jsx_runtime.jsx)("span", { children: "Ice" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9.5px] opacity-80", children: filteredIce.length })] }), (0,jsx_runtime.jsxs)("button", { id: "sideTabDomBtn", onClick: () => s.setSideTab("dom"), className: `flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[10.5px] font-semibold transition border ${s.sideTab === "dom"
                             ? "bg-sky-500/20 text-sky-200 border-sky-400/45 shadow-[0_0_10px_rgba(56,189,248,0.16)]"
-                            : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"}`, children: [(0,jsx_runtime.jsx)(BookOpen, { className: "w-3 h-3 shrink-0" }), (0,jsx_runtime.jsx)("span", { children: "DOM" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9px] opacity-80", children: dom ? `${dom.spreadBps.toFixed(1)}b` : "--" })] }), (0,jsx_runtime.jsxs)("button", { id: "sideTabDeepBtn", onClick: () => s.setSideTab("deep"), className: `flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[10.5px] font-semibold transition border ${s.sideTab === "deep"
-                            ? "bg-amber-400/15 text-amber-200 border-amber-400/40"
-                            : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"}`, children: [(0,jsx_runtime.jsx)(Waves, { className: "w-3 h-3 shrink-0" }), (0,jsx_runtime.jsx)("span", { children: "Deep" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9.5px] opacity-80", children: filteredDeep.length })] })] }), (0,jsx_runtime.jsxs)("div", { id: "liveLiqSection", className: `${s.sideTab === "liq" ? "flex" : "hidden"} flex-col flex-1 min-h-0`, children: [(0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1.5 flex-wrap", children: [(0,jsx_runtime.jsxs)("div", { id: "liqScopeGrp", className: "inline-flex rounded-lg bg-[#060913]/80 p-0.5 border border-sky-400/[0.14]", children: [(0,jsx_runtime.jsx)("button", { onClick: () => { s.setFilterState({ liqTapeScope: "all" }); loadLiqTape(); }, className: `px-2 py-0.5 rounded-md text-[10px] font-bold ${s.liqTapeScope === "all" ? "bg-sky-500 text-white" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "ALL" }), (0,jsx_runtime.jsx)("button", { onClick: () => { s.setFilterState({ liqTapeScope: "sym" }); loadLiqTape(); }, className: `px-2 py-0.5 rounded-md text-[10px] font-bold ${s.liqTapeScope === "sym" ? "bg-sky-500 text-white" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: s.sym })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1", children: [(0,jsx_runtime.jsxs)("select", { id: "liqThreshSel", value: s.bigLiqThreshUsd, onChange: (e) => {
+                            : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"}`, children: [(0,jsx_runtime.jsx)(BookOpen, { className: "w-3 h-3 shrink-0" }), (0,jsx_runtime.jsx)("span", { children: "DOM" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9px] opacity-80", children: dom ? `${dom.spreadBps.toFixed(1)}b` : "--" })] }), (0,jsx_runtime.jsxs)("button", { id: "sideTabWhalesBtn", onClick: () => {
+                            s.setSideTab("whales");
+                            if (!s.whalesData)
+                                void loadWhales();
+                        }, className: `flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[10.5px] font-semibold transition border ${s.sideTab === "whales"
+                            ? "bg-teal-400/15 text-teal-200 border-teal-400/45 shadow-[0_0_10px_rgba(0,245,212,0.16)]"
+                            : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"}`, children: [(0,jsx_runtime.jsx)(Radar, { className: "w-3 h-3 shrink-0" }), (0,jsx_runtime.jsx)("span", { children: "Whales" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9.5px] opacity-80", children: filteredWhaleOrders.length })] })] }), (0,jsx_runtime.jsxs)("div", { id: "liveLiqSection", className: `${s.sideTab === "liq" ? "flex" : "hidden"} flex-col flex-1 min-h-0`, children: [(0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1.5 flex-wrap", children: [(0,jsx_runtime.jsxs)("div", { id: "liqScopeGrp", className: "inline-flex rounded-lg bg-[#060913]/80 p-0.5 border border-sky-400/[0.14]", children: [(0,jsx_runtime.jsx)("button", { onClick: () => { s.setFilterState({ liqTapeScope: "all" }); loadLiqTape(); }, className: `px-2 py-0.5 rounded-md text-[10px] font-bold ${s.liqTapeScope === "all" ? "bg-sky-500 text-white" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "ALL" }), (0,jsx_runtime.jsx)("button", { onClick: () => { s.setFilterState({ liqTapeScope: "sym" }); loadLiqTape(); }, className: `px-2 py-0.5 rounded-md text-[10px] font-bold ${s.liqTapeScope === "sym" ? "bg-sky-500 text-white" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: s.sym })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1", children: [(0,jsx_runtime.jsxs)("select", { id: "liqThreshSel", value: s.bigLiqThreshUsd, onChange: (e) => {
                                                     const v = Number(e.target.value);
                                                     localStorage.setItem("bigLiqThreshUsd", String(v));
                                                     s.setFilterState({ bigLiqThreshUsd: v });
@@ -44401,28 +44407,59 @@ const RightOrderFlowDock = ({ chartCtrl }) => {
                                     }, className: "relative flex items-center justify-between px-2 py-[2.5px] rounded cursor-pointer hover:bg-white/[0.04] overflow-hidden", children: [(0,jsx_runtime.jsx)("div", { className: "absolute right-0 top-0 bottom-0 bg-[#ff3b6b]/20", style: { width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` } }), (0,jsx_runtime.jsx)("span", { className: "relative z-10 font-bold text-[#ff8aa6]", children: fmtPx(lvl.price) }), domDepthMode === "usd" ? ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-2", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#eef4ff] font-bold", children: fmtUsd(lvl.totalUsd) }), (0,jsx_runtime.jsx)("span", { className: "text-[#64789c] w-12 text-right", children: fmtUsd(lvl.cumUsd) })] })) : ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: ["BN ", fmtUsd(lvl.bnUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["OK ", fmtUsd(lvl.okxUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["BY ", fmtUsd(lvl.bybUsd)] })] }))] }, `a-${lvl.price}`))), (0,jsx_runtime.jsxs)("div", { className: "my-1 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/30 flex items-center justify-between text-[10.5px]", children: [(0,jsx_runtime.jsxs)("span", { className: "font-bold text-[#eef4ff]", children: ["MID $", fmtPx(dom.midPrice)] }), (0,jsx_runtime.jsxs)("span", { className: "text-sky-300", children: ["Spread ", dom.spreadBps.toFixed(2), " bps"] })] }), dom.bids.slice(0, 14).map((lvl) => ((0,jsx_runtime.jsxs)("div", { onClick: () => {
                                         s.pinLevel(`dom:${lvl.price}`, lvl.price, "long", "DOM BID WALL", lvl.totalUsd, ["L2"]);
                                         chartCtrl.current?.redraw();
-                                    }, className: "relative flex items-center justify-between px-2 py-[2.5px] rounded cursor-pointer hover:bg-white/[0.04] overflow-hidden", children: [(0,jsx_runtime.jsx)("div", { className: "absolute right-0 top-0 bottom-0 bg-[#00e5a8]/20", style: { width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` } }), (0,jsx_runtime.jsx)("span", { className: "relative z-10 font-bold text-[#00e5a8]", children: fmtPx(lvl.price) }), domDepthMode === "usd" ? ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-2", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#eef4ff] font-bold", children: fmtUsd(lvl.totalUsd) }), (0,jsx_runtime.jsx)("span", { className: "text-[#64789c] w-12 text-right", children: fmtUsd(lvl.cumUsd) })] })) : ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: ["BN ", fmtUsd(lvl.bnUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["OK ", fmtUsd(lvl.okxUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["BY ", fmtUsd(lvl.bybUsd)] })] }))] }, `b-${lvl.price}`)))] })) })] }), (0,jsx_runtime.jsxs)("div", { id: "liveDeepSection", className: `${s.sideTab === "deep" ? "flex" : "hidden"} flex-col flex-1 min-h-0`, children: [(0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between", children: [(0,jsx_runtime.jsx)("span", { className: "text-[11px] font-bold text-[#eef4ff]", children: "Institutional Deep Trades" }), (0,jsx_runtime.jsxs)("select", { id: "deepThreshSel", value: s.deepThreshUsd, onChange: (e) => {
+                                    }, className: "relative flex items-center justify-between px-2 py-[2.5px] rounded cursor-pointer hover:bg-white/[0.04] overflow-hidden", children: [(0,jsx_runtime.jsx)("div", { className: "absolute right-0 top-0 bottom-0 bg-[#00e5a8]/20", style: { width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` } }), (0,jsx_runtime.jsx)("span", { className: "relative z-10 font-bold text-[#00e5a8]", children: fmtPx(lvl.price) }), domDepthMode === "usd" ? ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-2", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#eef4ff] font-bold", children: fmtUsd(lvl.totalUsd) }), (0,jsx_runtime.jsx)("span", { className: "text-[#64789c] w-12 text-right", children: fmtUsd(lvl.cumUsd) })] })) : ((0,jsx_runtime.jsxs)("div", { className: "relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: ["BN ", fmtUsd(lvl.bnUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["OK ", fmtUsd(lvl.okxUsd)] }), (0,jsx_runtime.jsxs)("span", { children: ["BY ", fmtUsd(lvl.bybUsd)] })] }))] }, `b-${lvl.price}`)))] })) })] }), (0,jsx_runtime.jsxs)("div", { id: "liveWhalesSection", className: `${s.sideTab === "whales" ? "flex" : "hidden"} flex-col flex-1 min-h-0`, children: [(0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "min-w-0 flex items-center gap-1.5", children: [(0,jsx_runtime.jsx)("span", { className: "text-[11px] font-bold text-[#eef4ff] truncate", children: "HL / Hyperdash Whales" }), (0,jsx_runtime.jsx)("span", { className: "text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30", children: s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--" })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0", children: [(0,jsx_runtime.jsxs)("div", { className: "inline-flex rounded-md bg-[#060913]/90 border border-sky-400/[0.14] p-0.5 text-[9.5px] font-semibold", children: [(0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ whalesView: "orders" }), className: `px-1.5 py-0.5 rounded ${s.whalesView === "orders" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "Orders" }), (0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ whalesView: "wallets" }), className: `px-1.5 py-0.5 rounded ${s.whalesView === "wallets" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`, children: "Wallets" })] }), (0,jsx_runtime.jsx)("button", { onClick: () => void loadWhales(), title: "Refresh Live Hyperliquid Whale Orders", className: "p-1 rounded bg-[#060913]/80 border border-sky-400/[0.12] text-[#9db0d1] hover:text-[#eef4ff]", children: (0,jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${s.whalesLoading ? "animate-spin text-teal-300" : ""}` }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "grid grid-cols-5 gap-1 text-[9.5px] font-bold", children: [(0,jsx_runtime.jsx)("button", { onClick: () => {
+                                            const nxt = s.whalesScope === "sym" ? "all" : "sym";
+                                            s.setFilterState({ whalesScope: nxt });
+                                            window.setTimeout(() => void loadWhales(), 10);
+                                        }, className: `col-span-2 py-1 rounded border transition ${s.whalesScope === "sym"
+                                            ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
+                                            : "bg-amber-400/15 text-amber-200 border-amber-400/40"}`, title: "Toggle Active Coin vs Multi-Coin Top Whale Orders", children: s.whalesScope === "sym" ? s.whalesData?.hlCoin || s.sym : "ALL COINS" }), ["all", "named", "dir"].map((fk) => ((0,jsx_runtime.jsx)("button", { onClick: () => {
+                                            s.setFilterState({ whalesFilter: fk });
+                                            if (fk === "named" || s.whalesFilter === "named") {
+                                                window.setTimeout(() => void loadWhales(), 10);
+                                            }
+                                        }, className: `py-1 rounded border uppercase transition ${s.whalesFilter === fk
+                                            ? "bg-teal-400/20 text-teal-200 border-teal-400/45"
+                                            : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"}`, children: fk }, fk)))] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1.5", children: [(0,jsx_runtime.jsxs)("select", { id: "whalesThreshSel", value: s.whalesMinUsd, onChange: (e) => {
                                             const val = Number(e.target.value);
                                             try {
-                                                localStorage.setItem("deepThreshUsd", String(val));
+                                                localStorage.setItem("whalesMinUsd", String(val));
                                             }
                                             catch { }
-                                            s.setFilterState({ deepThreshUsd: val });
-                                            void loadDeepTrades();
-                                        }, className: "h-6 px-1.5 rounded-md bg-[#060913]/90 border border-[#512FEB]/40 text-[10px] font-mono text-[#eef4ff]", children: [(0,jsx_runtime.jsx)("option", { value: 15000, children: ">= $15K" }), (0,jsx_runtime.jsx)("option", { value: 25000, children: ">= $25K" }), (0,jsx_runtime.jsx)("option", { value: 50000, children: ">= $50K" }), (0,jsx_runtime.jsx)("option", { value: 100000, children: ">= $100K" }), (0,jsx_runtime.jsx)("option", { value: 250000, children: ">= $250K" }), (0,jsx_runtime.jsx)("option", { value: 500000, children: ">= $500K" })] })] }), (0,jsx_runtime.jsx)("div", { className: "grid grid-cols-5 gap-1", children: VENUES.map((v) => ((0,jsx_runtime.jsx)("button", { onClick: () => s.setFilterState({ deepVenue: v.key }), className: `py-1 rounded text-[9.5px] font-bold border transition ${s.deepVenue === v.key
-                                        ? "bg-amber-400/20 text-amber-200 border-amber-400/45"
-                                        : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"}`, children: v.label }, v.key))) })] }), (0,jsx_runtime.jsx)("div", { className: "flex-1 overflow-y-auto p-1.5 space-y-1 font-mono text-[10.5px]", children: filteredDeep.length === 0 ? ((0,jsx_runtime.jsxs)("div", { className: "py-8 text-center text-[#64789c] font-sans text-[11px]", children: ["Waiting for institutional aggressive prints >= ", fmtUsd(s.deepThreshUsd), "..."] })) : (filteredDeep.slice(0, 100).map((d) => {
-                            const tStr = new Date(d.t).toISOString().slice(11, 19);
-                            const isBuy = d.side === "buy";
+                                            s.setFilterState({ whalesMinUsd: val });
+                                            window.setTimeout(() => void loadWhales(), 10);
+                                        }, className: "h-6 px-1.5 rounded-md bg-[#060913]/90 border border-teal-400/35 text-[10px] font-mono text-[#eef4ff]", children: [(0,jsx_runtime.jsx)("option", { value: 10000, children: ">= $10K" }), (0,jsx_runtime.jsx)("option", { value: 25000, children: ">= $25K" }), (0,jsx_runtime.jsx)("option", { value: 50000, children: ">= $50K" }), (0,jsx_runtime.jsx)("option", { value: 100000, children: ">= $100K" }), (0,jsx_runtime.jsx)("option", { value: 250000, children: ">= $250K" }), (0,jsx_runtime.jsx)("option", { value: 1000000, children: ">= $1M" })] }), (0,jsx_runtime.jsxs)("button", { onClick: () => s.toggleFlag("showWhaleOrders"), className: `h-6 px-2 rounded border text-[9.5px] font-bold transition ${s.showWhaleOrders
+                                            ? "bg-teal-400/15 text-teal-200 border-teal-400/40"
+                                            : "bg-[#060913]/70 text-[#64789c] border-white/10"}`, title: "Toggle Horizontal Whale Order Lines on Chart", children: ["Chart ", s.showWhaleOrders ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { onClick: () => setShowAddWallet((v) => !v), className: `h-6 px-2 rounded border text-[9.5px] font-bold inline-flex items-center gap-0.5 transition ${showAddWallet
+                                            ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
+                                            : "bg-[#060913]/70 text-[#9db0d1] border-sky-400/[0.15] hover:text-[#eef4ff]"}`, title: "Track Custom Hyperdash / Hyperliquid 0x Wallet", children: [(0,jsx_runtime.jsx)(Plus, { className: "w-3 h-3" }), (0,jsx_runtime.jsx)("span", { children: "0x" })] })] }), showAddWallet && ((0,jsx_runtime.jsxs)("form", { onSubmit: handleAddCustomWallet, className: "p-1.5 rounded-lg bg-[#060913]/95 border border-sky-400/30 space-y-1", children: [(0,jsx_runtime.jsx)("input", { type: "text", value: walletAddrInput, onChange: (e) => setWalletAddrInput(e.target.value), placeholder: "0x... Hyperliquid / Hyperdash address", className: "w-full px-2 py-1 rounded bg-[#0a101d] border border-sky-400/20 text-[10px] font-mono text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1", children: [(0,jsx_runtime.jsx)("input", { type: "text", value: walletNameInput, onChange: (e) => setWalletNameInput(e.target.value), placeholder: "Optional label (e.g. James Wynn)", className: "flex-1 px-2 py-1 rounded bg-[#0a101d] border border-sky-400/20 text-[10px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("button", { type: "submit", className: "px-2 py-1 rounded bg-teal-500/25 border border-teal-400/50 text-teal-200 text-[10px] font-bold", children: "Track" })] }), s.customWhaleRaw.trim() && ((0,jsx_runtime.jsx)("div", { className: "flex flex-wrap gap-1 pt-1", children: s.customWhaleRaw.split(",").map((t) => t.trim()).filter(Boolean).map((tok) => {
+                                            const [cAddr, cLbl] = tok.split(":");
+                                            return ((0,jsx_runtime.jsxs)("button", { type: "button", onClick: () => {
+                                                    const nxt = s.customWhaleRaw.split(",").map((x) => x.trim()).filter((x) => x && x !== tok).join(",");
+                                                    try {
+                                                        localStorage.setItem("customWhaleRaw", nxt);
+                                                    }
+                                                    catch { }
+                                                    s.setFilterState({ customWhaleRaw: nxt });
+                                                    window.setTimeout(() => void loadWhales(), 10);
+                                                }, className: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.05] border border-sky-400/20 text-[9px] font-mono text-[#9db0d1] hover:text-[#ff8aa6]", title: `Remove custom wallet ${cAddr}`, children: [(0,jsx_runtime.jsx)("span", { children: cLbl || `${cAddr.slice(0, 6)}…${cAddr.slice(-4)}` }), (0,jsx_runtime.jsx)(X, { className: "w-2.5 h-2.5" })] }, tok));
+                                        }) }))] })), s.whalesData && ((0,jsx_runtime.jsxs)("div", { className: "grid grid-cols-2 gap-1 text-[9.5px] font-mono pt-0.5", children: [(0,jsx_runtime.jsxs)("div", { className: "px-2 py-1 rounded bg-[#00e5a8]/10 border border-[#00e5a8]/25 flex justify-between", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#9db0d1]", children: "Bids" }), (0,jsx_runtime.jsx)("b", { className: "text-[#00e5a8]", children: fmtUsd(s.whalesData.buyOrdersUsd || 0) })] }), (0,jsx_runtime.jsxs)("div", { className: "px-2 py-1 rounded bg-[#ff3b6b]/10 border border-[#ff3b6b]/25 flex justify-between", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#9db0d1]", children: "Asks" }), (0,jsx_runtime.jsx)("b", { className: "text-[#ff8aa6]", children: fmtUsd(s.whalesData.sellOrdersUsd || 0) })] })] }))] }), (0,jsx_runtime.jsx)("div", { id: "liveWhalesList", className: "flex-1 overflow-y-auto p-1.5 space-y-1 font-mono text-[10.5px]", children: s.whalesView === "orders" ? (filteredWhaleOrders.length === 0 ? ((0,jsx_runtime.jsx)("div", { className: "py-8 text-center text-[#64789c] font-sans text-[11px] px-3", children: s.whalesLoading
+                                ? "Scanning live Hyperliquid / Hyperdash whale books..."
+                                : `No active resting whale orders >= ${fmtUsd(s.whalesMinUsd)} on ${s.whalesScope === "sym" ? (s.whalesData?.hlCoin || s.sym) : "ALL COINS"}. Try >= $10K or switch to ALL COINS.` })) : (filteredWhaleOrders.slice(0, 120).map((wo) => {
+                            const isBuy = wo.side === "buy";
                             return ((0,jsx_runtime.jsxs)("div", { onClick: () => {
-                                    s.pinLevel(`deep:${d.id}`, d.price, isBuy ? "long" : "short", `DEEP ${d.tag}`, d.usd, ["FLOW"]);
+                                    s.pinLevel(`hl:${wo.id}`, wo.price, isBuy ? "long" : "short", `WHALE ${wo.displayName} ${isBuy ? "BID" : "ASK"}`, wo.usd, [wo.styleTag]);
                                     chartCtrl.current?.redraw();
-                                }, className: "flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg bg-[#0f172a]/70 border border-sky-400/[0.10] hover:border-amber-400/40 cursor-pointer", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 min-w-0", children: [(0,jsx_runtime.jsx)("span", { className: "text-[#64789c] text-[9.5px]", children: tStr }), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[9px] font-bold ${isBuy ? "bg-[#00f5d4]/15 text-[#00f5d4]" : "bg-[#f038ff]/15 text-[#f038ff]"}`, children: isBuy ? "BUY" : "SELL" }), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[8.5px] font-bold ${d.tag === "ABSORBED"
-                                                    ? "bg-amber-400/15 text-amber-300 border border-amber-400/35"
-                                                    : d.instTier === "MEGA"
-                                                        ? "bg-[#512FEB]/30 text-violet-200 border border-[#512FEB]/55"
-                                                        : "bg-sky-400/15 text-sky-300 border border-sky-400/30"}`, children: d.instTier === "MEGA" ? `MEGA·${d.tag}` : d.tag }), Number(d.zScore ?? 0) > 0 && ((0,jsx_runtime.jsxs)("span", { className: "text-[8.5px] font-mono text-cyan-200/80", children: ["Z", Number(d.zScore).toFixed(1), (d.ticksCount ?? 1) > 1 ? `·${d.ticksCount}t` : ""] }))] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 shrink-0", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#9db0d1]", children: ["@", fmtPx(d.price)] }), (0,jsx_runtime.jsx)("span", { className: `font-bold ${isBuy ? "text-[#00f5d4]" : "text-[#f038ff]"}`, children: fmtUsd(d.usd) }), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[8.5px] font-bold border ${venueBadgeClass(d.venue)}`, children: venueShort(d.venue) })] })] }, d.id));
-                        })) })] }), (0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0", children: [(0,jsx_runtime.jsxs)("span", { className: "inline-flex items-center gap-1", children: [(0,jsx_runtime.jsx)(Activity, { className: "w-3 h-3 text-[#00e5a8]" }), (0,jsx_runtime.jsx)("span", { children: "4-Venue Sync" })] }), s.gexData?.available ? ((0,jsx_runtime.jsxs)("span", { className: s.gexData.regime?.startsWith("POSITIVE") ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: ["GEX ", s.gexData.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL", " Flip $", fmtPx(s.gexData.gammaFlipPrice || 0)] })) : ((0,jsx_runtime.jsx)("span", { children: "Zero Mock Telemetry" }))] })] }));
+                                }, className: "px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] hover:border-teal-400/45 cursor-pointer space-y-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 min-w-0", children: [(0,jsx_runtime.jsx)("span", { className: `px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[145px] ${wo.hasName
+                                                            ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
+                                                            : "bg-slate-500/20 text-slate-200 border border-slate-400/30"}`, title: `${wo.displayName} (${wo.address}) · Equity ${fmtUsd(wo.accountValueUsd)}`, children: wo.displayName }), !wo.hasName && ((0,jsx_runtime.jsx)("span", { className: "text-[8px] px-1 rounded bg-white/[0.04] text-[#64789c]", children: "WALLET" })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[8.5px] font-bold ${wo.styleTag === "DIR"
+                                                            ? "bg-amber-400/15 text-amber-300 border border-amber-400/30"
+                                                            : wo.styleTag === "MM"
+                                                                ? "bg-sky-400/15 text-sky-300 border border-sky-400/30"
+                                                                : "bg-fuchsia-400/15 text-fuchsia-300 border border-fuchsia-400/30"}`, children: wo.styleTag })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0 text-[#64789c]", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#9db0d1]", children: ["Eq ", fmtUsd(wo.accountValueUsd)] }), (0,jsx_runtime.jsx)("button", { onClick: (e) => handleCopyWallet(wo.address, e), title: `Copy wallet ${wo.address}`, className: "p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]", children: copiedAddr === wo.address ? (0,jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 text-[#00e5a8]" }) : (0,jsx_runtime.jsx)(Copy, { className: "w-2.5 h-2.5" }) }), (0,jsx_runtime.jsx)("a", { href: wo.hyperdashUrl, target: "_blank", rel: "noreferrer", onClick: (e) => e.stopPropagation(), title: "Inspect Whale on Hyperdash", className: "p-0.5 rounded hover:bg-white/10 hover:text-cyan-300", children: (0,jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 min-w-0", children: [s.whalesScope === "all" && ((0,jsx_runtime.jsx)("span", { className: "text-[9.5px] font-bold text-amber-300", children: wo.sym })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[1px] rounded text-[9px] font-bold ${isBuy ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff8aa6]"}`, children: isBuy ? "BUY" : "SELL" }), (0,jsx_runtime.jsxs)("span", { className: "text-[#eef4ff] font-bold", children: ["@", fmtPx(wo.price)] }), wo.distPct != null && ((0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#64789c]", children: ["(", wo.distPct >= 0 ? "+" : "", wo.distPct.toFixed(2), "%)"] }))] }), (0,jsx_runtime.jsx)("span", { className: `font-bold shrink-0 ${isBuy ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`, children: fmtUsd(wo.usd) })] }), wo.posSide && wo.posUsd != null && ((0,jsx_runtime.jsxs)("div", { className: "text-[9px] text-[#9db0d1] flex items-center justify-between border-t border-white/[0.05] pt-0.5", children: [(0,jsx_runtime.jsxs)("span", { children: ["Pos:", " ", (0,jsx_runtime.jsxs)("b", { className: wo.posSide === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: [wo.posSide.toUpperCase(), " ", fmtUsd(wo.posUsd)] }), " ", wo.posEntryPx ? `@ ${fmtPx(wo.posEntryPx)}` : ""] }), wo.posLiqPx ? (0,jsx_runtime.jsxs)("span", { className: "text-amber-300/85", children: ["Liq ", fmtPx(wo.posLiqPx)] }) : null] }))] }, wo.id));
+                        }))) : filteredWhaleWallets.length === 0 ? ((0,jsx_runtime.jsx)("div", { className: "py-8 text-center text-[#64789c] font-sans text-[11px]", children: "No active Hyperliquid wallets found with matching orders or positions." })) : (filteredWhaleWallets.slice(0, 60).map((w) => ((0,jsx_runtime.jsxs)("div", { className: "px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] space-y-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between gap-1", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 min-w-0", children: [(0,jsx_runtime.jsx)("span", { className: `px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[155px] ${w.hasName
+                                                        ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
+                                                        : "bg-slate-500/20 text-slate-200 border border-slate-400/30"}`, children: w.displayName }), (0,jsx_runtime.jsxs)("span", { className: "text-[9px] text-[#9db0d1]", children: ["Eq ", fmtUsd(w.accountValueUsd)] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 shrink-0 text-[#64789c]", children: [(0,jsx_runtime.jsx)("button", { onClick: (e) => handleCopyWallet(w.address, e), title: `Copy wallet ${w.address}`, className: "p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]", children: copiedAddr === w.address ? (0,jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 text-[#00e5a8]" }) : (0,jsx_runtime.jsx)(Copy, { className: "w-2.5 h-2.5" }) }), (0,jsx_runtime.jsx)("a", { href: w.hyperdashUrl, target: "_blank", rel: "noreferrer", title: "Open on Hyperdash", className: "p-0.5 rounded hover:bg-white/10 hover:text-cyan-300", children: (0,jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" }) })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[9.5px]", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#64789c]", children: [w.orderCount, " resting orders"] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2", children: [(0,jsx_runtime.jsxs)("span", { className: "text-[#00e5a8]", children: ["B ", fmtUsd(w.buyOrdersUsd)] }), (0,jsx_runtime.jsxs)("span", { className: "text-[#ff8aa6]", children: ["S ", fmtUsd(w.sellOrdersUsd)] })] })] }), w.positions.length > 0 && ((0,jsx_runtime.jsx)("div", { className: "space-y-0.5 border-t border-white/[0.05] pt-1", children: w.positions.slice(0, 3).map((p) => ((0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[9px] text-[#9db0d1]", children: [(0,jsx_runtime.jsxs)("span", { children: [(0,jsx_runtime.jsx)("b", { className: "text-[#eef4ff]", children: p.sym }), " ", (0,jsx_runtime.jsxs)("span", { className: p.side === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: [p.side.toUpperCase(), " ", fmtUsd(p.usd)] })] }), (0,jsx_runtime.jsxs)("span", { children: ["@", fmtPx(p.entryPx), p.liqPx ? ` · Liq ${fmtPx(p.liqPx)}` : ""] })] }, `${w.address}:${p.coin}`))) }))] }, w.address)))) })] }), (0,jsx_runtime.jsxs)("div", { className: "px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0", children: [(0,jsx_runtime.jsxs)("span", { className: "inline-flex items-center gap-1", children: [(0,jsx_runtime.jsx)(Activity, { className: "w-3 h-3 text-[#00e5a8]" }), (0,jsx_runtime.jsx)("span", { children: "4-Venue Sync" })] }), s.gexData?.available ? ((0,jsx_runtime.jsxs)("span", { className: s.gexData.regime?.startsWith("POSITIVE") ? "text-[#00e5a8]" : "text-[#ff8aa6]", children: ["GEX ", s.gexData.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL", " Flip $", fmtPx(s.gexData.gammaFlipPrice || 0)] })) : ((0,jsx_runtime.jsx)("span", { children: "Zero Mock Telemetry" }))] })] }));
 };
 
 ;// ./node_modules/lucide-react/dist/esm/icons/command.js
@@ -44568,7 +44605,7 @@ const WorkspaceHeader = ({ chartCtrl }) => {
                                     s.setHeatPalette(nextPal);
                                 }, className: `pill-btn border inline-flex items-center gap-1 ${s.heatPalette === "neon"
                                     ? "border-[#512FEB]/70 bg-[#512FEB]/25 text-[#f0e9ff]"
-                                    : "border-sky-400/20 bg-sky-500/10 text-cyan-200"}`, title: "Switch Chart & Heatmap Theme (DC Blue / DeepCharts Neon #000 / Classic)", children: [(0,jsx_runtime.jsx)(Flame, { className: `w-3 h-3 ${s.heatPalette === "neon" ? "text-[#00ff66]" : "text-amber-300"}` }), s.heatPalette === "deepcharts" ? "DC Blue" : s.heatPalette === "neon" ? "DC Neon" : "Classic"] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 flex-wrap", children: [(0,jsx_runtime.jsxs)("button", { id: "emaBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showEmaRibbon ? "active" : ""}`, onClick: () => s.toggleFlag("showEmaRibbon"), children: ["EMA: ", s.showEmaRibbon ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "vwapBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showVwap ? "active" : ""}`, onClick: () => s.toggleFlag("showVwap"), children: ["VWAP: ", s.showVwap ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "gexBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showGex ? "active-violet" : ""}`, onClick: () => s.toggleFlag("showGex"), children: ["GEX: ", s.showGex ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "lvlBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showKeyLevels ? "active" : ""}`, onClick: () => s.toggleFlag("showKeyLevels"), children: ["Levels: ", s.showKeyLevels ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "profBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showProfile ? "active" : ""}`, onClick: () => s.toggleFlag("showProfile"), children: ["Profile: ", s.showProfile ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "sigBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showSignals ? "active" : ""}`, onClick: () => s.toggleFlag("showSignals"), children: ["Signals: ", s.showSignals ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "iceBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showIcebergs ? "active-violet" : ""}`, onClick: () => s.toggleFlag("showIcebergs"), children: ["Icebergs: ", s.showIcebergs ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "deepBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showDeepTrades ? "active" : ""}`, onClick: () => s.toggleFlag("showDeepTrades"), children: ["DeepTrades: ", s.showDeepTrades ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "subBtn", className: `pill-btn border border-sky-400/[0.12] ${s.subMode !== "off" ? "active" : ""}`, onClick: () => {
+                                    : "border-sky-400/20 bg-sky-500/10 text-cyan-200"}`, title: "Switch Chart & Heatmap Theme (DC Blue / DeepCharts Neon #000 / Classic)", children: [(0,jsx_runtime.jsx)(Flame, { className: `w-3 h-3 ${s.heatPalette === "neon" ? "text-[#00ff66]" : "text-amber-300"}` }), s.heatPalette === "deepcharts" ? "DC Blue" : s.heatPalette === "neon" ? "DC Neon" : "Classic"] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1 flex-wrap", children: [(0,jsx_runtime.jsxs)("button", { id: "emaBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showEmaRibbon ? "active" : ""}`, onClick: () => s.toggleFlag("showEmaRibbon"), children: ["EMA: ", s.showEmaRibbon ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "vwapBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showVwap ? "active" : ""}`, onClick: () => s.toggleFlag("showVwap"), children: ["VWAP: ", s.showVwap ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "gexBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showGex ? "active-violet" : ""}`, onClick: () => s.toggleFlag("showGex"), children: ["GEX: ", s.showGex ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "lvlBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showKeyLevels ? "active" : ""}`, onClick: () => s.toggleFlag("showKeyLevels"), children: ["Levels: ", s.showKeyLevels ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "profBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showProfile ? "active" : ""}`, onClick: () => s.toggleFlag("showProfile"), children: ["Profile: ", s.showProfile ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "sigBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showSignals ? "active" : ""}`, onClick: () => s.toggleFlag("showSignals"), children: ["Signals: ", s.showSignals ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "iceBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showIcebergs ? "active-violet" : ""}`, onClick: () => s.toggleFlag("showIcebergs"), children: ["Icebergs: ", s.showIcebergs ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "whalesBtn", className: `pill-btn border border-sky-400/[0.12] ${s.showWhaleOrders ? "active" : ""}`, onClick: () => s.toggleFlag("showWhaleOrders"), children: ["Whales: ", s.showWhaleOrders ? "ON" : "OFF"] }), (0,jsx_runtime.jsxs)("button", { id: "subBtn", className: `pill-btn border border-sky-400/[0.12] ${s.subMode !== "off" ? "active" : ""}`, onClick: () => {
                                     const order = ["all", "liqs", "wt", "oicvd", "off"];
                                     s.setSubMode(order[(order.indexOf(s.subMode) + 1) % order.length]);
                                     requestAnimationFrame(() => chartCtrl.current?.resize());
@@ -44638,9 +44675,12 @@ const App = () => {
                 loadIcebergs();
             if (cur.sideTab === "dom")
                 loadDomSnapshot();
-            if (cur.sideTab === "deep" || cur.showDeepTrades)
-                loadDeepTrades();
         }, 2000);
+        const whalesTimer = window.setInterval(() => {
+            const cur = useTerminalStore.getState();
+            if (cur.sideTab === "whales" || cur.showWhaleOrders)
+                loadWhales();
+        }, 12000);
         const statsTimer = window.setInterval(refreshLiveStats, 1500);
         const chartBgTimer = window.setInterval(() => {
             if (useTerminalStore.getState().replayBarIdx < 0)
@@ -44656,6 +44696,7 @@ const App = () => {
         }, 250);
         return () => {
             window.clearInterval(flowTimer);
+            window.clearInterval(whalesTimer);
             window.clearInterval(statsTimer);
             window.clearInterval(chartBgTimer);
             window.clearInterval(engineTimer);
@@ -44794,9 +44835,9 @@ const App = () => {
                                                     ? "bg-sky-400/15 text-sky-300 border-sky-400/40"
                                                     : "bg-white/[0.03] text-[#64789c] border-white/10"}`, title: "Toggle Session VWAP & +/-1\u03C3 Bands (V)", children: [(0,jsx_runtime.jsx)(TrendingUp, { className: "w-3 h-3" }), (0,jsx_runtime.jsxs)("span", { children: ["VWAP: ", s.showVwap ? "ON" : "OFF"] })] }), (0,jsx_runtime.jsxs)("button", { id: "gexToggleBtn", onClick: () => s.toggleFlag("showGex"), className: `inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition ${s.showGex && gex?.available
                                                     ? "bg-fuchsia-500/15 text-fuchsia-200 border-fuchsia-400/45"
-                                                    : "bg-white/[0.03] text-[#64789c] border-white/10"}`, title: "Toggle Options GEX Levels: Flip / P1 / N1 / 1D Move (G)", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3 h-3" }), (0,jsx_runtime.jsxs)("span", { children: ["GEX: ", s.showGex ? (gex?.available ? `${gex.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL"}` : "N/A") : "OFF"] })] }), (0,jsx_runtime.jsxs)("button", { onClick: () => s.toggleFlag("showDeepTrades"), className: `inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition ${s.showDeepTrades
-                                                    ? "bg-amber-400/15 text-amber-300 border-amber-400/40"
-                                                    : "bg-white/[0.03] text-[#64789c] border-white/10"}`, title: "Toggle Deep Trades Whale Bubbles", children: [(0,jsx_runtime.jsx)(Waves, { className: "w-3 h-3" }), (0,jsx_runtime.jsxs)("span", { children: ["Deep: ", s.showDeepTrades ? "ON" : "OFF"] })] }), (0,jsx_runtime.jsxs)("button", { onClick: () => {
+                                                    : "bg-white/[0.03] text-[#64789c] border-white/10"}`, title: "Toggle Options GEX Levels: Flip / P1 / N1 / 1D Move (G)", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3 h-3" }), (0,jsx_runtime.jsxs)("span", { children: ["GEX: ", s.showGex ? (gex?.available ? `${gex.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL"}` : "N/A") : "OFF"] })] }), (0,jsx_runtime.jsxs)("button", { id: "whalesToggleBtn", onClick: () => s.toggleFlag("showWhaleOrders"), className: `inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition ${s.showWhaleOrders
+                                                    ? "bg-teal-400/15 text-teal-200 border-teal-400/40"
+                                                    : "bg-white/[0.03] text-[#64789c] border-white/10"}`, title: "Toggle Live Hyperliquid / Hyperdash Whale Resting Order Lines", children: [(0,jsx_runtime.jsx)(Radar, { className: "w-3 h-3" }), (0,jsx_runtime.jsxs)("span", { children: ["Whales: ", s.showWhaleOrders ? "ON" : "OFF"] })] }), (0,jsx_runtime.jsxs)("button", { onClick: () => {
                                                     const next = s.replayBarIdx >= 0 ? -1 : Math.max(0, candlesLen - 25);
                                                     setReplayPlaying(false);
                                                     useTerminalStore.setState({ replayBarIdx: next });

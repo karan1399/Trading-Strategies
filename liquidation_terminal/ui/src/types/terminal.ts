@@ -123,25 +123,85 @@ export interface IcebergOrderEvent {
   durationSec: number;
 }
 
-export interface DeepTradeEvent {
-  id: string;
-  t: number;
+export interface WhalePositionRow {
+  coin: string;
   sym: string;
-  venue: string;
-  side: "buy" | "sell";
-  passiveSide: "buy" | "sell";
-  price: number;
-  qty: number;
+  side: "long" | "short";
+  size: number;
   usd: number;
-  clipMult: number;
-  zScore?: number;
-  pctRank?: number;
-  ticksCount?: number;
-  spanBps?: number;
-  impactScore?: number;
-  instTier?: "MEGA" | "WHALE" | "INST" | string;
-  depthUsd: number;
-  tag: "ABSORBED" | "SWEEP" | "BLOCK" | string;
+  entryPx: number;
+  liqPx: number | null;
+  upnlUsd: number;
+  leverage: number | null;
+}
+
+export interface WhaleOrderRow {
+  id: string;
+  address: string;
+  shortAddress: string;
+  displayName: string;
+  hasName: boolean;
+  nameSource: "hyperliquid_leaderboard" | "wallet" | "custom" | "verified_seed" | string;
+  hyperdashUrl: string;
+  accountValueUsd: number;
+  dayVlmUsd: number;
+  allTimePnlUsd: number;
+  coin: string;
+  sym: string;
+  side: "buy" | "sell";
+  price: number;
+  sz: number;
+  origSz: number;
+  usd: number;
+  orderType: string;
+  isTrigger: boolean;
+  triggerPx: number | null;
+  reduceOnly: boolean;
+  isPositionTpsl: boolean;
+  isTwoSided: boolean;
+  styleTag: "DIR" | "MM" | "TPSL" | string;
+  distPct: number | null;
+  timestamp: number;
+  posSide: "long" | "short" | null;
+  posUsd: number | null;
+  posEntryPx: number | null;
+  posLiqPx: number | null;
+  posUpnlUsd: number | null;
+}
+
+export interface WhaleWalletSummary {
+  address: string;
+  shortAddress: string;
+  displayName: string;
+  hasName: boolean;
+  nameSource: string;
+  hyperdashUrl: string;
+  accountValueUsd: number;
+  dayVlmUsd: number;
+  allTimePnlUsd: number;
+  orderCount: number;
+  buyOrdersUsd: number;
+  sellOrdersUsd: number;
+  positions: WhalePositionRow[];
+}
+
+export interface WhalesPayload {
+  ok: boolean;
+  sym: string;
+  hlCoin: string;
+  dex: "main" | "xyz" | string;
+  scope: "sym" | "all";
+  midPrice: number | null;
+  trackedWallets: number;
+  namedWallets: number;
+  activeWalletsWithOrders: number;
+  count: number;
+  buyOrdersUsd: number;
+  sellOrdersUsd: number;
+  orders: WhaleOrderRow[];
+  wallets: WhaleWalletSummary[];
+  leaderboardAgeSec: number;
+  generatedAt: number;
 }
 
 export interface DomLevelRow {

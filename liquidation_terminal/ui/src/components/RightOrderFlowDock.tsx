@@ -2,16 +2,21 @@ import React, { useMemo, useState } from "react";
 import {
   Activity,
   BookOpen,
+  Check,
+  Copy,
+  ExternalLink,
   Flame,
+  Plus,
+  Radar,
+  RefreshCw,
   Snowflake,
   Volume2,
   VolumeX,
-  Waves,
   X,
 } from "lucide-react";
 import { ChartController } from "../charts/LegendChartEngine";
 import { playBigLiqChime } from "../services/audioAlerts";
-import { loadDeepTrades, loadLiqTape } from "../services/wsManager";
+import { loadLiqTape, loadWhales } from "../services/wsManager";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
 
@@ -50,6 +55,10 @@ function venueShort(v: string): string {
 export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
   const s = useTerminalStore();
   const [domDepthMode, setDomDepthMode] = useState<"usd" | "venues">("usd");
+  const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  const [showAddWallet, setShowAddWallet] = useState(false);
+  const [walletAddrInput, setWalletAddrInput] = useState("");
+  const [walletNameInput, setWalletNameInput] = useState("");
 
   // Filtered liquidations
   const filteredLiqs = useMemo(() => {
@@ -112,14 +121,49 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
     return { buyUsd, sellUsd, activeCount, byVenue };
   }, [filteredIce]);
 
-  // Filtered Deep Trades
-  const filteredDeep = useMemo(() => {
-    return s.deepTrades.filter((d) => {
-      if (s.deepVenue !== "all" && d.venue !== s.deepVenue) return false;
-      if (d.usd < s.deepThreshUsd) return false;
+  // Filtered Hyperliquid / Hyperdash Whale Orders & Wallets
+  const filteredWhaleOrders = useMemo(() => {
+    const rows = s.whalesData?.orders || [];
+    return rows.filter((w) => {
+      if (w.usd < s.whalesMinUsd) return false;
+      if (s.whalesFilter === "named" && !w.hasName) return false;
+      if (s.whalesFilter === "dir" && w.styleTag !== "DIR") return false;
       return true;
     });
-  }, [s.deepTrades, s.deepVenue, s.deepThreshUsd]);
+  }, [s.whalesData, s.whalesMinUsd, s.whalesFilter]);
+
+  const filteredWhaleWallets = useMemo(() => {
+    const rows = s.whalesData?.wallets || [];
+    return rows.filter((w) => {
+      if (s.whalesFilter === "named" && !w.hasName) return false;
+      return true;
+    });
+  }, [s.whalesData, s.whalesFilter]);
+
+  const handleCopyWallet = (addr: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      void navigator.clipboard?.writeText(addr);
+      setCopiedAddr(addr);
+      window.setTimeout(() => setCopiedAddr((cur) => (cur === addr ? null : cur)), 1400);
+    } catch {}
+  };
+
+  const handleAddCustomWallet = (e: React.FormEvent) => {
+    e.preventDefault();
+    const addr = walletAddrInput.trim().toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(addr)) return;
+    const alias = walletNameInput.trim().replace(/[,:<>]/g, "");
+    const tok = alias ? `${addr}:${alias}` : addr;
+    const parts = (s.customWhaleRaw || "").split(",").map((x) => x.trim()).filter(Boolean).filter((x) => !x.toLowerCase().startsWith(addr));
+    const next = [tok, ...parts].slice(0, 12).join(",");
+    try { localStorage.setItem("customWhaleRaw", next); } catch {}
+    s.setFilterState({ customWhaleRaw: next });
+    setWalletAddrInput("");
+    setWalletNameInput("");
+    setShowAddWallet(false);
+    void loadWhales();
+  };
 
   const ladderRows = s.ladderView.rows.slice(0, 14);
   const ladderMaxTot = useMemo(
@@ -265,17 +309,20 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
         </button>
 
         <button
-          id="sideTabDeepBtn"
-          onClick={() => s.setSideTab("deep")}
+          id="sideTabWhalesBtn"
+          onClick={() => {
+            s.setSideTab("whales");
+            if (!s.whalesData) void loadWhales();
+          }}
           className={`flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[10.5px] font-semibold transition border ${
-            s.sideTab === "deep"
-              ? "bg-amber-400/15 text-amber-200 border-amber-400/40"
+            s.sideTab === "whales"
+              ? "bg-teal-400/15 text-teal-200 border-teal-400/45 shadow-[0_0_10px_rgba(0,245,212,0.16)]"
               : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"
           }`}
         >
-          <Waves className="w-3 h-3 shrink-0" />
-          <span>Deep</span>
-          <span className="font-mono text-[9.5px] opacity-80">{filteredDeep.length}</span>
+          <Radar className="w-3 h-3 shrink-0" />
+          <span>Whales</span>
+          <span className="font-mono text-[9.5px] opacity-80">{filteredWhaleOrders.length}</span>
         </button>
       </div>
 
@@ -724,101 +771,373 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
         </div>
       </div>
 
-      {/* PANEL 4: DEEP TRADES (STATISTICAL WHALE & ABSORPTION PRINTS) */}
-      <div id="liveDeepSection" className={`${s.sideTab === "deep" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
+      {/* PANEL 4: LIVE HYPERLIQUID / HYPERDASH WHALE ORDERS & WALLETS */}
+      <div id="liveWhalesSection" className={`${s.sideTab === "whales" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
         <div className="px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-[#eef4ff]">Institutional Deep Trades</span>
+          <div className="flex items-center justify-between gap-1">
+            <div className="min-w-0 flex items-center gap-1.5">
+              <span className="text-[11px] font-bold text-[#eef4ff] truncate">HL / Hyperdash Whales</span>
+              <span className="text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30">
+                {s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <div className="inline-flex rounded-md bg-[#060913]/90 border border-sky-400/[0.14] p-0.5 text-[9.5px] font-semibold">
+                <button
+                  onClick={() => s.setFilterState({ whalesView: "orders" })}
+                  className={`px-1.5 py-0.5 rounded ${s.whalesView === "orders" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+                >
+                  Orders
+                </button>
+                <button
+                  onClick={() => s.setFilterState({ whalesView: "wallets" })}
+                  className={`px-1.5 py-0.5 rounded ${s.whalesView === "wallets" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+                >
+                  Wallets
+                </button>
+              </div>
+
+              <button
+                onClick={() => void loadWhales()}
+                title="Refresh Live Hyperliquid Whale Orders"
+                className="p-1 rounded bg-[#060913]/80 border border-sky-400/[0.12] text-[#9db0d1] hover:text-[#eef4ff]"
+              >
+                <RefreshCw className={`w-3 h-3 ${s.whalesLoading ? "animate-spin text-teal-300" : ""}`} />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-5 gap-1 text-[9.5px] font-bold">
+            <button
+              onClick={() => {
+                const nxt = s.whalesScope === "sym" ? "all" : "sym";
+                s.setFilterState({ whalesScope: nxt });
+                window.setTimeout(() => void loadWhales(), 10);
+              }}
+              className={`col-span-2 py-1 rounded border transition ${
+                s.whalesScope === "sym"
+                  ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
+                  : "bg-amber-400/15 text-amber-200 border-amber-400/40"
+              }`}
+              title="Toggle Active Coin vs Multi-Coin Top Whale Orders"
+            >
+              {s.whalesScope === "sym" ? s.whalesData?.hlCoin || s.sym : "ALL COINS"}
+            </button>
+
+            {(["all", "named", "dir"] as const).map((fk) => (
+              <button
+                key={fk}
+                onClick={() => {
+                  s.setFilterState({ whalesFilter: fk });
+                  if (fk === "named" || s.whalesFilter === "named") {
+                    window.setTimeout(() => void loadWhales(), 10);
+                  }
+                }}
+                className={`py-1 rounded border uppercase transition ${
+                  s.whalesFilter === fk
+                    ? "bg-teal-400/20 text-teal-200 border-teal-400/45"
+                    : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"
+                }`}
+              >
+                {fk}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between gap-1.5">
             <select
-              id="deepThreshSel"
-              value={s.deepThreshUsd}
+              id="whalesThreshSel"
+              value={s.whalesMinUsd}
               onChange={(e) => {
                 const val = Number(e.target.value);
-                try { localStorage.setItem("deepThreshUsd", String(val)); } catch {}
-                s.setFilterState({ deepThreshUsd: val });
-                void loadDeepTrades();
+                try { localStorage.setItem("whalesMinUsd", String(val)); } catch {}
+                s.setFilterState({ whalesMinUsd: val });
+                window.setTimeout(() => void loadWhales(), 10);
               }}
-              className="h-6 px-1.5 rounded-md bg-[#060913]/90 border border-[#512FEB]/40 text-[10px] font-mono text-[#eef4ff]"
+              className="h-6 px-1.5 rounded-md bg-[#060913]/90 border border-teal-400/35 text-[10px] font-mono text-[#eef4ff]"
             >
-              <option value={15000}>&gt;= $15K</option>
+              <option value={10000}>&gt;= $10K</option>
               <option value={25000}>&gt;= $25K</option>
               <option value={50000}>&gt;= $50K</option>
               <option value={100000}>&gt;= $100K</option>
               <option value={250000}>&gt;= $250K</option>
-              <option value={500000}>&gt;= $500K</option>
+              <option value={1000000}>&gt;= $1M</option>
             </select>
+
+            <button
+              onClick={() => s.toggleFlag("showWhaleOrders")}
+              className={`h-6 px-2 rounded border text-[9.5px] font-bold transition ${
+                s.showWhaleOrders
+                  ? "bg-teal-400/15 text-teal-200 border-teal-400/40"
+                  : "bg-[#060913]/70 text-[#64789c] border-white/10"
+              }`}
+              title="Toggle Horizontal Whale Order Lines on Chart"
+            >
+              Chart {s.showWhaleOrders ? "ON" : "OFF"}
+            </button>
+
+            <button
+              onClick={() => setShowAddWallet((v) => !v)}
+              className={`h-6 px-2 rounded border text-[9.5px] font-bold inline-flex items-center gap-0.5 transition ${
+                showAddWallet
+                  ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
+                  : "bg-[#060913]/70 text-[#9db0d1] border-sky-400/[0.15] hover:text-[#eef4ff]"
+              }`}
+              title="Track Custom Hyperdash / Hyperliquid 0x Wallet"
+            >
+              <Plus className="w-3 h-3" />
+              <span>0x</span>
+            </button>
           </div>
 
-          <div className="grid grid-cols-5 gap-1">
-            {VENUES.map((v) => (
-              <button
-                key={v.key}
-                onClick={() => s.setFilterState({ deepVenue: v.key })}
-                className={`py-1 rounded text-[9.5px] font-bold border transition ${
-                  s.deepVenue === v.key
-                    ? "bg-amber-400/20 text-amber-200 border-amber-400/45"
-                    : "bg-[#060913]/70 text-[#64789c] border-sky-400/[0.10] hover:text-[#eef4ff]"
-                }`}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
+          {showAddWallet && (
+            <form onSubmit={handleAddCustomWallet} className="p-1.5 rounded-lg bg-[#060913]/95 border border-sky-400/30 space-y-1">
+              <input
+                type="text"
+                value={walletAddrInput}
+                onChange={(e) => setWalletAddrInput(e.target.value)}
+                placeholder="0x... Hyperliquid / Hyperdash address"
+                className="w-full px-2 py-1 rounded bg-[#0a101d] border border-sky-400/20 text-[10px] font-mono text-[#eef4ff] placeholder-[#64789c] focus:outline-none"
+              />
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={walletNameInput}
+                  onChange={(e) => setWalletNameInput(e.target.value)}
+                  placeholder="Optional label (e.g. James Wynn)"
+                  className="flex-1 px-2 py-1 rounded bg-[#0a101d] border border-sky-400/20 text-[10px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-2 py-1 rounded bg-teal-500/25 border border-teal-400/50 text-teal-200 text-[10px] font-bold"
+                >
+                  Track
+                </button>
+              </div>
+              {s.customWhaleRaw.trim() && (
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {s.customWhaleRaw.split(",").map((t) => t.trim()).filter(Boolean).map((tok) => {
+                    const [cAddr, cLbl] = tok.split(":");
+                    return (
+                      <button
+                        key={tok}
+                        type="button"
+                        onClick={() => {
+                          const nxt = s.customWhaleRaw.split(",").map((x) => x.trim()).filter((x) => x && x !== tok).join(",");
+                          try { localStorage.setItem("customWhaleRaw", nxt); } catch {}
+                          s.setFilterState({ customWhaleRaw: nxt });
+                          window.setTimeout(() => void loadWhales(), 10);
+                        }}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.05] border border-sky-400/20 text-[9px] font-mono text-[#9db0d1] hover:text-[#ff8aa6]"
+                        title={`Remove custom wallet ${cAddr}`}
+                      >
+                        <span>{cLbl || `${cAddr.slice(0, 6)}…${cAddr.slice(-4)}`}</span>
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </form>
+          )}
+
+          {s.whalesData && (
+            <div className="grid grid-cols-2 gap-1 text-[9.5px] font-mono pt-0.5">
+              <div className="px-2 py-1 rounded bg-[#00e5a8]/10 border border-[#00e5a8]/25 flex justify-between">
+                <span className="text-[#9db0d1]">Bids</span>
+                <b className="text-[#00e5a8]">{fmtUsd(s.whalesData.buyOrdersUsd || 0)}</b>
+              </div>
+              <div className="px-2 py-1 rounded bg-[#ff3b6b]/10 border border-[#ff3b6b]/25 flex justify-between">
+                <span className="text-[#9db0d1]">Asks</span>
+                <b className="text-[#ff8aa6]">{fmtUsd(s.whalesData.sellOrdersUsd || 0)}</b>
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-1.5 space-y-1 font-mono text-[10.5px]">
-          {filteredDeep.length === 0 ? (
-            <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">
-              Waiting for institutional aggressive prints &gt;= {fmtUsd(s.deepThreshUsd)}...
-            </div>
-          ) : (
-            filteredDeep.slice(0, 100).map((d) => {
-              const tStr = new Date(d.t).toISOString().slice(11, 19);
-              const isBuy = d.side === "buy";
-              return (
-                <div
-                  key={d.id}
-                  onClick={() => {
-                    s.pinLevel(`deep:${d.id}`, d.price, isBuy ? "long" : "short", `DEEP ${d.tag}`, d.usd, ["FLOW"]);
-                    chartCtrl.current?.redraw();
-                  }}
-                  className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg bg-[#0f172a]/70 border border-sky-400/[0.10] hover:border-amber-400/40 cursor-pointer"
-                >
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[#64789c] text-[9.5px]">{tStr}</span>
-                    <span className={`px-1 py-[1px] rounded text-[9px] font-bold ${
-                      isBuy ? "bg-[#00f5d4]/15 text-[#00f5d4]" : "bg-[#f038ff]/15 text-[#f038ff]"
-                    }`}>
-                      {isBuy ? "BUY" : "SELL"}
-                    </span>
-                    <span className={`px-1 py-[1px] rounded text-[8.5px] font-bold ${
-                      d.tag === "ABSORBED"
-                        ? "bg-amber-400/15 text-amber-300 border border-amber-400/35"
-                        : d.instTier === "MEGA"
-                        ? "bg-[#512FEB]/30 text-violet-200 border border-[#512FEB]/55"
-                        : "bg-sky-400/15 text-sky-300 border border-sky-400/30"
-                    }`}>
-                      {d.instTier === "MEGA" ? `MEGA·${d.tag}` : d.tag}
-                    </span>
-                    {Number(d.zScore ?? 0) > 0 && (
-                      <span className="text-[8.5px] font-mono text-cyan-200/80">
-                        Z{Number(d.zScore).toFixed(1)}{(d.ticksCount ?? 1) > 1 ? `·${d.ticksCount}t` : ""}
+        <div id="liveWhalesList" className="flex-1 overflow-y-auto p-1.5 space-y-1 font-mono text-[10.5px]">
+          {s.whalesView === "orders" ? (
+            filteredWhaleOrders.length === 0 ? (
+              <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
+                {s.whalesLoading
+                  ? "Scanning live Hyperliquid / Hyperdash whale books..."
+                  : `No active resting whale orders >= ${fmtUsd(s.whalesMinUsd)} on ${s.whalesScope === "sym" ? (s.whalesData?.hlCoin || s.sym) : "ALL COINS"}. Try >= $10K or switch to ALL COINS.`}
+              </div>
+            ) : (
+              filteredWhaleOrders.slice(0, 120).map((wo) => {
+                const isBuy = wo.side === "buy";
+                return (
+                  <div
+                    key={wo.id}
+                    onClick={() => {
+                      s.pinLevel(
+                        `hl:${wo.id}`,
+                        wo.price,
+                        isBuy ? "long" : "short",
+                        `WHALE ${wo.displayName} ${isBuy ? "BID" : "ASK"}`,
+                        wo.usd,
+                        [wo.styleTag],
+                      );
+                      chartCtrl.current?.redraw();
+                    }}
+                    className="px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] hover:border-teal-400/45 cursor-pointer space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span
+                          className={`px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[145px] ${
+                            wo.hasName
+                              ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
+                              : "bg-slate-500/20 text-slate-200 border border-slate-400/30"
+                          }`}
+                          title={`${wo.displayName} (${wo.address}) · Equity ${fmtUsd(wo.accountValueUsd)}`}
+                        >
+                          {wo.displayName}
+                        </span>
+                        {!wo.hasName && (
+                          <span className="text-[8px] px-1 rounded bg-white/[0.04] text-[#64789c]">WALLET</span>
+                        )}
+                        <span className={`px-1 py-[1px] rounded text-[8.5px] font-bold ${
+                          wo.styleTag === "DIR"
+                            ? "bg-amber-400/15 text-amber-300 border border-amber-400/30"
+                            : wo.styleTag === "MM"
+                            ? "bg-sky-400/15 text-sky-300 border border-sky-400/30"
+                            : "bg-fuchsia-400/15 text-fuchsia-300 border border-fuchsia-400/30"
+                        }`}>
+                          {wo.styleTag}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0 text-[#64789c]">
+                        <span className="text-[9px] text-[#9db0d1]">Eq {fmtUsd(wo.accountValueUsd)}</span>
+                        <button
+                          onClick={(e) => handleCopyWallet(wo.address, e)}
+                          title={`Copy wallet ${wo.address}`}
+                          className="p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]"
+                        >
+                          {copiedAddr === wo.address ? <Check className="w-2.5 h-2.5 text-[#00e5a8]" /> : <Copy className="w-2.5 h-2.5" />}
+                        </button>
+                        <a
+                          href={wo.hyperdashUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          title="Inspect Whale on Hyperdash"
+                          className="p-0.5 rounded hover:bg-white/10 hover:text-cyan-300"
+                        >
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {s.whalesScope === "all" && (
+                          <span className="text-[9.5px] font-bold text-amber-300">{wo.sym}</span>
+                        )}
+                        <span className={`px-1 py-[1px] rounded text-[9px] font-bold ${
+                          isBuy ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff8aa6]"
+                        }`}>
+                          {isBuy ? "BUY" : "SELL"}
+                        </span>
+                        <span className="text-[#eef4ff] font-bold">@{fmtPx(wo.price)}</span>
+                        {wo.distPct != null && (
+                          <span className="text-[9px] text-[#64789c]">
+                            ({wo.distPct >= 0 ? "+" : ""}{wo.distPct.toFixed(2)}%)
+                          </span>
+                        )}
+                      </div>
+
+                      <span className={`font-bold shrink-0 ${isBuy ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+                        {fmtUsd(wo.usd)}
                       </span>
+                    </div>
+
+                    {wo.posSide && wo.posUsd != null && (
+                      <div className="text-[9px] text-[#9db0d1] flex items-center justify-between border-t border-white/[0.05] pt-0.5">
+                        <span>
+                          Pos:{" "}
+                          <b className={wo.posSide === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
+                            {wo.posSide.toUpperCase()} {fmtUsd(wo.posUsd)}
+                          </b>{" "}
+                          {wo.posEntryPx ? `@ ${fmtPx(wo.posEntryPx)}` : ""}
+                        </span>
+                        {wo.posLiqPx ? <span className="text-amber-300/85">Liq {fmtPx(wo.posLiqPx)}</span> : null}
+                      </div>
                     )}
                   </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-[#9db0d1]">@{fmtPx(d.price)}</span>
-                    <span className={`font-bold ${isBuy ? "text-[#00f5d4]" : "text-[#f038ff]"}`}>
-                      {fmtUsd(d.usd)}
+                );
+              })
+            )
+          ) : filteredWhaleWallets.length === 0 ? (
+            <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">
+              No active Hyperliquid wallets found with matching orders or positions.
+            </div>
+          ) : (
+            filteredWhaleWallets.slice(0, 60).map((w) => (
+              <div
+                key={w.address}
+                className="px-2 py-1.5 rounded-lg bg-[#0f172a]/75 border border-sky-400/[0.10] space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span
+                      className={`px-1.5 py-[1px] rounded text-[9.5px] font-bold truncate max-w-[155px] ${
+                        w.hasName
+                          ? "bg-teal-400/15 text-teal-200 border border-teal-400/35"
+                          : "bg-slate-500/20 text-slate-200 border border-slate-400/30"
+                      }`}
+                    >
+                      {w.displayName}
                     </span>
-                    <span className={`px-1 py-[1px] rounded text-[8.5px] font-bold border ${venueBadgeClass(d.venue)}`}>
-                      {venueShort(d.venue)}
-                    </span>
+                    <span className="text-[9px] text-[#9db0d1]">Eq {fmtUsd(w.accountValueUsd)}</span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0 text-[#64789c]">
+                    <button
+                      onClick={(e) => handleCopyWallet(w.address, e)}
+                      title={`Copy wallet ${w.address}`}
+                      className="p-0.5 rounded hover:bg-white/10 hover:text-[#eef4ff]"
+                    >
+                      {copiedAddr === w.address ? <Check className="w-2.5 h-2.5 text-[#00e5a8]" /> : <Copy className="w-2.5 h-2.5" />}
+                    </button>
+                    <a
+                      href={w.hyperdashUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Open on Hyperdash"
+                      className="p-0.5 rounded hover:bg-white/10 hover:text-cyan-300"
+                    >
+                      <ExternalLink className="w-2.5 h-2.5" />
+                    </a>
                   </div>
                 </div>
-              );
-            })
+
+                <div className="flex items-center justify-between text-[9.5px]">
+                  <span className="text-[#64789c]">{w.orderCount} resting orders</span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[#00e5a8]">B {fmtUsd(w.buyOrdersUsd)}</span>
+                    <span className="text-[#ff8aa6]">S {fmtUsd(w.sellOrdersUsd)}</span>
+                  </div>
+                </div>
+
+                {w.positions.length > 0 && (
+                  <div className="space-y-0.5 border-t border-white/[0.05] pt-1">
+                    {w.positions.slice(0, 3).map((p) => (
+                      <div key={`${w.address}:${p.coin}`} className="flex items-center justify-between text-[9px] text-[#9db0d1]">
+                        <span>
+                          <b className="text-[#eef4ff]">{p.sym}</b>{" "}
+                          <span className={p.side === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
+                            {p.side.toUpperCase()} {fmtUsd(p.usd)}
+                          </span>
+                        </span>
+                        <span>@{fmtPx(p.entryPx)}{p.liqPx ? ` · Liq ${fmtPx(p.liqPx)}` : ""}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
           )}
         </div>
       </div>

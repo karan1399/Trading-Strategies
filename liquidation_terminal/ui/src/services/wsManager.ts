@@ -1,5 +1,5 @@
 import { useTerminalStore } from "../store/terminalStore";
-import { DeepTradeEvent, LiqTapeEvent } from "../types/terminal";
+import { LiqTapeEvent } from "../types/terminal";
 import { fmtPx, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 
 const OKX_CTVAL_FALLBACK: Record<string, number> = {
@@ -76,7 +76,7 @@ let sigAbort: AbortController | null = null;
 let fpAbort: AbortController | null = null;
 let confAbort: AbortController | null = null;
 let iceAbort: AbortController | null = null;
-let deepAbort: AbortController | null = null;
+let whalesAbort: AbortController | null = null;
 let domAbort: AbortController | null = null;
 let chartSeq = 0;
 let lastFpSpanKey = "";
@@ -161,29 +161,6 @@ export function ingestRealtimeIcebergTrade(
   const s = useTerminalStore.getState();
   if (sym !== s.sym || !(px > 0) || !(qty > 0)) return;
   const usd = px * qty;
-
-  // Deep Trade sub-second ingestion (aggressive sweep/block print)
-  if (usd >= s.deepThreshUsd) {
-    const aggrSide: "buy" | "sell" = passiveSide === "buy" ? "sell" : "buy";
-    const step = niceIcebergStep(px);
-    const bpx = Number((Math.round(px / step) * step).toFixed(8));
-    const depthUsd = liveBookDepth.get(`${venue}:${sym}:${passiveSide}:${bpx}`) || 0;
-    const dt: DeepTradeEvent = {
-      id: `dt:${venue}:${sym}:${tMs}:${aggrSide}:${Math.round(usd)}`,
-      t: tMs,
-      sym,
-      venue,
-      side: aggrSide,
-      passiveSide,
-      price: px,
-      qty,
-      usd: Number(usd.toFixed(2)),
-      clipMult: 0,
-      depthUsd: Number(depthUsd.toFixed(2)),
-      tag: depthUsd > 0 ? "ABSORBED" : "SWEEP",
-    };
-    s.addDeepTrades([dt]);
-  }
 
   const step = niceIcebergStep(px);
   const bpx = Number((Math.round(px / step) * step).toFixed(8));
@@ -698,20 +675,37 @@ export async function loadDomSnapshot() {
   } catch {}
 }
 
-export async function loadDeepTrades() {
+export async function loadWhales() {
   const s = useTerminalStore.getState();
-  if (deepAbort) deepAbort.abort();
-  deepAbort = new AbortController();
+  if (whalesAbort) whalesAbort.abort();
+  whalesAbort = new AbortController();
   const reqSym = s.sym;
-  const minUsd = Math.max(5000, Number(s.deepThreshUsd || 25000));
+  const scope = s.whalesScope || "sym";
+  const minUsd = Math.max(1000, Number(s.whalesMinUsd || 25000));
+  const namedOnly = s.whalesFilter === "named" ? "1" : "0";
+  const custom = s.customWhaleRaw || "";
+  useTerminalStore.setState({ whalesLoading: true });
   try {
-    const resp = await fetch(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: deepAbort.signal });
+    const url =
+      `/api/liq/whales?sym=${encodeURIComponent(reqSym)}` +
+      `&scope=${encodeURIComponent(scope)}` +
+      `&min_usd=${minUsd}` +
+      `&limit=120` +
+      `&named_only=${namedOnly}` +
+      `&custom=${encodeURIComponent(custom)}`;
+    const resp = await fetch(url, { signal: whalesAbort.signal });
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
-      useTerminalStore.getState().addDeepTrades(j.events);
+    if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+      useTerminalStore.setState({ whalesData: j, whalesLoading: false });
       _chartHooks?.onRedrawOverlay();
+    } else {
+      useTerminalStore.setState({ whalesLoading: false });
     }
-  } catch {}
+  } catch (err: any) {
+    if (err?.name !== "AbortError") {
+      useTerminalStore.setState({ whalesLoading: false });
+    }
+  }
 }
 
 let gexAbort: AbortController | null = null;
@@ -744,7 +738,7 @@ export async function loadAll(fit = false) {
     loadLiqTape(),
     loadIcebergs(),
     loadDomSnapshot(),
-    loadDeepTrades(),
+    loadWhales(),
     loadGexLevels(),
   ];
   if (s.chartType !== "candles") tasks.push(loadFootprintBars());

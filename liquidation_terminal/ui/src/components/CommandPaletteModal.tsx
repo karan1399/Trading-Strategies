@@ -93,8 +93,8 @@ export const CommandPaletteModal: React.FC = () => {
               <Command.Item value="tab volbook deepdom" onSelect={() => closeAnd(() => s.setSideTab("dom"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Layers className="w-3.5 h-3.5 text-[#00e5a8]" /> Open VolBook DeepDOM Orderbook
               </Command.Item>
-              <Command.Item value="tab deep trades whale" onSelect={() => closeAnd(() => s.setSideTab("deep"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
-                <Zap className="w-3.5 h-3.5 text-amber-300" /> Open Deep Trades Block Print Tape
+              <Command.Item value="tab whales hyperliquid hyperdash" onSelect={() => closeAnd(() => s.setSideTab("whales"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Zap className="w-3.5 h-3.5 text-amber-300" /> Open Live Hyperliquid / Hyperdash Whale Orders
               </Command.Item>
               <Command.Item value="drawer gex options confluence" onSelect={() => closeAnd(() => s.setDrawer(true, "conf"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Sparkles className="w-3.5 h-3.5 text-fuchsia-300" /> Open Multi-TF Confluence &amp; GEX Matrix

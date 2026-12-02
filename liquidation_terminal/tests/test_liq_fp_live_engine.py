@@ -1580,7 +1580,7 @@ def test_legend_ui_bundle_and_mtf_highlight_handlers():
         "engineSwitchBtn", "topPnlBadge", "leftToolRail", "hitToastContainer",
         "confPanel", "liveEnginePanel", "liveLiqSection", "liveLiqList",
         "liqSoundBtn", "liqTestSoundBtn", "liqThreshSel", "liqScopeGrp", "bigLiqBanner",
-        "sideTabDomBtn", "sideTabDeepBtn", "liveDomSection", "liveDeepSection", "gexToggleBtn",
+        "sideTabDomBtn", "sideTabWhalesBtn", "liveDomSection", "liveWhalesSection", "liveWhalesList", "whalesToggleBtn", "gexToggleBtn",
         "headerCandleCountdown", "axisCandleCountdown",
     ):
         assert f'id="{dom_id}"' in tsx_corpus
@@ -1810,7 +1810,7 @@ def test_multi_exchange_iceberg_detection_and_ui(monkeypatch):
     tsx_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted((srv.UI_DIR / "src").rglob("*.tsx")))
     js = (srv.UI_DIR / "dist" / "app.js").read_text(encoding="utf-8")
     server_src = Path(srv.__file__).read_text(encoding="utf-8")
-    for route in ("/api/liq/icebergs", "/api/liq/dom", "/api/liq/deep-trades", "/api/liq/gex"):
+    for route in ("/api/liq/icebergs", "/api/liq/dom", "/api/liq/deep-trades", "/api/liq/gex", "/api/liq/whales"):
         assert route in server_src
     for dom_id in ("iceBtn", "sideTabLiqBtn", "sideTabIceBtn", "liveIceSection", "liveIceList", "iceVenueGrp", "iceThreshSel", "bigIceBanner"):
         assert f'id="{dom_id}"' in tsx_corpus
@@ -1936,11 +1936,129 @@ def test_statistical_deep_trade_mad_and_sweep_clustering(monkeypatch):
     assert ev["instTier"] in {"INST", "WHALE", "MEGA"}
     assert ev["tag"] == "SWEEP"
 
-    # Verify UI build identifiers exist in React sources
+    # Verify UI build identifiers exist in React sources & bubbles are completely removed
     from pathlib import Path
-    tsx_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted((Path(eng.__file__).resolve().parents[1] / "ui" / "src").rglob("*.tsx")))
-    assert 'id="deepThreshSel"' in tsx_corpus
+    src_dir = Path(eng.__file__).resolve().parents[1] / "ui" / "src"
+    tsx_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted(src_dir.rglob("*.tsx")))
+    ts_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted(src_dir.rglob("*.ts*")))
+    assert 'id="whalesThreshSel"' in tsx_corpus
+    assert 'id="sideTabWhalesBtn"' in tsx_corpus
+    assert 'id="liveWhalesSection"' in tsx_corpus
+    assert 'id="liveWhalesList"' in tsx_corpus
     assert 'id="heatPaletteBtn"' in tsx_corpus
+    assert "DeepTradesTopPrimitive" not in ts_corpus
+    assert "Toggle Deep Trades Whale Bubbles" not in ts_corpus
+
+
+def test_hyperliquid_whales_tracker_and_named_fallback(monkeypatch, tmp_path):
+    """Verify named vs wallet-address fallback, custom Hyperdash wallet tracking & xyz coin mapping."""
+    import liquidation_terminal.server.inhouse_whale_tracker as wt
+
+    addr_named = "0x1111111111111111111111111111111111111111"
+    addr_anon = "0x2222222222222222222222222222222222222222"
+    addr_custom = "0x3333333333333333333333333333333333333333"
+
+    cache_file = tmp_path / "hl_lb.json"
+    monkeypatch.setattr(wt, "_LB_MEMORY", {"fetchedAt": 0.0, "wallets": []})
+
+    def fake_get(url: str, timeout: float = 20.0):
+        assert "leaderboard" in url
+        return {
+            "leaderboardRows": [
+                {
+                    "ethAddress": addr_named,
+                    "displayName": "MegaWhaleAlpha",
+                    "accountValue": "25000000",
+                    "windowPerformances": [
+                        ["day", {"pnl": "120000", "vlm": "50000000"}],
+                        ["month", {"pnl": "2200000", "vlm": "400000000"}],
+                        ["allTime", {"pnl": "15000000", "vlm": "1000000000"}],
+                    ],
+                },
+                {
+                    "ethAddress": addr_anon,
+                    "displayName": "",
+                    "accountValue": "18000000",
+                    "windowPerformances": [
+                        ["day", {"pnl": "-40000", "vlm": "30000000"}],
+                        ["month", {"pnl": "900000", "vlm": "180000000"}],
+                        ["allTime", {"pnl": "5000000", "vlm": "900000000"}],
+                    ],
+                },
+            ]
+        }
+
+    def fake_post(payload: dict, timeout: float = 7.0):
+        tp = payload.get("type")
+        if tp == "allMids":
+            if payload.get("dex") == "xyz":
+                return {"xyz:GOLD": "3650.0"}
+            return {"BTC": "60000.0"}
+        u = str(payload.get("user") or "").lower()
+        dex = str(payload.get("dex") or "main")
+        if tp == "frontendOpenOrders":
+            if u == addr_named and dex == "main":
+                return [{
+                    "coin": "BTC", "side": "B", "limitPx": "58000.0", "sz": "20.0", "origSz": "20.0",
+                    "orderType": "Limit", "reduceOnly": False, "isTrigger": False, "triggerPx": "0.0",
+                    "isPositionTpsl": False, "oid": 101, "timestamp": 1700000001000,
+                }]
+            if u == addr_anon and dex == "main":
+                return [{
+                    "coin": "BTC", "side": "A", "limitPx": "61500.0", "sz": "10.0", "origSz": "10.0",
+                    "orderType": "Limit", "reduceOnly": False, "isTrigger": False, "triggerPx": "0.0",
+                    "isPositionTpsl": False, "oid": 102, "timestamp": 1700000002000,
+                }]
+            if u == addr_custom and dex == "xyz":
+                return [{
+                    "coin": "xyz:GOLD", "side": "A", "limitPx": "3680.0", "sz": "50.0", "origSz": "50.0",
+                    "orderType": "Limit", "reduceOnly": False, "isTrigger": False, "triggerPx": "0.0",
+                    "isPositionTpsl": False, "oid": 103, "timestamp": 1700000003000,
+                }]
+            return []
+        if tp == "clearinghouseState":
+            if u == addr_named and dex == "main":
+                return {
+                    "marginSummary": {"accountValue": "25500000"},
+                    "assetPositions": [{"position": {
+                        "coin": "BTC", "szi": "15.0", "positionValue": "900000.0",
+                        "entryPx": "59000.0", "liquidationPx": "51200.0", "unrealizedPnl": "15000.0",
+                        "leverage": {"type": "cross", "value": 10},
+                    }}],
+                }
+            return {"marginSummary": {"accountValue": "18000000"}, "assetPositions": []}
+        raise AssertionError(f"Unexpected info payload: {payload}")
+
+    monkeypatch.setattr(wt, "_http_get_json", fake_get)
+    monkeypatch.setattr(wt, "_http_post_info", fake_post)
+
+    res_btc = wt.fetch_live_whale_orders(sym="BTC", scope="sym", min_usd=25000.0, cache_path=cache_file)
+    assert res_btc["ok"] is True
+    assert res_btc["hlCoin"] == "BTC"
+    assert res_btc["count"] == 2
+    by_addr = {o["address"]: o for o in res_btc["orders"]}
+    assert by_addr[addr_named]["hasName"] is True
+    assert by_addr[addr_named]["displayName"] == "MegaWhaleAlpha"
+    assert by_addr[addr_named]["styleTag"] == "DIR"
+    assert by_addr[addr_named]["posSide"] == "long"
+    assert by_addr[addr_named]["posLiqPx"] == 51200.0
+    assert by_addr[addr_anon]["hasName"] is False
+    assert by_addr[addr_anon]["displayName"] == "0x2222…2222"
+    assert by_addr[addr_anon]["hyperdashUrl"] == f"https://hyperdash.com/trader/{addr_anon}"
+
+    res_named_only = wt.fetch_live_whale_orders(sym="BTC", scope="sym", named_only=True, cache_path=cache_file)
+    assert all(o["hasName"] for o in res_named_only["orders"])
+
+    res_xau = wt.fetch_live_whale_orders(
+        sym="XAU",
+        scope="sym",
+        min_usd=25000.0,
+        custom_raw=f"{addr_custom}:GoldWhaleX",
+        cache_path=cache_file,
+    )
+    assert res_xau["hlCoin"] == "xyz:GOLD"
+    assert res_xau["dex"] == "xyz"
+    assert any(o["displayName"] == "GoldWhaleX" and o["sym"] == "XAU" and o["usd"] == 184000.0 for o in res_xau["orders"])
 
 
 

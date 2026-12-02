@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pause, Play, RotateCcw, Sparkles, TrendingUp, Waves, X } from "lucide-react";
+import { Pause, Play, Radar, RotateCcw, Sparkles, TrendingUp, X } from "lucide-react";
 import {
   ChartController,
   HoverHudPayload,
@@ -14,12 +14,12 @@ import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import {
   loadAll,
   loadChart,
-  loadDeepTrades,
   loadDomSnapshot,
   loadFootprintBars,
   loadIcebergs,
   loadLiqTape,
   loadLiveEngine,
+  loadWhales,
   refreshLiveStats,
 } from "./services/wsManager";
 import { useTerminalStore } from "./store/terminalStore";
@@ -82,8 +82,11 @@ export const App: React.FC = () => {
       loadLiqTape();
       if (cur.sideTab === "ice" || cur.showIcebergs) loadIcebergs();
       if (cur.sideTab === "dom") loadDomSnapshot();
-      if (cur.sideTab === "deep" || cur.showDeepTrades) loadDeepTrades();
     }, 2000);
+    const whalesTimer = window.setInterval(() => {
+      const cur = useTerminalStore.getState();
+      if (cur.sideTab === "whales" || cur.showWhaleOrders) loadWhales();
+    }, 12000);
     const statsTimer = window.setInterval(refreshLiveStats, 1500);
     const chartBgTimer = window.setInterval(() => {
       if (useTerminalStore.getState().replayBarIdx < 0) loadChart(false, true);
@@ -99,6 +102,7 @@ export const App: React.FC = () => {
 
     return () => {
       window.clearInterval(flowTimer);
+      window.clearInterval(whalesTimer);
       window.clearInterval(statsTimer);
       window.clearInterval(chartBgTimer);
       window.clearInterval(engineTimer);
@@ -279,16 +283,17 @@ export const App: React.FC = () => {
               </button>
 
               <button
-                onClick={() => s.toggleFlag("showDeepTrades")}
+                id="whalesToggleBtn"
+                onClick={() => s.toggleFlag("showWhaleOrders")}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition ${
-                  s.showDeepTrades
-                    ? "bg-amber-400/15 text-amber-300 border-amber-400/40"
+                  s.showWhaleOrders
+                    ? "bg-teal-400/15 text-teal-200 border-teal-400/40"
                     : "bg-white/[0.03] text-[#64789c] border-white/10"
                 }`}
-                title="Toggle Deep Trades Whale Bubbles"
+                title="Toggle Live Hyperliquid / Hyperdash Whale Resting Order Lines"
               >
-                <Waves className="w-3 h-3" />
-                <span>Deep: {s.showDeepTrades ? "ON" : "OFF"}</span>
+                <Radar className="w-3 h-3" />
+                <span>Whales: {s.showWhaleOrders ? "ON" : "OFF"}</span>
               </button>
 
               <button

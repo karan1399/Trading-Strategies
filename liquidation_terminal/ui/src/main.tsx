@@ -15,7 +15,7 @@ declare global {
     playBigLiqChime: typeof playBigLiqChime;
     addLiqTapeEvents: (items: any[], isRealtimeWs?: boolean, forcePrintText?: string | null) => void;
     ingestRealtimeIcebergTrade: typeof ingestRealtimeIcebergTrade;
-    switchSideTab: (tab: "liq" | "ice" | "dom" | "deep") => void;
+    switchSideTab: (tab: "liq" | "ice" | "dom" | "whales") => void;
     expandHistory: (win: string) => void;
   }
 }

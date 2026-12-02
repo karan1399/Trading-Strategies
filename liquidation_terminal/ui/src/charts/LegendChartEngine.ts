@@ -627,7 +627,74 @@ export function mountLegendCharts(
                   ctx.restore();
                 }
 
-                // 7. Deep Trades rendered in dedicated Top-Z primitive (`DeepTradesTopPrimitive`) so glowing spheres never hide behind candles/walls.
+                // 7. Live Hyperliquid / Hyperdash Whale Resting Orders (Clean Horizontal Price Lines Only — Zero Bubbles)
+                if (s.showWhaleOrders && s.whalesData?.orders?.length) {
+                  const filt = s.whalesData.orders.filter((w) => {
+                    if (w.sym !== s.sym) return false;
+                    if (w.usd < s.whalesMinUsd) return false;
+                    if (w.styleTag === "TPSL") return false;
+                    if (s.whalesFilter === "named" && !w.hasName) return false;
+                    if (s.whalesFilter === "dir" && w.styleTag !== "DIR") return false;
+                    return true;
+                  });
+                  // Aggregate multiple clips at the same (side, price) so one crisp horizontal beam shows combined size
+                  const aggMap = new Map<string, { price: number; side: "buy" | "sell"; usd: number; count: number; who: string }>();
+                  for (const wo of filt) {
+                    const gk = `${wo.side}:${wo.price.toFixed(6)}`;
+                    const cur = aggMap.get(gk);
+                    if (cur) {
+                      cur.usd += wo.usd;
+                      cur.count += 1;
+                    } else {
+                      aggMap.set(gk, {
+                        price: wo.price,
+                        side: wo.side,
+                        usd: wo.usd,
+                        count: 1,
+                        who: wo.displayName.length > 14 ? `${wo.displayName.slice(0, 13)}…` : wo.displayName,
+                      });
+                    }
+                  }
+                  const allAgg = Array.from(aggMap.values()).sort((a, b) => b.usd - a.usd);
+                  const whaleBeams = [
+                    ...allAgg.filter((r) => r.side === "buy").slice(0, 2),
+                    ...allAgg.filter((r) => r.side === "sell").slice(0, 2),
+                  ];
+                  if (whaleBeams.length) {
+                    ctx.save();
+                    ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+                    ctx.textBaseline = "middle";
+                    const placedLabelY: number[] = [];
+                    for (const wb of whaleBeams) {
+                      const rawY = p2y(wb.price);
+                      if (rawY === null || rawY < 10 || rawY > H - 10) continue;
+                      const isBuy = wb.side === "buy";
+                      const col = isBuy ? "#00f5d4" : "#fb7185";
+                      ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.58)" : "rgba(251, 113, 133, 0.58)";
+                      ctx.setLineDash([4, 4]);
+                      ctx.lineWidth = 1.1;
+                      ctx.beginPath(); ctx.moveTo(0, rawY); ctx.lineTo(wallMaxX, rawY); ctx.stroke();
+                      ctx.setLineDash([]);
+
+                      if (placedLabelY.some((py) => Math.abs(py - rawY) < 18)) continue;
+                      const cntTxt = wb.count > 1 ? ` (${wb.count}x)` : "";
+                      const tag = `HL ${isBuy ? "BID" : "ASK"} ${fmtUsd(wb.usd)}${cntTxt} · ${wb.who}`;
+                      const tw = ctx.measureText(tag).width;
+                      const boxW = tw + 10, boxH = 15;
+                      const tx = Math.max(12, Math.min(wallMaxX - boxW - 14, 14));
+                      const hitOther = usedBeamBoxes.some((b) => !(tx + boxW + 4 < b.x0 || tx - 4 > b.x1) && Math.abs(b.y - rawY) < 18);
+                      if (hitOther) continue;
+                      placedLabelY.push(rawY);
+                      usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: rawY });
+                      ctx.fillStyle = "rgba(6, 9, 19, 0.92)";
+                      ctx.beginPath(); ctx.roundRect(tx, rawY - boxH / 2, boxW, boxH, 4); ctx.fill();
+                      ctx.strokeStyle = col; ctx.lineWidth = 0.9; ctx.stroke();
+                      ctx.fillStyle = col; ctx.textAlign = "left";
+                      ctx.fillText(tag, tx + 5, rawY + 0.5);
+                    }
+                    ctx.restore();
+                  }
+                }
 
                 // 8. De-Conflicted Live Icebergs Overlay (Fixes overlapping badges cleanly!)
                 if (s.showIcebergs && s.iceEvents.length) {
@@ -717,163 +784,7 @@ export function mountLegendCharts(
     }
   }
 
-  class DeepTradesTopPrimitive {
-    _chart: any = null;
-    _series: any = null;
-    attached({ chart, series }: any) { this._chart = chart; this._series = series; }
-    paneViews() {
-      const self = this;
-      return [{
-        zOrder() { return "top"; },
-        renderer() {
-          return {
-            draw(target: any) {
-              const s = useTerminalStore.getState();
-              const d = s.data;
-              if (!s.showDeepTrades || !self._chart || !self._series || !d?.candles?.length || !s.deepTrades.length) return;
-              target.useMediaCoordinateSpace((scope: any) => {
-                const ctx: CanvasRenderingContext2D = scope.context;
-                const W: number = scope.mediaSize.width;
-                const H: number = scope.mediaSize.height;
-                const tsApi = self._chart.timeScale();
-                const p2y = (p: number) => self._series.priceToCoordinate(p);
-                const tfSec = Math.max(60, Number(d.barMinutes || 15) * 60);
-                const vis = tsApi.getVisibleLogicalRange();
-                const visCount = Math.max(6, vis ? vis.to - vis.from : 140);
-                const barW = Math.max(3, tsApi.width() / visCount);
-                const candles = d.candles;
-                const lastC = candles[candles.length - 1];
-                const lastCx = tsApi.timeToCoordinate(lastC.time);
-
-                const dtRows = s.deepTrades
-                  .filter((dt) => dt.sym === s.sym && dt.usd >= s.deepThreshUsd && (s.deepVenue === "all" || dt.venue === s.deepVenue))
-                  .sort((a, b) => b.usd - a.usd)
-                  .slice(0, 24)
-                  .sort((a, b) => a.usd - b.usd); // medium -> mega so mega clusters glow on top
-
-                if (!dtRows.length) return;
-                const threshRef = Math.max(15000, s.deepThreshUsd || 25000);
-                const placed: { x: number; y: number; r: number }[] = [];
-                ctx.save();
-
-                for (let idx = 0; idx < dtRows.length; idx++) {
-                  const dt = dtRows[idx];
-                  const tSec = dt.t / 1000;
-                  const barTs = Math.floor(tSec / tfSec) * tfSec;
-                  let cx: number | null = tsApi.timeToCoordinate(barTs);
-                  if (cx === null && lastCx !== null) {
-                    const barDelta = Math.max(-2, Math.min(3, (tSec - Number(lastC.time)) / tfSec));
-                    cx = lastCx + barDelta * barW;
-                  }
-                  const cy = p2y(dt.price);
-                  if (cx === null || cy === null || !Number.isFinite(cx) || !Number.isFinite(cy)) continue;
-
-                  // Spread dense prints within the bar slightly & decluster horizontally so spheres remain readable
-                  const intraFrac = Math.max(-0.45, Math.min(0.45, ((tSec - barTs) / tfSec) - 0.5));
-                  cx += intraFrac * Math.min(22, Math.max(8, barW * 0.9));
-                  if (cx < -36 || cx > W - 8 || cy < -36 || cy > H + 36) continue;
-
-                  const magLog = Math.log10(Math.max(dt.usd / threshRef, 1));
-                  const zVal = Number(dt.zScore ?? 2.4);
-                  const zBoost = Math.max(0, Math.min(12, (zVal - 2.0) * 3.8));
-                  const tierFloor = dt.instTier === "MEGA" ? 32 : dt.instTier === "WHALE" ? 22 : 15;
-                  const rad = Math.max(tierFloor, Math.min(52, 16 + magLog * 18 + zBoost));
-
-                  const nudges = [0, -28, 28, -54, 54, -80, 80];
-                  let finalX = cx;
-                  for (const nOff of nudges) {
-                    const candX = cx + nOff;
-                    if (candX < 18 || candX > W - 18) continue;
-                    const overlaps = placed.some((p) => Math.hypot(p.x - candX, p.y - cy) < Math.min(22, (p.r + rad) * 0.42));
-                    if (!overlaps) { finalX = candX; break; }
-                  }
-                  placed.push({ x: finalX, y: cy, r: rad });
-
-                  const isBuy = dt.side === "buy";
-                  const grad = ctx.createRadialGradient(
-                    finalX - rad * 0.24,
-                    cy - rad * 0.24,
-                    Math.max(2, rad * 0.08),
-                    finalX,
-                    cy,
-                    rad,
-                  );
-                  if (isBuy) {
-                    grad.addColorStop(0.0, "rgba(0, 245, 212, 0.54)");
-                    grad.addColorStop(0.55, "rgba(0, 216, 214, 0.28)");
-                    grad.addColorStop(1.0, "rgba(0, 180, 216, 0.09)");
-                  } else {
-                    grad.addColorStop(0.0, "rgba(240, 56, 255, 0.54)");
-                    grad.addColorStop(0.55, "rgba(224, 64, 251, 0.28)");
-                    grad.addColorStop(1.0, "rgba(139, 61, 255, 0.09)");
-                  }
-                  ctx.fillStyle = grad;
-                  ctx.beginPath();
-                  ctx.arc(finalX, cy, rad, 0, Math.PI * 2);
-                  ctx.fill();
-
-                  const coreCol = isBuy ? "#00f5d4" : "#f038ff";
-                  if (dt.tag === "ABSORBED") {
-                    ctx.lineWidth = 2.2;
-                    ctx.strokeStyle = "#fbbf24";
-                    ctx.beginPath();
-                    ctx.arc(finalX, cy, rad, 0, Math.PI * 2);
-                    ctx.stroke();
-
-                    ctx.save();
-                    ctx.setLineDash([3, 3]);
-                    ctx.lineWidth = 1.4;
-                    ctx.strokeStyle = coreCol;
-                    ctx.beginPath();
-                    ctx.arc(finalX, cy, Math.max(8, rad * 0.72), 0, Math.PI * 2);
-                    ctx.stroke();
-                    ctx.restore();
-                  } else {
-                    ctx.lineWidth = dt.instTier === "MEGA" ? 2.2 : 1.6;
-                    ctx.strokeStyle = coreCol;
-                    ctx.beginPath();
-                    ctx.arc(finalX, cy, rad, 0, Math.PI * 2);
-                    ctx.stroke();
-
-                    if ((dt.ticksCount ?? 1) >= 2) {
-                      ctx.lineWidth = 1.0;
-                      ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.48)" : "rgba(240, 56, 255, 0.48)";
-                      ctx.beginPath();
-                      ctx.arc(finalX, cy, rad + 3.5, 0, Math.PI * 2);
-                      ctx.stroke();
-                    }
-                  }
-
-                  if (rad >= 18) {
-                    ctx.textAlign = "center";
-                    ctx.textBaseline = "middle";
-                    ctx.fillStyle = "rgba(248, 252, 255, 0.98)";
-                    ctx.font = rad >= 30
-                      ? "800 11px ui-monospace, Menlo, Consolas, monospace"
-                      : "700 9.5px ui-monospace, Menlo, Consolas, monospace";
-                    const usdLabel = fmtUsd(dt.usd);
-                    if (rad >= 26 && (zVal > 0 || (dt.ticksCount ?? 1) > 1)) {
-                      ctx.fillText(usdLabel, finalX, cy - 5);
-                      ctx.fillStyle = dt.tag === "ABSORBED" ? "#fde68a" : (isBuy ? "#a5f3fc" : "#f5d0fe");
-                      ctx.font = "700 8.5px ui-monospace, Menlo, Consolas, monospace";
-                      const metaTxt = `${dt.tag === "ABSORBED" ? "ABS" : `Z${zVal.toFixed(1)}`}${(dt.ticksCount ?? 1) > 1 ? `·${dt.ticksCount}t` : ""}`;
-                      ctx.fillText(metaTxt, finalX, cy + 6.5);
-                    } else {
-                      ctx.fillText(usdLabel, finalX, cy);
-                    }
-                  }
-                }
-                ctx.restore();
-              });
-            },
-          };
-        },
-      }];
-    }
-  }
-
   candleSeries.attachPrimitive(new DeepChartsOverlayPrimitive());
-  candleSeries.attachPrimitive(new DeepTradesTopPrimitive());
 
   function resetAllScales(fitTime = false) {
     mainChart.priceScale("right").applyOptions({ autoScale: true, mode: 0 });
@@ -1164,10 +1075,10 @@ export function mountLegendCharts(
       st.showSignals !== prev.showSignals ||
       st.showIcebergs !== prev.showIcebergs ||
       st.iceEvents !== prev.iceEvents ||
-      st.showDeepTrades !== prev.showDeepTrades ||
-      st.deepTrades !== prev.deepTrades ||
-      st.deepThreshUsd !== prev.deepThreshUsd ||
-      st.deepVenue !== prev.deepVenue ||
+      st.showWhaleOrders !== prev.showWhaleOrders ||
+      st.whalesData !== prev.whalesData ||
+      st.whalesFilter !== prev.whalesFilter ||
+      st.whalesMinUsd !== prev.whalesMinUsd ||
       st.showGex !== prev.showGex ||
       st.gexData !== prev.gexData ||
       st.enabledSigTypes !== prev.enabledSigTypes ||
