@@ -71,15 +71,24 @@ export const CommandPaletteModal: React.FC = () => {
                 <Command.Item
                   key={tf}
                   value={`timeframe ${tf}`}
-                  onSelect={() => closeAnd(() => { s.setTf(tf); loadAll(true); })}
+                  onSelect={() => closeAnd(() => { s.setTf(tf); })}
                   className="flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]"
                 >
                   <span>Timeframe: <b>{tf.toUpperCase()}</b></span>
                   <span className="text-[10px] text-[#9db0d1]">Reload Bar Series</span>
                 </Command.Item>
               ))}
-              <Command.Item value="chart footprint mode" onSelect={() => closeAnd(() => s.setChartType("footprint"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
-                <Layers className="w-3.5 h-3.5 text-cyan-300" /> Switch to Footprint Ladder Candles
+              <Command.Item value="chart footprint mode bid ask" onSelect={() => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("bid_ask"); })} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Layers className="w-3.5 h-3.5 text-cyan-300" /> Footprint: Bid × Ask Cluster Ladder
+              </Command.Item>
+              <Command.Item value="chart footprint delta profile mode" onSelect={() => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("delta_profile"); })} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Layers className="w-3.5 h-3.5 text-[#00e5a8]" /> Footprint: Delta Profile Mode
+              </Command.Item>
+              <Command.Item value="chart footprint volume delta mode" onSelect={() => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("vol_delta"); })} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Layers className="w-3.5 h-3.5 text-sky-300" /> Footprint: Volume + Delta Mode
+              </Command.Item>
+              <Command.Item value="chart footprint heat ladder mode" onSelect={() => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("heat_ladder"); })} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Layers className="w-3.5 h-3.5 text-amber-300" /> Footprint: Thermal Heat Ladder Mode
               </Command.Item>
               <Command.Item value="chart candles liq mode" onSelect={() => closeAnd(() => s.setChartType("candles"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Sparkles className="w-3.5 h-3.5 text-sky-300" /> Switch to Candles + Thermal VolBook

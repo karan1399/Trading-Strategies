@@ -80,6 +80,185 @@ def round_thr(val: float) -> float:
     return round(mult * t, 10)
 
 
+def tick_idx_half_up(px: float, step: float) -> int:
+    """Deterministic half-up integer tick index matching JS Math.floor(px / step + 0.5)."""
+    if not (step > 0):
+        return 0
+    return int(math.floor(float(px) / float(step) + 0.5 + 1e-12))
+
+
+def bin_price_half_up(px: float, step: float) -> float:
+    """Deterministic half-up price bucket aligned 1:1 between Python backend and TS UI."""
+    if not (step > 0):
+        return round(float(px), 6)
+    return round(tick_idx_half_up(px, step) * float(step), 6)
+
+
+def compute_ladder_analytics(
+    rows_list: List[List[float]],
+    fp_tick: float,
+    close_px: float = 0.0,
+    imb_ratio: float = 3.0,
+    stack_min: int = 3,
+    va_pct: float = 0.70,
+    intra_min_max: Optional[Tuple[float, float]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute institutional Footprint bar metrics from ascending `[price, bid_qty, ask_qty]` rows:
+      - POC (max total row volume, ties broken toward close_px)
+      - 70% Value Area (`vah`, `val`) via CME/Sierra dual-row expansion around POC
+      - Diagonal Bid/Ask Imbalance (`buyImbPrices`, `sellImbPrices` at >= imb_ratio, default 300%)
+      - Stacked Imbalance Zones (`stackedBuy`, `stackedSell` for >= stack_min consecutive rows)
+      - Finished (`zeroTop`, `zeroBot`) vs Unfinished (`unfinishedTop`, `unfinishedBot`) auctions
+      - Intrabar `minDelta` / `maxDelta` and `deltaPct`
+    """
+    m = len(rows_list)
+    if m == 0:
+        return {
+            "poc": round(close_px, 6),
+            "vah": round(close_px, 6),
+            "val": round(close_px, 6),
+            "vol": 0.0,
+            "delta": 0.0,
+            "deltaPct": 0.0,
+            "minDelta": 0.0,
+            "maxDelta": 0.0,
+            "zeroTop": False,
+            "zeroBot": False,
+            "unfinishedTop": False,
+            "unfinishedBot": False,
+            "buyImbPrices": [],
+            "sellImbPrices": [],
+            "stackedBuy": [],
+            "stackedSell": [],
+        }
+
+    step = max(float(fp_tick), 1e-8)
+    row_vols: List[float] = []
+    tot_bid = 0.0
+    tot_ask = 0.0
+    poc_i = 0
+    poc_v = -1.0
+    for idx, r in enumerate(rows_list):
+        px, bq, aq = float(r[0]), float(r[1]), float(r[2])
+        tot_bid += bq
+        tot_ask += aq
+        rv = bq + aq
+        row_vols.append(rv)
+        if rv > poc_v or (abs(rv - poc_v) <= 1e-12 and close_px > 0 and abs(px - close_px) < abs(float(rows_list[poc_i][0]) - close_px)):
+            poc_v = rv
+            poc_i = idx
+
+    tot_vol = tot_bid + tot_ask
+    net_delta = tot_ask - tot_bid
+    delta_pct = (net_delta / tot_vol * 100.0) if tot_vol > 0 else 0.0
+
+    # 1. 70% Value Area (CME / Sierra Chart dual-row comparison outward from POC)
+    target_va = max(0.0, min(1.0, float(va_pct))) * tot_vol
+    lo_i = poc_i
+    hi_i = poc_i
+    acc_va = row_vols[poc_i]
+    while acc_va + 1e-12 < target_va and (lo_i > 0 or hi_i < m - 1):
+        up_cnt = min(2, m - 1 - hi_i)
+        dn_cnt = min(2, lo_i)
+        if up_cnt == 0:
+            lo_i -= dn_cnt
+            acc_va += sum(row_vols[lo_i : lo_i + dn_cnt])
+        elif dn_cnt == 0:
+            acc_va += sum(row_vols[hi_i + 1 : hi_i + 1 + up_cnt])
+            hi_i += up_cnt
+        else:
+            up_v = sum(row_vols[hi_i + 1 : hi_i + 1 + up_cnt])
+            dn_v = sum(row_vols[lo_i - dn_cnt : lo_i])
+            if up_v >= dn_v:
+                hi_i += up_cnt
+                acc_va += up_v
+            else:
+                lo_i -= dn_cnt
+                acc_va += dn_v
+
+    poc_px = float(rows_list[poc_i][0])
+    val_px = float(rows_list[lo_i][0])
+    vah_px = float(rows_list[hi_i][0])
+
+    # 2. Diagonal Bid/Ask Imbalances (Ask[i] vs Bid[i-1], Bid[i] vs Ask[i+1])
+    ratio = max(1.2, float(imb_ratio))
+    min_sig_qty = max(1e-6, 0.015 * (tot_vol / max(1, m)))
+    max_adj_gap = step * 1.55
+    buy_flags = [False] * m
+    sell_flags = [False] * m
+    buy_imb_pxs: List[float] = []
+    sell_imb_pxs: List[float] = []
+
+    for idx in range(m):
+        px_i, bid_i, ask_i = float(rows_list[idx][0]), float(rows_list[idx][1]), float(rows_list[idx][2])
+        if idx >= 1:
+            px_dn, bid_dn = float(rows_list[idx - 1][0]), float(rows_list[idx - 1][1])
+            if (px_i - px_dn) <= max_adj_gap and ask_i >= min_sig_qty and ask_i >= ratio * max(bid_dn, 1e-9):
+                buy_flags[idx] = True
+                buy_imb_pxs.append(px_i)
+        if idx <= m - 2:
+            px_up, ask_up = float(rows_list[idx + 1][0]), float(rows_list[idx + 1][2])
+            if (px_up - px_i) <= max_adj_gap and bid_i >= min_sig_qty and bid_i >= ratio * max(ask_up, 1e-9):
+                sell_flags[idx] = True
+                sell_imb_pxs.append(px_i)
+
+    def _extract_stacks(flags: List[bool]) -> List[List[float]]:
+        zones: List[List[float]] = []
+        run_s = -1
+        for k in range(m):
+            contiguous = k > 0 and (float(rows_list[k][0]) - float(rows_list[k - 1][0])) <= max_adj_gap
+            if flags[k] and (run_s < 0 or contiguous):
+                if run_s < 0:
+                    run_s = k
+            else:
+                if run_s >= 0 and (k - run_s) >= stack_min:
+                    zones.append([float(rows_list[run_s][0]), float(rows_list[k - 1][0]), k - run_s])
+                run_s = k if flags[k] else -1
+        if run_s >= 0 and (m - run_s) >= stack_min:
+            zones.append([float(rows_list[run_s][0]), float(rows_list[m - 1][0]), m - run_s])
+        return zones
+
+    stacked_buy = _extract_stacks(buy_flags)
+    stacked_sell = _extract_stacks(sell_flags)
+
+    top_r = rows_list[-1]
+    bot_r = rows_list[0]
+    zero_top = m >= 3 and (float(top_r[1]) == 0.0 or float(top_r[2]) == 0.0)
+    zero_bot = m >= 3 and (float(bot_r[1]) == 0.0 or float(bot_r[2]) == 0.0)
+    unfin_top = m >= 3 and float(top_r[1]) > 0.0 and float(top_r[2]) > 0.0
+    unfin_bot = m >= 3 and float(bot_r[1]) > 0.0 and float(bot_r[2]) > 0.0
+
+    if intra_min_max is not None:
+        mn_d = min(0.0, float(intra_min_max[0]), net_delta)
+        mx_d = max(0.0, float(intra_min_max[1]), net_delta)
+    else:
+        # Conservative row-sweep bound when sub-bar chronological path is unavailable
+        neg_row_sum = sum(min(0.0, float(r[2]) - float(r[1])) for r in rows_list)
+        pos_row_sum = sum(max(0.0, float(r[2]) - float(r[1])) for r in rows_list)
+        mn_d = min(0.0, net_delta, max(neg_row_sum, min(0.0, net_delta) - 0.35 * abs(neg_row_sum - min(0.0, net_delta))))
+        mx_d = max(0.0, net_delta, min(pos_row_sum, max(0.0, net_delta) + 0.35 * abs(pos_row_sum - max(0.0, net_delta))))
+
+    return {
+        "poc": round(poc_px, 6),
+        "vah": round(vah_px, 6),
+        "val": round(val_px, 6),
+        "vol": round(tot_vol, 2),
+        "delta": round(net_delta, 2),
+        "deltaPct": round(delta_pct, 1),
+        "minDelta": round(mn_d, 2),
+        "maxDelta": round(mx_d, 2),
+        "zeroTop": zero_top,
+        "zeroBot": zero_bot,
+        "unfinishedTop": unfin_top,
+        "unfinishedBot": unfin_bot,
+        "buyImbPrices": buy_imb_pxs,
+        "sellImbPrices": sell_imb_pxs,
+        "stackedBuy": stacked_buy,
+        "stackedSell": stacked_sell,
+    }
+
+
 def _ema(arr: List[float], span: int) -> List[float]:
     if not arr:
         return []
@@ -90,32 +269,50 @@ def _ema(arr: List[float], span: int) -> List[float]:
     return out
 
 
-_LIVE_FP_CACHE: Dict[Tuple[str, int, float], Tuple[float, Dict[int, Dict[float, Tuple[float, float]]]]] = {}
+_LIVE_FP_CACHE: Dict[Tuple[str, int, float], Dict[str, Any]] = {}
 _LIVE_1M_KLINE_CACHE: Dict[str, Tuple[float, List[Tuple[int, float, float, float, float, float, float]]]] = {}
 _FP_COOLDOWN_UNTIL: float = 0.0
+_FP_FAPI_GEO_BLOCKED: bool = False
 
 
-def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: int = 5) -> List[Tuple[int, float, float, float, float, float, float]]:
-    """Fetch bounded 1m Binance Futures klines backwards from end_ms to cover parquet->now footprint gaps."""
-    global _FP_COOLDOWN_UNTIL
+def _fp_vision_symbol(bsym: str) -> str:
+    if bsym == "XAUUSDT":
+        return "PAXGUSDT"
+    if bsym.startswith("1000") and len(bsym) > 8:
+        return bsym[4:]
+    return bsym
+
+
+def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: int = 8) -> List[Tuple[int, float, float, float, float, float, float]]:
+    """Fetch bounded 1m Binance Futures klines backwards from end_ms (falling back to data-api.binance.vision on 451)."""
+    global _FP_COOLDOWN_UNTIL, _FP_FAPI_GEO_BLOCKED
     now_s = time.time()
     cached = _LIVE_1M_KLINE_CACHE.get(bsym)
-    if cached and (now_s - cached[0]) < 60.0:
+    if cached and (now_s - cached[0]) < 45.0:
         rows = cached[1]
-        if rows and rows[0][0] * 1000 <= start_ms + 120000:
+        if rows and rows[0][0] * 1000 <= start_ms + 120000 and rows[-1][0] * 1000 >= end_ms - 180000:
             return rows
     if now_s < _FP_COOLDOWN_UNTIL:
         return cached[1] if cached else []
 
     out: List[Tuple[int, float, float, float, float, float, float]] = []
     cur_end = end_ms
+    use_vision = _FP_FAPI_GEO_BLOCKED
     for _ in range(max_batches):
-        url = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval=1m&endTime={cur_end}&limit=1500"
+        if not use_vision:
+            url = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval=1m&endTime={cur_end}&limit=1500"
+        else:
+            vsym = _fp_vision_symbol(bsym)
+            url = f"https://data-api.binance.vision/api/v3/klines?symbol={vsym}&interval=1m&endTime={cur_end}&limit=1000"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
             with urllib.request.urlopen(req, timeout=6.0) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as herr:
+            if not use_vision and herr.code in (451, 403):
+                _FP_FAPI_GEO_BLOCKED = True
+                use_vision = True
+                continue
             if herr.code in (418, 429):
                 _FP_COOLDOWN_UNTIL = time.time() + 65.0
             break
@@ -123,21 +320,24 @@ def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: in
             break
         if not raw:
             break
+        batch_cap = 1000 if use_vision else 1500
+        scale = 0.001 if (use_vision and bsym.startswith("1000") and not _fp_vision_symbol(bsym).startswith("1000")) else 1.0
+        inv_s = 1.0 / scale
         parsed = [
             (
                 int(r[0]) // 1000,
-                float(r[1]),
-                float(r[2]),
-                float(r[3]),
-                float(r[4]),
-                float(r[5]),
-                float(r[9]),
+                float(r[1]) * inv_s,
+                float(r[2]) * inv_s,
+                float(r[3]) * inv_s,
+                float(r[4]) * inv_s,
+                float(r[5]) * scale,
+                float(r[9]) * scale,
             )
             for r in raw
         ]
         out = parsed + out
         first_ms = int(raw[0][0])
-        if first_ms <= start_ms or len(raw) < 1500:
+        if first_ms <= start_ms or len(raw) < batch_cap:
             break
         cur_end = first_ms - 1
     if out:
@@ -157,16 +357,16 @@ def _distribute_1m_subbar(
     tb_b: float,
     fp_tick: float,
 ) -> None:
-    """Distribute 1m bar's exact taker buy (ask) & taker sell (bid) across price ticks [l_1m..h_1m]."""
+    """Distribute 1m bar's exact taker buy (ask) & taker sell (bid) across price ticks [l_1m..h_1m] in base qty."""
     ask_tot = max(0.0, min(vol_b, tb_b))
     bid_tot = max(0.0, vol_b - ask_tot)
     if (ask_tot + bid_tot) <= 0 or fp_tick <= 0:
         return
-    k_lo = int(round(l_1m / fp_tick))
-    k_hi = max(k_lo, int(round(h_1m / fp_tick)))
+    k_lo = tick_idx_half_up(l_1m, fp_tick)
+    k_hi = max(k_lo, tick_idx_half_up(h_1m, fp_tick))
     if (k_hi - k_lo) > 120:
-        k_lo = int(round(min(o_1m, c_1m) / fp_tick))
-        k_hi = max(k_lo, int(round(max(o_1m, c_1m) / fp_tick)))
+        k_lo = tick_idx_half_up(min(o_1m, c_1m), fp_tick)
+        k_hi = max(k_lo, tick_idx_half_up(max(o_1m, c_1m), fp_tick))
     n_lvls = max(1, k_hi - k_lo + 1)
     if n_lvls == 1:
         rp = round(k_lo * fp_tick, 6)
@@ -189,24 +389,79 @@ def _distribute_1m_subbar(
         b_map[rp] = (pb + ask_tot * frac, ps + bid_tot * frac)
 
 
-def _fetch_live_agg_trades(bsym: str, start_ms: int, end_ms: int, max_batches: int = 8) -> List[Dict[str, Any]]:
-    """Fetch bounded most-recent Binance Futures aggTrades backward from NOW down to start_ms."""
-    global _FP_COOLDOWN_UNTIL
+def _fetch_live_agg_trades(
+    bsym: str,
+    start_ms: int,
+    end_ms: int,
+    max_batches: int = 14,
+    after_agg_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Fetch Binance Futures aggTrades with deterministic agg_trade_id deduplication (falling back to binance.vision on 451).
+    - When `after_agg_id` is supplied, paginates forward from `after_agg_id + 1` (incremental forming-bar catch-up).
+    - Otherwise paginates backward from NOW down to `start_ms` so the live forming bar is NEVER truncated.
+    """
+    global _FP_COOLDOWN_UNTIL, _FP_FAPI_GEO_BLOCKED
     if time.time() < _FP_COOLDOWN_UNTIL:
         return []
-    out: List[Dict[str, Any]] = []
+    dedup_by_id: Dict[int, Dict[str, Any]] = {}
+    use_vision = _FP_FAPI_GEO_BLOCKED
+
+    def _agg_url(fid: Optional[int]) -> str:
+        if not use_vision:
+            base = f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={bsym}&limit=1000"
+        else:
+            vsym = _fp_vision_symbol(bsym)
+            base = f"https://data-api.binance.vision/api/v3/aggTrades?symbol={vsym}&limit=1000"
+        return f"{base}&fromId={fid}" if fid is not None else base
+
+    def _norm_row(r: Dict[str, Any]) -> Dict[str, Any]:
+        if use_vision and bsym.startswith("1000") and not _fp_vision_symbol(bsym).startswith("1000"):
+            return {**r, "p": str(float(r["p"]) * 1000.0), "q": str(float(r["q"]) * 0.001)}
+        return r
+
+    if after_agg_id is not None and after_agg_id > 0:
+        cur_id = int(after_agg_id) + 1
+        for _ in range(min(4, max_batches)):
+            url = _agg_url(cur_id)
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
+                with urllib.request.urlopen(req, timeout=4.5) as resp:
+                    rows = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as herr:
+                if not use_vision and herr.code in (451, 403):
+                    _FP_FAPI_GEO_BLOCKED = True
+                    use_vision = True
+                    continue
+                if herr.code in (418, 429):
+                    _FP_COOLDOWN_UNTIL = time.time() + 65.0
+                break
+            except Exception:
+                break
+            if not rows:
+                break
+            for r in rows:
+                aid = int(r["a"])
+                if aid > after_agg_id and int(r["T"]) >= start_ms:
+                    dedup_by_id[aid] = _norm_row(r)
+            last_id = int(rows[-1]["a"])
+            if len(rows) < 1000 or int(rows[-1]["T"]) >= end_ms:
+                break
+            cur_id = last_id + 1
+        return [dedup_by_id[k] for k in sorted(dedup_by_id.keys())]
+
     from_id: Optional[int] = None
     for _ in range(max_batches):
-        url = (
-            f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={bsym}&limit=1000"
-            if from_id is None
-            else f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={bsym}&fromId={from_id}&limit=1000"
-        )
+        url = _agg_url(from_id)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 rows = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as herr:
+            if not use_vision and herr.code in (451, 403):
+                _FP_FAPI_GEO_BLOCKED = True
+                use_vision = True
+                continue
             if herr.code in (418, 429):
                 _FP_COOLDOWN_UNTIL = time.time() + 65.0
             break
@@ -214,13 +469,271 @@ def _fetch_live_agg_trades(bsym: str, start_ms: int, end_ms: int, max_batches: i
             break
         if not rows:
             break
-        out = rows + out
+        for r in rows:
+            ts_m = int(r["T"])
+            if ts_m >= start_ms:
+                dedup_by_id[int(r["a"])] = _norm_row(r)
         first_ts = int(rows[0]["T"])
         first_id = int(rows[0]["a"])
-        if first_ts <= start_ms or first_id <= 0 or len(rows) < 1000:
+        if first_ts <= start_ms or first_id <= 0 or (from_id is None and len(rows) < 1000):
             break
-        from_id = max(0, first_id - 1000)
-    return [r for r in out if int(r["T"]) >= start_ms]
+        next_from = max(0, first_id - 1000)
+        if from_id is not None and next_from >= from_id:
+            break
+        from_id = next_from
+    return [dedup_by_id[k] for k in sorted(dedup_by_id.keys())]
+
+
+def _load_parquet_fp_buckets_ex(
+    bsym: str,
+    bar_sec: int,
+    t_min: int,
+    t_max: int,
+    fp_tick: float,
+) -> Tuple[Dict[int, Dict[float, Tuple[float, float]]], str, Dict[str, Any]]:
+    """
+    Load and bin historical 1m footprint parquet + 1m kline gap fill + live aggTrades
+    onto `(bar_ts -> row_px -> (buy_ask_qty, sell_bid_qty))` in strict base-asset units,
+    plus intrabar min/max delta excursions and exact live forming-bar WebSocket seam metadata.
+    """
+    pq_path = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_agg_footprint.parquet")
+    out: Dict[int, Dict[float, Tuple[float, float]]] = {}
+    intra_minmax: Dict[int, Tuple[float, float]] = {}
+    src = "kline-only"
+    max_raw_1m_ts = 0
+
+    if os.path.exists(pq_path):
+        try:
+            import duckdb
+
+            con = duckdb.connect()
+            rows = con.execute(
+                f"""
+                SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
+                       CAST(FLOOR(price_bucket / {float(fp_tick)} + 0.5) AS BIGINT) * {float(fp_tick)} AS rpx,
+                       SUM(buy_qty) AS bq,
+                       SUM(sell_qty) AS sq
+                FROM "{pq_path}"
+                WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
+                GROUP BY 1, 2
+                ORDER BY 1 ASC, 2 ASC
+                """
+            ).fetchall()
+            sub_d_rows = con.execute(
+                f"""
+                SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
+                       bar_1m,
+                       SUM(buy_qty - sell_qty) AS net_d
+                FROM "{pq_path}"
+                WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
+                GROUP BY 1, 2
+                ORDER BY 1 ASC, 2 ASC
+                """
+            ).fetchall()
+            con.close()
+            for bts, rpx, bq, sq in rows:
+                bi = int(bts)
+                rp = bin_price_half_up(float(rpx), fp_tick)
+                d = out.setdefault(bi, {})
+                prev_b, prev_s = d.get(rp, (0.0, 0.0))
+                d[rp] = (prev_b + float(bq or 0.0), prev_s + float(sq or 0.0))
+            cur_b: Optional[int] = None
+            run_d = 0.0
+            mn_d = 0.0
+            mx_d = 0.0
+            for bts, b1m, net_d in sub_d_rows:
+                bi = int(bts)
+                b1i = int(b1m)
+                if b1i > max_raw_1m_ts:
+                    max_raw_1m_ts = b1i
+                if cur_b != bi:
+                    if cur_b is not None:
+                        intra_minmax[cur_b] = (mn_d, mx_d)
+                    cur_b = bi
+                    run_d = 0.0
+                    mn_d = 0.0
+                    mx_d = 0.0
+                run_d += float(net_d or 0.0)
+                if run_d < mn_d:
+                    mn_d = run_d
+                if run_d > mx_d:
+                    mx_d = run_d
+            if cur_b is not None:
+                intra_minmax[cur_b] = (mn_d, mx_d)
+            if out:
+                src = "parquet+live-aggTrades"
+        except Exception:
+            pass
+
+    now_ms = int(time.time() * 1000)
+    now_sec = now_ms // 1000
+    forming_bar_ts = (now_sec // bar_sec) * bar_sec
+    # Last FULLY covered parquet bar (a partial final parquet bar must still receive 1m-kline completion!)
+    full_pq_cutoff = ((max_raw_1m_ts + 60) // bar_sec) * bar_sec - bar_sec if max_raw_1m_ts > 0 else 0
+    max_tail_span = max(3600, min(14400, 3 * bar_sec))
+    gap_start_sec = max(t_min, full_pq_cutoff + bar_sec) if full_pq_cutoff > 0 else max(t_min, t_max - max_tail_span)
+    if (t_max - gap_start_sec) > max_tail_span:
+        gap_start_sec = max(t_min, min(forming_bar_ts, t_max - max_tail_span))
+
+    agg_bars: Dict[int, Dict[float, Tuple[float, float]]] = {}
+    last_agg_id = 0
+    last_trade_ts_ms = 0
+    forming_exact_agg = False
+
+    if gap_start_sec <= now_sec and t_max >= now_sec - 14 * 86400:
+        ck = (bsym, bar_sec, fp_tick)
+        cached_entry = _LIVE_FP_CACHE.get(ck)
+        now_f = time.time()
+
+        def _ingest_trades_into_state(
+            trades_in: List[Dict[str, Any]],
+            tail_map: Dict[int, Dict[float, Tuple[float, float]]],
+            run_state: Dict[int, List[float]],
+            drop_first_partial: bool,
+        ) -> Tuple[int, int]:
+            if not trades_in:
+                return 0, 0
+            first_tr_bar = (int(trades_in[0]["T"]) // 1000 // bar_sec) * bar_sec
+            hi_aid = 0
+            hi_tms = 0
+            for tr in trades_in:
+                tms = int(tr["T"])
+                aid = int(tr["a"])
+                ts_sec = (tms // 1000 // bar_sec) * bar_sec
+                if drop_first_partial and ts_sec == first_tr_bar and first_tr_bar > gap_start_sec and ts_sec < forming_bar_ts:
+                    continue
+                px = float(tr["p"])
+                qty = float(tr["q"])
+                rp = bin_price_half_up(px, fp_tick)
+                is_sell = bool(tr["m"])  # m=True => buyer was maker => taker SELL (bid)
+                d_t = tail_map.setdefault(ts_sec, {})
+                pb, ps = d_t.get(rp, (0.0, 0.0))
+                d_t[rp] = (pb, ps + qty) if is_sell else (pb + qty, ps)
+                st = run_state.setdefault(ts_sec, [0.0, 0.0, 0.0])  # [cur_d, min_d, max_d]
+                st[0] += -qty if is_sell else qty
+                if st[0] < st[1]:
+                    st[1] = st[0]
+                if st[0] > st[2]:
+                    st[2] = st[0]
+                if aid > hi_aid:
+                    hi_aid = aid
+                if tms > hi_tms:
+                    hi_tms = tms
+            return hi_aid, hi_tms
+
+        if cached_entry and (now_f - float(cached_entry.get("ts", 0.0))) < 120.0:
+            tail_map = cached_entry["tail_map"]
+            run_state = cached_entry["run_state"]
+            last_agg_id = int(cached_entry.get("last_agg_id", 0))
+            last_trade_ts_ms = int(cached_entry.get("last_trade_ts_ms", 0))
+            # Incremental forming-bar catch-up when cache is > 2.0s old (1 lightweight REST call, zero duplicate IDs)
+            if (now_f - float(cached_entry.get("ts", 0.0))) >= 2.0 and last_agg_id > 0:
+                inc_trades = _fetch_live_agg_trades(
+                    bsym,
+                    max(gap_start_sec * 1000, last_trade_ts_ms - 5000),
+                    now_ms + 2000,
+                    max_batches=4,
+                    after_agg_id=last_agg_id,
+                )
+                if inc_trades:
+                    hi_a, hi_t = _ingest_trades_into_state(inc_trades, tail_map, run_state, drop_first_partial=False)
+                    last_agg_id = max(last_agg_id, hi_a)
+                    last_trade_ts_ms = max(last_trade_ts_ms, hi_t)
+                cached_entry["ts"] = now_f
+                cached_entry["last_agg_id"] = last_agg_id
+                cached_entry["last_trade_ts_ms"] = last_trade_ts_ms
+        else:
+            trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_ms + 2000, max_batches=14)
+            if trades:
+                tail_map = {}
+                run_state = {}
+                truncated = len(trades) >= 13000 and int(trades[0]["T"]) > gap_start_sec * 1000 + 5000
+                last_agg_id, last_trade_ts_ms = _ingest_trades_into_state(
+                    trades, tail_map, run_state, drop_first_partial=truncated,
+                )
+                # Ensure the current forming bar wasn't itself truncated on ultra-active 4h/1d bars
+                first_tr_ms = int(trades[0]["T"])
+                forming_complete = first_tr_ms <= (forming_bar_ts * 1000 + 5000)
+                cached_entry = {
+                    "ts": now_f,
+                    "tail_map": tail_map,
+                    "run_state": run_state,
+                    "last_agg_id": last_agg_id,
+                    "last_trade_ts_ms": last_trade_ts_ms,
+                    "forming_complete": forming_complete,
+                }
+                _LIVE_FP_CACHE[ck] = cached_entry
+            elif cached_entry:
+                tail_map = cached_entry["tail_map"]
+                run_state = cached_entry["run_state"]
+                last_agg_id = int(cached_entry.get("last_agg_id", 0))
+                last_trade_ts_ms = int(cached_entry.get("last_trade_ts_ms", 0))
+            else:
+                tail_map = {}
+                run_state = {}
+
+        forming_complete_flag = bool((cached_entry or {}).get("forming_complete", True))
+        for bts, bmap in tail_map.items():
+            if t_min <= bts <= t_max and bts > full_pq_cutoff:
+                # If a long-TF forming bar (e.g. 4h) started before our 14k aggTrades lookback, let 1m-kline + agg stitch handle or keep if complete
+                if bts == forming_bar_ts and not forming_complete_flag and bar_sec >= 1800:
+                    continue
+                agg_bars[bts] = {px: (vals[0], vals[1]) for px, vals in bmap.items()}
+                if bts in run_state:
+                    intra_minmax[bts] = (float(run_state[bts][1]), float(run_state[bts][2]))
+                if bts == forming_bar_ts:
+                    forming_exact_agg = True
+
+    # Fill any multi-hour/multi-day gap between max_raw_1m_ts (parquet) and live aggTrades via exact 1m Binance klines!
+    used_1m_fill = False
+    if t_max >= now_sec - 14 * 86400:
+        fill_start = max(t_min, ((max_raw_1m_ts + 60) if max_raw_1m_ts > 0 else max(t_min, t_max - 8 * 86400)))
+        fill_end = min(now_sec, t_max + bar_sec)
+        if fill_start <= fill_end:
+            kl_1m = _fetch_live_1m_klines(bsym, fill_start * 1000, fill_end * 1000, max_batches=8)
+            sub_run: Dict[int, List[float]] = {}
+            for ts_1m, o_1, h_1, l_1, c_1, v_1, tb_1 in kl_1m:
+                if max_raw_1m_ts > 0 and ts_1m <= max_raw_1m_ts:
+                    continue
+                bts = (ts_1m // bar_sec) * bar_sec
+                if bts < t_min or bts > t_max or bts in agg_bars:
+                    continue
+                b_map = out.setdefault(bts, {})
+                _distribute_1m_subbar(b_map, o_1, h_1, l_1, c_1, v_1, tb_1, fp_tick)
+                ask_1 = max(0.0, min(v_1, tb_1))
+                bid_1 = max(0.0, v_1 - ask_1)
+                st = sub_run.setdefault(bts, [0.0, 0.0, 0.0])
+                st[0] += ask_1 - bid_1
+                if st[0] < st[1]:
+                    st[1] = st[0]
+                if st[0] > st[2]:
+                    st[2] = st[0]
+                used_1m_fill = True
+            for bts, st in sub_run.items():
+                if bts not in intra_minmax:
+                    intra_minmax[bts] = (st[1], st[2])
+
+    for bts, bmap in agg_bars.items():
+        out[bts] = bmap
+
+    if agg_bars or used_1m_fill:
+        parts = []
+        if max_raw_1m_ts > 0:
+            parts.append("parquet")
+        if used_1m_fill:
+            parts.append("1m-kline")
+        if agg_bars:
+            parts.append("live-aggTrades")
+        src = "+".join(parts)
+
+    meta = {
+        "intra_minmax": intra_minmax,
+        "forming_bar_ts": forming_bar_ts,
+        "last_agg_id": last_agg_id if forming_exact_agg else 0,
+        "last_trade_ts_ms": last_trade_ts_ms if forming_exact_agg else 0,
+        "forming_exact_agg": forming_exact_agg,
+    }
+    return out, src, meta
 
 
 def _load_parquet_fp_buckets(
@@ -230,116 +743,8 @@ def _load_parquet_fp_buckets(
     t_max: int,
     fp_tick: float,
 ) -> Tuple[Dict[int, Dict[float, Tuple[float, float]]], str]:
-    """Load and bin historical 1m footprint parquet rows onto (bar_ts -> row_px -> (buy_ask, sell_bid))."""
-    pq_path = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_agg_footprint.parquet")
-    out: Dict[int, Dict[float, Tuple[float, float]]] = {}
-    src = "kline-only"
-    if os.path.exists(pq_path):
-        try:
-            import duckdb
-
-            con = duckdb.connect()
-            rows = con.execute(
-                f"""
-                SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
-                       ROUND(price_bucket / {float(fp_tick)}) * {float(fp_tick)} AS rpx,
-                       SUM(buy_qty) AS bq,
-                       SUM(sell_qty) AS sq
-                FROM "{pq_path}"
-                WHERE bar_1m >= {int(t_min)} AND bar_1m <= {int(t_max + bar_sec)}
-                GROUP BY 1, 2
-                ORDER BY 1 ASC, 2 ASC
-                """
-            ).fetchall()
-            con.close()
-            for bts, rpx, bq, sq in rows:
-                bi = int(bts)
-                rp = round(float(rpx), 6)
-                d = out.setdefault(bi, {})
-                prev_b, prev_s = d.get(rp, (0.0, 0.0))
-                d[rp] = (prev_b + float(bq or 0.0), prev_s + float(sq or 0.0))
-            if out:
-                src = "parquet+live-aggTrades"
-        except Exception:
-            pass
-
-    # Fill live tail gap backward from NOW: bounded 8 batches (weight-safe <=160) with 120s cache
-    now_sec = int(time.time())
-    max_pq_ts = max(out.keys()) if out else 0
-    max_tail_span = 14400
-    gap_start_sec = max(t_min, max_pq_ts + bar_sec) if max_pq_ts else max(t_min, t_max - max_tail_span)
-    if (t_max - gap_start_sec) > max_tail_span:
-        gap_start_sec = max(t_min, t_max - max_tail_span)
-    agg_bars: Dict[int, Dict[float, Tuple[float, float]]] = {}
-    if gap_start_sec <= now_sec and t_max >= now_sec - 14 * 86400:
-        ck = (bsym, bar_sec, fp_tick)
-        cached_tail = _LIVE_FP_CACHE.get(ck)
-        if cached_tail and (time.time() - cached_tail[0]) < 120.0:
-            agg_bars = {
-                bts: {px: (vals[0], vals[1]) for px, vals in bmap.items()}
-                for bts, bmap in cached_tail[1].items()
-                if t_min <= bts <= t_max and bts > max_pq_ts
-            }
-        else:
-            trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_sec * 1000, max_batches=10)
-            if trades:
-                tail_map: Dict[int, Dict[float, Tuple[float, float]]] = {}
-                first_tr_bar = (int(trades[0]["T"]) // 1000 // bar_sec) * bar_sec
-                truncated = len(trades) >= 9500
-                for tr in trades:
-                    ts_sec = (int(tr["T"]) // 1000 // bar_sec) * bar_sec
-                    if ts_sec < t_min:
-                        continue
-                    # Drop earliest partial aggTrade bar if batch-truncated so 1m kline fill renders full bar cleanly
-                    if truncated and ts_sec == first_tr_bar and first_tr_bar > gap_start_sec:
-                        continue
-                    px = float(tr["p"])
-                    qty = float(tr["q"])
-                    rp = round(round(px / fp_tick) * fp_tick, 6)
-                    is_sell = bool(tr["m"])  # m=True => buyer was maker => taker SELL
-                    d_t = tail_map.setdefault(ts_sec, {})
-                    pb, ps = d_t.get(rp, (0.0, 0.0))
-                    d_t[rp] = (pb, ps + qty) if is_sell else (pb + qty, ps)
-                _LIVE_FP_CACHE[ck] = (time.time(), tail_map)
-                agg_bars = {
-                    bts: dict(bmap)
-                    for bts, bmap in tail_map.items()
-                    if t_min <= bts <= t_max and bts > max_pq_ts
-                }
-            elif cached_tail and cached_tail[1]:
-                agg_bars = {
-                    bts: dict(bmap)
-                    for bts, bmap in cached_tail[1].items()
-                    if t_min <= bts <= t_max and bts > max_pq_ts
-                }
-
-    # Fill any multi-hour/multi-day gap between max(parquet) and live aggTrades via exact 1m Binance klines!
-    used_1m_fill = False
-    if t_max >= now_sec - 14 * 86400:
-        fill_start = max(t_min, (max_pq_ts + bar_sec) if max_pq_ts else max(t_min, t_max - 7 * 86400))
-        fill_end = min(now_sec, t_max + bar_sec)
-        if fill_start <= fill_end:
-            kl_1m = _fetch_live_1m_klines(bsym, fill_start * 1000, fill_end * 1000, max_batches=5)
-            for ts_1m, o_1, h_1, l_1, c_1, v_1, tb_1 in kl_1m:
-                bts = (ts_1m // bar_sec) * bar_sec
-                if bts < t_min or bts > t_max or bts in agg_bars or bts <= max_pq_ts:
-                    continue
-                b_map = out.setdefault(bts, {})
-                _distribute_1m_subbar(b_map, o_1, h_1, l_1, c_1, v_1, tb_1, fp_tick)
-                used_1m_fill = True
-
-    for bts, bmap in agg_bars.items():
-        out[bts] = bmap
-
-    if agg_bars or used_1m_fill:
-        parts = []
-        if max_pq_ts:
-            parts.append("parquet")
-        if used_1m_fill:
-            parts.append("1m-kline")
-        if agg_bars:
-            parts.append("live-aggTrades")
-        src = "+".join(parts)
+    """Backward-compatible 2-tuple wrapper returning `(fp_buckets, fp_src)`."""
+    out, src, _ = _load_parquet_fp_buckets_ex(bsym, bar_sec, t_min, t_max, fp_tick)
     return out, src
 
 
@@ -350,11 +755,13 @@ def build_footprint_bars(
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
     max_bars: int = 450,
+    tick_mult: float = 1.0,
+    imb_ratio: float = 3.0,
 ) -> Dict[str, Any]:
-    """Return full Bid x Ask cell matrices for historical + live Footprint Chart rendering."""
+    """Return full Bid x Ask cell matrices + POC/VA/Imbalance/Delta telemetry for Footprint rendering."""
     t0 = time.time()
     if not candles:
-        return {"ok": True, "sym": sym.upper(), "fpTick": 0.0, "bars": {}, "fpSource": "empty"}
+        return {"ok": True, "sym": sym.upper(), "fpTick": 0.0, "baseFpTick": 0.0, "bars": {}, "fpSource": "empty"}
 
     bsym = sym.upper().strip()
     if not bsym.endswith("USDT"):
@@ -370,10 +777,13 @@ def build_footprint_bars(
 
     closes = [float(c["close"]) for c in sub]
     med_px = float(np.median(closes)) if closes else float(candles[-1]["close"])
-    fp_tick = round_thr(max(1e-6, 0.00035 * med_px * math.sqrt(bar_minutes / 15.0)))
+    base_fp_tick = round_thr(max(1e-6, 0.00035 * med_px * math.sqrt(bar_minutes / 15.0)))
+    mult_clean = max(0.25, min(25.0, float(tick_mult or 1.0)))
+    fp_tick = round_thr(base_fp_tick * mult_clean) if abs(mult_clean - 1.0) > 1e-6 else base_fp_tick
     t_min = int(sub[0]["time"])
     t_max = int(sub[-1]["time"])
-    fp_buckets, fp_src = _load_parquet_fp_buckets(bsym, bar_sec, t_min, t_max, fp_tick)
+    fp_buckets, fp_src, fp_meta = _load_parquet_fp_buckets_ex(bsym, bar_sec, t_min, t_max, fp_tick)
+    intra_minmax: Dict[int, Tuple[float, float]] = fp_meta.get("intra_minmax", {})
 
     # Keep only bars that actually have footprint rows (capped at latest max_bars matched bars!)
     matched_sub = [c for c in sub if int(c["time"]) in fp_buckets]
@@ -382,40 +792,32 @@ def build_footprint_bars(
     sub = matched_sub
 
     bars_out: Dict[str, Any] = {}
+    cum_delta = 0.0
     for c in sub:
         ts = int(c["time"])
         b_map = fp_buckets.get(ts)
         if not b_map:
             continue
-        min_p = min(b_map.keys())
-        max_p = max(b_map.keys())
-        n_r = min(220, max(1, int(round((max_p - min_p) / fp_tick)) + 1))
+        k_min = min(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
+        k_max = max(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
+        if (k_max - k_min + 1) > 220:
+            # Center dense 220-row window around POC/close if an extreme flash-wick spans >220 ticks
+            k_cl = tick_idx_half_up(float(c.get("close", med_px)), fp_tick)
+            k_min = max(k_min, k_cl - 110)
+            k_max = min(k_max, k_min + 219)
+
+        idx_lookup: Dict[int, Tuple[float, float]] = {}
+        for px_k, (bq_v, sq_v) in b_map.items():
+            ki = tick_idx_half_up(px_k, fp_tick)
+            pb, ps = idx_lookup.get(ki, (0.0, 0.0))
+            idx_lookup[ki] = (pb + float(bq_v), ps + float(sq_v))
+
         rows_list: List[List[float]] = []
-        tot_b = 0.0
-        tot_s = 0.0
-        poc_px = min_p
-        poc_vol = -1.0
-        for ri in range(n_r):
-            rp = round(min_p + ri * fp_tick, 6)
-            val = b_map.get(rp)
-            if val is None:
-                best_k = None
-                best_d = fp_tick * 0.25
-                for k_px in b_map.keys():
-                    if abs(k_px - rp) <= best_d:
-                        best_d = abs(k_px - rp)
-                        best_k = k_px
-                val = b_map.get(best_k, (0.0, 0.0)) if best_k is not None else (0.0, 0.0)
-            bq, sq = float(val[0]), float(val[1])
-            tot_b += bq
-            tot_s += sq
-            row_tot = bq + sq
-            if row_tot > poc_vol:
-                poc_vol = row_tot
-                poc_px = rp
+        for ki in range(k_min, k_max + 1):
+            rp = round(ki * fp_tick, 6)
+            bq, sq = idx_lookup.get(ki, (0.0, 0.0))
             rows_list.append([rp, round(sq, 2), round(bq, 2)])  # [price, bid(sell), ask(buy)]
 
-        # Trim trailing/leading 0x0 rows
         while rows_list and (rows_list[0][1] + rows_list[0][2]) == 0:
             rows_list.pop(0)
         while rows_list and (rows_list[-1][1] + rows_list[-1][2]) == 0:
@@ -423,14 +825,34 @@ def build_footprint_bars(
         if not rows_list:
             continue
 
-        top_r = rows_list[-1]
-        bot_r = rows_list[0]
+        metrics = compute_ladder_analytics(
+            rows_list,
+            fp_tick=fp_tick,
+            close_px=float(c.get("close", 0.0)),
+            imb_ratio=imb_ratio,
+            stack_min=3,
+            va_pct=0.70,
+            intra_min_max=intra_minmax.get(ts),
+        )
+        cum_delta += float(metrics["delta"])
         bars_out[str(ts)] = {
-            "poc": poc_px,
-            "delta": round(tot_b - tot_s, 2),
-            "vol": round(tot_b + tot_s, 2),
-            "zeroTop": len(rows_list) >= 3 and (top_r[1] == 0 or top_r[2] == 0),
-            "zeroBot": len(rows_list) >= 3 and (bot_r[1] == 0 or bot_r[2] == 0),
+            "poc": metrics["poc"],
+            "vah": metrics["vah"],
+            "val": metrics["val"],
+            "delta": metrics["delta"],
+            "deltaPct": metrics["deltaPct"],
+            "minDelta": metrics["minDelta"],
+            "maxDelta": metrics["maxDelta"],
+            "cumDelta": round(cum_delta, 2),
+            "vol": metrics["vol"],
+            "zeroTop": metrics["zeroTop"],
+            "zeroBot": metrics["zeroBot"],
+            "unfinishedTop": metrics["unfinishedTop"],
+            "unfinishedBot": metrics["unfinishedBot"],
+            "buyImbPrices": metrics["buyImbPrices"],
+            "sellImbPrices": metrics["sellImbPrices"],
+            "stackedBuy": metrics["stackedBuy"],
+            "stackedSell": metrics["stackedSell"],
             "rows": rows_list,
         }
 
@@ -438,8 +860,15 @@ def build_footprint_bars(
         "ok": True,
         "sym": sym.upper(),
         "fpTick": fp_tick,
+        "baseFpTick": base_fp_tick,
+        "tickMult": mult_clean,
+        "imbRatio": imb_ratio,
         "fpSource": fp_src,
         "coveredBars": len(bars_out),
+        "formingBarTs": int(fp_meta.get("forming_bar_ts", 0)),
+        "lastAggId": int(fp_meta.get("last_agg_id", 0)),
+        "lastTradeTsMs": int(fp_meta.get("last_trade_ts_ms", 0)),
+        "formingIsExactAgg": bool(fp_meta.get("forming_exact_agg", False)),
         "bars": bars_out,
         "computeMs": round((time.time() - t0) * 1000.0, 1),
     }
@@ -519,25 +948,24 @@ def compute_signals_and_study(
         ts = int(c["time"])
         b_map = fp_buckets.get(ts)
         if b_map and len(b_map) >= 2:
-            # Build contiguous dense grid from min row to max row so interior/edge zero rows are explicit!
-            min_p = min(b_map.keys())
-            max_p = max(b_map.keys())
-            n_r = min(260, max(1, int(round((max_p - min_p) / fp_tick)) + 1))
+            # Build contiguous integer-tick dense grid from min row to max row so interior/edge zero rows are explicit!
+            k_min = min(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
+            k_max = max(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
+            if (k_max - k_min + 1) > 260:
+                k_cl = tick_idx_half_up(closes[i], fp_tick)
+                k_min = max(k_min, k_cl - 130)
+                k_max = min(k_max, k_min + 259)
+            idx_lookup: Dict[int, Tuple[float, float]] = {}
+            for px_k, (bq_v, sq_v) in b_map.items():
+                ki = tick_idx_half_up(px_k, fp_tick)
+                pb, ps = idx_lookup.get(ki, (0.0, 0.0))
+                idx_lookup[ki] = (pb + float(bq_v), ps + float(sq_v))
             r_pxs: List[float] = []
             b_arr: List[float] = []
             s_arr: List[float] = []
-            for ri in range(n_r):
-                rp = round(min_p + ri * fp_tick, 6)
-                # Nearest lookup to handle float rounding cleanly
-                val = b_map.get(rp)
-                if val is None:
-                    best_k = None
-                    best_d = fp_tick * 0.25
-                    for k_px in b_map.keys():
-                        if abs(k_px - rp) <= best_d:
-                            best_d = abs(k_px - rp)
-                            best_k = k_px
-                    val = b_map.get(best_k, (0.0, 0.0)) if best_k is not None else (0.0, 0.0)
+            for ki in range(k_min, k_max + 1):
+                rp = round(ki * fp_tick, 6)
+                val = idx_lookup.get(ki, (0.0, 0.0))
                 r_pxs.append(rp)
                 b_arr.append(float(val[0]))
                 s_arr.append(float(val[1]))
@@ -604,41 +1032,50 @@ def compute_signals_and_study(
         e233 = ema233[idx]
         ema_aligned = (closes[idx] < e233) if side == "sell" else (closes[idx] > e233)
 
-        # Forward return evaluation (point-in-time closed bars only)
-        entry = closes[idx]
+        # Strictly causal confirmation index (`confirmBar` for TRAP, `idx + 3` for SDIV pivot wing, `idx` otherwise)
+        c_idx = idx
+        if extra and "confirmBar" in extra:
+            c_idx = int(extra["confirmBar"])
+        elif typ == "sdiv":
+            c_idx = idx + 3
+
+        last_closed_idx = n - 2
+        confirmed_closed = c_idx <= last_closed_idx
+        causal_confirm_ts = (
+            int(times[c_idx])
+            if 0 <= c_idx < len(times)
+            else int(times[idx] + (3 * bar_sec if typ == "sdiv" else 0))
+        )
+
+        # Forward return evaluation strictly from causal confirmation bar close across CLOSED bars only (zero lookahead!)
+        sig_close = closes[idx]
+        eval_entry = closes[c_idx] if (confirmed_closed and 0 <= c_idx <= last_closed_idx) else 0.0
         f4_pct = None
         f12_pct = None
         fav_pct = None
         adv_pct = None
         win_4 = None
         win_12 = None
-        if idx + 4 < n and entry > 0:
-            c4 = closes[idx + 4]
-            f4_pct = round(((entry - c4) / entry * 100.0) if side == "sell" else ((c4 - entry) / entry * 100.0), 2)
-            win_4 = f4_pct > 0
-        fwd_end = min(n, idx + 13)
-        if idx + 1 < fwd_end and entry > 0:
-            sub_h = highs[idx + 1 : fwd_end]
-            sub_l = lows[idx + 1 : fwd_end]
-            if side == "sell":
-                fav_pct = round((entry - min(sub_l)) / entry * 100.0, 2)
-                adv_pct = round((max(sub_h) - entry) / entry * 100.0, 2)
-            else:
-                fav_pct = round((max(sub_h) - entry) / entry * 100.0, 2)
-                adv_pct = round((entry - min(sub_l)) / entry * 100.0, 2)
-        if idx + 12 < n and entry > 0:
-            c12 = closes[idx + 12]
-            f12_pct = round(((entry - c12) / entry * 100.0) if side == "sell" else ((c12 - entry) / entry * 100.0), 2)
-            win_12 = f12_pct > 0
+        if confirmed_closed and eval_entry > 0:
+            if c_idx + 4 <= last_closed_idx:
+                c4 = closes[c_idx + 4]
+                f4_pct = round(((eval_entry - c4) / eval_entry * 100.0) if side == "sell" else ((c4 - eval_entry) / eval_entry * 100.0), 2)
+                win_4 = f4_pct > 0
+            fwd_end = min(last_closed_idx + 1, c_idx + 13)
+            if c_idx + 1 < fwd_end:
+                sub_h = highs[c_idx + 1 : fwd_end]
+                sub_l = lows[c_idx + 1 : fwd_end]
+                if side == "sell":
+                    fav_pct = round((eval_entry - min(sub_l)) / eval_entry * 100.0, 2)
+                    adv_pct = round((max(sub_h) - eval_entry) / eval_entry * 100.0, 2)
+                else:
+                    fav_pct = round((max(sub_h) - eval_entry) / eval_entry * 100.0, 2)
+                    adv_pct = round((eval_entry - min(sub_l)) / eval_entry * 100.0, 2)
+            if c_idx + 12 <= last_closed_idx:
+                c12 = closes[c_idx + 12]
+                f12_pct = round(((eval_entry - c12) / eval_entry * 100.0) if side == "sell" else ((c12 - eval_entry) / eval_entry * 100.0), 2)
+                win_12 = f12_pct > 0
 
-        c_idx = idx
-        if extra and "confirmBar" in extra:
-            c_idx = int(extra["confirmBar"])
-        elif typ == "sdiv":
-            c_idx = min(n - 2, idx + 3)
-        causal_confirm_ts = int(times[c_idx]) if 0 <= c_idx < len(times) else int(times[idx] + (3 * bar_sec if typ == "sdiv" else 0))
-        if typ == "sdiv" and idx + 3 >= len(times):
-            causal_confirm_ts = int(times[idx] + 3 * bar_sec)
         item: Dict[str, Any] = {
             "i": idx,
             "t": typ,
@@ -646,11 +1083,12 @@ def compute_signals_and_study(
             "short": SIGNAL_META[typ]["short"],
             "side": side,
             "ts": times[idx],
-            "isClosed": idx < (n - 1),
+            "isClosed": confirmed_closed,
             "causalConfirmTs": causal_confirm_ts,
+            "confirmClose": round(eval_entry, 5) if eval_entry > 0 else round(sig_close, 5),
             "utc": datetime.fromtimestamp(times[idx], tz=timezone.utc).strftime("%m-%d %H:%M"),
             "price": round(price, 5),
-            "close": round(entry, 5),
+            "close": round(sig_close, 5),
             "deltaPct": round(delta_tot[idx] / max(vol[idx], 1e-12) * 100.0, 1),
             "title": title,
             "detail": detail,

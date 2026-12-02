@@ -206,6 +206,18 @@ class LiqHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "text/html; charset=utf-8", _render_index_html())
             return
 
+        if parsed.path in ("/favicon.ico", "/favicon.svg"):
+            svg_icon = (
+                b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+                b'<rect width="32" height="32" rx="8" fill="#060913"/>'
+                b'<rect x="1.5" y="1.5" width="29" height="29" rx="6.5" fill="none" stroke="#38bdf8" stroke-opacity="0.45"/>'
+                b'<path d="M7 21L13 13L18 17L25 8" fill="none" stroke="#00e5a8" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>'
+                b'<circle cx="25" cy="8" r="2.6" fill="#22d3ee"/>'
+                b'</svg>'
+            )
+            self._send_bytes(200, "image/svg+xml", svg_icon)
+            return
+
         if parsed.path == "/assets/app.css":
             self._send_bytes(200, "text/css; charset=utf-8", (UI_DIR / "dist" / "app.css").read_bytes())
             return
@@ -303,7 +315,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
-        if parsed.path == "/api/liq/fp":
+        if parsed.path in ("/api/liq/fp", "/api/liq/footprint"):
             tf = qs.get("tf", ["15m"])[0].lower().strip()
             win = qs.get("window", ["7d"])[0].lower().strip()
             mode = qs.get("mode", ["coin"])[0].lower().strip()
@@ -311,17 +323,21 @@ class LiqHandler(BaseHTTPRequestHandler):
                 model = int(qs.get("model", ["1"])[0])
                 start_ts = int(qs["start"][0]) if "start" in qs else None
                 end_ts = int(qs["end"][0]) if "end" in qs else None
+                tick_mult = float(qs.get("tick_mult", ["1.0"])[0])
+                imb_ratio = float(qs.get("imb_ratio", ["3.0"])[0])
             except ValueError:
-                model, start_ts, end_ts = 0, None, None
+                model, start_ts, end_ts, tick_mult, imb_ratio = 0, None, None, 1.0, 3.0
+            tick_mult = max(0.25, min(25.0, tick_mult))
+            imb_ratio = max(1.2, min(10.0, imb_ratio))
             if tf not in TF_MINUTES or win not in WINDOW_DAYS or model not in MODEL_SPECS or mode not in ("coin", "pair"):
                 self._send_json(400, {"ok": False, "error": "Invalid tf/window/model/mode parameter"})
                 return
-            ttl = 15.0
+            ttl = 4.0
             try:
                 def _build_fp():
                     chart_p = CACHE.get_or_build(
                         ("chart", sym, tf, win, model, mode),
-                        ttl_s=ttl,
+                        ttl_s=4.0,
                         builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
                     )
                     return build_footprint_bars(
@@ -330,10 +346,16 @@ class LiqHandler(BaseHTTPRequestHandler):
                         chart_p["barMinutes"],
                         start_ts=start_ts,
                         end_ts=end_ts,
-                        max_bars=160,
+                        max_bars=180,
+                        tick_mult=tick_mult,
+                        imb_ratio=imb_ratio,
                     )
 
-                payload = CACHE.get_or_build(("fp", sym, tf, win, model, mode, start_ts, end_ts), ttl_s=ttl, builder=_build_fp)
+                payload = CACHE.get_or_build(
+                    ("fp", sym, tf, win, model, mode, start_ts, end_ts, round(tick_mult, 2), round(imb_ratio, 2)),
+                    ttl_s=ttl,
+                    builder=_build_fp,
+                )
                 self._send_json(200, payload)
             except Exception as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
@@ -359,7 +381,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
-        if parsed.path == "/api/liq/live-engine":
+        if parsed.path in ("/api/liq/live-engine", "/api/live/engine"):
             self._send_json(200, build_live_engine_payload())
             return
 
@@ -487,11 +509,17 @@ class LiqHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/liq/live-engine/toggle":
             host_hdr = str(self.headers.get("Host") or "").split(":")[0].lower().strip()
-            if host_hdr and host_hdr not in ("127.0.0.1", "localhost", "[::1]"):
+            allowed_host = host_hdr in ("", "127.0.0.1", "localhost", "[::1]") or host_hdr.endswith(".e2b.app")
+            if not allowed_host:
                 self._send_json(403, {"ok": False, "error": f"Disallowed Host header: {host_hdr}"})
                 return
             origin_hdr = str(self.headers.get("Origin") or "").strip().lower()
-            if origin_hdr and not origin_hdr.startswith(("http://127.0.0.1", "http://localhost")):
+            allowed_origin = (
+                not origin_hdr
+                or origin_hdr.startswith(("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost"))
+                or (origin_hdr.startswith("https://") and origin_hdr.endswith(".e2b.app"))
+            )
+            if not allowed_origin:
                 self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
                 return
             ctype = str(self.headers.get("Content-Type") or "").lower()

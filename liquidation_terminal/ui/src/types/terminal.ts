@@ -37,12 +37,27 @@ export interface LadderPreview {
   botRows: LadderRow[];
 }
 
+export type FpClusterMode = "bid_ask" | "delta_profile" | "vol_delta" | "heat_ladder";
+export type FpTickMult = 0 | 0.5 | 1 | 2 | 5 | 10;
+
 export interface FpBarEntry {
   poc: number;
+  vah?: number;
+  val?: number;
   delta: number;
+  deltaPct?: number;
+  minDelta?: number;
+  maxDelta?: number;
+  cumDelta?: number;
   vol: number;
   zeroTop: boolean;
   zeroBot: boolean;
+  unfinishedTop?: boolean;
+  unfinishedBot?: boolean;
+  buyImbPrices?: number[];
+  sellImbPrices?: number[];
+  stackedBuy?: [number, number, number][];
+  stackedSell?: [number, number, number][];
   rows: [number, number, number][];
 }
 

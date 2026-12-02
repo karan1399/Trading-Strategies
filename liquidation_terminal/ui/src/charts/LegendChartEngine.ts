@@ -1,7 +1,18 @@
 import { useTerminalStore } from "../store/terminalStore";
-import { FpSignal, WallRow } from "../types/terminal";
-import { calcEmaSeries, calcSessionVwapBands, fmtFpCell, fmtPx, fmtQtyCompact, fmtUsd, roundThrUi } from "../utils/formatters";
-import { liveLadderMap, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
+import { FpBarEntry, FpSignal, WallRow } from "../types/terminal";
+import {
+  binPriceHalfUp,
+  calcEmaSeries,
+  calcSessionVwapBands,
+  ComputedLadderMetrics,
+  computeLadderAnalytics,
+  fmtFpCell,
+  fmtPx,
+  fmtQtyCompact,
+  fmtUsd,
+  roundThrUi,
+} from "../utils/formatters";
+import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 
 declare const LightweightCharts: any;
 
@@ -75,9 +86,24 @@ export interface HoverWallState {
   y: number;
 }
 
+export interface HoverFpSummary {
+  poc: number;
+  vah: number;
+  val: number;
+  vol: number;
+  delta: number;
+  deltaPct: number;
+  cumDelta: number;
+  minDelta: number;
+  maxDelta: number;
+  imbCount: number;
+  auctionTag: string | null;
+}
+
 export interface HoverHudPayload {
   ohlcHtml?: string;
   subLiqText?: string;
+  fpSummary?: HoverFpSummary | null;
 }
 
 export interface ChartController {
@@ -313,87 +339,161 @@ export function mountLegendCharts(
                   ctx.restore();
                 }
 
-                // 3. Real-Time Footprint Bars & Signal Badges
+                // 3. Institutional Footprint Bars (Cluster Modes, 70% VA, 300% Imbalances, Finished/Unfinished Auctions & Footer Matrix)
                 const barOuterTop = new Map<number, number>();
                 const barOuterBot = new Map<number, number>();
+                const footerMatrixH = showFootprint && s.fpShowFooterStats && H >= 270 ? 74 : 0;
+                const plotMaxY = H - footerMatrixH;
                 if (showFootprint) {
                   const candles = d.candles;
                   const fpBars = s.fpData?.bars || {};
                   const baseTick = s.fpData?.fpTick || s.liveFpTick || 0.05;
                   const lastBarTs = candles[candles.length - 1]?.time;
-                  const rawBars: { ci: number; cx: number; c: any; rows: [number, number, number][]; poc: number; delta: number }[] = [];
+                  const imbRatio = s.fpImbRatio || 3.0;
+                  const clusterMode = s.fpClusterMode || "bid_ask";
+
+                  interface RawFpBar {
+                    ci: number;
+                    cx: number;
+                    c: any;
+                    rows: [number, number, number][];
+                    entry?: FpBarEntry;
+                    isLiveForming: boolean;
+                  }
+                  const rawBars: RawFpBar[] = [];
 
                   for (let ci = 0; ci < candles.length; ci++) {
                     const c = candles[ci];
                     const cx = tsApi.timeToCoordinate(c.time);
                     if (cx === null || cx < -barW || cx > W + barW) continue;
+                    const restEntry = fpBars[String(c.time)];
                     let rows: [number, number, number][] = [];
-                    let poc = c.close, delta = 0;
-                    if (c.time === lastBarTs && liveLadderMap.size > 0) {
-                      let bestTot = -1, bSum = 0, aSum = 0;
+                    let isLiveForming = false;
+                    if (c.time === lastBarTs && liveLadderMap.size > 0 && liveLadderStats.barTs === c.time) {
                       for (const [px, { bid, ask }] of liveLadderMap.entries()) {
-                        const b2 = Number(bid.toFixed(2)), a2 = Number(ask.toFixed(2));
-                        rows.push([px, b2, a2]); bSum += b2; aSum += a2;
-                        if (b2 + a2 > bestTot) { bestTot = b2 + a2; poc = px; }
+                        rows.push([px, Number(bid.toFixed(4)), Number(ask.toFixed(4))]);
                       }
                       rows.sort((a, b) => a[0] - b[0]);
-                      delta = aSum - bSum;
-                    } else if (fpBars[String(c.time)]) {
-                      const entry = fpBars[String(c.time)];
-                      rows = entry.rows; poc = entry.poc; delta = entry.delta;
+                      isLiveForming = true;
+                    } else if (restEntry) {
+                      rows = restEntry.rows || [];
                     }
-                    rawBars.push({ ci, cx, c, rows, poc, delta });
+                    rawBars.push({ ci, cx, c, rows, entry: restEntry, isLiveForming });
                   }
 
                   let refPx = s.livePrice ?? d.lastPrice ?? (candles[candles.length - 1]?.close || 1);
                   if (rawBars.length) refPx = rawBars[rawBars.length - 1].c.close;
                   const yA = p2y(refPx + baseTick), yB = p2y(refPx);
                   const rawRowPx = yA !== null && yB !== null ? Math.abs(yB - yA) : 4;
-                  const cellW = Math.max(6, barW * 0.84);
-                  let tickMult = 1;
-                  if (rawRowPx > 0.05 && cellW >= 22) {
-                    for (const m of [1, 2, 3, 4, 5, 8, 10, 15, 20]) {
-                      if (rawRowPx * m >= 13.5) { tickMult = m; break; }
-                      tickMult = m;
+                  const cellW = Math.max(6, barW * 0.86);
+
+                  // In Auto mode (fpTickMult === 0), adaptively group ticks for crisp 13.5px+ cells;
+                  // in explicit manual mode (0.5x..10x), preserve exact requested server tick unless cells collapse below 2.5px.
+                  let visualGroupMult = 1;
+                  if (s.fpTickMult === 0) {
+                    if (rawRowPx > 0.05 && cellW >= 20) {
+                      for (const m of [1, 2, 3, 4, 5, 8, 10, 15, 20]) {
+                        if (rawRowPx * m >= 13.5) { visualGroupMult = m; break; }
+                        visualGroupMult = m;
+                      }
+                    }
+                  } else if (rawRowPx > 0.05 && rawRowPx < 2.5) {
+                    visualGroupMult = Math.max(1, Math.ceil(2.5 / rawRowPx));
+                  }
+                  const visTick = visualGroupMult > 1 ? roundThrUi(baseTick * visualGroupMult) : baseTick;
+
+                  interface VisFpBar {
+                    ci: number;
+                    cx: number;
+                    c: any;
+                    rows: [number, number, number][];
+                    metrics: ComputedLadderMetrics;
+                    cumDelta: number;
+                  }
+                  const visBars: VisFpBar[] = [];
+                  const sideVals: number[] = [];
+                  const rowTotVals: number[] = [];
+                  const rowAbsDeltas: number[] = [];
+
+                  // Compute cumulative delta fallback if needed
+                  let prevCumFromRest = 0;
+                  if (rawBars.length > 0 && rawBars[0].ci > 0) {
+                    for (let k = rawBars[0].ci - 1; k >= 0; k--) {
+                      const ePrev = fpBars[String(candles[k].time)];
+                      if (ePrev?.cumDelta !== undefined) { prevCumFromRest = ePrev.cumDelta; break; }
                     }
                   }
-                  const visTick = roundThrUi(baseTick * tickMult);
-                  const visBars: { ci: number; cx: number; c: any; rows: [number, number, number][]; poc: number; delta: number }[] = [];
-                  const sideVals: number[] = [];
+                  let runningCum = prevCumFromRest;
+
                   for (const rb of rawBars) {
-                    let mRows = rb.rows, mPoc = rb.poc;
-                    if (tickMult > 1 && rb.rows.length > 0) {
+                    let mRows = rb.rows;
+                    if (visualGroupMult > 1 && rb.rows.length > 0) {
                       const bMap = new Map<number, [number, number]>();
                       for (const [px, b, a] of rb.rows) {
-                        const gp = Number((Math.round(px / visTick) * visTick).toFixed(6));
+                        const gp = binPriceHalfUp(px, visTick, 6);
                         const cur = bMap.get(gp) || [0, 0];
-                        cur[0] += b; cur[1] += a; bMap.set(gp, cur);
+                        cur[0] += b;
+                        cur[1] += a;
+                        bMap.set(gp, cur);
                       }
                       mRows = [...bMap.entries()].sort((a, b) => a[0] - b[0]).map(([px, [b, a]]) => [px, b, a]);
-                      let bp = -1;
-                      for (const [px, b, a] of mRows) if (b + a > bp) { bp = b + a; mPoc = px; }
                     }
-                    for (const [, b, a] of mRows) { if (b > 0) sideVals.push(b); if (a > 0) sideVals.push(a); }
-                    visBars.push({ ci: rb.ci, cx: rb.cx, c: rb.c, rows: mRows, poc: mPoc, delta: rb.delta });
+                    const intraPair: [number, number] | null = rb.isLiveForming
+                      ? [liveLadderStats.minDelta, liveLadderStats.maxDelta]
+                      : rb.entry?.minDelta !== undefined && rb.entry?.maxDelta !== undefined
+                      ? [rb.entry.minDelta, rb.entry.maxDelta]
+                      : null;
+                    const metrics = computeLadderAnalytics(mRows, visTick, rb.c.close, imbRatio, 3, 0.70, intraPair);
+                    const cumD =
+                      !rb.isLiveForming && rb.entry?.cumDelta !== undefined
+                        ? rb.entry.cumDelta
+                        : (runningCum + metrics.delta);
+                    runningCum = cumD;
+
+                    for (const [, b, a] of mRows) {
+                      if (b > 0) sideVals.push(b);
+                      if (a > 0) sideVals.push(a);
+                      if (b + a > 0) rowTotVals.push(b + a);
+                      const ad = Math.abs(a - b);
+                      if (ad > 0) rowAbsDeltas.push(ad);
+                    }
+                    visBars.push({ ci: rb.ci, cx: rb.cx, c: rb.c, rows: mRows, metrics, cumDelta: cumD });
                   }
+
                   sideVals.sort((a, b) => a - b);
+                  rowTotVals.sort((a, b) => a - b);
+                  rowAbsDeltas.sort((a, b) => a - b);
                   const maxSide = sideVals.length ? sideVals[Math.min(sideVals.length - 1, Math.floor(sideVals.length * 0.96))] || sideVals[sideVals.length - 1] : 1;
-                  const spineHalf = cellW >= 42 ? 1.5 : 1.0, colGap = 0.25;
+                  const maxRowTot = rowTotVals.length ? rowTotVals[Math.min(rowTotVals.length - 1, Math.floor(rowTotVals.length * 0.96))] || rowTotVals[rowTotVals.length - 1] : 1;
+                  const maxRowAbsD = rowAbsDeltas.length ? rowAbsDeltas[Math.min(rowAbsDeltas.length - 1, Math.floor(rowAbsDeltas.length * 0.96))] || rowAbsDeltas[rowAbsDeltas.length - 1] : 1;
+
+                  const spineHalf = cellW >= 42 ? 1.5 : 1.0;
+                  const colGap = 0.5;
                   const sideColW = Math.max(2, (cellW - spineHalf * 2 - colGap * 2) / 2);
 
                   ctx.save();
+                  // Clip footprint clusters cleanly above Footer Statistics Matrix
+                  if (footerMatrixH > 0) {
+                    ctx.beginPath();
+                    ctx.rect(0, 0, W, plotMaxY);
+                    ctx.clip();
+                  }
+
                   for (const vb of visBars) {
-                    const { cx, c, rows, poc, delta } = vb;
-                    const leftX = cx - spineHalf - colGap - sideColW;
-                    const rightX = cx + spineHalf + colGap;
+                    const { cx, c, rows, metrics } = vb;
+                    const leftX = Math.round(cx - spineHalf - colGap - sideColW);
+                    const rightX = Math.round(cx + spineHalf + colGap);
+                    const fullW = Math.max(4, Math.round(rightX + sideColW - leftX));
                     const isUp = c.close >= c.open;
                     const yHi = p2y(c.high), yLo = p2y(c.low), yOp = p2y(c.open), yCl = p2y(c.close);
 
                     if (yHi !== null && yLo !== null) {
-                      ctx.strokeStyle = isUp ? "rgba(0,229,168,0.65)" : "rgba(255,59,107,0.65)";
-                      ctx.lineWidth = 1.1;
-                      ctx.beginPath(); ctx.moveTo(cx, yHi); ctx.lineTo(cx, yLo); ctx.stroke();
+                      ctx.strokeStyle = isUp ? "rgba(0,229,168,0.58)" : "rgba(255,59,107,0.58)";
+                      ctx.lineWidth = 1.0;
+                      const crispCx = Math.round(cx) + 0.5;
+                      ctx.beginPath(); ctx.moveTo(crispCx, yHi); ctx.lineTo(crispCx, yLo); ctx.stroke();
                     }
+
                     if (!rows.length) {
                       if (yOp !== null && yCl !== null) {
                         ctx.fillStyle = isUp ? "rgba(0,229,168,0.35)" : "rgba(255,59,107,0.35)";
@@ -401,52 +501,314 @@ export function mountLegendCharts(
                       }
                       continue;
                     }
+
+                    // 3.1 Stacked Imbalance Zones (>= 3 consecutive diagonal imbalances)
+                    if (s.fpShowImb && (metrics.stackedBuy.length > 0 || metrics.stackedSell.length > 0)) {
+                      for (const [zLo, zHi] of metrics.stackedBuy) {
+                        const yT = p2y(zHi + visTick * 0.5), yB2 = p2y(zLo - visTick * 0.5);
+                        if (yT !== null && yB2 !== null) {
+                          const zTop = Math.min(yT, yB2), zH = Math.max(3, Math.abs(yB2 - yT));
+                          ctx.fillStyle = "rgba(0, 229, 168, 0.14)";
+                          ctx.fillRect(leftX - 2, zTop, fullW + 4, zH);
+                          ctx.fillStyle = "#00e5a8";
+                          ctx.fillRect(leftX + fullW + 1, zTop, 2, zH);
+                        }
+                      }
+                      for (const [zLo, zHi] of metrics.stackedSell) {
+                        const yT = p2y(zHi + visTick * 0.5), yB2 = p2y(zLo - visTick * 0.5);
+                        if (yT !== null && yB2 !== null) {
+                          const zTop = Math.min(yT, yB2), zH = Math.max(3, Math.abs(yB2 - yT));
+                          ctx.fillStyle = "rgba(255, 59, 107, 0.14)";
+                          ctx.fillRect(leftX - 2, zTop, fullW + 4, zH);
+                          ctx.fillStyle = "#ff3b6b";
+                          ctx.fillRect(leftX - 3, zTop, 2, zH);
+                        }
+                      }
+                    }
+
+                    // 3.2 70% Value Area [VAL — VAH] Bracket & Subtle Institutional Tint
+                    if (s.fpShowVa && rows.length >= 2) {
+                      const yVah = p2y(metrics.vah + visTick * 0.5);
+                      const yVal = p2y(metrics.val - visTick * 0.5);
+                      if (yVah !== null && yVal !== null) {
+                        const vaTop = Math.round(Math.min(yVah, yVal));
+                        const vaBot = Math.round(Math.max(yVah, yVal));
+                        const vaH = Math.max(2, vaBot - vaTop);
+                        ctx.fillStyle = "rgba(56, 189, 248, 0.055)";
+                        ctx.fillRect(leftX, vaTop, fullW, vaH);
+                        if (cellW >= 18) {
+                          const brkX = leftX - 2.5;
+                          ctx.strokeStyle = "rgba(56, 189, 248, 0.82)";
+                          ctx.lineWidth = 1.2;
+                          ctx.beginPath();
+                          ctx.moveTo(brkX + 3, vaTop + 0.5);
+                          ctx.lineTo(brkX, vaTop + 0.5);
+                          ctx.lineTo(brkX, vaBot - 0.5);
+                          ctx.lineTo(brkX + 3, vaBot - 0.5);
+                          ctx.stroke();
+                        }
+                      }
+                    }
+
+                    // 3.3 Cluster Rows (4 Institutional Modes)
                     let barTopCellY = yHi ?? Infinity, barBotCellY = yLo ?? -Infinity;
                     for (let ri = 0; ri < rows.length; ri++) {
                       const [rpx, bid, ask] = rows[ri];
                       const yTop = p2y(rpx + visTick * 0.5), yBot = p2y(rpx - visTick * 0.5);
                       if (yTop === null || yBot === null) continue;
-                      const rowTop = Math.min(yTop, yBot), rowH = Math.max(2, Math.abs(yBot - yTop) - 1);
+                      const rowTop = Math.round(Math.min(yTop, yBot));
+                      const rowH = Math.max(2, Math.round(Math.abs(yBot - yTop)) - 1);
                       barTopCellY = Math.min(barTopCellY, rowTop);
                       barBotCellY = Math.max(barBotCellY, rowTop + rowH);
-                      if (rowTop + rowH < 0 || rowTop > H) continue;
-                      const tBid = Math.pow(Math.min(1, bid / Math.max(maxSide, 1e-9)), 0.58);
-                      const tAsk = Math.pow(Math.min(1, ask / Math.max(maxSide, 1e-9)), 0.58);
-                      ctx.fillStyle = bidHeatFill(tBid); ctx.fillRect(leftX, rowTop, sideColW, rowH);
-                      ctx.fillStyle = askHeatFill(tAsk); ctx.fillRect(rightX, rowTop, sideColW, rowH);
-                      if (Math.abs(rpx - poc) < visTick * 0.28) {
-                        ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 1.0;
-                        ctx.strokeRect(leftX + 0.5, rowTop + 0.5, rightX + sideColW - leftX - 1, rowH - 1);
+                      if (rowTop + rowH < 0 || rowTop > plotMaxY) continue;
+
+                      const inVa = !s.fpShowVa || (rpx >= metrics.val - visTick * 0.25 && rpx <= metrics.vah + visTick * 0.25);
+                      const isPoc = Math.abs(rpx - metrics.poc) < visTick * 0.28;
+                      const isBuyImb = s.fpShowImb && metrics.buyImbSet.has(rpx);
+                      const isSellImb = s.fpShowImb && metrics.sellImbSet.has(rpx);
+                      const rowDelta = ask - bid;
+                      const rowTot = bid + ask;
+
+                      if (clusterMode === "delta_profile") {
+                        // Horizontal Delta Profile bar extending right (+) or left (-) from spine
+                        ctx.fillStyle = inVa ? "rgba(15, 23, 42, 0.72)" : "rgba(15, 23, 42, 0.38)";
+                        ctx.fillRect(leftX, rowTop, fullW, rowH);
+                        const dFrac = Math.min(1, Math.pow(Math.abs(rowDelta) / Math.max(maxRowAbsD, 1e-9), 0.65));
+                        const barLen = Math.max(1.5, Math.round(sideColW * dFrac));
+                        if (rowDelta >= 0) {
+                          ctx.fillStyle = isBuyImb ? "rgba(0, 245, 212, 0.86)" : "rgba(0, 229, 168, 0.62)";
+                          ctx.fillRect(Math.round(cx + 1), rowTop, barLen, rowH);
+                        } else {
+                          ctx.fillStyle = isSellImb ? "rgba(255, 59, 107, 0.88)" : "rgba(255, 59, 107, 0.62)";
+                          ctx.fillRect(Math.round(cx - 1 - barLen), rowTop, barLen, rowH);
+                        }
+                        if (cellW >= 28 && rowH >= 10) {
+                          const fs = cellW >= 64 ? 9.5 : 8.2;
+                          ctx.font = `${isBuyImb || isSellImb ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.textBaseline = "middle";
+                          ctx.textAlign = "center";
+                          ctx.fillStyle = rowDelta >= 0 ? "#a7f3d0" : "#fecdd3";
+                          const dTxt = `${rowDelta >= 0 ? "+" : ""}${fmtFpCell(rowDelta, cellW < 54)}`;
+                          ctx.fillText(dTxt, cx, rowTop + rowH / 2 + 0.5, fullW - 4);
+                        }
+                      } else if (clusterMode === "vol_delta") {
+                        // Left = Total Row Volume profile, Right = Net Row Delta
+                        const vFrac = Math.min(1, Math.pow(rowTot / Math.max(maxRowTot, 1e-9), 0.60));
+                        const dFrac = Math.min(1, Math.pow(Math.abs(rowDelta) / Math.max(maxRowAbsD, 1e-9), 0.62));
+                        ctx.fillStyle = `rgba(56, 189, 248, ${(0.18 + 0.56 * vFrac).toFixed(2)})`;
+                        ctx.fillRect(leftX, rowTop, sideColW, rowH);
+                        ctx.fillStyle = rowDelta >= 0
+                          ? `rgba(0, 229, 168, ${(0.22 + 0.64 * dFrac).toFixed(2)})`
+                          : `rgba(255, 59, 107, ${(0.22 + 0.64 * dFrac).toFixed(2)})`;
+                        ctx.fillRect(rightX, rowTop, sideColW, rowH);
+                        if (sideColW >= 16 && rowH >= 10) {
+                          const fs = sideColW >= 34 ? 9.2 : 7.8;
+                          const tight = sideColW < 34;
+                          ctx.font = `600 ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.textBaseline = "middle";
+                          ctx.textAlign = "right";
+                          ctx.fillStyle = "#e2e8f0";
+                          ctx.fillText(fmtFpCell(rowTot, tight), leftX + sideColW - 2, rowTop + rowH / 2 + 0.5, sideColW - 3);
+                          ctx.textAlign = "left";
+                          ctx.fillStyle = rowDelta >= 0 ? "#6ee7b7" : "#fda4af";
+                          ctx.fillText(`${rowDelta >= 0 ? "+" : ""}${fmtFpCell(rowDelta, tight)}`, rightX + 2, rowTop + rowH / 2 + 0.5, sideColW - 3);
+                        }
+                      } else if (clusterMode === "heat_ladder") {
+                        // Thermal Volume Intensity Ladder
+                        const vNorm = Math.min(1, Math.pow(rowTot / Math.max(maxRowTot, 1e-9), 0.62));
+                        ctx.fillStyle = thermalRgba(vNorm, inVa ? 0.86 : 0.58, s.heatPalette);
+                        ctx.fillRect(leftX, rowTop, fullW, rowH);
+                        if (cellW >= 34 && rowH >= 10) {
+                          ctx.font = `700 ${cellW >= 64 ? 9.2 : 8.0}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.textBaseline = "middle";
+                          ctx.textAlign = "center";
+                          ctx.fillStyle = vNorm > 0.65 ? "#060913" : "#f8fafc";
+                          ctx.fillText(fmtFpCell(rowTot, cellW < 56), cx, rowTop + rowH / 2 + 0.5, fullW - 4);
+                        }
+                      } else {
+                        // Default Institutional "Bid × Ask" Cluster Ladder
+                        const tBid = Math.pow(Math.min(1, bid / Math.max(maxSide, 1e-9)), 0.58);
+                        const tAsk = Math.pow(Math.min(1, ask / Math.max(maxSide, 1e-9)), 0.58);
+                        const vaAlpha = inVa ? 1.0 : 0.72;
+                        ctx.globalAlpha = vaAlpha;
+                        ctx.fillStyle = isSellImb ? "rgba(255, 59, 107, 0.78)" : bidHeatFill(tBid);
+                        ctx.fillRect(leftX, rowTop, sideColW, rowH);
+                        ctx.fillStyle = isBuyImb ? "rgba(0, 229, 168, 0.78)" : askHeatFill(tAsk);
+                        ctx.fillRect(rightX, rowTop, sideColW, rowH);
+                        ctx.globalAlpha = 1.0;
+
+                        if (sideColW >= 15 && rowH >= 9.5) {
+                          const fs = sideColW >= 36 ? 9.5 : sideColW >= 25 ? 8.5 : 7.5;
+                          const maxCellW = Math.max(8, sideColW - 3), tight = sideColW < 36;
+                          ctx.textBaseline = "middle";
+                          const midRowY = rowTop + rowH / 2 + 0.5;
+
+                          ctx.font = `${isSellImb || bid === 0 ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.textAlign = "right";
+                          ctx.fillStyle = bid === 0 ? "#fbbf24" : isSellImb ? "#fff1f2" : "#f8fafc";
+                          ctx.fillText(fmtFpCell(bid, tight), leftX + sideColW - 2, midRowY, maxCellW);
+
+                          ctx.font = `${isBuyImb || ask === 0 ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.textAlign = "left";
+                          ctx.fillStyle = ask === 0 ? "#fbbf24" : isBuyImb ? "#ecfdf5" : "#f8fafc";
+                          ctx.fillText(fmtFpCell(ask, tight), rightX + 2, midRowY, maxCellW);
+                        }
                       }
-                      if (sideColW >= 16 && rowH >= 10) {
-                        const fs = sideColW >= 36 ? 9.5 : sideColW >= 25 ? 8.5 : 7.5;
-                        ctx.font = `600 ${fs}px "JetBrains Mono", ui-monospace, monospace`;
-                        ctx.textBaseline = "middle";
-                        const maxCellW = Math.max(8, sideColW - 3), tight = sideColW < 36;
-                        ctx.textAlign = "right";
-                        ctx.fillStyle = bid === 0 ? "#fbbf24" : "#f8fafc";
-                        ctx.fillText(fmtFpCell(bid, tight), leftX + sideColW - 2, rowTop + rowH / 2 + 0.5, maxCellW);
-                        ctx.textAlign = "left";
-                        ctx.fillStyle = ask === 0 ? "#fbbf24" : "#f8fafc";
-                        ctx.fillText(fmtFpCell(ask, tight), rightX + 2, rowTop + rowH / 2 + 0.5, maxCellW);
+
+                      // POC Golden Box across all cluster modes
+                      if (isPoc) {
+                        ctx.strokeStyle = "#fbbf24";
+                        ctx.lineWidth = 1.25;
+                        ctx.strokeRect(leftX + 0.5, rowTop + 0.5, fullW - 1, Math.max(1, rowH - 1));
                       }
                     }
+
                     if (Number.isFinite(barTopCellY)) barOuterTop.set(c.time, barTopCellY);
                     if (Number.isFinite(barBotCellY)) barOuterBot.set(c.time, barBotCellY);
+
+                    // Open-Close Directional Spine
                     if (yOp !== null && yCl !== null) {
                       ctx.fillStyle = isUp ? "#00e5a8" : "#ff3b6b";
-                      ctx.fillRect(cx - spineHalf * 0.75, Math.min(yOp, yCl), Math.max(1.5, spineHalf * 1.5), Math.max(2, Math.abs(yCl - yOp)));
+                      ctx.fillRect(Math.round(cx - spineHalf * 0.8), Math.min(yOp, yCl), Math.max(1.5, spineHalf * 1.6), Math.max(2, Math.abs(yCl - yOp)));
                     }
-                    const dAnchor = Math.min(yHi ?? Infinity, barTopCellY);
-                    if (Number.isFinite(dAnchor) && dAnchor > 14 && cellW >= 24) {
-                      const dStr = `${delta >= 0 ? "+" : ""}${fmtQtyCompact(delta)}`;
-                      ctx.font = `700 ${cellW >= 42 ? 9.5 : 8.5}px "JetBrains Mono", monospace`;
+
+                    // 3.4 Finished (0×) vs Unfinished Auction Markers + Per-Bar Delta Header
+                    const topAnchor = Math.min(yHi ?? Infinity, barTopCellY);
+                    const botAnchor = Math.max(yLo ?? -Infinity, barBotCellY);
+                    if (cellW >= 22 && rows.length >= 3) {
+                      if (Number.isFinite(topAnchor) && topAnchor > 10) {
+                        if (metrics.zeroTop) {
+                          ctx.fillStyle = "#a855f7";
+                          ctx.fillRect(cx - 5, topAnchor - 3.5, 10, 2);
+                        } else if (metrics.unfinishedTop && cellW >= 32) {
+                          ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
+                          ctx.fillRect(cx - 4, topAnchor - 3, 2.5, 2.5);
+                          ctx.fillRect(cx + 1.5, topAnchor - 3, 2.5, 2.5);
+                        }
+                      }
+                      if (Number.isFinite(botAnchor) && botAnchor < plotMaxY - 8) {
+                        if (metrics.zeroBot) {
+                          ctx.fillStyle = "#22d3ee";
+                          ctx.fillRect(cx - 5, botAnchor + 1.5, 10, 2);
+                        } else if (metrics.unfinishedBot && cellW >= 32) {
+                          ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
+                          ctx.fillRect(cx - 4, botAnchor + 1.5, 2.5, 2.5);
+                          ctx.fillRect(cx + 1.5, botAnchor + 1.5, 2.5, 2.5);
+                        }
+                      }
+                    }
+
+                    if (Number.isFinite(topAnchor) && topAnchor > 16 && cellW >= 26) {
+                      const dStr = `${metrics.delta >= 0 ? "+" : ""}${fmtQtyCompact(metrics.delta)}`;
+                      ctx.font = `700 ${cellW >= 44 ? 9.5 : 8.5}px "JetBrains Mono", monospace`;
                       ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-                      ctx.fillStyle = delta >= 0 ? "#00e5a8" : "#ff3b6b";
-                      ctx.fillText(dStr, cx, dAnchor - 3);
+                      ctx.fillStyle = metrics.delta >= 0 ? "#00e5a8" : "#ff3b6b";
+                      ctx.fillText(dStr, cx, topAnchor - 5);
                     }
                   }
                   ctx.restore();
+
+                  // 3.5 Synchronized Footprint Footer Statistics Matrix (Locked to X-Axis Zoom & Pan at 60fps)
+                  if (footerMatrixH > 0 && visBars.length > 0) {
+                    const mTop = Math.round(plotMaxY) + 0.5;
+                    const hdrW = 58;
+                    const rowH = (footerMatrixH - 2) / 5;
+                    ctx.save();
+                    ctx.fillStyle = "rgba(6, 9, 19, 0.95)";
+                    ctx.fillRect(0, mTop, W, footerMatrixH);
+                    ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
+                    ctx.lineWidth = 1;
+                    ctx.beginPath();
+                    ctx.moveTo(0, mTop);
+                    ctx.lineTo(W, mTop);
+                    ctx.stroke();
+
+                    for (let r = 1; r < 5; r++) {
+                      const ry = Math.round(mTop + r * rowH) + 0.5;
+                      ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
+                      ctx.beginPath(); ctx.moveTo(0, ry); ctx.lineTo(W, ry); ctx.stroke();
+                    }
+
+                    let maxBarVol = 1e-9;
+                    let maxAbsBarDelta = 1e-9;
+                    for (const vb of visBars) {
+                      if (vb.metrics.vol > maxBarVol) maxBarVol = vb.metrics.vol;
+                      if (Math.abs(vb.metrics.delta) > maxAbsBarDelta) maxAbsBarDelta = Math.abs(vb.metrics.delta);
+                    }
+
+                    const colBoxW = Math.max(4, barW - 1);
+                    const showCellText = barW >= 30;
+                    const fontPx = barW >= 54 ? 9.2 : 8.0;
+                    ctx.font = `700 ${fontPx}px "JetBrains Mono", ui-monospace, monospace`;
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "middle";
+
+                    for (const vb of visBars) {
+                      const { cx, metrics, cumDelta } = vb;
+                      if (cx + colBoxW / 2 < hdrW) continue;
+                      const x0 = Math.round(cx - colBoxW / 2);
+                      const wCol = Math.round(colBoxW);
+
+                      // Row 0: Volume
+                      const vAlpha = 0.08 + 0.28 * Math.min(1, metrics.vol / maxBarVol);
+                      ctx.fillStyle = `rgba(56, 189, 248, ${vAlpha.toFixed(2)})`;
+                      ctx.fillRect(x0, mTop + 1, wCol, rowH - 1);
+
+                      // Row 1: Net Delta
+                      const dAlpha = 0.12 + 0.42 * Math.min(1, Math.abs(metrics.delta) / maxAbsBarDelta);
+                      ctx.fillStyle = metrics.delta >= 0
+                        ? `rgba(0, 229, 168, ${dAlpha.toFixed(2)})`
+                        : `rgba(255, 59, 107, ${dAlpha.toFixed(2)})`;
+                      ctx.fillRect(x0, mTop + rowH, wCol, rowH - 1);
+
+                      // Row 2: Delta %
+                      const dpAlpha = 0.08 + 0.34 * Math.min(1, Math.abs(metrics.deltaPct) / 45);
+                      ctx.fillStyle = metrics.deltaPct >= 0
+                        ? `rgba(0, 229, 168, ${dpAlpha.toFixed(2)})`
+                        : `rgba(255, 59, 107, ${dpAlpha.toFixed(2)})`;
+                      ctx.fillRect(x0, mTop + rowH * 2, wCol, rowH - 1);
+
+                      // Vertical cell separator
+                      ctx.strokeStyle = "rgba(56, 189, 248, 0.07)";
+                      ctx.beginPath(); ctx.moveTo(x0 + 0.5, mTop); ctx.lineTo(x0 + 0.5, H); ctx.stroke();
+
+                      if (showCellText) {
+                        const maxTxtW = Math.max(14, wCol - 3);
+                        ctx.fillStyle = "#e2e8f0";
+                        ctx.fillText(fmtQtyCompact(metrics.vol), cx, mTop + rowH * 0.5 + 0.5, maxTxtW);
+
+                        ctx.fillStyle = metrics.delta >= 0 ? "#6ee7b7" : "#fda4af";
+                        ctx.fillText(`${metrics.delta >= 0 ? "+" : ""}${fmtQtyCompact(metrics.delta)}`, cx, mTop + rowH * 1.5 + 0.5, maxTxtW);
+
+                        ctx.fillStyle = metrics.deltaPct >= 0 ? "#34d399" : "#fb7185";
+                        ctx.fillText(`${metrics.deltaPct >= 0 ? "+" : ""}${metrics.deltaPct.toFixed(0)}%`, cx, mTop + rowH * 2.5 + 0.5, maxTxtW);
+
+                        ctx.fillStyle = "#cbd5e1";
+                        const mmTxt = barW >= 62
+                          ? `+${fmtQtyCompact(metrics.maxDelta)}/${fmtQtyCompact(metrics.minDelta)}`
+                          : fmtQtyCompact(Math.abs(metrics.maxDelta) >= Math.abs(metrics.minDelta) ? metrics.maxDelta : metrics.minDelta);
+                        ctx.fillText(mmTxt, cx, mTop + rowH * 3.5 + 0.5, maxTxtW);
+
+                        ctx.fillStyle = cumDelta >= 0 ? "#38bdf8" : "#f472b6";
+                        ctx.fillText(`${cumDelta >= 0 ? "+" : ""}${fmtQtyCompact(cumDelta)}`, cx, mTop + rowH * 4.5 + 0.5, maxTxtW);
+                      }
+                    }
+
+                    // Frozen Left Matrix Header Labels
+                    ctx.fillStyle = "rgba(10, 16, 29, 0.97)";
+                    ctx.fillRect(0, mTop + 1, hdrW, footerMatrixH - 1);
+                    ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+                    ctx.beginPath(); ctx.moveTo(hdrW + 0.5, mTop); ctx.lineTo(hdrW + 0.5, H); ctx.stroke();
+                    ctx.font = '700 8.5px "Inter", ui-sans-serif, sans-serif';
+                    ctx.textAlign = "left";
+                    const rowLabels = ["VOL", "DELTA", "DELTA %", "MAX/MIN", "CUM Δ"];
+                    const rowCols = ["#9db0d1", "#00e5a8", "#38bdf8", "#cbd5e1", "#22d3ee"];
+                    for (let r = 0; r < 5; r++) {
+                      ctx.fillStyle = rowCols[r];
+                      ctx.fillText(rowLabels[r], 6, mTop + rowH * (r + 0.5) + 0.5);
+                    }
+                    ctx.restore();
+                  }
                 }
 
                 // Shared 2D collision registry across Signal Pills (SDIV/EXH/ABS/TRAP), Key Levels, PINs, Whales, & Icebergs
@@ -519,6 +881,12 @@ export function mountLegendCharts(
                   ctx.restore();
                 }
 
+                const overlayMaxY = showFootprint && s.fpShowFooterStats && H > 260 ? H - 76 : H;
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(0, 0, W, overlayMaxY);
+                ctx.clip();
+
                 // 4. Right-Axis Liquidation Profile Histogram
                 if (s.showProfile && d.yPrices && d.tailProfile) {
                   const yArr = d.yPrices;
@@ -538,7 +906,7 @@ export function mountLegendCharts(
                     const yTop = p2y(yArr[r] + step), yBot = p2y(yArr[r]);
                     if (yTop === null || yBot === null) continue;
                     const top = Math.min(yTop, yBot), bot = Math.max(yTop, yBot);
-                    if (bot < 0 || top > H) continue;
+                    if (bot < 0 || top > overlayMaxY) continue;
                     if (v > pMax) pMax = v;
                     visibleBins.push({ price: yArr[r] + 0.5 * step, val: v, top, h: Math.max(2, bot - top - 0.5), isShort: yArr[r] + 0.5 * step >= splitPx });
                   }
@@ -564,7 +932,7 @@ export function mountLegendCharts(
                     const usedY: number[] = [];
                     for (const b of [...visibleBins].sort((a, b) => b.val - a.val).slice(0, 8)) {
                       const cy = b.top + b.h / 2;
-                      if (cy < 28 || cy > H - 14 || usedY.some((py) => Math.abs(py - cy) < 16)) continue;
+                      if (cy < 28 || cy > overlayMaxY - 12 || usedY.some((py) => Math.abs(py - cy) < 16)) continue;
                       usedY.push(cy);
                       const lbl = fmtUsd(b.val);
                       const bw = Math.max(2, (b.val / pMax) * profW);
@@ -583,13 +951,13 @@ export function mountLegendCharts(
                   const drawKeyLine = (px: number, usd: number, color: string, lblPrefix: string, aboveLine: boolean) => {
                     if (!px || !usd) return;
                     const yk = p2y(px);
-                    if (yk === null || yk < 6 || yk > H - 6) return;
+                    if (yk === null || yk < 6 || yk > overlayMaxY - 6) return;
                     ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = color; ctx.lineWidth = 1.0;
                     ctx.beginPath(); ctx.moveTo(0, yk); ctx.lineTo(wallMaxX, yk); ctx.stroke(); ctx.setLineDash([]);
                     const tag = `${lblPrefix} · ${fmtUsd(usd)}`;
                     ctx.font = "600 10px Inter, ui-monospace, monospace";
                     const tw = ctx.measureText(tag).width;
-                    const boxY = aboveLine ? Math.max(6, yk - 14) : Math.min(H - 16, yk + 3);
+                    const boxY = aboveLine ? Math.max(6, yk - 14) : Math.min(overlayMaxY - 15, yk + 3);
                     const tx = boxY < 86 ? Math.max(280, Math.min(wallMaxX - tw - 10, wallMaxX * 0.62)) : 12;
                     usedBeamBoxes.push({ x0: tx - 3, x1: tx + tw + 3, y: boxY + 6.5, halfH: 7 });
                     ctx.fillStyle = "rgba(6, 9, 19, 0.82)"; ctx.fillRect(tx - 3, boxY, tw + 6, 13);
@@ -616,7 +984,7 @@ export function mountLegendCharts(
                   ctx.save(); ctx.font = "700 10px ui-monospace, monospace"; ctx.textBaseline = "middle";
                   for (const t of drawTargets) {
                     const yk = p2y(t.price);
-                    if (yk === null || yk < -14 || yk > H + 14) continue;
+                    if (yk === null || yk < -14 || yk > overlayMaxY + 10) continue;
                     const beamCol = t.isHit ? "#fbbf24" : t.side === "short" ? "#00e5a8" : "#38bdf8";
                     ctx.setLineDash(t.isHit ? [3, 3] : [6, 4]);
                     ctx.strokeStyle = t.isHit ? "rgba(251, 191, 36, 0.42)" : beamCol;
@@ -681,7 +1049,7 @@ export function mountLegendCharts(
                     ctx.textBaseline = "middle";
                     for (const wb of whaleBeams) {
                       const rawY = p2y(wb.price);
-                      if (rawY === null || rawY < 10 || rawY > H - 10) continue;
+                      if (rawY === null || rawY < 10 || rawY > overlayMaxY - 10) continue;
                       const isBuy = wb.side === "buy";
                       const col = isBuy ? "#00f5d4" : "#fb7185";
                       ctx.strokeStyle = isBuy ? "rgba(0, 245, 212, 0.56)" : "rgba(251, 113, 133, 0.56)";
@@ -714,7 +1082,7 @@ export function mountLegendCharts(
                       let chosenY: number | null = null;
                       for (const dy of yOffsets) {
                         const py = rawY + dy;
-                        if (py < 12 || py > H - 12) continue;
+                        if (py < 12 || py > overlayMaxY - 12) continue;
                         if (rawY < 86 && py < 86 && candXList[0] === 12 && candXList.length > 1) {
                           // Avoid top-left Legend HUD overlay zone when split pane is short
                           for (const cx of candXList.slice(1).concat(candXList.slice(0, 1))) {
@@ -768,7 +1136,7 @@ export function mountLegendCharts(
                   const clusters: { price: number; side: "buy" | "sell"; totalUsd: number; fills: number; venues: Set<string>; active: boolean; firstTs: number }[] = [];
                   for (const ice of rawIce) {
                     const yk = p2y(ice.price);
-                    if (yk === null || yk < 8 || yk > H - 8) continue;
+                    if (yk === null || yk < 8 || yk > overlayMaxY - 8) continue;
                     const match = clusters.find((cl) => cl.side === ice.side && Math.abs((p2y(cl.price) ?? -999) - yk) < 12);
                     if (match) {
                       match.totalUsd += ice.totalUsd;
@@ -819,7 +1187,7 @@ export function mountLegendCharts(
                         const delta = (Math.floor(stepTry / 2) + 1) * 19;
                         pillY = stepTry % 2 === 0 ? rawY - delta : rawY + delta;
                       }
-                      if (pillY < 10 || pillY > H - 10 || boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 2, 1)) continue;
+                      if (pillY < 10 || pillY > overlayMaxY - 10 || boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 2, 1)) continue;
                       usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: pillY, halfH: boxH / 2 + 1 });
 
                       // Crisp leader connector if stepped
@@ -836,6 +1204,7 @@ export function mountLegendCharts(
                     ctx.restore();
                   }
                 }
+                ctx.restore();
               });
             },
           };
@@ -1006,6 +1375,12 @@ export function mountLegendCharts(
       wickUpColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
       wickDownColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
     });
+    mainChart.priceScale("right").applyOptions({
+      scaleMargins: {
+        top: 0.14,
+        bottom: hideCandles && s.fpShowFooterStats ? 0.22 : 0.08,
+      },
+    });
     ema89Series.applyOptions({ visible: s.showEmaRibbon });
     ema233Series.applyOptions({ visible: s.showEmaRibbon });
     vwapSeries.applyOptions({ visible: s.showVwap });
@@ -1098,10 +1473,29 @@ export function mountLegendCharts(
 
     const flagsChanged =
       st.chartType !== prev.chartType ||
+      st.fpShowFooterStats !== prev.fpShowFooterStats ||
       st.showEmaRibbon !== prev.showEmaRibbon ||
       st.showVwap !== prev.showVwap ||
       st.subMode !== prev.subMode;
     if (flagsChanged) applyVisibilityFlags();
+
+    if (st.chartType !== prev.chartType && st.data?.candles?.length) {
+      const nBars = st.data.candles.length;
+      const enteringFp = prev.chartType === "candles" && (st.chartType === "footprint" || st.chartType === "fp_liq");
+      const leavingFp = (prev.chartType === "footprint" || prev.chartType === "fp_liq") && st.chartType === "candles";
+      if (enteringFp) {
+        const vis = mainChart.timeScale().getVisibleLogicalRange();
+        if (!vis || (vis.to - vis.from) > 28) {
+          mainChart.timeScale().setVisibleLogicalRange({ from: Math.max(0, nBars - 14), to: nBars + 1.5 });
+          resetAllScales(false);
+        }
+      } else if (leavingFp) {
+        const vis = mainChart.timeScale().getVisibleLogicalRange();
+        if (vis && (vis.to - vis.from) < 32 && nBars > 40) {
+          resetAllScales(true);
+        }
+      }
+    }
 
     if (st.heatPalette !== prev.heatPalette) {
       const isNeon = st.heatPalette === "neon";
@@ -1127,6 +1521,11 @@ export function mountLegendCharts(
 
     if (
       flagsChanged ||
+      st.fpData !== prev.fpData ||
+      st.fpClusterMode !== prev.fpClusterMode ||
+      st.fpTickMult !== prev.fpTickMult ||
+      st.fpShowVa !== prev.fpShowVa ||
+      st.fpShowImb !== prev.fpShowImb ||
       st.lens !== prev.lens ||
       st.sensitivity !== prev.sensitivity ||
       st.heatPalette !== prev.heatPalette ||
@@ -1191,7 +1590,7 @@ export function mountLegendCharts(
     if (price === null || !Number.isFinite(price)) return;
 
     let near: WallRow | null = null;
-    if (s.chartType === "candles" && d.walls) {
+    if ((s.chartType === "candles" || s.chartType === "fp_liq") && d.walls) {
       let minD = d.priceStep * 2.2;
       for (const w of d.walls as WallRow[]) {
         const dist = Math.abs(w.price - price);
@@ -1202,22 +1601,52 @@ export function mountLegendCharts(
 
     let ohlcHtml: string | undefined;
     let subLiqText: string | undefined;
+    let fpSummary: HoverFpSummary | null = null;
     if (time) {
       const bar = param.seriesData?.get(candleSeries) || d.candles.find((c: any) => c.time === time);
+      const fpB = s.fpData?.bars?.[String(time)];
       if (bar && bar.open !== undefined) {
         const chg = ((bar.close - bar.open) / Math.max(bar.open, 1e-12)) * 100;
         const amp = ((bar.high - bar.low) / Math.max(bar.low, 1e-12)) * 100;
         const col = chg >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]";
-        const fpB = s.fpData?.bars?.[String(time)];
-        const fpTxt = fpB ? ` · POC ${fmtPx(fpB.poc)} · Δ ${fmtQtyCompact(fpB.delta)}` : "";
-        ohlcHtml = `O ${fmtPx(bar.open)} H ${fmtPx(bar.high)} L ${fmtPx(bar.low)} C <span class="${col}">${fmtPx(bar.close)} (${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%)</span> · Amp ${amp.toFixed(2)}%${fpTxt}`;
+        ohlcHtml = `O ${fmtPx(bar.open)} H ${fmtPx(bar.high)} L ${fmtPx(bar.low)} C <span class="${col}">${fmtPx(bar.close)} (${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%)</span> · Amp ${amp.toFixed(2)}%`;
+      }
+      if (fpB && fpB.rows?.length) {
+        const tick = s.fpData?.fpTick || s.liveFpTick || 0.05;
+        const m = computeLadderAnalytics(
+          fpB.rows,
+          tick,
+          bar?.close || 0,
+          s.fpImbRatio || 3.0,
+          3,
+          0.70,
+          fpB.minDelta !== undefined && fpB.maxDelta !== undefined ? [fpB.minDelta, fpB.maxDelta] : null,
+        );
+        const auc: string[] = [];
+        if (m.zeroTop) auc.push("0×TOP");
+        else if (m.unfinishedTop) auc.push("UNFIN↑");
+        if (m.zeroBot) auc.push("0×BOT");
+        else if (m.unfinishedBot) auc.push("UNFIN↓");
+        fpSummary = {
+          poc: fpB.poc ?? m.poc,
+          vah: fpB.vah ?? m.vah,
+          val: fpB.val ?? m.val,
+          vol: fpB.vol ?? m.vol,
+          delta: fpB.delta ?? m.delta,
+          deltaPct: fpB.deltaPct ?? m.deltaPct,
+          cumDelta: fpB.cumDelta ?? m.delta,
+          minDelta: fpB.minDelta ?? m.minDelta,
+          maxDelta: fpB.maxDelta ?? m.maxDelta,
+          imbCount: m.buyImbSet.size + m.sellImbSet.size,
+          auctionTag: auc.length ? auc.join(" ") : null,
+        };
       }
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
         subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}`;
       }
     }
-    onCrosshairHud({ ohlcHtml, subLiqText });
+    onCrosshairHud({ ohlcHtml, subLiqText, fpSummary });
   });
 
   mainChart.subscribeClick((param: any) => {
@@ -1232,9 +1661,35 @@ export function mountLegendCharts(
       const rc = d.candles[nextIdx];
       const dtStr = new Date(rc.time * 1000).toISOString().slice(0, 16).replace("T", " ");
       const fpB = s.fpData?.bars?.[String(rc.time)];
-      if (fpB) {
-        const rows = [...fpB.rows].reverse().map(([px, b, a]) => ({ price: px, bid: b, ask: a, delta: a - b, total: a + b }));
-        useTerminalStore.setState({ ladderView: { modeLbl: "SNAPSHOT", subtitle: `${dtStr} UTC Candle`, finNote: null, rows } });
+      if (fpB && fpB.rows?.length) {
+        const tick = s.fpData?.fpTick || s.liveFpTick || 0.05;
+        const m = computeLadderAnalytics(fpB.rows, tick, rc.close, s.fpImbRatio || 3.0);
+        const rows = [...fpB.rows].reverse().map(([px, b, a]) => ({
+          price: px,
+          bid: b,
+          ask: a,
+          delta: a - b,
+          total: a + b,
+          buyImb: m.buyImbSet.has(px),
+          sellImb: m.sellImbSet.has(px),
+          inVa: px >= m.val - tick * 0.25 && px <= m.vah + tick * 0.25,
+        }));
+        const aucParts: string[] = [];
+        if (m.zeroTop) aucParts.push("FIN TOP (0×)");
+        else if (m.unfinishedTop) aucParts.push("UNFIN TOP");
+        if (m.zeroBot) aucParts.push("FIN BOT (0×)");
+        else if (m.unfinishedBot) aucParts.push("UNFIN BOT");
+        useTerminalStore.setState({
+          ladderView: {
+            modeLbl: "SNAPSHOT",
+            subtitle: `${dtStr} UTC · POC $${fmtPx(m.poc)} · Δ ${m.delta >= 0 ? "+" : ""}${m.delta.toFixed(1)}`,
+            finNote: aucParts.length ? aucParts.join(" · ") : null,
+            pocPrice: m.poc,
+            vah: m.vah,
+            val: m.val,
+            rows,
+          },
+        });
       } else if (s.sigData?.recentLadders?.[String(rc.time)]) {
         s.showLadderPreview(s.sigData.recentLadders[String(rc.time)], `${dtStr} UTC Candle`, "SNAPSHOT", null);
       }

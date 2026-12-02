@@ -41,6 +41,199 @@ export function roundThrUi(val: number): number {
   return Number((m * t).toPrecision(8));
 }
 
+export function tickIdxHalfUp(px: number, step: number): number {
+  if (!(step > 0)) return 0;
+  return Math.floor(px / step + 0.5 + 1e-12);
+}
+
+export function binPriceHalfUp(px: number, step: number, decimals = 6): number {
+  if (!(step > 0)) return Number(px.toFixed(decimals));
+  return Number((tickIdxHalfUp(px, step) * step).toFixed(decimals));
+}
+
+export interface ComputedLadderMetrics {
+  poc: number;
+  vah: number;
+  val: number;
+  vol: number;
+  delta: number;
+  deltaPct: number;
+  minDelta: number;
+  maxDelta: number;
+  zeroTop: boolean;
+  zeroBot: boolean;
+  unfinishedTop: boolean;
+  unfinishedBot: boolean;
+  buyImbSet: Set<number>;
+  sellImbSet: Set<number>;
+  stackedBuy: [number, number, number][];
+  stackedSell: [number, number, number][];
+}
+
+export function computeLadderAnalytics(
+  rows: [number, number, number][],
+  tick: number,
+  closePx = 0,
+  imbRatio = 3.0,
+  stackMin = 3,
+  vaPct = 0.70,
+  intraMinMax?: [number, number] | null,
+): ComputedLadderMetrics {
+  const m = rows.length;
+  if (m === 0) {
+    return {
+      poc: closePx, vah: closePx, val: closePx,
+      vol: 0, delta: 0, deltaPct: 0, minDelta: 0, maxDelta: 0,
+      zeroTop: false, zeroBot: false, unfinishedTop: false, unfinishedBot: false,
+      buyImbSet: new Set(), sellImbSet: new Set(), stackedBuy: [], stackedSell: [],
+    };
+  }
+  const step = Math.max(tick, 1e-8);
+  const rowVols = new Array<number>(m);
+  let totBid = 0;
+  let totAsk = 0;
+  let pocIdx = 0;
+  let pocVol = -1;
+
+  for (let i = 0; i < m; i++) {
+    const [px, bq, aq] = rows[i];
+    totBid += bq;
+    totAsk += aq;
+    const rv = bq + aq;
+    rowVols[i] = rv;
+    if (
+      rv > pocVol ||
+      (Math.abs(rv - pocVol) <= 1e-12 && closePx > 0 && Math.abs(px - closePx) < Math.abs(rows[pocIdx][0] - closePx))
+    ) {
+      pocVol = rv;
+      pocIdx = i;
+    }
+  }
+
+  const totVol = totBid + totAsk;
+  const delta = totAsk - totBid;
+  const deltaPct = totVol > 0 ? (delta / totVol) * 100 : 0;
+
+  // 1. 70% Value Area (CME / Sierra Chart dual-row expansion from POC)
+  const targetVa = Math.max(0, Math.min(1, vaPct)) * totVol;
+  let loI = pocIdx;
+  let hiI = pocIdx;
+  let accVa = rowVols[pocIdx];
+  while (accVa + 1e-12 < targetVa && (loI > 0 || hiI < m - 1)) {
+    const upCnt = Math.min(2, m - 1 - hiI);
+    const dnCnt = Math.min(2, loI);
+    if (upCnt === 0) {
+      for (let k = loI - dnCnt; k < loI; k++) accVa += rowVols[k];
+      loI -= dnCnt;
+    } else if (dnCnt === 0) {
+      for (let k = hiI + 1; k <= hiI + upCnt; k++) accVa += rowVols[k];
+      hiI += upCnt;
+    } else {
+      let upV = 0;
+      let dnV = 0;
+      for (let k = hiI + 1; k <= hiI + upCnt; k++) upV += rowVols[k];
+      for (let k = loI - dnCnt; k < loI; k++) dnV += rowVols[k];
+      if (upV >= dnV) {
+        hiI += upCnt;
+        accVa += upV;
+      } else {
+        loI -= dnCnt;
+        accVa += dnV;
+      }
+    }
+  }
+
+  // 2. Diagonal Bid/Ask Imbalance & Stacked Imbalance Zones (>= 3 rows)
+  const ratio = Math.max(1.2, imbRatio);
+  const minSigQty = Math.max(1e-6, 0.015 * (totVol / Math.max(1, m)));
+  const maxAdjGap = step * 1.55;
+  const buyFlags = new Array<boolean>(m).fill(false);
+  const sellFlags = new Array<boolean>(m).fill(false);
+  const buyImbSet = new Set<number>();
+  const sellImbSet = new Set<number>();
+
+  for (let i = 0; i < m; i++) {
+    const [pxI, bidI, askI] = rows[i];
+    if (i >= 1) {
+      const [pxDn, bidDn] = rows[i - 1];
+      if (pxI - pxDn <= maxAdjGap && askI >= minSigQty && askI >= ratio * Math.max(bidDn, 1e-9)) {
+        buyFlags[i] = true;
+        buyImbSet.add(pxI);
+      }
+    }
+    if (i <= m - 2) {
+      const [pxUp, , askUp] = rows[i + 1];
+      if (pxUp - pxI <= maxAdjGap && bidI >= minSigQty && bidI >= ratio * Math.max(askUp, 1e-9)) {
+        sellFlags[i] = true;
+        sellImbSet.add(pxI);
+      }
+    }
+  }
+
+  const extractStacks = (flags: boolean[]): [number, number, number][] => {
+    const zones: [number, number, number][] = [];
+    let runS = -1;
+    for (let k = 0; k < m; k++) {
+      const contiguous = k > 0 && rows[k][0] - rows[k - 1][0] <= maxAdjGap;
+      if (flags[k] && (runS < 0 || contiguous)) {
+        if (runS < 0) runS = k;
+      } else {
+        if (runS >= 0 && k - runS >= stackMin) {
+          zones.push([rows[runS][0], rows[k - 1][0], k - runS]);
+        }
+        runS = flags[k] ? k : -1;
+      }
+    }
+    if (runS >= 0 && m - runS >= stackMin) {
+      zones.push([rows[runS][0], rows[m - 1][0], m - runS]);
+    }
+    return zones;
+  };
+
+  const topR = rows[m - 1];
+  const botR = rows[0];
+  const zeroTop = m >= 3 && (topR[1] === 0 || topR[2] === 0);
+  const zeroBot = m >= 3 && (botR[1] === 0 || botR[2] === 0);
+  const unfinishedTop = m >= 3 && topR[1] > 0 && topR[2] > 0;
+  const unfinishedBot = m >= 3 && botR[1] > 0 && botR[2] > 0;
+
+  let minDelta: number;
+  let maxDelta: number;
+  if (intraMinMax) {
+    minDelta = Math.min(0, intraMinMax[0], delta);
+    maxDelta = Math.max(0, intraMinMax[1], delta);
+  } else {
+    let negSum = 0;
+    let posSum = 0;
+    for (let i = 0; i < m; i++) {
+      const rd = rows[i][2] - rows[i][1];
+      if (rd < 0) negSum += rd;
+      else posSum += rd;
+    }
+    minDelta = Math.min(0, delta, Math.max(negSum, Math.min(0, delta) - 0.35 * Math.abs(negSum - Math.min(0, delta))));
+    maxDelta = Math.max(0, delta, Math.min(posSum, Math.max(0, delta) + 0.35 * Math.abs(posSum - Math.max(0, delta))));
+  }
+
+  return {
+    poc: rows[pocIdx][0],
+    vah: rows[hiI][0],
+    val: rows[loI][0],
+    vol: totVol,
+    delta,
+    deltaPct,
+    minDelta,
+    maxDelta,
+    zeroTop,
+    zeroBot,
+    unfinishedTop,
+    unfinishedBot,
+    buyImbSet,
+    sellImbSet,
+    stackedBuy: extractStacks(buyFlags),
+    stackedSell: extractStacks(sellFlags),
+  };
+}
+
 export function niceIcebergStep(price: number): number {
   if (!(price > 0)) return 0.01;
   const raw = Math.max(price * 0.00012, 1e-7);
@@ -107,7 +300,11 @@ export function calcSessionVwapBands(candles: any[]): {
       sumP2V = 0;
     }
     const tp = (Number(c.high) + Number(c.low) + Number(c.close)) / 3.0;
-    const vol = Math.max(Number(c.volUsd ?? c.volume ?? 1), 1e-6);
+    const rawBaseVol =
+      c.volBase ??
+      c.volume ??
+      (Number(c.qvol) > 0 && tp > 0 ? Number(c.qvol) / tp : (c.volUsd ?? 1));
+    const vol = Math.max(Number(rawBaseVol) || 1e-6, 1e-6);
     sumPV += tp * vol;
     sumV += vol;
     sumP2V += tp * tp * vol;

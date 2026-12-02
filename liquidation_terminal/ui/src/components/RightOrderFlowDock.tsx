@@ -173,9 +173,9 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
     void loadWhales();
   };
 
-  const ladderRows = s.ladderView.rows.slice(0, 14);
+  const ladderRows = s.ladderView.rows.slice(0, 16);
   const ladderMaxTot = useMemo(
-    () => ladderRows.reduce((m, r) => Math.max(m, r.total), 1),
+    () => ladderRows.reduce((m, r) => Math.max(m, r.total), 1e-9),
     [ladderRows],
   );
   const dom = s.domSnapshot;
@@ -191,11 +191,11 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
     <aside className="w-[332px] lg:w-[356px] shrink-0 flex flex-col bg-[#0a101d] border-l border-sky-400/[0.14] overflow-hidden select-none">
       {/* Top: Footprint Bid x Ask Ladder */}
       {s.showFpDrawer && (
-        <div className="flex flex-col border-b border-sky-400/[0.14] max-h-[235px] shrink-0">
+        <div className="flex flex-col border-b border-sky-400/[0.14] max-h-[248px] shrink-0">
           <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#0f172a]/90 border-b border-sky-400/[0.10]">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-[11px] font-bold text-[#eef4ff] tracking-tight">Footprint Bid x Ask Ladder</span>
+                <span className="text-[11px] font-bold text-[#eef4ff] tracking-tight">Footprint Bid × Ask Ladder</span>
                 <span className={`px-1.5 py-[1px] rounded text-[9px] font-bold ${
                   s.ladderView.modeLbl === "LIVE BAR"
                     ? "bg-[#00e5a8]/15 text-[#00e5a8] border border-[#00e5a8]/30"
@@ -203,11 +203,16 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                 }`}>
                   {s.ladderView.modeLbl}
                 </span>
+                {s.ladderView.vah != null && s.ladderView.val != null && (
+                  <span className="text-[9px] font-mono text-sky-300/85 tab-num truncate" title="70% Value Area [VAL — VAH]">
+                    VA {fmtPx(s.ladderView.val)}–{fmtPx(s.ladderView.vah)}
+                  </span>
+                )}
               </div>
-              <div className="text-[10px] text-[#64789c] truncate">{s.ladderView.subtitle}</div>
+              <div className="text-[10px] text-[#64789c] truncate tab-num">{s.ladderView.subtitle}</div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <span className={`font-mono text-[10.5px] font-bold ${s.liveDelta >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
+              <span className={`font-mono text-[10.5px] font-bold tab-num ${s.liveDelta >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
                 Δ {s.liveDelta >= 0 ? "+" : ""}{fmtQtyCompact(s.liveDelta)}
               </span>
               <button
@@ -221,46 +226,71 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
           </div>
 
           {s.ladderView.finNote && (
-            <div className="px-2.5 py-1 text-[10px] font-semibold bg-amber-400/10 text-amber-300 border-b border-amber-400/20">
-              {s.ladderView.finNote}
+            <div className="px-2.5 py-0.5 text-[9.5px] font-mono font-semibold bg-amber-400/10 text-amber-300 border-b border-amber-400/20 flex items-center justify-between">
+              <span>{s.ladderView.finNote}</span>
+              <span className="text-[8.5px] text-sky-300/80">300% Imb · POC ★</span>
             </div>
           )}
 
-          <div className="overflow-y-auto px-2 py-1 space-y-0.5 text-[10.5px] font-mono">
+          <div className="overflow-y-auto px-2 py-1 space-y-0.5 text-[10.5px] font-mono tab-num">
             {ladderRows.length === 0 ? (
               <div className="py-4 text-center text-[11px] text-[#64789c] font-sans">
-                Click any candle or switch Footprint to inspect bid x ask rows.
+                Click any candle or switch Footprint to inspect bid × ask rows.
               </div>
             ) : (
               ladderRows.map((row) => {
                 const bidPct = Math.round((row.bid / ladderMaxTot) * 100);
                 const askPct = Math.round((row.ask / ladderMaxTot) * 100);
-                const isPoc = row.total === ladderMaxTot;
+                const isPoc =
+                  s.ladderView.pocPrice != null
+                    ? Math.abs(row.price - s.ladderView.pocPrice) <= Math.max(s.liveFpTick * 0.3, 1e-7)
+                    : row.total === ladderMaxTot;
                 return (
                   <div
                     key={row.price}
-                    className={`grid grid-cols-[1fr_76px_1fr] items-center gap-1 px-1 py-[1.5px] rounded ${
-                      isPoc ? "bg-amber-400/10 ring-1 ring-amber-400/35" : "hover:bg-white/[0.03]"
+                    className={`grid grid-cols-[1fr_82px_1fr] items-center gap-1 px-1 py-[1.5px] rounded ${
+                      isPoc
+                        ? "bg-amber-400/12 ring-1 ring-amber-400/45"
+                        : row.inVa
+                        ? "bg-sky-400/[0.045] hover:bg-sky-400/[0.08]"
+                        : "opacity-80 hover:bg-white/[0.03]"
                     }`}
                   >
                     <div className="relative flex justify-end items-center pr-1 h-[16px] overflow-hidden rounded-sm">
                       <div
-                        className="absolute right-0 top-0 bottom-0 bg-[#ff3b6b]/25"
+                        className={`absolute right-0 top-0 bottom-0 ${row.sellImb ? "bg-[#ff3b6b]/55" : "bg-[#ff3b6b]/25"}`}
                         style={{ width: `${bidPct}%` }}
                       />
-                      <span className={`relative z-10 ${row.bid === 0 ? "text-amber-300 font-bold" : "text-[#fca5a5]"}`}>
+                      <span
+                        className={`relative z-10 ${
+                          row.sellImb
+                            ? "text-rose-100 font-extrabold underline decoration-rose-400"
+                            : row.bid === 0
+                            ? "text-amber-300 font-bold"
+                            : "text-[#fca5a5]"
+                        }`}
+                      >
                         {row.bid === 0 ? "0" : fmtQtyCompact(row.bid)}
                       </span>
                     </div>
-                    <div className={`text-center font-bold ${isPoc ? "text-amber-300" : "text-[#eef4ff]"}`}>
-                      {fmtPx(row.price)}
+                    <div className={`text-center font-bold flex items-center justify-center gap-0.5 ${isPoc ? "text-amber-300" : row.inVa ? "text-[#eef4ff]" : "text-[#9db0d1]"}`}>
+                      {row.inVa && <span className="w-[2px] h-2.5 rounded-sm bg-sky-400/80 inline-block shrink-0" />}
+                      <span>{fmtPx(row.price)}</span>
                     </div>
                     <div className="relative flex justify-start items-center pl-1 h-[16px] overflow-hidden rounded-sm">
                       <div
-                        className="absolute left-0 top-0 bottom-0 bg-[#00e5a8]/25"
+                        className={`absolute left-0 top-0 bottom-0 ${row.buyImb ? "bg-[#00e5a8]/55" : "bg-[#00e5a8]/25"}`}
                         style={{ width: `${askPct}%` }}
                       />
-                      <span className={`relative z-10 ${row.ask === 0 ? "text-amber-300 font-bold" : "text-[#6ee7b7]"}`}>
+                      <span
+                        className={`relative z-10 ${
+                          row.buyImb
+                            ? "text-emerald-100 font-extrabold underline decoration-emerald-300"
+                            : row.ask === 0
+                            ? "text-amber-300 font-bold"
+                            : "text-[#6ee7b7]"
+                        }`}
+                      >
                         {row.ask === 0 ? "0" : fmtQtyCompact(row.ask)}
                       </span>
                     </div>

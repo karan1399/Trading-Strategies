@@ -21,7 +21,7 @@ fs.rmSync(tmpDir, { recursive: true, force: true });
 // 1. Compile Tailwind CSS v4 -> LightningCSS minified bundle
 const cssInPath = path.join(uiDir, "input.css");
 const cssIn = fs.readFileSync(cssInPath, "utf8");
-const pcRes = await postcss([tailwindcss()]).process(cssIn, { from: cssInPath });
+const pcRes = await postcss([tailwindcss({ base: uiDir })]).process(cssIn, { from: cssInPath });
 const lcRes = transform({
   filename: "app.css",
   code: Buffer.from(pcRes.css),

@@ -2161,13 +2161,18 @@ def simulate_replay(
                 cts_i = int(arr["cts"][i])
                 walls = snaps[i] or []
                 px = float(arr["cl"][i])
+                htf_cts, htf_cl, htf_e = (cts_4h, [float(b["c"]) for b in bars_4h], e233_4h) if tf_sec < 14400 else (cts_d1, [float(b["c"]) for b in bars_d1], e233_d1)
+                h_idx = int(np.searchsorted(htf_cts, cts_i, side="right")) - 1 if len(htf_cts) else -1
+                htf_dir_i: int | None = None
+                if h_idx >= 234 and h_idx < len(htf_e):
+                    htf_dir_i = 1 if htf_cl[h_idx] > htf_e[h_idx] else (-1 if htf_cl[h_idx] < htf_e[h_idx] else 0)
 
                 wt_cands_i: list[dict[str, Any]] = []
                 if is_v3:
                     d, regime, poc_trap_i, raw_v3 = _extract_v3_setups_at(sym, tf_name, tf_sec, bars, arr, i, sp_frac)
                     cands_i = [(f, w, e, m == "MARKET", t, sp_p, None) for f, sp_p, w, e, m, t in raw_v3]
                     if synth_wt is not None:
-                        wt_cands_i = extract_wt_liq_cont_setups_at(sym, tf_name, tf_sec, bars, synth_wt, i, sp_frac)
+                        wt_cands_i = extract_wt_liq_cont_setups_at(sym, tf_name, tf_sec, bars, synth_wt, i, sp_frac, htf_dir=htf_dir_i)
                         for wc in wt_cands_i:
                             cands_i.append((
                                 wc["setup_type"],
@@ -2225,14 +2230,12 @@ def simulate_replay(
                         latest_setups.append(row_e)
                     continue
 
-                htf_cts, htf_cl, htf_e = (cts_4h, [float(b["c"]) for b in bars_4h], e233_4h) if tf_sec < 14400 else (cts_d1, [float(b["c"]) for b in bars_d1], e233_d1)
-                h_idx = int(np.searchsorted(htf_cts, cts_i, side="right")) - 1 if len(htf_cts) else -1
-                mtf_s = 1.0 if (h_idx >= 235 and ((d > 0 and htf_cl[h_idx] > htf_e[h_idx]) or (d < 0 and htf_cl[h_idx] < htf_e[h_idx]))) else -1.0
                 ext = [] if is_v3 else extract_1m_fp_extras(bars, arr, i, d, tf_sec)
 
                 for styp, chosen, entry, is_mkt, c_ttl, sl_p_i, wc_override in cands_i:
                     cand_regime = str(wc_override["side"]) if wc_override is not None else regime
                     cand_d = 1 if cand_regime == "long" else -1
+                    mtf_s = 0.0 if htf_dir_i is None else (1.0 if ((cand_d > 0 and htf_dir_i > 0) or (cand_d < 0 and htf_dir_i < 0)) else -1.0)
                     cand_rmult = float(wc_override["r_mult"]) if wc_override is not None else r_mult
                     cand_trail = str(wc_override["trail_rule"]) if wc_override is not None else exit_mode
                     sl_px = float(wc_override["sl"]) if wc_override is not None else entry * (1.0 - cand_d * sl_p_i)

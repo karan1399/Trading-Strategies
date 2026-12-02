@@ -234,12 +234,38 @@ export const App: React.FC = () => {
         {/* CENTER CHART + SUBPANES */}
         <main className="flex-1 min-w-0 flex flex-col relative bg-[#060913] overflow-hidden">
           {/* Borderless HUD Bar */}
-          <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#0a101d]/80 border-b border-sky-400/[0.10] text-[10.5px] font-mono z-10 shrink-0 flex-wrap">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#0a101d]/90 border-b border-sky-400/[0.11] text-[10.5px] font-mono tab-num z-10 shrink-0 flex-wrap">
+            <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
               {hoverHud?.ohlcHtml ? (
                 <span className="truncate text-[#eef4ff]" dangerouslySetInnerHTML={{ __html: hoverHud.ohlcHtml }} />
               ) : (
                 <span className="truncate text-[#9db0d1]">{s.customHudText || defaultHudSummary}</span>
+              )}
+              {hoverHud?.fpSummary && (
+                <div className="hidden md:inline-flex items-center gap-1 flex-wrap">
+                  <span className="hud-chip text-amber-300 border-amber-400/30">
+                    POC {fmtPx(hoverHud.fpSummary.poc)}
+                  </span>
+                  <span className="hud-chip text-sky-300 border-sky-400/30">
+                    VA {fmtPx(hoverHud.fpSummary.val)}–{fmtPx(hoverHud.fpSummary.vah)}
+                  </span>
+                  <span className={`hud-chip ${hoverHud.fpSummary.delta >= 0 ? "text-[#00e5a8] border-[#00e5a8]/30" : "text-[#ff3b6b] border-[#ff3b6b]/30"}`}>
+                    Δ {hoverHud.fpSummary.delta >= 0 ? "+" : ""}{hoverHud.fpSummary.delta.toFixed(1)} ({hoverHud.fpSummary.deltaPct >= 0 ? "+" : ""}{hoverHud.fpSummary.deltaPct.toFixed(1)}%)
+                  </span>
+                  <span className="hud-chip text-cyan-200 border-cyan-400/25">
+                    CumΔ {hoverHud.fpSummary.cumDelta >= 0 ? "+" : ""}{hoverHud.fpSummary.cumDelta.toFixed(1)}
+                  </span>
+                  {hoverHud.fpSummary.imbCount > 0 && (
+                    <span className="hud-chip text-violet-200 border-violet-400/35">
+                      Imb {hoverHud.fpSummary.imbCount}
+                    </span>
+                  )}
+                  {hoverHud.fpSummary.auctionTag && (
+                    <span className="hud-chip text-amber-200 border-amber-400/35">
+                      {hoverHud.fpSummary.auctionTag}
+                    </span>
+                  )}
+                </div>
               )}
               {s.highlightedLevels.length > 0 && (
                 <button

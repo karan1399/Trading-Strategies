@@ -270,7 +270,7 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
               <button
                 key={tf}
                 className={`pill-btn ${s.tf === tf ? "active" : ""}`}
-                onClick={() => { s.setTf(tf); loadAll(true); }}
+                onClick={() => { s.setTf(tf); }}
               >
                 {tf}
               </button>
@@ -291,6 +291,49 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
               </button>
             ))}
           </div>
+
+          {s.chartType !== "candles" && (
+            <>
+              <div className="lg-seg" id="fpClusterModeGrp" title="Footprint Cluster Visualization Mode">
+                {([
+                  ["bid_ask", "Bid×Ask"],
+                  ["delta_profile", "Δ Profile"],
+                  ["vol_delta", "Vol+Δ"],
+                  ["heat_ladder", "Heat"],
+                ] as const).map(([modeKey, lbl]) => (
+                  <button
+                    key={modeKey}
+                    className={`pill-btn ${s.fpClusterMode === modeKey ? "active-violet" : ""}`}
+                    onClick={() => s.setFpClusterMode(modeKey)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              <div className="lg-seg" id="fpTickMultGrp" title="Footprint Tick Aggregation Multiplier">
+                {([
+                  [0, "Auto"],
+                  [0.5, "0.5×"],
+                  [1, "1×"],
+                  [2, "2×"],
+                  [5, "5×"],
+                  [10, "10×"],
+                ] as const).map(([multVal, lbl]) => (
+                  <button
+                    key={multVal}
+                    className={`pill-btn ${s.fpTickMult === multVal ? "active" : ""}`}
+                    onClick={() => {
+                      s.setFpTickMult(multVal);
+                      setTimeout(() => loadFootprintBars(), 0);
+                    }}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
 
         {/* Derivatives & Live Microstructure Strip */}
@@ -337,10 +380,7 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
               <button
                 key={w}
                 className={`pill-btn ${s.win === w ? "active" : ""}`}
-                onClick={() => {
-                  s.setWin(w);
-                  Promise.all([loadChart(true), loadSignals(), s.chartType !== "candles" ? loadFootprintBars() : Promise.resolve()]);
-                }}
+                onClick={() => { s.setWin(w); }}
               >
                 {lbl}
               </button>
@@ -349,16 +389,42 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
 
           <div className="lg-seg" id="modGrp">
             {[1, 2, 3].map((m) => (
-              <button key={m} className={`pill-btn ${s.model === m ? "active" : ""}`} onClick={() => { s.setModel(m); loadAll(false); }}>
+              <button key={m} className={`pill-btn ${s.model === m ? "active" : ""}`} onClick={() => { s.setModel(m); }}>
                 M{m}
               </button>
             ))}
           </div>
 
           <div className="lg-seg" id="modeGrp">
-            <button className={`pill-btn ${s.mode === "coin" ? "active" : ""}`} onClick={() => { s.setMode("coin"); loadAll(false); }}>Coin (All)</button>
-            <button className={`pill-btn ${s.mode === "pair" ? "active" : ""}`} onClick={() => { s.setMode("pair"); loadAll(false); }}>Pair</button>
+            <button className={`pill-btn ${s.mode === "coin" ? "active" : ""}`} onClick={() => { s.setMode("coin"); }}>Coin (All)</button>
+            <button className={`pill-btn ${s.mode === "pair" ? "active" : ""}`} onClick={() => { s.setMode("pair"); }}>Pair</button>
           </div>
+
+          {s.chartType !== "candles" && (
+            <div className="lg-seg" id="fpAnalyticsGrp">
+              <button
+                className={`pill-btn ${s.fpShowVa ? "active" : ""}`}
+                onClick={() => s.toggleFlag("fpShowVa")}
+                title="Toggle 70% Value Area [VAL–VAH] Bracket"
+              >
+                70% VA
+              </button>
+              <button
+                className={`pill-btn ${s.fpShowImb ? "active-violet" : ""}`}
+                onClick={() => s.toggleFlag("fpShowImb")}
+                title="Toggle 300% Diagonal & Stacked Imbalance Highlights"
+              >
+                300% Imb
+              </button>
+              <button
+                className={`pill-btn ${s.fpShowFooterStats ? "active" : ""}`}
+                onClick={() => s.toggleFlag("fpShowFooterStats")}
+                title="Toggle Synchronized Footprint Footer Statistics Matrix"
+              >
+                FP Matrix
+              </button>
+            </div>
+          )}
 
           <div className="lg-seg" id="lensGrp">
             {(["both", "walls", "heat", "bands"] as const).map((ln) => (

@@ -169,11 +169,29 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
     raise RuntimeError("HTTP fetch failed")
 
 
+_FAPI_GEO_BLOCKED: bool = False
+
+
 def _binance_symbol(sym: str) -> str:
     s = sym.upper().strip()
     if s.endswith("USDT"):
         return s
     return f"{s}USDT"
+
+
+def _binance_vision_symbol(bsym: str) -> str:
+    if bsym == "XAUUSDT":
+        return "PAXGUSDT"
+    if bsym.startswith("1000") and len(bsym) > 8:
+        return bsym[4:]
+    return bsym
+
+
+def _okx_inst_id(bsym: str) -> str:
+    base = bsym[:-4] if bsym.endswith("USDT") else bsym
+    if base.startswith("1000") and len(base) > 4:
+        base = base[4:]
+    return f"{base}-USDT-SWAP"
 
 
 def fetch_binance_klines(
@@ -183,30 +201,45 @@ def fetch_binance_klines(
     start_ms: Optional[int] = None,
     end_ms: Optional[int] = None,
 ) -> List[Dict[str, float]]:
-    """Fetch paginated Binance USDT-M perp klines."""
+    """Fetch paginated Binance USDT-M perp klines, with automatic data-api.binance.vision fallback on HTTP 451."""
+    global _FAPI_GEO_BLOCKED
     bsym = _binance_symbol(symbol)
     orig_start, orig_end = start_ms, end_ms
     out: List[Dict[str, float]] = []
     cur_start, cur_end = start_ms, end_ms
     rem = limit
+    use_vision = _FAPI_GEO_BLOCKED
     while rem > 0:
         batch = min(1000, rem)
-        q = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval={interval}&limit={batch}"
+        if not use_vision:
+            q = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval={interval}&limit={batch}"
+        else:
+            vsym = _binance_vision_symbol(bsym)
+            q = f"https://data-api.binance.vision/api/v3/klines?symbol={vsym}&interval={interval}&limit={batch}"
         if cur_start is not None and cur_end is None:
             q += f"&startTime={cur_start}"
         if cur_end is not None:
             q += f"&endTime={cur_end}"
-        rows = _http_get_json(q)
+        try:
+            rows = _http_get_json(q)
+        except urllib.error.HTTPError as herr:
+            if not use_vision and herr.code in (451, 403):
+                _FAPI_GEO_BLOCKED = True
+                use_vision = True
+                continue
+            raise
         if not rows:
             break
+        scale = 0.001 if (use_vision and bsym.startswith("1000") and not _binance_vision_symbol(bsym).startswith("1000")) else 1.0
+        inv_scale = 1.0 / scale
         parsed = [
             {
                 "ts": int(r[0]) // 1000,
-                "o": float(r[1]),
-                "h": float(r[2]),
-                "l": float(r[3]),
-                "c": float(r[4]),
-                "vol_base": float(r[5]),
+                "o": float(r[1]) * inv_scale,
+                "h": float(r[2]) * inv_scale,
+                "l": float(r[3]) * inv_scale,
+                "c": float(r[4]) * inv_scale,
+                "vol_base": float(r[5]) * scale,
                 "qvol": float(r[7]),
                 "taker_buy_qvol": float(r[10]),
             }
@@ -240,31 +273,61 @@ def fetch_binance_oi(
     start_ms: Optional[int] = None,
     end_ms: Optional[int] = None,
 ) -> Dict[int, float]:
-    """Fetch Binance openInterestHist keyed by open candle ts (sec) -> OI change during bar."""
+    """Fetch Binance openInterestHist keyed by open candle ts (sec), falling back to OKX SWAP OI on HTTP 451."""
+    global _FAPI_GEO_BLOCKED
     bsym = _binance_symbol(symbol)
     raw: Dict[int, float] = {}
     cur_end = end_ms
     rem = limit + 16
+    use_okx = _FAPI_GEO_BLOCKED
+    okx_period_map = {"5m": "5m", "15m": "15m", "30m": "1H", "1h": "1H", "2h": "1H", "4h": "4H", "12h": "4H", "1d": "1D"}
     while rem > 0:
-        batch = min(500, rem)
-        q = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={bsym}&period={period}&limit={batch}"
-        if cur_end is not None:
-            q += f"&endTime={cur_end}"
-        rows = _http_get_json(q)
-        if not rows:
-            break
-        for r in rows:
-            raw[int(r["timestamp"]) // 1000] = float(r["sumOpenInterest"])
-        rem -= len(rows)
-        min_ms = min(int(r["timestamp"]) for r in rows)
-        if len(rows) < batch or (start_ms is not None and min_ms <= start_ms):
-            break
-        cur_end = min_ms - 1
+        if not use_okx:
+            batch = min(500, rem)
+            q = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={bsym}&period={period}&limit={batch}"
+            if cur_end is not None:
+                q += f"&endTime={cur_end}"
+            try:
+                rows = _http_get_json(q)
+            except urllib.error.HTTPError as herr:
+                if herr.code in (451, 403):
+                    _FAPI_GEO_BLOCKED = True
+                    use_okx = True
+                    continue
+                raise
+            if not rows:
+                break
+            for r in rows:
+                raw[int(r["timestamp"]) // 1000] = float(r["sumOpenInterest"])
+            rem -= len(rows)
+            min_ms = min(int(r["timestamp"]) for r in rows)
+            if len(rows) < batch or (start_ms is not None and min_ms <= start_ms):
+                break
+            cur_end = min_ms - 1
+        else:
+            inst_id = _okx_inst_id(bsym)
+            okx_p = okx_period_map.get(period, "15m")
+            q = f"https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId={inst_id}&period={okx_p}&limit=100"
+            if cur_end is not None:
+                q += f"&end={cur_end}"
+            resp_j = _http_get_json(q, ttl_s=15.0, timeout=4.0)
+            rows = resp_j.get("data", []) if isinstance(resp_j, dict) else []
+            if not rows:
+                break
+            for r in rows:
+                if len(r) >= 3:
+                    raw[int(r[0]) // 1000] = float(r[2])
+            rem -= len(rows)
+            min_ms = min(int(r[0]) for r in rows)
+            if len(rows) < 95 or (start_ms is not None and min_ms <= start_ms):
+                break
+            cur_end = min_ms - 1
     return raw
 
 
 def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
-    """Fetch live 24h ticker, open interest, mark price, and funding rate in parallel from Binance Futures."""
+    """Fetch live 24h ticker, open interest, mark price, and funding rate in parallel (with vision+OKX fallback on 451)."""
+    global _FAPI_GEO_BLOCKED
     from concurrent.futures import ThreadPoolExecutor
 
     bsym = _binance_symbol(symbol)
@@ -281,38 +344,74 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
     }
 
     def _safe(url: str) -> Any:
+        global _FAPI_GEO_BLOCKED
         try:
             return _http_get_json(url, ttl_s=0.8, timeout=2.5)
+        except urllib.error.HTTPError as herr:
+            if "fapi.binance.com" in url and herr.code in (451, 403):
+                _FAPI_GEO_BLOCKED = True
+            return None
         except Exception:
             return None
 
-    urls = {
-        "t24": f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={bsym}",
-        "oi": f"https://fapi.binance.com/fapi/v1/openInterest?symbol={bsym}",
-        "prem": f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={bsym}",
-    }
-    res: Dict[str, Any] = {}
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futs = {k: pool.submit(_safe, u) for k, u in urls.items()}
-        for k, f in futs.items():
-            res[k] = f.result()
+    if not _FAPI_GEO_BLOCKED:
+        urls = {
+            "t24": f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={bsym}",
+            "oi": f"https://fapi.binance.com/fapi/v1/openInterest?symbol={bsym}",
+            "prem": f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={bsym}",
+        }
+        res: Dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = {k: pool.submit(_safe, u) for k, u in urls.items()}
+            for k, f in futs.items():
+                res[k] = f.result()
 
-    t24 = res.get("t24")
-    if isinstance(t24, dict):
-        out["lastPrice"] = float(t24.get("lastPrice", 0.0) or 0.0) or None
-        out["pct24h"] = round(float(t24.get("priceChangePercent", 0.0) or 0.0), 2)
-        out["vol24hUsd"] = round(float(t24.get("quoteVolume", 0.0) or 0.0), 2)
-    oi_j = res.get("oi")
-    if isinstance(oi_j, dict):
-        out["liveOiCoin"] = float(oi_j.get("openInterest", 0.0) or 0.0) or None
-    prem = res.get("prem")
-    if isinstance(prem, dict):
-        out["markPrice"] = float(prem.get("markPrice", 0.0) or 0.0) or None
-        out["fundingRatePct"] = round(float(prem.get("lastFundingRate", 0.0) or 0.0) * 100.0, 4)
-        out["nextFundingTimeMs"] = int(prem.get("nextFundingTime", 0) or 0) or None
+        t24 = res.get("t24")
+        if isinstance(t24, dict):
+            out["lastPrice"] = float(t24.get("lastPrice", 0.0) or 0.0) or None
+            out["pct24h"] = round(float(t24.get("priceChangePercent", 0.0) or 0.0), 2)
+            out["vol24hUsd"] = round(float(t24.get("quoteVolume", 0.0) or 0.0), 2)
+        oi_j = res.get("oi")
+        if isinstance(oi_j, dict):
+            out["liveOiCoin"] = float(oi_j.get("openInterest", 0.0) or 0.0) or None
+        prem = res.get("prem")
+        if isinstance(prem, dict):
+            out["markPrice"] = float(prem.get("markPrice", 0.0) or 0.0) or None
+            out["fundingRatePct"] = round(float(prem.get("lastFundingRate", 0.0) or 0.0) * 100.0, 4)
+            out["nextFundingTimeMs"] = int(prem.get("nextFundingTime", 0) or 0) or None
+
+    if out["lastPrice"] is None:
+        vsym = _binance_vision_symbol(bsym)
+        inst_id = _okx_inst_id(bsym)
+        fb_urls = {
+            "vt24": f"https://data-api.binance.vision/api/v3/ticker/24hr?symbol={vsym}",
+            "okx_oi": f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={inst_id}",
+            "okx_fr": f"https://www.okx.com/api/v5/public/funding-rate?instId={inst_id}",
+        }
+        fb_res: Dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = {k: pool.submit(_safe, u) for k, u in fb_urls.items()}
+            for k, f in futs.items():
+                fb_res[k] = f.result()
+        vt24 = fb_res.get("vt24")
+        if isinstance(vt24, dict):
+            out["lastPrice"] = float(vt24.get("lastPrice", 0.0) or 0.0) or None
+            out["markPrice"] = out["lastPrice"]
+            out["pct24h"] = round(float(vt24.get("priceChangePercent", 0.0) or 0.0), 2)
+            out["vol24hUsd"] = round(float(vt24.get("quoteVolume", 0.0) or 0.0), 2)
+        okx_oi = fb_res.get("okx_oi")
+        if isinstance(okx_oi, dict) and okx_oi.get("data"):
+            d0 = okx_oi["data"][0]
+            out["liveOiCoin"] = float(d0.get("oiCcy", 0.0) or 0.0) or None
+            out["liveOiUsd"] = round(float(d0.get("oiUsd", 0.0) or 0.0), 2) or None
+        okx_fr = fb_res.get("okx_fr")
+        if isinstance(okx_fr, dict) and okx_fr.get("data"):
+            f0 = okx_fr["data"][0]
+            out["fundingRatePct"] = round(float(f0.get("fundingRate", 0.0) or 0.0) * 100.0, 4)
+            out["nextFundingTimeMs"] = int(f0.get("fundingTime", 0) or 0) or None
 
     ref_px = out["lastPrice"] or out["markPrice"] or 0.0
-    if out["liveOiCoin"] and ref_px > 0:
+    if out["liveOiCoin"] and ref_px > 0 and not out["liveOiUsd"]:
         out["liveOiUsd"] = round(out["liveOiCoin"] * ref_px, 2)
     return out
 
@@ -894,15 +993,18 @@ def build_liq_heatmap(
             mid, tot_usd, tb_share = births_by_bar[i]
             vol_ratio = rel_vol_arr[i] / med_bar_vol if med_bar_vol > 0 else 1.0
             u = tot_usd / w_sum
+            tb_clamped = max(0.25, min(0.75, float(tb_share)))
+            long_tilt = 0.70 + 0.60 * tb_clamped
+            short_tilt = 2.0 - long_tilt
             for lev, off, w in tiers:
                 eff_off = max(0.002, off - mmr)
                 w_adj = w * (0.85 if (lev >= 100 and vol_ratio > 2.2) else 1.0)
                 p_long = mid * (1.0 - eff_off)
                 p_short = mid * (1.0 + eff_off)
-                for target in (p_long, p_short):
-                    ri = int(round((target - lo_y) / step))
+                for target, side_tilt in ((p_long, long_tilt), (p_short, short_tilt)):
+                    ri = int(math.floor((target - lo_y) / step + 0.5))
                     if 0 <= ri < n_rows and not (lo_px <= y_center[ri] <= hi_px):
-                        cur[ri] += w_adj * u
+                        cur[ri] += (w_adj * side_tilt) * u
         mat[i] = cur
 
     tail = mat[-1]
@@ -917,6 +1019,8 @@ def build_liq_heatmap(
         candles=candles, bar_minutes=bar_minutes, max_walls=wall_cap, min_norm=wall_norm, cluster_gap_rows=3,
     )
     behavior_stats = summarize_wall_behavior(walls)
+    top_short_kl = max(key_levels["above"], key=lambda lv: lv["usd"]) if key_levels["above"] else None
+    top_long_kl = max(key_levels["below"], key=lambda lv: lv["usd"]) if key_levels["below"] else None
 
     return {
         "model": model_id,
@@ -934,10 +1038,10 @@ def build_liq_heatmap(
             "shorts": round(shorts_tot, 2),
             "total": round(longs_tot + shorts_tot, 2),
             "largestLevel": round(float(np.max(tail)) if tail.size else 0.0, 2),
-            "maxShortPrice": key_levels["above"][-1]["price"] if key_levels["above"] else None,
-            "maxShortUsd": key_levels["above"][-1]["usd"] if key_levels["above"] else None,
-            "maxLongPrice": key_levels["below"][-1]["price"] if key_levels["below"] else None,
-            "maxLongUsd": key_levels["below"][-1]["usd"] if key_levels["below"] else None,
+            "maxShortPrice": top_short_kl["price"] if top_short_kl else None,
+            "maxShortUsd": top_short_kl["usd"] if top_short_kl else None,
+            "maxLongPrice": top_long_kl["price"] if top_long_kl else None,
+            "maxLongUsd": top_long_kl["usd"] if top_long_kl else None,
         },
         "keyLevels": key_levels,
         "walls": walls,
@@ -960,10 +1064,18 @@ _GATE_QUANTO_CACHE: Dict[str, float] = {}
 _GATE_QUANTO_TS: float = 0.0
 
 
+def _bin_price_half_up(px: float, step: float) -> float:
+    """Half-up bucket rounding matching JS Math.floor(px / step + 0.5) * step."""
+    if not (step > 0):
+        return round(float(px), 8)
+    return round(math.floor(float(px) / float(step) + 0.5 + 1e-12) * float(step), 8)
+
+
 def _lookup_orderflow_liq_overlay(
     sym: str,
     tf_k: str,
     kl: List[Dict[str, Any]],
+    oi_map: Optional[Dict[int, float]] = None,
 ) -> Tuple[List[Optional[float]], List[Optional[float]], List[str]]:
     """Lookup CoinGlass real + Multi-Venue ML liquidations from DuckDB or asset orderflow bundle."""
     n = len(kl)
@@ -1033,8 +1145,8 @@ def _lookup_orderflow_liq_overlay(
                                 float(c.get("taker_buy_qvol", 0.0)) / max(float(c["c"]), 1e-9)
                             ),
                             "tbv_qvol": float(c.get("taker_buy_qvol", 0.0)),
-                            "oi": float(c.get("oi", c.get("oi_coin", 0.0)) or 0.0),
-                            "oi_coin": float(c.get("oi_coin", c.get("oi", 0.0)) or 0.0),
+                            "oi": float((oi_map or {}).get(int(c["ts"]), c.get("oi", c.get("oi_coin", 0.0))) or 0.0),
+                            "oi_coin": float((oi_map or {}).get(int(c["ts"]), c.get("oi_coin", c.get("oi", 0.0))) or 0.0),
                         }
                         for c in kl
                     ],
@@ -1380,7 +1492,7 @@ def detect_iceberg_episodes(
         if t_ms <= 0 or px <= 0 or qty <= 0 or side not in ("buy", "sell"):
             continue
         usd = px * qty
-        bpx = round(round(px / bin_step) * bin_step, 8)
+        bpx = _bin_price_half_up(px, bin_step)
         buckets.setdefault((side, bpx), []).append({"t": t_ms, "px": px, "qty": qty, "usd": usd})
 
     out: List[Dict[str, Any]] = []
@@ -1424,7 +1536,7 @@ def detect_iceberg_episodes(
             cv = (std_clip / mean_clip) if mean_clip > 0 else 1.0
             hidden_mult = round(tot_usd / depth_usd, 2) if depth_usd > 0 else 0.0
 
-            is_reload = hidden_mult >= 1.5 or (len(ep) >= 12 and cv <= 0.55)
+            is_reload = hidden_mult >= 1.25 or (len(ep) >= 12 and cv <= 0.55)
             is_uniform = cv <= 0.65
             is_absorb = len(ep) >= 8
             if not (is_reload or is_uniform or is_absorb):
@@ -1631,7 +1743,7 @@ def _fetch_multi_venue_market_data(
         for v, bmap in raw_books.items():
             for sk in ("buy", "sell"):
                 for px, _qty, usd in bmap[sk]:
-                    bk = round(round(px / bin_step) * bin_step, 8)
+                    bk = _bin_price_half_up(px, bin_step)
                     k = (sk, bk)
                     depth_maps[v][k] = depth_maps[v].get(k, 0.0) + usd
 
@@ -1733,7 +1845,7 @@ def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any
         for venue, bmap in raw_books.items():
             for sk in ("buy", "sell"):
                 for px, qty, usd in bmap[sk]:
-                    bpx = round(round(px / bin_step) * bin_step, 8)
+                    bpx = _bin_price_half_up(px, bin_step)
                     row = buckets.setdefault((sk, bpx), {"bnUsd": 0.0, "okxUsd": 0.0, "bybUsd": 0.0, "gtUsd": 0.0, "totalUsd": 0.0, "totalQty": 0.0})
                     v_key = {"binance": "bnUsd", "okx": "okxUsd", "bybit": "bybUsd", "gate": "gtUsd"}[venue]
                     row[v_key] += usd
@@ -2042,6 +2154,8 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
                 opt_t = parts[3].upper()
                 oi = float(r.get("openInterest") or 0.0)
                 iv_dec = float(r.get("markIv") or 0.0)
+                if iv_dec > 5.0:
+                    iv_dec = iv_dec / 100.0
                 und = float(r.get("underlyingPrice") or 0.0)
                 if exp_ms and strike > 0 and oi > 0 and iv_dec > 0 and und > 0 and opt_t in ("C", "P"):
                     legs.append({"strike": strike, "type": opt_t, "expMs": exp_ms, "oi": oi, "ivDec": iv_dec, "und": und, "src": "bybit"})
@@ -2090,7 +2204,7 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
             return 0.0
         d1 = (np.log(s_px / v_k) + v_half_var) / v_iv_sqt
         gm = np.exp(-0.5 * d1 * d1) * (inv_sqrt_2pi / (s_px * v_iv_sqt))
-        return float(np.dot(v_signed_oi, gm))
+        return float(np.dot(v_signed_oi, gm)) * (0.01 * s_px * s_px)
 
     gamma_flip: Optional[float] = None
     lo_f, hi_f, steps_f = 0.70, 1.30, 100
@@ -2218,7 +2332,7 @@ def build_chart_payload(
     synth_wt = predict_tf_direct_liquidations(
         kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
     )
-    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl)
+    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
 
     y = res["_y"]
     mat = res["_mat"]
@@ -2259,9 +2373,12 @@ def build_chart_payload(
     for i, c in enumerate(kl):
         qv = float(c.get("qvol", 0.0))
         tbv = float(c.get("taker_buy_qvol", 0.0))
+        v_base = float(c.get("vol", 0.0))
         delta = 2.0 * tbv - qv
         cvd += delta
         mid = (c["o"] + c["h"] + c["l"] + c["c"]) / 4.0
+        if v_base <= 0.0 and mid > 0.0 and qv > 0.0:
+            v_base = qv / mid
         amp = ((c["h"] - c["l"]) / max(c["l"], 1e-12)) * 100.0
         l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
         s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
@@ -2280,6 +2397,8 @@ def build_chart_payload(
                 "low": c["l"],
                 "close": c["c"],
                 "qvol": round(qv, 1),
+                "volBase": round(v_base, 6),
+                "takerBuyQvol": round(tbv, 1),
                 "ampPct": round(amp, 2),
                 "doiUsd": round(float(dois[i]) * mid, 1),
                 "sweptLongUsd": round(float(swept_long[i]), 1),
@@ -2360,9 +2479,7 @@ def build_multi_tf_confluence(
     last_px = 0.0
     for tf_k, win_k in specs:
         bar_min = TF_MINUTES[tf_k]
-        bars = max(48, min(1500, int(round(WINDOW_DAYS[win_k] * 1440.0 / bar_min))))
-        kl = fetch_binance_klines(sym, tf_k, bars)
-        oi = fetch_binance_oi(sym, tf_k, bars)
+        kl, oi, _ = load_hybrid_klines_and_oi(sym, tf_k, win_k)
         res = build_liq_heatmap(kl, oi, bar_minutes=bar_min, model_id=model_id, mode=mode)
         last_px = res["lastPrice"]
         act = [w for w in res["walls"] if w["status"] == "ACTIVE"]

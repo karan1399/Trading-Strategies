@@ -2,7 +2,9 @@ import { create } from "zustand";
 import {
   DomSnapshot,
   FpBarEntry,
+  FpClusterMode,
   FpSignal,
+  FpTickMult,
   GexPayload,
   HighlightedLevel,
   HitLevelRecord,
@@ -17,11 +19,25 @@ import { playBigLiqChime } from "../services/audioAlerts";
 
 export type VenueFilter = "all" | "binance" | "okx" | "bybit" | "gate";
 
+export interface LadderViewRow {
+  price: number;
+  bid: number;
+  ask: number;
+  delta: number;
+  total: number;
+  buyImb?: boolean;
+  sellImb?: boolean;
+  inVa?: boolean;
+}
+
 export interface LadderViewState {
   modeLbl: string;
   subtitle: string;
   finNote: string | null;
-  rows: { price: number; bid: number; ask: number; delta: number; total: number }[];
+  pocPrice?: number | null;
+  vah?: number | null;
+  val?: number | null;
+  rows: LadderViewRow[];
 }
 
 export interface TerminalState {
@@ -34,6 +50,12 @@ export interface TerminalState {
   sensitivity: "low" | "med" | "high";
   heatPalette: "deepcharts" | "neon" | "classic";
   chartType: "candles" | "footprint" | "fp_liq";
+  fpClusterMode: FpClusterMode;
+  fpTickMult: FpTickMult;
+  fpImbRatio: number;
+  fpShowVa: boolean;
+  fpShowImb: boolean;
+  fpShowFooterStats: boolean;
   subMode: "all" | "liqs" | "wt" | "oicvd" | "off";
 
   showProfile: boolean;
@@ -61,7 +83,18 @@ export interface TerminalState {
   conf: any;
   sigData: any;
   liveEngine: any;
-  fpData: { fpTick: number; fpSource: string; coveredBars?: number; bars: Record<string, FpBarEntry> } | null;
+  fpData: {
+    fpTick: number;
+    baseFpTick?: number;
+    tickMult?: number;
+    fpSource: string;
+    coveredBars?: number;
+    formingBarTs?: number;
+    lastAggId?: number;
+    lastTradeTsMs?: number;
+    formingIsExactAgg?: boolean;
+    bars: Record<string, FpBarEntry>;
+  } | null;
   liveStats: any;
   domSnapshot: DomSnapshot | null;
   gexData: GexPayload | null;
@@ -73,6 +106,8 @@ export interface TerminalState {
   lastEma89: number | null;
   lastEma233: number | null;
   liveDelta: number;
+  liveMinDelta: number;
+  liveMaxDelta: number;
   liveFpTick: number;
   ladderView: LadderViewState;
 
@@ -131,8 +166,10 @@ export interface TerminalState {
   setSens: (sens: "low" | "med" | "high") => void;
   setHeatPalette: (p: "deepcharts" | "neon" | "classic") => void;
   setChartType: (ct: "candles" | "footprint" | "fp_liq") => void;
+  setFpClusterMode: (m: FpClusterMode) => void;
+  setFpTickMult: (mult: FpTickMult) => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
-  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode") => void;
+  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
   setSideTab: (tab: "liq" | "ice" | "dom" | "whales") => void;
   setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "live") => void;
   setDrawerTall: (tall: boolean) => void;
@@ -171,6 +208,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   sensitivity: "med",
   heatPalette: "deepcharts",
   chartType: "candles",
+  fpClusterMode: "bid_ask",
+  fpTickMult: 0,
+  fpImbRatio: 3.0,
+  fpShowVa: true,
+  fpShowImb: true,
+  fpShowFooterStats: true,
   subMode: "all",
 
   showProfile: true,
@@ -210,6 +253,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   lastEma89: null,
   lastEma233: null,
   liveDelta: 0,
+  liveMinDelta: 0,
+  liveMaxDelta: 0,
   liveFpTick: 0.05,
   ladderView: { modeLbl: "LIVE BAR", subtitle: "Live @aggTrade + Parquet", finNote: null, rows: [] },
 
@@ -280,10 +325,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       iceSeeded: false,
       whalesData: null,
       liveDelta: 0,
+      liveMinDelta: 0,
+      liveMaxDelta: 0,
       ladderView: { modeLbl: "LIVE BAR", subtitle: `${clean} loading ladder...`, finNote: null, rows: [] },
     });
   },
-  setTf: (tf) => set({ tf, replayBarIdx: -1, fpData: null }),
+  setTf: (tf) => set({ tf, replayBarIdx: -1, fpData: null, liveDelta: 0, liveMinDelta: 0, liveMaxDelta: 0 }),
   setWin: (win) => set({ win, replayBarIdx: -1, fpData: null }),
   setModel: (model) => set({ model }),
   setMode: (mode) => set({ mode }),
@@ -294,6 +341,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     chartType,
     subMode: chartType === "fp_liq" && s.subMode === "off" ? "all" : s.subMode,
   })),
+  setFpClusterMode: (fpClusterMode) => set({ fpClusterMode }),
+  setFpTickMult: (fpTickMult) => set({ fpTickMult }),
   setSubMode: (subMode) => set({ subMode }),
   toggleFlag: (key) => set((s) => {
     const next = !s[key];
