@@ -1,6 +1,7 @@
 import { useTerminalStore } from "../store/terminalStore";
-import { FpBarEntry, LiqTapeEvent } from "../types/terminal";
-import { binPriceHalfUp, computeLadderAnalytics, fmtPx, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
+import { FpBarEntry, LiqTapeEvent, SweepZonePrediction } from "../types/terminal";
+import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
+import { notifyBrowserSweep, playSweepRadarChime } from "./audioAlerts";
 
 const OKX_CTVAL_FALLBACK: Record<string, number> = {
   BTC: 0.01, ETH: 0.1, SOL: 1, XRP: 100, DOGE: 1000, ADA: 100,
@@ -959,6 +960,109 @@ export async function loadGexLevels() {
   } catch {}
 }
 
+let sweepTimingAbort: AbortController | null = null;
+let sweepRadarAbort: AbortController | null = null;
+const _alertedSweepStages = new Map<string, number>();
+
+export function evaluateSweepZoneAlerts(nowMs: number = Date.now()) {
+  const s = useTerminalStore.getState();
+  if (!s.sweepAlertsOn) return;
+  const leadSec = Number(s.sweepAlertLeadMin || 30) * 60;
+
+  const checkCandidate = (sym: string, z: SweepZonePrediction, compMs: number, baseSpot: number, liveSpot: number | null) => {
+    const remSec = computeLiveZoneCountdownSec(z, compMs, baseSpot, liveSpot, s.sweepTimerMode, nowMs);
+    const bucketKey = `${sym}:${z.side}:${Math.round(z.wall_price * 100) / 100}`;
+
+    if (remSec === 0) {
+      const kNow = `${bucketKey}:NOW`;
+      const prev = _alertedSweepStages.get(kNow) || 0;
+      if (nowMs - prev > 15 * 60 * 1000) {
+        _alertedSweepStages.set(kNow, nowMs);
+        playSweepRadarChime("sweeping_now", z.side, s.soundAlertsOn, false);
+        const title = `⚡ ${sym} SWEEPING ${z.side.toUpperCase()} ZONE NOW`;
+        const sub = `$${fmtPx(z.zone_low)}–$${fmtPx(z.zone_high)} (${fmtUsd(z.zone_usd)}) · Check 1m Footprint!`;
+        notifyBrowserSweep(title, sub);
+        useTerminalStore.setState((cur) => ({
+          hitToasts: [{ id: `${kNow}:${nowMs}`, title, subtitle: sub, side: z.side }, ...cur.hitToasts].slice(0, 4),
+        }));
+      }
+      return;
+    }
+
+    if (remSec <= leadSec && z.sweep_prob["4h"] >= 0.28) {
+      const kPre = `${bucketKey}:PRE`;
+      const prev = _alertedSweepStages.get(kPre) || 0;
+      if (nowMs - prev > 20 * 60 * 1000) {
+        _alertedSweepStages.set(kPre, nowMs);
+        playSweepRadarChime("warning", z.side, s.soundAlertsOn, false);
+        const title = `⏱ ${sym} ${z.side.toUpperCase()} SWEEP IN ~${fmtReverseTimer(remSec)}`;
+        const sub = `Zone $${fmtPx(z.zone_low)}–$${fmtPx(z.zone_high)} (${fmtUsd(z.zone_usd)}) · P(4h)=${Math.round(z.sweep_prob["4h"] * 100)}%`;
+        notifyBrowserSweep(title, sub);
+        useTerminalStore.setState((cur) => ({
+          hitToasts: [{ id: `${kPre}:${nowMs}`, title, subtitle: sub, side: z.side }, ...cur.hitToasts].slice(0, 4),
+        }));
+      }
+    }
+  };
+
+  if (s.sweepTiming?.ok) {
+    const st = s.sweepTiming;
+    for (const z of [...st.short_walls_above.slice(0, 1), ...st.long_walls_below.slice(0, 1)]) {
+      checkCandidate(s.sym, z, st.computed_at_ms, st.spot_price, s.livePrice);
+    }
+  }
+  if (s.sweepRadar?.items?.length) {
+    for (const item of s.sweepRadar.items) {
+      if (item.sym === s.sym) continue;
+      checkCandidate(item.sym, item.hottest_zone, item.computed_at_ms, item.spot_price, null);
+    }
+  }
+}
+
+export async function loadSweepTiming() {
+  const s = useTerminalStore.getState();
+  if (sweepTimingAbort) sweepTimingAbort.abort();
+  sweepTimingAbort = new AbortController();
+  const reqSym = s.sym;
+  try {
+    const url =
+      `/api/liq/sweep-timing?sym=${encodeURIComponent(reqSym)}` +
+      `&tf=${encodeURIComponent(s.tf)}&window=${encodeURIComponent(s.win)}` +
+      `&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
+    const resp = await fetch(url, { signal: sweepTimingAbort.signal });
+    const j = await resp.json();
+    if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+      useTerminalStore.setState({ sweepTiming: j });
+      evaluateSweepZoneAlerts();
+      _chartHooks?.onRedrawOverlay();
+    }
+  } catch {}
+}
+
+export async function loadSweepRadar() {
+  const s = useTerminalStore.getState();
+  if (sweepRadarAbort) sweepRadarAbort.abort();
+  sweepRadarAbort = new AbortController();
+  useTerminalStore.setState({ sweepRadarLoading: true });
+  try {
+    const symsSet = new Set(["BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "BNB", "AVAX", s.sym]);
+    const symsParam = Array.from(symsSet).slice(0, 10).join(",");
+    const url = `/api/liq/sweep-radar?syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
+    const resp = await fetch(url, { signal: sweepRadarAbort.signal });
+    const j = await resp.json();
+    if (j?.ok) {
+      useTerminalStore.setState({ sweepRadar: j, sweepRadarLoading: false });
+      evaluateSweepZoneAlerts();
+    } else {
+      useTerminalStore.setState({ sweepRadarLoading: false });
+    }
+  } catch (err: any) {
+    if (err?.name !== "AbortError") {
+      useTerminalStore.setState({ sweepRadarLoading: false });
+    }
+  }
+}
+
 export async function loadAll(fit = false) {
   const s = useTerminalStore.getState();
   if (!s.data) clearRealtimeBuffers();
@@ -966,7 +1070,7 @@ export async function loadAll(fit = false) {
   connectWs();
   connectMultiLiqWs();
   const tasks: Promise<any>[] = [
-    loadChart(fit),
+    loadChart(fit).then(() => loadSweepTiming()),
     loadSignals(),
     loadConfluence(),
     loadLiveEngine(),
@@ -977,6 +1081,9 @@ export async function loadAll(fit = false) {
     loadGexLevels(),
     loadFootprintBars(),
   ];
+  if (!s.sweepRadar && !s.sweepRadarLoading) {
+    tasks.push(loadSweepRadar());
+  }
   await Promise.all(tasks);
 }
 

@@ -243,7 +243,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
         qs = parse_qs(parsed.query)
-        sym = qs.get("sym", ["SOL"])[0].upper().strip()
+        sym = qs.get("sym", qs.get("symbol", ["SOL"]))[0].upper().strip()
         if not SYM_RE.match(sym):
             self._send_json(400, {"ok": False, "error": f"Invalid symbol: {sym}"})
             return
@@ -463,6 +463,72 @@ class LiqHandler(BaseHTTPRequestHandler):
                     ("gex", sym),
                     ttl_s=25.0,
                     builder=lambda: fetch_live_gex_levels(sym=sym),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/sweep-timing":
+            from liquidation_terminal.server.inhouse_sweep_hazard import fetch_live_sweep_timing
+
+            tf = qs.get("tf", ["15m"])[0].lower().strip()
+            win = qs.get("window", ["7d"])[0].lower().strip()
+            mode = qs.get("mode", ["coin"])[0].lower().strip()
+            try:
+                model = int(qs.get("model", ["1"])[0])
+            except ValueError:
+                model = 1
+            if tf not in TF_MINUTES:
+                tf = "15m"
+            if win not in WINDOW_DAYS:
+                win = "7d"
+            if model not in MODEL_SPECS:
+                model = 1
+            if mode not in ("coin", "pair"):
+                mode = "coin"
+
+            try:
+                def _build_st():
+                    cp = CACHE.get_or_build(
+                        ("chart", sym, tf, win, model, mode),
+                        ttl_s=8.0,
+                        builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
+                    )
+                    return fetch_live_sweep_timing(sym=sym, chart_payload=cp)
+
+                payload = CACHE.get_or_build(
+                    ("sweep-timing", sym, tf, win, model, mode),
+                    ttl_s=8.0,
+                    builder=_build_st,
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/sweep-radar":
+            from liquidation_terminal.server.inhouse_sweep_hazard import DEFAULT_RADAR_SYMS, fetch_multi_asset_sweep_radar
+
+            raw_syms = qs.get("syms", [",".join(DEFAULT_RADAR_SYMS)])[0]
+            syms_list = [x.strip().upper() for x in raw_syms.split(",") if x.strip() and SYM_RE.match(x.strip().upper())][:12]
+            if not syms_list:
+                syms_list = list(DEFAULT_RADAR_SYMS)
+            mode = qs.get("mode", ["coin"])[0].lower().strip()
+            if mode not in ("coin", "pair"):
+                mode = "coin"
+            try:
+                model = int(qs.get("model", ["1"])[0])
+            except ValueError:
+                model = 1
+            if model not in MODEL_SPECS:
+                model = 1
+
+            try:
+                payload = CACHE.get_or_build(
+                    ("sweep-radar", tuple(syms_list), model, mode),
+                    ttl_s=15.0,
+                    builder=lambda: fetch_multi_asset_sweep_radar(syms=syms_list, model_id=model, mode=mode),
                 )
                 self._send_json(200, payload)
             except Exception as exc:

@@ -334,6 +334,90 @@ export interface HitToast {
   side: string;
 }
 
+export interface SweepZonePrediction {
+  side: "short" | "long";
+  wall_price: number;
+  zone_low: number;
+  zone_high: number;
+  zone_usd: number;
+  dist_pct: number;
+  edge_dist_pct: number;
+  barrier_sigma: number;
+  wall_norm: number;
+  salience: number;
+  sweep_prob: {
+    "30m": number;
+    "1h": number;
+    "2h": number;
+    "4h": number;
+    "12h": number;
+    "24h": number;
+  };
+  gbm_physics_prob: Record<string, number>;
+  hazard_multiplier_vs_physics: number;
+  hazard_regime: "IMMINENT_SWEEP" | "RED_ALERT_IGNITED" | "ELEVATED_HAZARD" | "NEUTRAL_DIFFUSIVE" | "DORMANT_CUSHIONED" | string;
+  urgency_score: number;
+  eta_countdown_sec: number;
+  danger_window_sec: number;
+  target_hit_ts_ms: number;
+  danger_open_ts_ms: number;
+  first_sweep_win_prob?: number;
+  eta_hours: {
+    p25: number;
+    median_p50: number;
+    p75: number;
+    conditional_24h_median: number;
+  };
+  expected_post_sweep_base: {
+    reversal_prior_pct: number;
+    cascade_prior_pct: number;
+    note: string;
+  };
+  top_drivers: string[];
+}
+
+export interface SweepDualRace {
+  short_wall_price: number;
+  long_wall_price: number;
+  martingale_short_first_prob: number;
+  forensic_short_first_prob: number;
+  forensic_long_first_prob: number;
+  favored_first_sweep: "SHORT_WALL_ABOVE" | "LONG_WALL_BELOW" | string;
+}
+
+export interface SweepTimingPayload {
+  ok: boolean;
+  symbol: string;
+  computed_at_ms: number;
+  as_of_ts: number;
+  as_of_utc: string;
+  spot_price: number;
+  bar_sigma_15m_pct: number;
+  utc_session_clock_multiplier: number;
+  hottest_zone: SweepZonePrediction | null;
+  short_walls_above: SweepZonePrediction[];
+  long_walls_below: SweepZonePrediction[];
+  dual_wall_first_passage_race: SweepDualRace | null;
+}
+
+export interface SweepRadarItem {
+  sym: string;
+  spot_price: number;
+  computed_at_ms: number;
+  utc_session_clock_multiplier: number;
+  hottest_zone: SweepZonePrediction;
+  short_top: SweepZonePrediction | null;
+  long_top: SweepZonePrediction | null;
+  dual_race: SweepDualRace | null;
+}
+
+export interface SweepRadarPayload {
+  ok: boolean;
+  generated_at_ms: number;
+  count: number;
+  items: SweepRadarItem[];
+}
+
 export const SYMBOLS = [
   "BTC", "ETH", "SOL", "XAU", "XRP",
   "BNB", "DOGE", "ADA", "AVAX", "LINK",

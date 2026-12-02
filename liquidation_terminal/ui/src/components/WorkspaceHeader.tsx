@@ -470,6 +470,14 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
           <button id="iceBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showIcebergs ? "active-violet" : ""}`} onClick={() => s.toggleFlag("showIcebergs")}>Icebergs: {s.showIcebergs ? "ON" : "OFF"}</button>
           <button id="whalesBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showWhaleOrders ? "active" : ""}`} onClick={() => s.toggleFlag("showWhaleOrders")}>Whales: {s.showWhaleOrders ? "ON" : "OFF"}</button>
           <button
+            id="sweepTimerBtn"
+            className={`pill-btn border border-amber-400/25 ${s.showSweepTimers ? "active" : ""}`}
+            onClick={() => s.toggleFlag("showSweepTimers")}
+            title="Toggle Predicted Heatmap Sweep Zones & Live Reverse Countdown Timers (T)"
+          >
+            Sweep ⏱: {s.showSweepTimers ? "ON" : "OFF"}
+          </button>
+          <button
             id="subBtn"
             className={`pill-btn border border-sky-400/[0.12] ${s.subMode !== "off" ? "active" : ""}`}
             onClick={() => {

@@ -6,9 +6,11 @@ import {
   calcSessionVwapBands,
   ComputedLadderMetrics,
   computeLadderAnalytics,
+  computeLiveZoneCountdownSec,
   fmtFpCell,
   fmtPx,
   fmtQtyCompact,
+  fmtReverseTimer,
   fmtUsd,
   roundThrUi,
 } from "../utils/formatters";
@@ -1204,6 +1206,117 @@ export function mountLegendCharts(
                     ctx.restore();
                   }
                 }
+
+                // 9. Predicted Heatmap Sweep Zones & Live Reverse Countdown Timers
+                if (s.showSweepTimers && s.sweepTiming?.ok && s.replayBarIdx < 0) {
+                  const stPay = s.sweepTiming;
+                  const nowMs = Date.now();
+                  const rankRem = (z: any) =>
+                    computeLiveZoneCountdownSec(z, stPay.computed_at_ms, stPay.spot_price, s.livePrice, s.sweepTimerMode, nowMs);
+                  const zoneTargets = [
+                    ...[...(stPay.short_walls_above || [])].sort((a, b) => rankRem(a) - rankRem(b)).slice(0, 1),
+                    ...[...(stPay.long_walls_below || [])].sort((a, b) => rankRem(a) - rankRem(b)).slice(0, 1),
+                  ];
+                  if (zoneTargets.length) {
+                    ctx.save();
+                    ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+                    ctx.textBaseline = "middle";
+                    for (const z of zoneTargets) {
+                      const yCent = p2y(z.wall_price);
+                      if (yCent === null || yCent < 8 || yCent > overlayMaxY - 8) continue;
+                      const yHi = p2y(z.zone_high) ?? yCent - 6;
+                      const yLo = p2y(z.zone_low) ?? yCent + 6;
+                      const bandTop = Math.max(4, Math.min(yHi, yLo));
+                      const bandBot = Math.min(overlayMaxY - 4, Math.max(yHi, yLo));
+                      const bandH = Math.max(5, bandBot - bandTop);
+                      const bandX0 = Math.max(14, Math.round(wallMaxX * 0.54));
+                      const bandW = Math.max(40, wallMaxX - bandX0);
+
+                      const remSec = computeLiveZoneCountdownSec(
+                        z,
+                        stPay.computed_at_ms,
+                        stPay.spot_price,
+                        s.livePrice,
+                        s.sweepTimerMode,
+                        nowMs,
+                      );
+                      const isShort = z.side === "short";
+                      const isUrgent = remSec <= 1800 || z.hazard_regime === "IMMINENT_SWEEP" || z.hazard_regime === "RED_ALERT_IGNITED";
+                      const mainCol = remSec === 0 ? "#fbbf24" : isUrgent ? "#f59e0b" : isShort ? "#00e5a8" : "#ff3b6b";
+                      const fillRgba = remSec === 0
+                        ? "rgba(251, 191, 36, 0.20)"
+                        : isShort
+                          ? "rgba(0, 229, 168, 0.09)"
+                          : "rgba(255, 59, 107, 0.09)";
+                      const borderRgba = remSec === 0
+                        ? "rgba(251, 191, 36, 0.85)"
+                        : isUrgent
+                          ? "rgba(245, 158, 11, 0.72)"
+                          : isShort
+                            ? "rgba(0, 229, 168, 0.52)"
+                            : "rgba(255, 59, 107, 0.52)";
+
+                      // Shaded heatmap sweep zone band + centroid target beam
+                      ctx.fillStyle = fillRgba;
+                      ctx.fillRect(bandX0, bandTop, bandW, bandH);
+                      ctx.strokeStyle = borderRgba;
+                      ctx.lineWidth = isUrgent ? 1.2 : 0.9;
+                      ctx.strokeRect(bandX0, bandTop, bandW, bandH);
+
+                      ctx.setLineDash([5, 3]);
+                      ctx.beginPath();
+                      ctx.moveTo(bandX0, yCent);
+                      ctx.lineTo(wallMaxX, yCent);
+                      ctx.stroke();
+                      ctx.setLineDash([]);
+
+                      const cdTxt = fmtReverseTimer(remSec);
+                      const p4Pct = Math.round((z.sweep_prob?.["4h"] ?? 0) * 100);
+                      const firstTag = z.first_sweep_win_prob != null && z.first_sweep_win_prob >= 0.55
+                        ? ` · ${Math.round(z.first_sweep_win_prob * 100)}% 1ST`
+                        : "";
+                      const compact = wallMaxX < 520;
+                      const lbl = compact
+                        ? `⏱ ${isShort ? "S-SWEEP" : "L-SWEEP"} $${fmtPx(z.wall_price)} · ${cdTxt}`
+                        : `⏱ ${isShort ? "SHORT" : "LONG"} SWEEP $${fmtPx(z.wall_price)} · ${cdTxt} · P4h ${p4Pct}%${firstTag}`;
+
+                      const tw = ctx.measureText(lbl).width;
+                      const boxW = tw + 14;
+                      const boxH = 17;
+                      const tx = Math.max(12, Math.min(wallMaxX - boxW - 12, bandX0 + 6));
+
+                      let pillY = yCent;
+                      for (let stepTry = 0; stepTry < 8; stepTry++) {
+                        if (!boxesOverlap(tx, tx + boxW, pillY, boxH / 2 + 1, 4, 2)) break;
+                        const delta = (Math.floor(stepTry / 2) + 1) * 19;
+                        pillY = stepTry % 2 === 0 ? yCent - delta : yCent + delta;
+                      }
+                      if (pillY < 10 || pillY > overlayMaxY - 10) continue;
+                      usedBeamBoxes.push({ x0: tx, x1: tx + boxW, y: pillY, halfH: boxH / 2 + 1 });
+
+                      if (Math.abs(pillY - yCent) > 2) {
+                        ctx.strokeStyle = mainCol;
+                        ctx.lineWidth = 0.85;
+                        ctx.beginPath();
+                        ctx.moveTo(tx - 5, yCent);
+                        ctx.lineTo(tx, pillY);
+                        ctx.stroke();
+                      }
+
+                      ctx.fillStyle = "rgba(6, 9, 19, 0.96)";
+                      ctx.beginPath();
+                      ctx.roundRect(tx, pillY - boxH / 2, boxW, boxH, 4);
+                      ctx.fill();
+                      ctx.strokeStyle = mainCol;
+                      ctx.lineWidth = isUrgent ? 1.35 : 1.0;
+                      ctx.stroke();
+                      ctx.fillStyle = mainCol;
+                      ctx.textAlign = "left";
+                      ctx.fillText(lbl, tx + 7, pillY + 0.5);
+                    }
+                    ctx.restore();
+                  }
+                }
                 ctx.restore();
               });
             },
@@ -1538,6 +1651,9 @@ export function mountLegendCharts(
       st.whalesData !== prev.whalesData ||
       st.whalesFilter !== prev.whalesFilter ||
       st.whalesMinUsd !== prev.whalesMinUsd ||
+      st.showSweepTimers !== prev.showSweepTimers ||
+      st.sweepTiming !== prev.sweepTiming ||
+      st.sweepTimerMode !== prev.sweepTimerMode ||
       st.showGex !== prev.showGex ||
       st.gexData !== prev.gexData ||
       st.enabledSigTypes !== prev.enabledSigTypes ||

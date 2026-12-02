@@ -321,3 +321,49 @@ export function calcSessionVwapBands(candles: any[]): {
 export function makeLevelKey(sym: string, side: string, price: number): string {
   return `${sym.toUpperCase()}:${side.toLowerCase()}:${Number(price).toFixed(4)}`;
 }
+
+export function computeLiveZoneCountdownSec(
+  zone: {
+    side: "short" | "long";
+    wall_price: number;
+    zone_low: number;
+    zone_high: number;
+    eta_countdown_sec: number;
+    danger_window_sec: number;
+  },
+  computedAtMs: number,
+  baseSpot: number,
+  liveSpot: number | null | undefined,
+  timerMode: "median" | "danger" = "median",
+  nowMs: number = Date.now(),
+): number {
+  const curSpot = liveSpot && Number.isFinite(liveSpot) && liveSpot > 0 ? liveSpot : baseSpot;
+  // If live price has entered or pierced the heatmap zone, sweep is actively executing right now (0s)!
+  if (zone.side === "short" && curSpot >= zone.zone_low) return 0;
+  if (zone.side === "long" && curSpot <= zone.zone_high) return 0;
+
+  const rawBaseSec = timerMode === "danger" ? zone.danger_window_sec : zone.eta_countdown_sec;
+  const initGap = Math.max(Math.abs(zone.wall_price - baseSpot), baseSpot * 0.0005);
+  const liveGap = Math.max(Math.abs(zone.wall_price - curSpot), 0);
+  // First-passage hitting time scales super-linearly with remaining barrier distance
+  const distRatio = Math.min(2.2, Math.max(0.06, liveGap / initGap));
+  const scaledSec = rawBaseSec * Math.pow(distRatio, 1.55);
+  const elapsedSec = Math.max(0, (nowMs - (computedAtMs || nowMs)) / 1000);
+  return Math.max(5, Math.round(scaledSec - elapsedSec));
+}
+
+export function fmtReverseTimer(remSec: number): string {
+  if (!Number.isFinite(remSec) || remSec <= 0) return "SWEEPING NOW";
+  const s = Math.floor(remSec);
+  if (s >= 86400) {
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${d}d ${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m`;
+  }
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+

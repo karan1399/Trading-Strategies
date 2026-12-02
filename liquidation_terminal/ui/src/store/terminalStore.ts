@@ -12,6 +12,8 @@ import {
   IcebergOrderEvent,
   LadderPreview,
   LiqTapeEvent,
+  SweepRadarPayload,
+  SweepTimingPayload,
   WhalesPayload,
 } from "../types/terminal";
 import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
@@ -63,13 +65,14 @@ export interface TerminalState {
   showSignals: boolean;
   showIcebergs: boolean;
   showWhaleOrders: boolean;
+  showSweepTimers: boolean;
   showVwap: boolean;
   showGex: boolean;
   showEmaRibbon: boolean;
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "whales";
+  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep";
   drawerOpen: boolean;
   drawerTall: boolean;
   studioTab: "signals" | "walls" | "conf" | "icebergs" | "live";
@@ -98,6 +101,12 @@ export interface TerminalState {
   liveStats: any;
   domSnapshot: DomSnapshot | null;
   gexData: GexPayload | null;
+  sweepTiming: SweepTimingPayload | null;
+  sweepRadar: SweepRadarPayload | null;
+  sweepRadarLoading: boolean;
+  sweepTimerMode: "median" | "danger";
+  sweepAlertsOn: boolean;
+  sweepAlertLeadMin: 15 | 30 | 60;
 
   livePrice: number | null;
   lastCandleOpen: number | null;
@@ -169,8 +178,8 @@ export interface TerminalState {
   setFpClusterMode: (m: FpClusterMode) => void;
   setFpTickMult: (mult: FpTickMult) => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
-  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
-  setSideTab: (tab: "liq" | "ice" | "dom" | "whales") => void;
+  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
+  setSideTab: (tab: "liq" | "ice" | "dom" | "whales" | "sweep") => void;
   setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "live") => void;
   setDrawerTall: (tall: boolean) => void;
   setCommandOpen: (open: boolean) => void;
@@ -221,6 +230,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   showSignals: true,
   showIcebergs: true,
   showWhaleOrders: true,
+  showSweepTimers: true,
   showVwap: true,
   showGex: true,
   showEmaRibbon: true,
@@ -245,6 +255,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   liveStats: null,
   domSnapshot: null,
   gexData: null,
+  sweepTiming: null,
+  sweepRadar: null,
+  sweepRadarLoading: false,
+  sweepTimerMode: (lsGet("sweepTimerMode", "median") === "danger" ? "danger" : "median"),
+  sweepAlertsOn: lsGet("sweepAlertsOn", "1") !== "0",
+  sweepAlertLeadMin: (Number(lsGet("sweepAlertLeadMin", "30")) === 15 ? 15 : Number(lsGet("sweepAlertLeadMin", "30")) === 60 ? 60 : 30),
 
   livePrice: null,
   lastCandleOpen: null,
@@ -318,6 +334,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       sigData: null,
       domSnapshot: null,
       gexData: null,
+      sweepTiming: null,
       hitToasts: [],
       livePrice: null,
       lastCandleOpen: null,

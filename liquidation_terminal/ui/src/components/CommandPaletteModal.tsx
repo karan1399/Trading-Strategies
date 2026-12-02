@@ -105,6 +105,12 @@ export const CommandPaletteModal: React.FC = () => {
               <Command.Item value="tab whales hyperliquid hyperdash" onSelect={() => closeAnd(() => s.setSideTab("whales"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Zap className="w-3.5 h-3.5 text-amber-300" /> Open Live Hyperliquid / Hyperdash Whale Orders
               </Command.Item>
+              <Command.Item value="tab sweep radar reverse countdown timer liquidation predictor" onSelect={() => closeAnd(() => s.setSideTab("sweep"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Zap className="w-3.5 h-3.5 text-amber-300" /> Open Multi-Asset Sweep Predictor &amp; Reverse Timers
+              </Command.Item>
+              <Command.Item value="toggle sweep zone reverse countdown timers overlay" onSelect={() => closeAnd(() => s.toggleFlag("showSweepTimers"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Sparkles className="w-3.5 h-3.5 text-cyan-300" /> Toggle Heatmap Sweep Zone Reverse Timers [T]
+              </Command.Item>
               <Command.Item value="drawer gex options confluence" onSelect={() => closeAnd(() => s.setDrawer(true, "conf"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Sparkles className="w-3.5 h-3.5 text-fuchsia-300" /> Open Multi-TF Confluence &amp; GEX Matrix
               </Command.Item>

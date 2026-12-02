@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pause, Play, Radar, RotateCcw, Sparkles, TrendingUp, X } from "lucide-react";
+import { Bell, Clock, Pause, Play, Radar, RotateCcw, Sparkles, TrendingUp, X } from "lucide-react";
 import {
   ChartController,
   HoverHudPayload,
@@ -12,6 +12,7 @@ import { LeftToolRail } from "./components/LeftToolRail";
 import { RightOrderFlowDock } from "./components/RightOrderFlowDock";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import {
+  evaluateSweepZoneAlerts,
   loadAll,
   loadChart,
   loadDomSnapshot,
@@ -19,11 +20,19 @@ import {
   loadIcebergs,
   loadLiqTape,
   loadLiveEngine,
+  loadSweepRadar,
+  loadSweepTiming,
   loadWhales,
   refreshLiveStats,
 } from "./services/wsManager";
 import { useTerminalStore } from "./store/terminalStore";
-import { fmtPx, fmtUsd, formatCandleCountdown } from "./utils/formatters";
+import {
+  computeLiveZoneCountdownSec,
+  fmtPx,
+  fmtReverseTimer,
+  fmtUsd,
+  formatCandleCountdown,
+} from "./utils/formatters";
 
 const QUICK_RANGES = [
   ["24h", "1D"],
@@ -44,6 +53,7 @@ export const App: React.FC = () => {
   const [hoverHud, setHoverHud] = useState<HoverHudPayload | null>(null);
   const [replayPlaying, setReplayPlaying] = useState(false);
   const [utcNow, setUtcNow] = useState(() => new Date().toISOString().slice(11, 19));
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [candleCd, setCandleCd] = useState(() => formatCandleCountdown(s.tf));
   const [axisCdY, setAxisCdY] = useState<number | null>(null);
   const [axisW, setAxisW] = useState(84);
@@ -92,6 +102,20 @@ export const App: React.FC = () => {
       if (useTerminalStore.getState().replayBarIdx < 0) loadChart(false, true);
     }, 8000);
     const engineTimer = window.setInterval(loadLiveEngine, 12000);
+    const sweepTimer = window.setInterval(() => {
+      if (useTerminalStore.getState().replayBarIdx < 0) void loadSweepTiming();
+    }, 10000);
+    const radarTimer = window.setInterval(() => {
+      void loadSweepRadar();
+    }, 20000);
+    const sweepSecTick = window.setInterval(() => {
+      const cur = useTerminalStore.getState();
+      setNowTickMs(Date.now());
+      evaluateSweepZoneAlerts();
+      if (cur.showSweepTimers && cur.sweepTiming?.ok && cur.replayBarIdx < 0) {
+        ctrl.redraw();
+      }
+    }, 1000);
     const clockTimer = window.setInterval(() => {
       const nowMs = Date.now();
       const curState = useTerminalStore.getState();
@@ -106,6 +130,9 @@ export const App: React.FC = () => {
       window.clearInterval(statsTimer);
       window.clearInterval(chartBgTimer);
       window.clearInterval(engineTimer);
+      window.clearInterval(sweepTimer);
+      window.clearInterval(radarTimer);
+      window.clearInterval(sweepSecTick);
       window.clearInterval(clockTimer);
       ctrl.destroy();
       chartCtrlRef.current = null;
@@ -183,6 +210,7 @@ export const App: React.FC = () => {
         case "p": st.toggleFlag("showProfile"); break;
         case "s": st.toggleFlag("showSignals"); break;
         case "i": st.toggleFlag("showIcebergs"); break;
+        case "t": st.toggleFlag("showSweepTimers"); break;
         case "z": st.toggleFlag("zenMode"); break;
         case "f": {
           const nxt = st.chartType === "footprint" ? "candles" : "footprint";
@@ -216,6 +244,59 @@ export const App: React.FC = () => {
     if (mLong) parts.push(`MaxL ${fmtPx(mLong.price)} (${fmtUsd(mLong.peak_usd)})`);
     return parts.join(" · ");
   }, [s.data, s.sym, s.tf, s.model]);
+
+  const hudSweepInfo = useMemo(() => {
+    const st = s.sweepTiming;
+    if (!st?.ok) return null;
+    const candidates = [
+      ...(st.short_walls_above || []).slice(0, 2),
+      ...(st.long_walls_below || []).slice(0, 2),
+    ];
+    if (!candidates.length) return null;
+    let best = candidates[0];
+    let bestRem = computeLiveZoneCountdownSec(best, st.computed_at_ms, st.spot_price, s.livePrice, s.sweepTimerMode, nowTickMs);
+    for (let i = 1; i < candidates.length; i++) {
+      const r = computeLiveZoneCountdownSec(candidates[i], st.computed_at_ms, st.spot_price, s.livePrice, s.sweepTimerMode, nowTickMs);
+      if (r < bestRem) {
+        best = candidates[i];
+        bestRem = r;
+      }
+    }
+    return {
+      zone: best,
+      remSec: bestRem,
+      cdStr: fmtReverseTimer(bestRem),
+      p4: Math.round((best.sweep_prob["4h"] || 0) * 100),
+    };
+  }, [s.sweepTiming, s.livePrice, s.sweepTimerMode, nowTickMs]);
+
+  const hudCrossAssetAlert = useMemo(() => {
+    const items = s.sweepRadar?.items || [];
+    let best: { sym: string; side: "short" | "long"; remSec: number; cdStr: string; price: number } | null = null;
+    for (const item of items) {
+      if (item.sym === s.sym) continue;
+      const rem = computeLiveZoneCountdownSec(
+        item.hottest_zone,
+        item.computed_at_ms,
+        item.spot_price,
+        null,
+        s.sweepTimerMode,
+        nowTickMs,
+      );
+      if (rem <= s.sweepAlertLeadMin * 60 && (item.hottest_zone.sweep_prob["4h"] || 0) >= 0.25) {
+        if (!best || rem < best.remSec) {
+          best = {
+            sym: item.sym,
+            side: item.hottest_zone.side,
+            remSec: rem,
+            cdStr: fmtReverseTimer(rem),
+            price: item.hottest_zone.wall_price,
+          };
+        }
+      }
+    }
+    return best;
+  }, [s.sweepRadar, s.sym, s.sweepTimerMode, s.sweepAlertLeadMin, nowTickMs]);
 
   const gex = s.gexData;
   const activeWallsCount = (s.data?.walls || []).filter((w: any) => w.status === "ACTIVE").length;
@@ -279,6 +360,48 @@ export const App: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              {hudCrossAssetAlert && (
+                <button
+                  id="hudCrossAssetAlertPill"
+                  onClick={() => {
+                    s.setSym(hudCrossAssetAlert.sym);
+                    s.setSideTab("sweep");
+                    if (!s.showFpDrawer) s.toggleFlag("showFpDrawer");
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/25 text-amber-200 text-[9.5px] font-extrabold animate-pulse cursor-pointer"
+                  title={`Hands-Free Radar Alert: ${hudCrossAssetAlert.sym} ${hudCrossAssetAlert.side.toUpperCase()} sweep zone $${fmtPx(hudCrossAssetAlert.price)} in ${hudCrossAssetAlert.cdStr} — Click to switch`}
+                >
+                  <Bell className="w-3 h-3 text-amber-300" />
+                  <span>
+                    {hudCrossAssetAlert.sym} {hudCrossAssetAlert.side === "short" ? "↑" : "↓"} {hudCrossAssetAlert.cdStr}
+                  </span>
+                </button>
+              )}
+
+              {hudSweepInfo && (
+                <button
+                  id="hudSweepCountdownPill"
+                  onClick={() => {
+                    s.setSideTab("sweep");
+                    if (!s.showFpDrawer) s.toggleFlag("showFpDrawer");
+                    if (!s.showSweepTimers) s.toggleFlag("showSweepTimers");
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition cursor-pointer ${
+                    hudSweepInfo.remSec <= 1800
+                      ? "bg-amber-400/20 text-amber-200 border-amber-400/55 shadow-[0_0_10px_rgba(245,158,11,0.18)]"
+                      : hudSweepInfo.zone.side === "short"
+                        ? "bg-[#00e5a8]/15 text-[#00e5a8] border-[#00e5a8]/40"
+                        : "bg-[#ff3b6b]/15 text-[#ff8aa6] border-[#ff3b6b]/40"
+                  }`}
+                  title={`Next Predicted ${s.sym} Heatmap Sweep Zone ($${fmtPx(hudSweepInfo.zone.zone_low)}–$${fmtPx(hudSweepInfo.zone.zone_high)}) · Click to open Sweep Radar`}
+                >
+                  <Clock className="w-3 h-3" />
+                  <span>
+                    {hudSweepInfo.zone.side === "short" ? "S↑" : "L↓"} ${fmtPx(hudSweepInfo.zone.wall_price)} · {hudSweepInfo.cdStr} ({hudSweepInfo.p4}%)
+                  </span>
+                </button>
+              )}
+
               <button
                 onClick={() => s.toggleFlag("showVwap")}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition ${
@@ -417,19 +540,27 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Level Hit Toast Container */}
+            {/* Level Hit & Hands-Free Pre-Sweep Toast Container */}
             <div
               id="hitToastContainer"
-              className="absolute right-24 top-3 z-30 flex flex-col gap-1.5 max-w-[290px]"
+              className="absolute right-24 top-3 z-30 flex flex-col gap-1.5 max-w-[310px]"
             >
               {s.hitToasts.map((t) => (
                 <div
                   key={t.id}
-                  onClick={() => s.dismissToast(t.id)}
+                  onClick={() => {
+                    if (t.title.includes("SWEEP") || t.title.includes("⏱")) {
+                      s.setSideTab("sweep");
+                      if (!s.showFpDrawer) s.toggleFlag("showFpDrawer");
+                    }
+                    s.dismissToast(t.id);
+                  }}
                   className={`px-3 py-2 rounded-xl border shadow-xl cursor-pointer backdrop-blur-md text-[10.5px] ${
-                    t.side === "short"
-                      ? "bg-[#1a1024]/95 border-[#ff3b6b]/45 text-[#ffd0dc]"
-                      : "bg-[#081d21]/95 border-[#00e5a8]/45 text-[#b8ffea]"
+                    t.title.includes("SWEEP")
+                      ? "bg-[#241908]/95 border-amber-400/60 text-amber-100"
+                      : t.side === "short"
+                        ? "bg-[#1a1024]/95 border-[#ff3b6b]/45 text-[#ffd0dc]"
+                        : "bg-[#081d21]/95 border-[#00e5a8]/45 text-[#b8ffea]"
                   }`}
                 >
                   <div className="font-bold">{t.title}</div>
