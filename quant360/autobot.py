@@ -1059,10 +1059,24 @@ class DeltaIndiaCLOBAdapter:
         self.products_by_hl_sym = out
         return out
 
-    def fetch_bbo_quote(self, delta_symbol: str) -> Tuple[float, float, float]:
+    def fetch_bbo_quote(self, delta_symbol: Any) -> Tuple[float, float, float]:
         """Fetches fresh `(best_bid, best_ask, mark_px)` from `/v2/tickers/{symbol}` for passive `post_only` pegging."""
+        sym_q = str(delta_symbol or "").strip()
+        if sym_q.isdigit():
+            pid_int = int(sym_q)
+            for dsym, meta in self.all_products_by_delta_sym.items():
+                if int(meta.get("product_id") or 0) == pid_int:
+                    sym_q = dsym
+                    break
+            if sym_q.isdigit():
+                for meta in self.products_by_hl_sym.values():
+                    if int(meta.get("product_id") or 0) == pid_int and meta.get("delta_symbol"):
+                        sym_q = str(meta["delta_symbol"])
+                        break
+        if not sym_q:
+            return 0.0, 0.0, 0.0
         try:
-            r = self.sess.get(f"{self.base_url}/v2/tickers/{delta_symbol}", timeout=5)
+            r = self.sess.get(f"{self.base_url}/v2/tickers/{sym_q}", timeout=5)
             if r.status_code == 200:
                 res = (r.json() or {}).get("result") or {}
                 q = res.get("quotes") or {}
@@ -1350,6 +1364,7 @@ class Quant360SpotPerpAutoBot:
         mt5_rollover_window: str = DEFAULT_MT5_ROLLOVER_WINDOW,
         mt5_max_swap_r: float = DEFAULT_MT5_MAX_OVERNIGHT_SWAP_R,
         allow_mt5_crypto_overnight: bool = True,
+        stage_armed_limits: bool = False,
     ):
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -1366,6 +1381,7 @@ class Quant360SpotPerpAutoBot:
         self.mt5_rollover_window = mt5_rollover_window
         self.mt5_max_swap_r = mt5_max_swap_r
         self.allow_mt5_crypto_overnight = allow_mt5_crypto_overnight
+        self.stage_armed_limits = bool(stage_armed_limits)
 
         self.db_path = self.data_dir / "quant360_autobot_state.db"
         local_bt = self.data_dir / "cycle27_quant360_backtest_forensics.json"
@@ -1375,6 +1391,7 @@ class Quant360SpotPerpAutoBot:
         self.whale_path = self.data_dir / "cycle25_whale_triggers_liqs_e89.json"
         self.master_out_path = self.data_dir / "cycle27_spot_perp_cvd_360_master.json"
         self.mt5_proposals_path = self.data_dir / "antigravity_mt5_proposals.json"
+        self.armed_triggers_path = self.data_dir / "quant360_armed_triggers.json"
 
         self.db = PortfolioStateDB(self.db_path)
         self.legend_map = self._load_real_legend_spectra()
@@ -1640,6 +1657,7 @@ class Quant360SpotPerpAutoBot:
             self.delta_meta = self.delta_adapter.fetch_universe_snapshot()
 
         mt5_connected = False
+        mt5_login_id = str(MT5_ACCOUNT_ID)
         mt5_eq = 0.0
         mt5_bal = 0.0
         mt5_free_margin = 0.0
@@ -1656,13 +1674,14 @@ class Quant360SpotPerpAutoBot:
 
         venue_positions_detail: List[Dict[str, Any]] = []
 
-        # 1. Live MetaTrader 5 #11808165 Reconciliation (Segregated MT5 Ledger, Non-USD FX Safe!)
+        # 1. Live MetaTrader 5 (#5126976 / #11808165) Reconciliation (Segregated MT5 Ledger, Non-USD FX Safe!)
         if HAS_LOCAL_MT5 and mt5 is not None:
             try:
                 if mt5.initialize():
                     acct = mt5.account_info()
                     if acct is not None:
                         mt5_connected = True
+                        mt5_login_id = str(getattr(acct, "login", "") or MT5_ACCOUNT_ID)
                         mt5_eq = float(acct.equity)
                         mt5_bal = float(acct.balance)
                         mt5_free_margin = float(acct.margin_free)
@@ -1709,8 +1728,18 @@ class Quant360SpotPerpAutoBot:
                             mt5_committed_risk_usd += ord_risk
 
                         deals = mt5.history_deals_get(day_start, now_utc) or []
+                        deal_buy = int(getattr(mt5, "DEAL_TYPE_BUY", 0))
+                        deal_sell = int(getattr(mt5, "DEAL_TYPE_SELL", 1))
                         for dl in deals:
-                            mt5_daily_realized += float(dl.profit) + float(dl.commission) + float(dl.swap)
+                            # Exclude DEAL_TYPE_BALANCE (2), CREDIT (3), CHARGE/WITHDRAWAL so non-trade cashflows never trip -3.0R!
+                            if int(getattr(dl, "type", -1)) not in (deal_buy, deal_sell):
+                                continue
+                            mt5_daily_realized += (
+                                float(getattr(dl, "profit", 0.0) or 0.0)
+                                + float(getattr(dl, "commission", 0.0) or 0.0)
+                                + float(getattr(dl, "swap", 0.0) or 0.0)
+                                + float(getattr(dl, "fee", 0.0) or 0.0)
+                            )
             except Exception as e:
                 log.warning("Live MT5 reconciliation error: %s", e)
 
@@ -1889,11 +1918,11 @@ class Quant360SpotPerpAutoBot:
             hl_r_unit = max(hl_slot_risk, 0.25 if (0.0 < hl_effective_eq < 25.0) else 0.01)
         hl_rem_headroom = max(0.0, hl_max_cap - hl_committed_risk_usd)
 
-        # Segregated Per-Venue Daily `-3.0R` Circuit Breakers (computed against effective `target_slot_risk_usd`!)
+        # Segregated Per-Venue & Per-Account Daily `-3.0R` Circuit Breakers (computed against effective `target_slot_risk_usd`!)
         mt5_daily_pnl_usd = mt5_daily_realized + mt5_floating_pnl
         mt5_daily_pnl_r = mt5_daily_pnl_usd / max(mt5_slot_risk, 0.01)
         cb_mt5 = self.db.get_or_update_circuit_breaker(
-            f"{day_str}:MT5", mt5_daily_pnl_usd, mt5_daily_pnl_r, r_unit_usd=max(mt5_slot_risk, 0.01)
+            f"{day_str}:MT5:{mt5_login_id}", mt5_daily_pnl_usd, mt5_daily_pnl_r, r_unit_usd=max(mt5_slot_risk, 0.01)
         )
 
         delta_daily_pnl_usd = delta_daily_realized + delta_floating_pnl
@@ -1943,7 +1972,7 @@ class Quant360SpotPerpAutoBot:
             "portfolio_source": source,
             "active_clob_venue": active_clob,
             "clob_fixed_risk_usd": round(self.clob_fixed_risk_usd, 4),
-            "mt5_account": MT5_ACCOUNT_ID,
+            "mt5_account": mt5_login_id,
             "mt5_connected": mt5_connected,
             "hl_connected": hl_connected,
             "delta_india_connected": delta_connected,
@@ -3064,9 +3093,8 @@ class Quant360SpotPerpAutoBot:
                     mt5_swap_guard_pass = False
                     mt5_swap_veto_reason = f"MT5_OVERNIGHT_SWAP_VETO({est_swap_usd:+.2f}USD={swap_r_drag:.2f}R)"
 
-            mt5_proposal_eligible = bool(
-                (not mt5_cb_tripped)
-                and (sym not in mt5_open_syms_set)
+            mt5_tech_eligible = bool(
+                (sym not in mt5_open_syms_set)
                 and mt5_exists
                 and mt5_whitelist
                 and mt5_tc09_pass
@@ -3074,11 +3102,15 @@ class Quant360SpotPerpAutoBot:
                 and mt5_1to1_margin_ok
                 and mt5_swap_guard_pass
             )
+            mt5_proposal_eligible = bool((not mt5_cb_tripped) and mt5_tech_eligible)
+            mt5_desktop_review_visible = mt5_tech_eligible
 
             clob_prefix = "DELTA_INDIA" if active_clob == "DELTA_INDIA" else "HL"
             clob_only_label = "DELTA_INDIA_ONLY" if active_clob == "DELTA_INDIA" else "HYPERLIQUID_ONLY"
             if mt5_proposal_eligible:
                 venue_route = f"{clob_prefix}_EXEC_PLUS_MT5_PROPOSAL"
+            elif mt5_cb_tripped and mt5_tech_eligible:
+                venue_route = f"{clob_prefix}_EXEC_MT5_REVIEW_ONLY (MT5_CB_TRIPPED)"
             elif mt5_exists and not mt5_whitelist:
                 venue_route = f"{clob_only_label} (MT5_SPREAD_WHITELIST_VETO)"
             elif mt5_exists and not mt5_swap_guard_pass:
@@ -3190,6 +3222,8 @@ class Quant360SpotPerpAutoBot:
                     "mt5_pit18_pass": mt5_pit18_pass,
                     "mt5_tc09_pass": mt5_tc09_pass,
                     "mt5_proposal_eligible": mt5_proposal_eligible,
+                    "mt5_desktop_review_visible": mt5_desktop_review_visible,
+                    "mt5_cb_tripped": bool(mt5_cb_tripped),
                     "venue_route": venue_route,
                     "slot_risk_usd": active_slot_risk_usd,
                     "hl_slot_risk_usd": round(hl_slot_risk_usd, 4),
@@ -3261,11 +3295,12 @@ class Quant360SpotPerpAutoBot:
         mt5_proposals = []
         mt5_budget_left = float(portfolio_state.get("mt5_remaining_headroom_usd", portfolio_state["remaining_risk_headroom_usd"]))
         mt5_slots_left = max(0, self.max_slots - len(mt5_open_syms_set))
+        mt5_acct_id = str(portfolio_state.get("mt5_account") or MT5_ACCOUNT_ID)
         mt5_candidates = [
             a for a in asset_payloads
             if (not a["degraded"])
             and a["engine"] != "STAND_ASIDE_HTF_CONFLICT"
-            and a["trade_spec"]["mt5_proposal_eligible"]
+            and a["trade_spec"].get("mt5_desktop_review_visible", a["trade_spec"]["mt5_proposal_eligible"])
             and a["trade_spec"]["pmc_pass"]
             and (a["confluence_score"] >= self.min_score if a["is_live_market_trigger"] else a["confluence_score"] >= 74.0)
         ]
@@ -3280,7 +3315,9 @@ class Quant360SpotPerpAutoBot:
             mt5_budget_left = max(0.0, mt5_budget_left - prop_risk_usd)
             mt5_proposals.append({
                 "authority": "ARENA_PROPOSES_ANTIGRAVITY_EXECUTES_MT5",
-                "mt5_account": MT5_ACCOUNT_ID,
+                "mt5_account": mt5_acct_id,
+                "execution_gate": "REVIEW_ONLY_MT5_CB_TRIPPED" if mt5_cb_tripped else "ELIGIBLE",
+                "mt5_cb_tripped": bool(mt5_cb_tripped),
                 "sym": cand["sym"],
                 "mt5_symbol": tspec["mt5_symbol"],
                 "mt5_quote_source": tspec["mt5_quote_source"],
@@ -3503,19 +3540,22 @@ class Quant360SpotPerpAutoBot:
             return False
 
         # 2. Price passive `post_only` maker limit from live BBO & submit atomic GTC bracket (v2.3 Blocker #4)
+        is_resting_shelf = (not bool(sig.get("is_live_market_trigger", True))) or str(sig.get("trigger_mode") or "") == "ARMED_SWEEP_BOS_LIMIT"
+        bbo_lookup_key = str(dspec.get("delta_symbol") or pid)
+
         def _build_passive_maker_bracket(attempt_idx: int) -> Dict[str, Any]:
-            b_bid, b_ask, _ = self.delta_adapter.fetch_bbo_quote(pid)
+            b_bid, b_ask, _ = self.delta_adapter.fetch_bbo_quote(bbo_lookup_key)
             px_cand = ref_entry
             extra_ticks = float(1 + attempt_idx) * tick
             if is_buy:
                 if b_ask > tick:
                     px_cand = min(px_cand, b_ask - extra_ticks)
-                if b_bid > 0 and attempt_idx == 0:
+                if b_bid > 0 and attempt_idx == 0 and not is_resting_shelf:
                     px_cand = min(max(px_cand, b_bid - 2.0 * tick), b_ask - tick if b_ask > tick else px_cand)
             else:
                 if b_bid > 0:
                     px_cand = max(px_cand, b_bid + extra_ticks)
-                if b_ask > 0 and attempt_idx == 0:
+                if b_ask > 0 and attempt_idx == 0 and not is_resting_shelf:
                     px_cand = max(min(px_cand, b_ask + 2.0 * tick), b_bid + tick if b_bid > 0 else px_cand)
             m_px = round_tick_price(max(tick, px_cand), tick)
             b_sl = round_tick_price(m_px - dr * r_dist, tick)
@@ -3806,16 +3846,99 @@ class Quant360SpotPerpAutoBot:
             if active_clob == "DELTA_INDIA":
                 rem_delta_avail_usd = max(0.0, rem_delta_avail_usd - req_margin_usd)
 
-        # Step 5: Log Top Armed Sniper Orders & Antigravity MT5 Proposals
-        for arm in scan["armed_sniper_limit_stop_queue"][:6]:
+        # Step 5: Export Shared Armed Trigger Feed (`quant360_armed_triggers.json`), Audit Rows, & Optional Passive Limit Staging
+        armed_export_rows: List[Dict[str, Any]] = []
+        for arm in scan["armed_sniper_limit_stop_queue"][:8]:
+            sym = arm["sym"]
             tspec = arm["trade_spec"]
+            d_meta = tspec.get("delta_india") or {}
+            armed_row = {
+                "source": "QUANT360_ARMED_SWEEP_BOS",
+                "generated_utc": scan["generated_utc"],
+                "sym": sym,
+                "delta_symbol": d_meta.get("delta_symbol") or f"{sym}USD",
+                "mt5_symbol": tspec.get("mt5_symbol") or f"{sym}USD",
+                "direction": arm["direction"],
+                "engine": arm["engine"],
+                "trigger_mode": arm["trigger_mode"],
+                "confluence_score": arm["confluence_score"],
+                "sweep_level": tspec["entry_px"],
+                "entry_px": tspec["entry_px"],
+                "sl_px": tspec["sl_px"],
+                "tp1_px": tspec["tp1_px"],
+                "tp2_px": tspec["tp2_px"],
+                "tp3_px": tspec["tp3_px"],
+                "tp1_eff_r_net": tspec["tp1_eff_r_net"],
+                "p_mc_zeromean_pct": tspec["p_mc_zeromean_pct"],
+                "slot_risk_usd": tspec["slot_risk_usd"],
+                "mt5_slot_risk_usd": tspec["mt5_slot_risk_usd"],
+                "mt5_lots": tspec["mt5_lots"],
+                "mt5_sl_px": tspec["mt5_sl_px"],
+                "mt5_proposal_eligible": tspec["mt5_proposal_eligible"],
+                "venue_route": tspec["venue_route"],
+                "delta_india": d_meta,
+            }
+            armed_export_rows.append(armed_row)
             log.info(
                 "[%s] ARMED %s %s (%s) | Score=%.1f | Trig=%s SL=%s TP1=%s (%.2fR net) | P_MC=%.1f%% | CLOB_Slot=$%.4f | MT5_Slot=$%.2f (%s lots, MT5_SL=%s) | Route=%s",
-                mode_tag, arm["direction"], arm["sym"], arm["trigger_mode"], arm["confluence_score"],
+                mode_tag, arm["direction"], sym, arm["trigger_mode"], arm["confluence_score"],
                 tspec["entry_px"], tspec["sl_px"], tspec["tp1_px"], tspec["tp1_eff_r_net"],
                 tspec["p_mc_zeromean_pct"], tspec["slot_risk_usd"],
                 tspec["mt5_slot_risk_usd"], tspec["mt5_lots"], tspec["mt5_sl_px"], tspec["venue_route"],
             )
+
+            staged_resting = False
+            if (
+                self.stage_armed_limits
+                and (sym not in open_syms)
+                and (len(open_syms) < self.max_slots)
+                and bool(tspec.get("tc09_pass"))
+                and bool(tspec.get("pit18_pass"))
+            ):
+                if active_clob == "DELTA_INDIA":
+                    d_cnt = int(d_meta.get("size_contracts", 0))
+                    req_margin_usd = float(d_meta.get("required_margin_usd", 0.0))
+                    order_risk_usd = d_cnt * float(d_meta.get("one_contract_stop_usd", 0.0))
+                    if (
+                        d_cnt >= 1
+                        and order_risk_usd > 0.0
+                        and (used_risk + order_risk_usd <= max_cap + 1e-6)
+                        and (req_margin_usd <= rem_delta_avail_usd * 0.90 + 1e-9)
+                    ):
+                        if live_orders:
+                            staged_resting = self._dispatch_live_delta_india_order(arm, available_balance_usd=rem_delta_avail_usd)
+                        else:
+                            staged_resting = True
+                        if staged_resting:
+                            open_syms.add(sym)
+                            used_risk += order_risk_usd
+                            rem_delta_avail_usd = max(0.0, rem_delta_avail_usd - req_margin_usd)
+                            self.db.record_audit(
+                                mode_tag, sym, tspec["venue_route"],
+                                f"STAGE_RESTING_LIMIT_{arm['direction']}", arm["confluence_score"], armed_row,
+                            )
+
+            if not staged_resting:
+                self.db.record_audit(
+                    mode_tag, sym, tspec["venue_route"],
+                    f"STAGE_ARMED_SWEEP_BOS_LIMIT_{arm['direction']}", arm["confluence_score"], armed_row,
+                )
+
+        self.armed_triggers_path.write_text(
+            json.dumps(
+                {
+                    "schema": "quant360.armed_triggers.v1",
+                    "generated_utc": scan["generated_utc"],
+                    "active_clob_venue": active_clob,
+                    "stage_armed_limits_enabled": self.stage_armed_limits,
+                    "count": len(armed_export_rows),
+                    "setups": armed_export_rows,
+                },
+                indent=2,
+                default=_json_safe,
+            ),
+            encoding="utf-8",
+        )
 
         if scan["antigravity_mt5_proposals"]:
             log.info(
@@ -3930,6 +4053,12 @@ def main() -> None:
         default=os.environ.get("QUANT360_ALLOW_MT5_CRYPTO_OVERNIGHT", "1").strip().lower() not in ("0", "false", "no"),
         help="Allow MT5 crypto proposals after 20:00 server time when expected overnight swap passes (default: True)",
     )
+    parser.add_argument(
+        "--stage-armed-limits",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("QUANT360_STAGE_ARMED_LIMITS", "0").strip().lower() in ("1", "true", "yes"),
+        help="Stage top ARMED_SWEEP_BOS_LIMIT setups directly as passive post_only GTC brackets on Delta India within slot/margin caps (default: False; always exports quant360_armed_triggers.json for m15_bos_executor.py)",
+    )
     args = parser.parse_args()
 
     load_workspace_dotenv([args.data_dir], log_loaded=True)
@@ -3946,6 +4075,7 @@ def main() -> None:
         mt5_rollover_window=args.mt5_rollover_window,
         mt5_max_swap_r=args.mt5_max_swap_r,
         allow_mt5_crypto_overnight=args.allow_mt5_crypto_overnight,
+        stage_armed_limits=args.stage_armed_limits,
     )
     if args.reset_circuit_breaker:
         cleared = bot.db.reset_circuit_breakers()
