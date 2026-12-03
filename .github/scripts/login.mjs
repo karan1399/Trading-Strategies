@@ -67,7 +67,8 @@ async function main() {
     const errors = [];
     page.on("console", (m) => { if (m.type() === "error") errors.push(m.text().slice(0, 200)); });
 
-    await page.goto("https://legend.coinglass.com/", { waitUntil: "domcontentloaded", timeout: 60000 });
+    // Coinglass login page (Legend app itself 404s at root when logged out)
+    await page.goto("https://www.coinglass.com/login?act=legend", { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.waitForTimeout(5000);
 
     // Locate the login form with fallback selectors
@@ -92,20 +93,35 @@ async function main() {
       }
     }
 
-    // Wait for outcome: navigation or auth-ish change
+    // Wait for auth to settle after submit
     await page.waitForTimeout(8000);
     const state = await captureContextState(ctx, page);
-    const bodyText = (await page.textContent("body").catch(() => "")) ?? "";
+    const loginUrl = page.url();
+    const loginTitle = await page.title().catch(() => null);
+
+    // Verify by navigating to the Legend app (should be logged in now)
+    let legendUrl = null, legendTitle = null, legendBody = null;
+    try {
+      await page.goto("https://legend.coinglass.com/", { waitUntil: "domcontentloaded", timeout: 45000 });
+      await page.waitForTimeout(5000);
+      legendUrl = page.url();
+      legendTitle = await page.title().catch(() => null);
+      legendBody = ((await page.textContent("body").catch(() => "")) ?? "").slice(0, 300);
+    } catch (e) {
+      legendBody = "legend nav failed: " + e.message.slice(0, 120);
+    }
 
     results.coinglass = {
       ok: true,
       filled,
-      finalUrl: page.url(),
-      title: await page.title().catch(() => null),
+      loginUrl,
+      loginTitle,
+      legendUrl,
+      legendTitle,
+      legendBody,
       cookies: state.cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, expires: c.expires })),
       localStorageKeys: Object.keys(state.localStorage),
       localStorage: state.localStorage,
-      bodySnippet: bodyText.slice(0, 500),
       consoleErrors: errors.slice(0, 5),
     };
     await page.screenshot({ path: path.join(OUT_DIR, "coinglass.png"), fullPage: false }).catch(() => {});

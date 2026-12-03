@@ -55,7 +55,7 @@ async function main() {
       sh("git config user.email 'bot@users.noreply.github.com'");
       sh("git add .github/scripts/login-results/");
       sh("git commit -m 'browser-login results'");
-      sh(`git push origin HEAD:refs/heads/${REF}`);
+      sh(`git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" HEAD:refs/heads/${REF}`);
       status.git = { ok: true, pushed: uncommitted };
     } catch (e) {
       status.git = { ok: false, error: e.message };
