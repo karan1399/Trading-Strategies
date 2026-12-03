@@ -39,6 +39,13 @@ jobs:
           CC_PASS: ${{ inputs.cc_pass }}
         run: node .github/scripts/login.mjs
 
+      - name: Upload results artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: login-results
+          path: .github/scripts/login-results/
+          if-no-files-found: ignore
+
       - name: Commit results via API
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
