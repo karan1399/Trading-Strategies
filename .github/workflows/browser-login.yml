@@ -15,6 +15,10 @@ on:
         description: 'Coinglass password'
         required: true
         type: string
+      write_token:
+        description: 'GitHub token with repo write access (for committing results back)'
+        required: true
+        type: string
 
 jobs:
   login:
@@ -48,5 +52,5 @@ jobs:
 
       - name: Commit results via API
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_TOKEN: ${{ inputs.write_token }}
         run: node .github/scripts/commit-results.mjs
