@@ -18,7 +18,7 @@ const log = [];
 const captured = {}; // name -> {source, url, status, contentType, bytes, file, text?}
 let idx = 0;
 
-function record(source, url, res) {
+async function record(source, url, res) {
   const ct = (res.headers()['content-type'] || '').toLowerCase();
   const isData = ct.includes('json') || ct.includes('text') || ct.includes('xml') || ct.includes('javascript');
   const skip = !isData || url.endsWith('.js') || url.endsWith('.css') || url.includes('.map');
@@ -87,9 +87,19 @@ async function saveAll() {
 
 async function main() {
   fs.rmSync(OUT, { recursive: true, force: true });
-  const browser = await chromium.launch({
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--ignore-certificate-errors'],
-  });
+  let browser;
+  try {
+    browser = await chromium.launch({
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--ignore-certificate-errors'],
+    });
+  } catch (e) {
+    log.push({ event: 'launch-error', error: String(e).slice(0, 500) });
+    await saveAll();
+    console.error('LAUNCH FAILED:', String(e));
+    process.exit(0); // always let commit step run
+  }
+  try {
+  // ---------- Coinglass Legend ----------
 
   // ---------- Coinglass Legend ----------
   let ccOk = false;
@@ -179,10 +189,23 @@ async function main() {
   await browser.close();
 
   // Always save what we have
-  await saveAll();
+  try { await saveAll(); } catch (e) { log.push({ event: 'save-error', error: String(e).slice(0, 500) }); }
   console.log(`\nDONE. coinglass=${ccOk} hyperdash=${hdOk} captured=${Object.keys(captured).length}`);
   // Exit 0 even if nothing captured — we still want results committed
   process.exit(0);
+  } catch (e) {
+    const msg = String(e && e.stack ? e.stack : e).slice(0, 1000);
+    log.push({ event: 'fatal-error', error: msg });
+    try { fs.writeFileSync(path.join(OUT, 'collect-error.txt'), msg); } catch {}
+    console.error('COLLECTOR FATAL:', msg);
+    try { await saveAll(); } catch {}
+    process.exit(0); // never fail the step — let commit run so we can see the log
+  }
 }
 
-main().catch((e) => { console.error('FATAL', e); process.exit(1); });
+main().catch((e) => {
+  const msg = String(e).slice(0, 1000);
+  console.error('FATAL', msg);
+  try { fs.mkdirSync(OUT, { recursive: true }); fs.writeFileSync(path.join(OUT, 'collect-error.txt'), msg); } catch {}
+  process.exit(0);
+});
