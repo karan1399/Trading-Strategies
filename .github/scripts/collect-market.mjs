@@ -1,129 +1,188 @@
-// Market data collector — runs on a GitHub Actions runner (full internet).
-// Logs into Coinglass Legend + Hyperdash, intercepts the REAL network JSON
-// payloads (liquidation heatmaps, footprint, orderflow, prices, wallet/on-chain
-// data), navigates multiple views/assets, and saves everything for analysis.
-// No fabrication: only captured data is written.
-import { chromium } from "playwright";
-import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
+// .github/scripts/collect-market.mjs
+// Captures REAL market data from Coinglass Legend + Hyperdash by intercepting
+// every network response the app makes while we navigate its views. Saves raw
+// payloads, a full endpoint log, and screenshots. Designed to always produce
+// output (manifest + log) even if some views fail.
 
-const HD_URL = process.env.HD_URL || "";
-const CC_EMAIL = process.env.CC_EMAIL || "";
-const CC_PASS = process.env.CC_PASS || "";
+import { chromium } from 'playwright';
+import fs from 'fs';
+import path from 'path';
 
-const OUT = path.join(process.cwd(), ".github", "scripts", "login-results", "market");
-fs.mkdirSync(path.join(OUT, "coinglass"), { recursive: true });
-fs.mkdirSync(path.join(OUT, "hyperdash"), { recursive: true });
+const OUT = path.resolve('.github/scripts/login-results/market');
+const LOG = path.join(OUT, 'collect-log.json');
 
-const manifest = { coinglass: { captured: [], views: [] }, hyperdash: { captured: [], views: [] }, ts: new Date().toISOString() };
+const slug = (s) => String(s).replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '').slice(0, 60);
+const safeName = (s) => (s || 'unknown').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 70);
 
-// ---- network interceptor: save unique JSON payloads ----
-function makeInterceptor(bucket, manifestBucket) {
-  const seen = new Set();
-  return (page, label) => {
-    page.on("response", async (response) => {
-      try {
-        const ct = (response.headers()["content-type"] || "").toLowerCase();
-        const url = response.url();
-        if (!ct.includes("json")) return;
-        if (!/coinglass|hyperdash|legend|api/.test(url)) return;
-        const body = await response.text();
-        if (!body || body.length < 20) return;
-        const hash = crypto.createHash("sha1").update(url + "|" + body.slice(0, 5000)).digest("hex").slice(0, 12);
-        if (seen.has(hash)) return;
-        seen.add(hash);
-        const safe = label + "-" + hash;
-        fs.writeFileSync(path.join(OUT, bucket, safe + ".json"), body);
-        manifestBucket.captured.push({ label, url: url.slice(0, 160), file: safe + ".json", bytes: body.length });
-      } catch {}
-    });
-  };
+const log = [];
+const captured = {}; // name -> {source, url, status, contentType, bytes, file, text?}
+let idx = 0;
+
+function record(source, url, res) {
+  const ct = (res.headers()['content-type'] || '').toLowerCase();
+  const isData = ct.includes('json') || ct.includes('text') || ct.includes('xml') || ct.includes('javascript');
+  const skip = !isData || url.endsWith('.js') || url.endsWith('.css') || url.includes('.map');
+  const entry = { source, url, status: res.status(), contentType: ct };
+  log.push(entry);
+  if (skip) return;
+  // Capture JSON/text data responses
+  try {
+    let text;
+    try { text = await res.text(); } catch { return; }
+    if (!text || text.length < 20 || text.length > 400000) return;
+    // Heuristic: only save if it looks like structured data
+    const looksData = text.trim().startsWith('{') || text.trim().startsWith('[') ||
+      /"(data|symbol|price|liquidation|position|order|wallet|address|volume)"\s*:/i.test(text);
+    if (!looksData) return;
+    const name = `${source}_${idx++}_${slug(url)}`;
+    const file = path.join(OUT, source, `${name}.json`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    captured[name] = { source, url, status: res.status(), contentType: ct, bytes: text.length, file };
+  } catch {}
 }
 
-async function shot(page, name) {
-  try { await page.screenshot({ path: path.join(OUT, name + ".png"), fullPage: false }); } catch {}
+async function nav(page, url, source, name) {
+  console.log(`[${source}] -> ${url}`);
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.waitForTimeout(6000); // let data load
+    // screenshot
+    try {
+      const f = path.join(OUT, source, `${safeName(name)}.png`);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      await page.screenshot({ path: f, fullPage: false });
+      log.push({ source, event: 'screenshot', name, file: f });
+    } catch {}
+  } catch (e) {
+    log.push({ source, event: 'nav-error', url, error: String(e).slice(0, 200) });
+  }
+}
+
+async function clickLabels(page, source, labels) {
+  for (const label of labels) {
+    try {
+      const el = page.locator(`text=${label}`).first();
+      if (await el.count() > 0) {
+        await el.click({ timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(4000);
+        log.push({ source, event: 'click', label });
+      }
+    } catch {}
+  }
+}
+
+async function saveAll() {
+  fs.mkdirSync(OUT, { recursive: true });
+  const manifest = {
+    generatedAt: new Date().toISOString(),
+    counts: Object.keys(captured).length,
+    captured,
+  };
+  fs.writeFileSync(path.join(OUT, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(LOG, JSON.stringify({ log, counts: Object.keys(captured).length, at: new Date().toISOString() }, null, 2));
+  console.log(`\n=== CAPTURED ${Object.keys(captured).length} payloads ===`);
+  for (const [k, v] of Object.entries(captured)) console.log(`  ${k} [${v.status}] ${v.bytes}b  ${v.url.slice(0, 90)}`);
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true });
+  fs.rmSync(OUT, { recursive: true, force: true });
+  const browser = await chromium.launch({
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--ignore-certificate-errors'],
+  });
 
-  // ================= COINGLASS LEGEND =================
-  try {
-    const intercept = makeInterceptor("coinglass", manifest.coinglass);
-    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1600, height: 1000 } });
-    const page = await ctx.newPage();
-    intercept(page, "cc");
+  // ---------- Coinglass Legend ----------
+  let ccOk = false;
+  {
+    const ctx = await browser.newContext({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      viewport: { width: 1440, height: 900 },
+    });
+    const page = ctx.newPage();
+    page.on('response', (r) => record('coinglass', r.url(), r));
 
-    // login
-    await page.goto("https://www.coinglass.com/login?act=legend", { waitUntil: "domcontentloaded", timeout: 60000 });
-    await page.waitForTimeout(4000);
-    const emailLoc = page.locator('input[type="email"], input[name*="email" i], input[id*="email" i]').first();
-    const passLoc = page.locator('input[type="password"], input[name*="password" i]').first();
-    if (await emailLoc.count()) {
-      await emailLoc.fill(CC_EMAIL);
-      await passLoc.fill(CC_PASS);
-      const submit = page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Login"), button:has-text("登录")').first();
-      if (await submit.count().catch(() => 0)) await submit.click().catch(() => {});
-      else await passLoc.press("Enter");
-    }
-    await page.waitForTimeout(8000);
+    console.log('[coinglass] logging in...');
+    try {
+      await page.goto('https://www.coinglass.com/login?act=legend', { waitUntil: 'domcontentloaded', timeout: 40000 });
+      await page.waitForTimeout(3000);
+      await page.fill('input[type=email], input[name=email], input[placeholder*="mail" i]', process.env.CC_EMAIL, { timeout: 15000 });
+      await page.fill('input[type=password]', process.env.CC_PASS, { timeout: 15000 });
+      await Promise.all([
+        page.waitForLoadState('domcontentloaded', { timeout: 25000 }).catch(() => {}),
+        page.click('button[type=submit], button:has-text("Log in"), button:has-text("Login"), button:has-text("Sign in")').catch(() => {}),
+      ]);
+      await page.waitForTimeout(6000);
+      // Login may redirect to legend; if not, navigate there
+      await page.goto('https://legend.coinglass.com/', { waitUntil: 'domcontentloaded', timeout: 40000 }).catch(() => {});
+      await page.waitForTimeout(6000);
+      ccOk = page.url().includes('coinglass');
+      console.log(`[coinglass] logged in: ${ccOk}, url=${page.url()}`);
+      log.push({ source: 'coinglass', event: 'login', ok: ccOk, url: page.url() });
 
-    // legend app + multi-view navigation to trigger data fetches
-    const views = [
-      ["legend-root", "https://legend.coinglass.com/"],
-      ["legend-chart", "https://legend.coinglass.com/chart"],
-      ["legend-liquidation", "https://legend.coinglass.com/liquidation"],
-      ["legend-footprint", "https://legend.coinglass.com/footprint"],
-      ["legend-orderflow", "https://legend.coinglass.com/orderflow"],
-    ];
-    for (const [name, url] of views) {
-      try {
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 40000 });
-        await page.waitForTimeout(4500);
-        manifest.coinglass.views.push({ name, url, ok: true, title: await page.title().catch(() => null) });
-        await shot(page, "cc-" + name);
-        // try clicking nav items to expand data
-        for (const txt of ["Liquidation", "Footprint", "Order Flow", "Orderflow", "Heatmap", "Markets", "Assets"]) {
-          const el = page.locator(`text=${txt}`).first();
-          if (await el.count().catch(() => 0)) { try { await el.click({ timeout: 1500 }); await page.waitForTimeout(2500); } catch {} }
-        }
-        await shot(page, "cc-" + name + "-after");
-      } catch (e) {
-        manifest.coinglass.views.push({ name, url, ok: false, error: e.message.slice(0, 120) });
+      // ---- Navigate Legend views ----
+      const views = [
+        ['/chart', 'chart-home'],
+        ['/', 'legend-root'],
+        ['/liquidation', 'liquidation'],
+        ['/footprint', 'footprint'],
+        ['/orderflow', 'orderflow'],
+      ];
+      for (const [u, n] of views) {
+        await nav(page, `https://legend.coinglass.com${u}`, 'coinglass', n);
       }
+      // Try to trigger symbol/period switches
+      await clickLabels(page, 'coinglass', ['BTC', 'ETH', 'SOL', '1H', '4H', '1D', 'Liquidation', 'Heatmap', 'Order', 'Footprint']);
+      // Re-navigate liquidation to catch fresh payloads
+      await nav(page, 'https://legend.coinglass.com/liquidation', 'coinglass', 'liquidation-2');
+      await nav(page, 'https://legend.coinglass.com/footprint', 'coinglass', 'footprint-2');
+
+      await page.screenshot({ path: path.join(OUT, 'coinglass', 'final.png') }).catch(() => {});
+    } catch (e) {
+      log.push({ source: 'coinglass', event: 'error', error: String(e).slice(0, 300) });
+      console.log('[coinglass] error:', String(e).slice(0, 200));
     }
     await ctx.close();
-  } catch (e) {
-    manifest.coinglass.error = e.message;
   }
 
-  // ================= HYPERDASH (wallets / on-chain) =================
-  try {
-    const intercept = makeInterceptor("hyperdash", manifest.hyperdash);
-    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1600, height: 1000 } });
-    const page = await ctx.newPage();
-    intercept(page, "hd");
-    await page.goto(HD_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
-    await page.waitForTimeout(6000);
-    manifest.hyperdash.views.push({ name: "hyperdash-terminal", url: page.url(), ok: true, title: await page.title().catch(() => null) });
-    await shot(page, "hd-terminal");
-    // try to surface wallet / on-chain / whale views
-    for (const txt of ["Wallet", "Wallets", "On-chain", "On Chain", "Whale", "Tracker", "Address", "Flow", "Swaps"]) {
-      const el = page.locator(`text=${txt}`).first();
-      if (await el.count().catch(() => 0)) { try { await el.click({ timeout: 1500 }); await page.waitForTimeout(3000); await shot(page, "hd-" + txt.replace(/\s/g, "-")); } catch {} }
+  // ---------- Hyperdash ----------
+  let hdOk = false;
+  {
+    const ctx = await browser.newContext({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      viewport: { width: 1440, height: 900 },
+    });
+    const page = ctx.newPage();
+    page.on('response', (r) => record('hyperdash', r.url(), r));
+
+    console.log('[hyperdash] opening magic link...');
+    try {
+      await page.goto(process.env.HD_URL || '', { waitUntil: 'domcontentloaded', timeout: 40000 });
+      await page.waitForTimeout(8000);
+      hdOk = page.url().includes('hyperdash');
+      console.log(`[hyperdash] logged in: ${hdOk}, url=${page.url()}`);
+      log.push({ source: 'hyperdash', event: 'login', ok: hdOk, url: page.url() });
+
+      const views = [
+        ['https://hyperdash.com/?view=terminal', 'terminal'],
+        ['https://hyperdash.com/', 'home'],
+      ];
+      for (const [u, n] of views) await nav(page, u, 'hyperdash', n);
+      await clickLabels(page, 'hyperdash', ['Wallets', 'On-chain', 'Whale', 'Flow', 'Terminal', 'Portfolio', 'Address']);
+      await page.screenshot({ path: path.join(OUT, 'hyperdash', 'final.png') }).catch(() => {});
+    } catch (e) {
+      log.push({ source: 'hyperdash', event: 'error', error: String(e).slice(0, 300) });
+      console.log('[hyperdash] error:', String(e).slice(0, 200));
     }
     await ctx.close();
-  } catch (e) {
-    manifest.hyperdash.error = e.message;
   }
 
   await browser.close();
-  fs.writeFileSync(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2));
-  console.log(JSON.stringify({
-    coinglass: { views: manifest.coinglass.views.length, captured: manifest.coinglass.captured.length, error: manifest.coinglass.error },
-    hyperdash: { views: manifest.hyperdash.views.length, captured: manifest.hyperdash.captured.length, error: manifest.hyperdash.error },
-  }, null, 2));
+
+  // Always save what we have
+  await saveAll();
+  console.log(`\nDONE. coinglass=${ccOk} hyperdash=${hdOk} captured=${Object.keys(captured).length}`);
+  // Exit 0 even if nothing captured — we still want results committed
+  process.exit(0);
 }
 
-main().catch((e) => { console.error("FATAL:", e.message); process.exit(1); });
+main().catch((e) => { console.error('FATAL', e); process.exit(1); });
