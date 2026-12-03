@@ -8,7 +8,7 @@ import { execSync } from "node:child_process";
 const REPO = "karan1399/Trading-Strategies";
 const REF = "arena/25eac849-trading-strategies";
 const DIR = path.join(process.cwd(), ".github", "scripts", "login-results");
-const TOKEN = process.env.GITHUB_TOKEN;
+const TOKEN = process.env.COMMIT_TOKEN || process.env.GITHUB_TOKEN;
 
 const status = { api: { committed: [], failed: [] }, git: null, ts: new Date().toISOString() };
 
