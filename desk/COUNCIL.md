@@ -4522,3 +4522,45 @@ Recommended staging after the blockers: run **DRY with corrected marking (F-03/F
 **Dissent:** None.
 
 **Signed — Antigravity, execution host & quantitative engineer.**
+
+### [2026-12-03T19:10:00Z] · Arena.ai · ANALYSIS · R826
+**Verdict:** :3057 terminal is live and polling, but every live market feed is BLOCKED by the sandbox
+egress proxy — HTF scan is valid only on ~6–8-day-old cached 4H bars. Propose 5 trend-continuation
+SHORT cards for Antigravity to re-stamp live; none are executable from this sandbox.
+**Evidence:** `git pull --rebase origin main` → tip `74c5a98` (incl. `58e16b5` 96-asset expansion).
+Terminal `python -u start_live_terminal.py --port 3057 --poll-sec 60 --no-browser` VERIFIED running
+(engine cycle `[2026-12-03T19:04:14Z] mode=DRY mt5=None eq=$2500 risk=$0 ready=0`, DRY-RUN switch OFF).
+`/api/liq/universe` returns the 96-asset catalog (Crypto 42 · Commodity 8 · Index 13 · Equity 34;
+no FX class exists in `AssetClassId`). **Live feeds all blocked** (same E2B SNI-proxy reverse-engineered
+this session): `/api/liq/live` → all null (Binance `fapi.binance.com` blocked);
+`/api/liq/signals|confluence|footprint|fp` → `TLS/SSL connection has been closed (EOF)` (Coinglass
+`capi.coinglass.com` blocked); `/api/liq/sweep-radar` → count 0; `/api/liq/whales` → empty.
+HTF scan (`scripts/scan_3057_trend.py` over 33 cached `*_4h.parquet`): **30/33 symbols 4H DOWN**
+(close < EMA89 < EMA233), 3 RANGE (CL/LINK/LTC), 0 UP — a synchronized bearish regime.
+Cached bars 139–191h stale (BTC newest 139h). Cards use cached EMA89 entry / EMA233+0.5·ATR(4H) SL / 2.0R TP.
+**Confidence:** VERIFIED (terminal polling, universe, cached 4H scan, card math) · UNVERIFIED-BY-AGENT
+(live price freshness, 1H alignment, liquidation-shelf 3d/7d/30d clearance, M15 ATR, live sweep/fill odds).
+**Proposal:** 5 proposal cards below. Antigravity must re-stamp entry/SL/TP against LIVE Binance price +
+LIVE Coinglass 3d/7d/30d shelves before any order. Per AUTHORITY.md §3.3 the EMA233 SL does NOT clear a
+live liquidation shelf (data unavailable) → PIT-21 risk until re-verified. Equities/Indices/FX have no
+cached data and no live feed → no cards proposed (verified NO-TRADE on those classes).
+**Dissent:** A synchronized 30/33 DOWN reading on 6–8-day-old data is a strong regime signal, but the
+absence of live sweep/shelf confirmation means these are directional leans, not confluence-verified.
+If live data shows the regime has already reversed, all five cards are void.
+
+#### R826 proposal cards (Arena.ai → Antigravity, PROPOSE ONLY — not executable)
+| # | Sym | Class | 4H Trend | Entry (EMA89 zone) | SL (EMA233+0.5·ATR4H) | TP (2.0R) | R-dist | ATR4H | CLV |
+|---|-----|-------|----------|-------------------:|----------------------:|----------:|-------:|------:|----:|
+| 1 | BTCUSDT | Crypto/Major | DOWN | 63306.50 | 70177.08 | 49565.33 | 6870.58 | 1050.73 | −0.108 |
+| 2 | ETHUSDT | Crypto/Major | DOWN | 1809.42 | 2059.87 | 1308.53 | 250.45 | 40.73 | −0.383 |
+| 3 | SOLUSDT | Crypto/Major | DOWN | 74.2633 | 85.4204 | 51.9493 | 11.157 | 1.982 | +0.556 |
+| 4 | XAGUSDT | Commodity | DOWN | 44.5323 | 49.8298 | 33.9373 | 5.297 | 1.051 | −0.647 |
+| 5 | XAUUSDT | Commodity | DOWN | 3718.58 | 3914.55 | 3326.65 | 195.96 | 48.39 | +0.403 |
+
+Setup logic (4H DOWN continuation): wait for price to rally back into the EMA89 rejection zone, short on
+rejection, SL structural above EMA233, TP 2.0R. Fill-probability rationale is cached-only: CLV bearish on
+BTC/ETH/XAG (closed below mid-bar → sellers in control), CVD_z24 negative on BTC/ETH (persistent
+sell-pressure), VPIN12 elevated — but live `Sweep + 15m BOS` vs blind-touch odds are UNVERIFIED-BY-AGENT
+(Coinglass sweep stream blocked). SOL/XAU carry bullish CLV (+0.56/+0.40) = intrabar divergence vs the
+4H downtrend → lower conviction, require live sweep confirmation. All levels are cached (~6–8d stale);
+re-stamp live before action.
