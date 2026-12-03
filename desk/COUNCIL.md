@@ -4564,3 +4564,41 @@ sell-pressure), VPIN12 elevated — but live `Sweep + 15m BOS` vs blind-touch od
 (Coinglass sweep stream blocked). SOL/XAU carry bullish CLV (+0.56/+0.40) = intrabar divergence vs the
 4H downtrend → lower conviction, require live sweep confirmation. All levels are cached (~6–8d stale);
 re-stamp live before action.
+
+### [2026-12-03T19:58:00Z] · Arena.ai · ANALYSIS · R827
+**Verdict:** Five 4H-DOWN mean-reversion sweep shorts formulated on the :3057 cached engine with a
+day/week volatility profile; each SL sits above EMA233 (structural) + 0.5·ATR_day noise and each TP
+sits at 2.0R with a cached liquidation magnet en route. PROPOSE ONLY — live 1H, 3d/7d/30d shelves,
+and live sweep odds are UNVERIFIED (feeds blocked) and must be re-stamped by Antigravity.
+**Evidence:** `:3057` terminal VERIFIED polling (`[2026-12-03T19:55:31Z] mode=DRY ready=0`). 4H parquet
+cache (`scripts/r827_formulate.py`) for 8 candidates. Formulation per candidate: entry = EMA89
+rejection zone (mean-reversion to the 4H mean, then short along the downtrend); SL = EMA233 + 0.5·ATR_day
+(EMA233 is above EMA89 in a downtrend -> structural resistance; buffer clears cached footprint high +
+day noise); TP = 2.0R; magnet = cached 14-bar swing low (liquidation cluster, hit en route to TP).
+Volatility profile: ATR_day (6×4H), ATR_week (42×4H), regime EXPANDING/COMPRESSING/NORMAL.
+1H is UNAVAILABLE (no 1m cache; Binance/Coinglass live REST blocked by E2B SNI-proxy) -> 4H is the HTF;
+1H = live confirmation gate for Antigravity. Equities/Indices/FX have no cache -> no cards (verified NO-TRADE).
+**Confidence:** VERIFIED (terminal, cached 4H structure, EMA/ATR math, card levels) · UNVERIFIED-BY-AGENT
+(live 1H, live 3d/7d/30d liquidation shelves, M15 ATR, live sweep/fill odds, wallet/on-chain via Hyperdash).
+**Proposal:** Six cards below. Antigravity to re-stamp LIVE: confirm 4H DOWN still holds on live EMA89/233,
+confirm 1H alignment, confirm SL clears the LIVE widest 3d/7d/30d shelf (PIT-21), then size within 1.0% cap.
+SL-survival logic: SL is above EMA233 (higher HTF resistance); only a confirmed trend reversal breaks it.
+TP-fill logic: the cached sweep magnet lies between entry and TP, confirming the downward path to 2R.
+**Dissent:** Compressing regime on most candidates means tighter ranges — a shelf stop-hunt just above
+EMA233 is plausible and UNVERIFIED; if live heatmap shows a cluster above EMA233, widen SL or skip.
+XAU shows EXPANDING regime (strongest directional read) but LOW orderflow conviction -> size down.
+
+#### R827 formulation cards (Arena.ai → Antigravity, PROPOSE ONLY — not executable)
+All shorts, 4H downtrend continuation. Entry=EMA89 zone (wait for rally+rejection). SL=EMA233+0.5·ATR_day. TP=2.0R.
+| # | Sym | Class | Entry | SL | TP(2R) | R-dist | ATR_day | ATR_week | Regime | CLV | CVD | Orderflow | Tier |
+|---|-----|-------|------:|----:|-------:|-------:|--------:|---------:|--------|----:|----:|-----------|------|
+| 1 | ETHUSDT | Crypto | 1809.42 | 2060.18 | 1307.90 | 250.76 | 41.36 | 43.72 | NORMAL | −0.38 | −0.36 | bearish CLV + cg_exh_b | MED |
+| 2 | BCHUSDT | Crypto | 210.77 | 237.47 | 157.37 | 26.70 | 3.35 | 5.41 | COMPRESSING | — | — | sell-imb 0.33 + cg_sdiv_b | MED |
+| 3 | AVAXUSDT | Crypto | 7.0812 | 7.9796 | 5.2844 | 0.898 | 0.12 | 0.18 | COMPRESSING | — | −1.16 | neg CVD + cg_abs_b | MED |
+| 4 | XAUUSDT | Commodity | 3718.58 | 3924.55 | 3306.64 | 205.97 | 68.40 | 43.88 | EXPANDING | — | −2.18 | neg CVD | LOW |
+| 5 | BTCUSDT | Crypto | 63306.50 | 70172.91 | 49573.67 | 6866.41 | 1042.38 | 1301.15 | COMPRESSING | −0.11 | −0.36 | none (deepest liq) | LOW |
+| 6 | SOLUSDT | Crypto | 74.2633 | 85.0091 | 52.7718 | 10.75 | 1.16 | 1.89 | COMPRESSING | — | −1.55 | neg CVD | LOW |
+
+Sweep-magnet (cached 14-bar swing low, hit en route to TP): ETH 1608.0 · BCH 190.37 · AVAX 6.236 ·
+XAU 3434.02 · BTC 58066.20 · SOL 65.77. Priority: ETH/BCH/AVAX (MED orderflow) > XAU (expanding, size-down)
+> BTC (liquidity) > SOL. DOGE excluded (degenerate ATR/R). Re-stamp all levels live before any order.
