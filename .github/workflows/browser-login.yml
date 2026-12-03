@@ -39,14 +39,7 @@ jobs:
           CC_PASS: ${{ inputs.cc_pass }}
         run: node .github/scripts/login.mjs
 
-      - name: Commit results
-        run: |
-          git config user.name "browser-login-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add .github/scripts/login-results/
-          if git diff --cached --quiet; then
-            echo "no results to commit"
-          else
-            git commit -m "browser-login results"
-            git push origin HEAD:refs/heads/arena/25eac849-trading-strategies
-          fi
+      - name: Commit results via API
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/commit-results.mjs
