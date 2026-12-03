@@ -1521,13 +1521,16 @@ export function mountLegendCharts(
       const isNeon = s.heatPalette === "neon";
       const bullCol = isNeon ? "#00FF66" : "#00e5a8";
       const bearCol = isNeon ? "#8B3DFF" : "#ff3b6b";
+      const lp = Number(d.lastPrice || 0);
+      const pfPrec = lp >= 1000 ? 1 : lp >= 20 ? 2 : lp >= 1 ? 4 : lp >= 0.1 ? 5 : lp >= 0.01 ? 6 : lp >= 0.0001 ? 7 : 8;
+      const pfMinMove = lp >= 1000 ? 0.1 : lp >= 20 ? 0.01 : Number((10 ** -pfPrec).toFixed(pfPrec));
       candleSeries.applyOptions({
         visible: true,
         upColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
         downColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
         wickUpColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
         wickDownColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
-        priceFormat: { type: "price", precision: d.lastPrice >= 1000 ? 1 : d.lastPrice >= 20 ? 2 : 4, minMove: d.lastPrice >= 1000 ? 0.1 : 0.01 },
+        priceFormat: { type: "price", precision: pfPrec, minMove: pfMinMove },
       });
       candleSeries.setData(d.candles.map((c: any) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
       const e89 = calcEmaSeries(d.candles, 89);

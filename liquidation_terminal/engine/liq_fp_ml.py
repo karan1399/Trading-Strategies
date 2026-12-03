@@ -23,6 +23,8 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
+from . import LGB_PREDICT_LOCK
+
 PKG_ROOT = Path(__file__).resolve().parents[1]
 ROOT = PKG_ROOT.parent
 if str(ROOT) not in sys.path:
@@ -447,7 +449,8 @@ def score_setup(
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
         df_x = pd.DataFrame(arr, columns=fnames)
         p_lr = float(sub["lr"].predict_proba(sub["scaler"].transform(arr))[:, 1][0])
-        p_lgb = float(sub["lgbm"].predict_proba(df_x)[:, 1][0])
+        with LGB_PREDICT_LOCK:
+            p_lgb = float(sub["lgbm"].predict_proba(df_x)[:, 1][0])
         prob = 0.5 * p_lr + 0.5 * p_lgb
         thr = float(sub["threshold"])
     else:
@@ -456,7 +459,8 @@ def score_setup(
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
         df_x = pd.DataFrame(arr, columns=fnames)
         p_lr = float(bundle["lr"].predict_proba(bundle["scaler"].transform(arr))[:, 1][0])
-        p_lgb = float(bundle["lgbm"].predict_proba(df_x)[:, 1][0])
+        with LGB_PREDICT_LOCK:
+            p_lgb = float(bundle["lgbm"].predict_proba(df_x)[:, 1][0])
         prob = 0.5 * p_lr + 0.5 * p_lgb
         thr = float(bundle["threshold"])
     return {
@@ -1055,7 +1059,8 @@ def _predict_v3_matrix(
     if bundle.get("HuberLinear_ER") is not None:
         per_m["HuberLinear_ER"] = np.asarray(bundle["HuberLinear_ER"].predict(x_arr), dtype=np.float64)
     if bundle.get("LightGBM_Huber_ER") is not None:
-        per_m["LightGBM_Huber_ER"] = np.asarray(bundle["LightGBM_Huber_ER"].predict(df_x), dtype=np.float64)
+        with LGB_PREDICT_LOCK:
+            per_m["LightGBM_Huber_ER"] = np.asarray(bundle["LightGBM_Huber_ER"].predict(df_x), dtype=np.float64)
     if bundle.get("XGBoost_Huber_ER") is not None:
         per_m["XGBoost_Huber_ER"] = np.asarray(bundle["XGBoost_Huber_ER"].predict(x_arr), dtype=np.float64)
     if bundle.get("CatBoost_Huber_ER") is not None:

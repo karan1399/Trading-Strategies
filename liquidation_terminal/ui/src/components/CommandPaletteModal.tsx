@@ -3,7 +3,7 @@ import { Command } from "cmdk";
 import { Layers, Search, Snowflake, Sparkles, TrendingUp, Zap } from "lucide-react";
 import { loadAll } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { SYMBOLS } from "../types/terminal";
+import { ASSET_GROUPS } from "../types/terminal";
 
 export const CommandPaletteModal: React.FC = () => {
   const s = useTerminalStore();
@@ -42,7 +42,7 @@ export const CommandPaletteModal: React.FC = () => {
             <Search className="w-4 h-4 text-cyan-300 shrink-0" />
             <Command.Input
               autoFocus
-              placeholder="Switch symbol (BTC, XAU, SOL), timeframe, or side tab..."
+              placeholder="Search crypto, metals, oil, ETFs, stocks (BTC, XAU, BZ, SPY, NVDA, HYPE)..."
               className="w-full bg-transparent text-[13px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none"
             />
             <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-[#64789c]">ESC</kbd>
@@ -50,21 +50,25 @@ export const CommandPaletteModal: React.FC = () => {
           <Command.List className="max-h-[340px] overflow-y-auto p-2 text-[12px] space-y-1">
             <Command.Empty className="py-6 text-center text-[#64789c]">No matching command or ticker.</Command.Empty>
 
-            <Command.Group heading="Quick Switch Asset" className="text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1">
-              {SYMBOLS.map((sym) => (
-                <Command.Item
-                  key={sym}
-                  value={`symbol ${sym}USDT ${sym}`}
-                  onSelect={() => closeAnd(() => { s.setSym(sym); })}
-                  className="flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]"
-                >
-                  <span className="flex items-center gap-2 font-semibold">
-                    <TrendingUp className="w-3.5 h-3.5 text-[#00e5a8]" /> {sym}USDT Perpetual
-                  </span>
-                  <span className="text-[10px] text-cyan-300">Switch Chart</span>
-                </Command.Item>
-              ))}
-            </Command.Group>
+            {ASSET_GROUPS.map((grp) => (
+              <Command.Group key={grp.id} heading={grp.title} className="text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1">
+                {grp.items.map((item) => (
+                  <Command.Item
+                    key={item.sym}
+                    value={`symbol ${item.sym} ${item.sym}USDT ${item.label} ${item.assetClass} ${item.subClass}`}
+                    onSelect={() => closeAnd(() => { s.setSym(item.sym); })}
+                    className="flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]"
+                  >
+                    <span className="flex items-center gap-2 font-semibold">
+                      <TrendingUp className="w-3.5 h-3.5 text-[#00e5a8]" />
+                      <span>{item.sym}USDT</span>
+                      <span className="text-[11px] font-normal text-[#9db0d1]">{item.label}</span>
+                    </span>
+                    <span className="text-[10px] text-cyan-300 font-mono">{item.subClass}</span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            ))}
 
             <Command.Group heading="Timeframes & Chart Mode" className="text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1">
               {(["5m", "15m", "30m", "1h", "2h", "4h", "1d"] as const).map((tf) => (

@@ -90,8 +90,8 @@ def tick_idx_half_up(px: float, step: float) -> int:
 def bin_price_half_up(px: float, step: float) -> float:
     """Deterministic half-up price bucket aligned 1:1 between Python backend and TS UI."""
     if not (step > 0):
-        return round(float(px), 6)
-    return round(tick_idx_half_up(px, step) * float(step), 6)
+        return round(float(px), 8)
+    return round(tick_idx_half_up(px, step) * float(step), 8)
 
 
 def compute_ladder_analytics(
@@ -115,9 +115,9 @@ def compute_ladder_analytics(
     m = len(rows_list)
     if m == 0:
         return {
-            "poc": round(close_px, 6),
-            "vah": round(close_px, 6),
-            "val": round(close_px, 6),
+            "poc": round(close_px, 8),
+            "vah": round(close_px, 8),
+            "val": round(close_px, 8),
             "vol": 0.0,
             "delta": 0.0,
             "deltaPct": 0.0,
@@ -240,9 +240,9 @@ def compute_ladder_analytics(
         mx_d = max(0.0, net_delta, min(pos_row_sum, max(0.0, net_delta) + 0.35 * abs(pos_row_sum - max(0.0, net_delta))))
 
     return {
-        "poc": round(poc_px, 6),
-        "vah": round(vah_px, 6),
-        "val": round(val_px, 6),
+        "poc": round(poc_px, 8),
+        "vah": round(vah_px, 8),
+        "val": round(val_px, 8),
         "vol": round(tot_vol, 2),
         "delta": round(net_delta, 2),
         "deltaPct": round(delta_pct, 1),
@@ -369,7 +369,7 @@ def _distribute_1m_subbar(
         k_hi = max(k_lo, tick_idx_half_up(max(o_1m, c_1m), fp_tick))
     n_lvls = max(1, k_hi - k_lo + 1)
     if n_lvls == 1:
-        rp = round(k_lo * fp_tick, 6)
+        rp = round(k_lo * fp_tick, 8)
         pb, ps = b_map.get(rp, (0.0, 0.0))
         b_map[rp] = (pb + ask_tot, ps + bid_tot)
         return
@@ -383,7 +383,7 @@ def _distribute_1m_subbar(
         weights.append(w)
     w_sum = sum(weights) or 1.0
     for idx, k in enumerate(range(k_lo, k_hi + 1)):
-        rp = round(k * fp_tick, 6)
+        rp = round(k * fp_tick, 8)
         frac = weights[idx] / w_sum
         pb, ps = b_map.get(rp, (0.0, 0.0))
         b_map[rp] = (pb + ask_tot * frac, ps + bid_tot * frac)
@@ -814,7 +814,7 @@ def build_footprint_bars(
 
         rows_list: List[List[float]] = []
         for ki in range(k_min, k_max + 1):
-            rp = round(ki * fp_tick, 6)
+            rp = round(ki * fp_tick, 8)
             bq, sq = idx_lookup.get(ki, (0.0, 0.0))
             rows_list.append([rp, round(sq, 2), round(bq, 2)])  # [price, bid(sell), ask(buy)]
 
@@ -964,7 +964,7 @@ def compute_signals_and_study(
             b_arr: List[float] = []
             s_arr: List[float] = []
             for ki in range(k_min, k_max + 1):
-                rp = round(ki * fp_tick, 6)
+                rp = round(ki * fp_tick, 8)
                 val = idx_lookup.get(ki, (0.0, 0.0))
                 r_pxs.append(rp)
                 b_arr.append(float(val[0]))

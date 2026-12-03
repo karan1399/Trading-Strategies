@@ -19,6 +19,8 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from . import LGB_PREDICT_LOCK
+
 PKG_ROOT = Path(__file__).resolve().parents[1]
 ROOT = PKG_ROOT.parent
 DEFAULT_SYNTH_MODEL_PATH = PKG_ROOT / "models" / "synth_liq_tf_direct.pkl"
@@ -287,8 +289,9 @@ def predict_tf_direct_liquidations(
     if pair_entry is not None:
         l_cols = list(pair_entry["l_cols"])
         s_cols = list(pair_entry["s_cols"])
-        pl = np.clip(pair_entry["mdl_l"].predict(df[l_cols].fillna(0.0)), 0.0, 12.5)
-        ps = np.clip(pair_entry["mdl_s"].predict(df[s_cols].fillna(0.0)), 0.0, 12.5)
+        with LGB_PREDICT_LOCK:
+            pl = np.clip(pair_entry["mdl_l"].predict(df[l_cols].fillna(0.0)), 0.0, 12.5)
+            ps = np.clip(pair_entry["mdl_s"].predict(df[s_cols].fillna(0.0)), 0.0, 12.5)
         synth_l = (np.expm1(pl) * float(pair_entry["cal_l"]) / 1e6) * oi
         synth_s = (np.expm1(ps) * float(pair_entry["cal_s"]) / 1e6) * oi
     else:

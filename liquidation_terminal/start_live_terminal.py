@@ -24,6 +24,9 @@ import threading
 import time
 import webbrowser
 
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 PKG_ROOT = Path(__file__).resolve().parent
 ROOT = PKG_ROOT.parent
 if str(ROOT) not in sys.path:

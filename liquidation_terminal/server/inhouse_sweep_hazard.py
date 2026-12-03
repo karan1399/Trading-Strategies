@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy import special
 
+from ..engine import LGB_PREDICT_LOCK
 from .inhouse_liq_engine import build_chart_payload, fetch_binance_live_stats, load_hybrid_klines_and_oi
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
@@ -29,7 +30,16 @@ BUNDLE_PATH = PKG_ROOT / "models" / "sweep_hazard_v1.pkl"
 
 _BUNDLE_CACHE: Optional[Dict[str, Any]] = None
 
-DEFAULT_RADAR_SYMS: Tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "BNB", "AVAX")
+DEFAULT_RADAR_SYMS: Tuple[str, ...] = ("BTC", "ETH", "SOL", "XAU", "XAG", "CL", "SPY", "QQQ", "NVDA", "TSLA", "MSTR", "HYPE")
+
+RADAR_PACKS: Dict[str, Tuple[str, ...]] = {
+    "core": DEFAULT_RADAR_SYMS,
+    "crypto": ("BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "SUI", "HYPE", "1000PEPE", "ZEC", "TAO", "AVAX"),
+    "commodities": ("XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER", "PAXG"),
+    "indices": ("SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ"),
+    "equities": ("NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "PLTR", "MSTR", "COIN", "HOOD"),
+    "all": ("BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "NATGAS", "COPPER", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "AAPL", "MSTR", "COIN"),
+}
 
 HORIZON_SPECS: Tuple[Tuple[str, int, float], ...] = (
     ("30m", 2, 0.5),
@@ -43,12 +53,13 @@ HORIZON_SPECS: Tuple[Tuple[str, int, float], ...] = (
 
 def _get_bundle() -> Optional[Dict[str, Any]]:
     global _BUNDLE_CACHE
-    if _BUNDLE_CACHE is not None:
+    with LGB_PREDICT_LOCK:
+        if _BUNDLE_CACHE is not None:
+            return _BUNDLE_CACHE
+        if BUNDLE_PATH.exists():
+            with open(BUNDLE_PATH, "rb") as fh:
+                _BUNDLE_CACHE = pickle.load(fh)
         return _BUNDLE_CACHE
-    if BUNDLE_PATH.exists():
-        with open(BUNDLE_PATH, "rb") as fh:
-            _BUNDLE_CACHE = pickle.load(fh)
-    return _BUNDLE_CACHE
 
 
 def gbm_first_passage_prob(dist_log: float, sigma_bar: float, h_bars: float) -> float:
@@ -480,9 +491,10 @@ def compute_causal_sweep_timing(
             init_l = float(special.logit(pg))
             if bundle is not None and f"hazard_{h_lbl}" in bundle["hazard_models"]:
                 hm = bundle["hazard_models"][f"hazard_{h_lbl}"]
-                resid = float(hm["booster"].predict(x_vec, raw_score=True)[0])
-                rl = init_l + resid
-                pr = float(hm["platt"].predict_proba(np.array([[rl]]))[0, 1])
+                with LGB_PREDICT_LOCK:
+                    resid = float(hm["booster"].predict(x_vec, raw_score=True)[0])
+                    rl = init_l + resid
+                    pr = float(hm["platt"].predict_proba(np.array([[rl]]))[0, 1])
                 if h_lbl == "4h":
                     res_4h = resid
             else:
@@ -542,9 +554,9 @@ def compute_causal_sweep_timing(
 
         return {
             "side": "short" if side_int == 1 else "long",
-            "wall_price": round(w_px, 6),
-            "zone_low": round(min(z_low, z_high), 6),
-            "zone_high": round(max(z_low, z_high), 6),
+            "wall_price": round(w_px, 8),
+            "zone_low": round(min(z_low, z_high), 8),
+            "zone_high": round(max(z_low, z_high), 8),
             "zone_usd": round(w_mass, 2),
             "wall_usd": round(float(target.get("peak_usd", w_mass)), 2),
             "dist_pct": round(d_pct, 3),
@@ -601,7 +613,8 @@ def compute_causal_sweep_timing(
                 float(xs[24] - xl[24]),
                 float(xs[20] - xl[20]),
             ]], dtype=np.float64)
-            p_short_first = float(bundle["dual_clf"].predict_proba(df_vec)[0, 1])
+            with LGB_PREDICT_LOCK:
+                p_short_first = float(bundle["dual_clf"].predict_proba(df_vec)[0, 1])
         else:
             p_short_first = p_mart
         top_s["first_sweep_win_prob"] = round(p_short_first, 4)
@@ -630,7 +643,7 @@ def compute_causal_sweep_timing(
         "computed_at_ms": now_ms,
         "as_of_ts": int(ts[t]),
         "as_of_utc": dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "spot_price": round(cl_t, 6),
+        "spot_price": round(cl_t, 8),
         "bar_sigma_15m_pct": round(sig_cur * 100.0, 4),
         "utc_session_clock_multiplier": round(sess_prior, 3),
         "hottest_zone": hottest,
@@ -682,7 +695,7 @@ def fetch_multi_asset_sweep_radar(
     Scan multiple perpetual assets in parallel and rank them by imminent heatmap-zone sweep urgency
     so the trader never has to manually watch multiple charts waiting for a sweep.
     """
-    target_syms = [s.upper().strip() for s in (syms or list(DEFAULT_RADAR_SYMS)) if s.strip()][:12]
+    target_syms = [s.upper().strip() for s in (syms or list(DEFAULT_RADAR_SYMS)) if s.strip()][:20]
     btc_candles = None
     try:
         btc_candles, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d")
@@ -709,7 +722,8 @@ def fetch_multi_asset_sweep_radar(
             return None
 
     items: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(target_syms)))) as pool:
+    # Bound concurrent full-payload radar fetches to avoid triggering Binance FAPI 429 cooldowns
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(target_syms)))) as pool:
         for res_item in pool.map(_scan_one, target_syms):
             if res_item is not None:
                 items.append(res_item)

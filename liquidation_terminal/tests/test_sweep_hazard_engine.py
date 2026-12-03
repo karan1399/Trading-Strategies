@@ -131,3 +131,45 @@ def test_causal_sweep_timing_strict_truncation_invariance():
     ]
     res_b = compute_causal_sweep_timing("BTCUSDT", shocked[:200], oi_series=oi_200)
     assert res_a == res_b
+
+
+def test_concurrent_sweep_timing_thread_safety():
+    """Concurrent multi-thread sweep scoring must not race LightGBM native predict buffers."""
+    import concurrent.futures
+
+    candles, oi = _make_synthetic_15m_candles(240)
+    syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT", "BNBUSDT", "AVAXUSDT"]
+
+    def _run_one(s: str):
+        out = compute_causal_sweep_timing(s, candles, oi_series=oi, now_ms=1791000000000)
+        assert out["ok"] is True and out["hottest_zone"] is not None
+        return out["hottest_zone"]["eta_countdown_sec"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        etas = list(pool.map(_run_one, syms * 3))
+    assert len(etas) == 24 and all(e > 0 for e in etas)
+
+
+def test_multi_asset_universe_precision_and_hl_mappings():
+    from liquidation_terminal.server.inhouse_fp_signals import bin_price_half_up
+    from liquidation_terminal.server.inhouse_liq_server import SYM_RE
+    from liquidation_terminal.server.inhouse_sweep_hazard import DEFAULT_RADAR_SYMS, RADAR_PACKS
+    from liquidation_terminal.server.inhouse_whale_tracker import resolve_hl_coin
+
+    assert set(("core", "crypto", "commodities", "indices", "equities", "all")).issubset(RADAR_PACKS.keys())
+    assert all(len(RADAR_PACKS[k]) > 0 for k in ("core", "crypto", "commodities", "indices", "equities", "all"))
+    assert "NVDA" in DEFAULT_RADAR_SYMS and "BTC" in DEFAULT_RADAR_SYMS and "CL" in DEFAULT_RADAR_SYMS
+
+    assert resolve_hl_coin("BZ") == ("xyz:BRENTOIL", "xyz")
+    assert resolve_hl_coin("PLTR") == ("xyz:PLTR", "xyz")
+    assert resolve_hl_coin("SPCX") == ("xyz:SPCX", "xyz")
+    assert resolve_hl_coin("ANT") == ("xyz:ANT", "xyz")
+    assert resolve_hl_coin("1000PEPE") == ("kPEPE", "main")
+    assert resolve_hl_coin("HYPE") == ("HYPE", "main")
+
+    assert bin_price_half_up(0.0033371, 2e-6) == 0.003338
+    assert bin_price_half_up(0.0033391, 1e-7) == 0.0033391
+
+    assert SYM_RE.match("F")
+    assert SYM_RE.match("1000PEPE")
+    assert not SYM_RE.match("BTC/USDT")

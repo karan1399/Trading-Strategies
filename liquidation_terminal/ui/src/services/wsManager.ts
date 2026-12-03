@@ -1,11 +1,16 @@
 import { useTerminalStore } from "../store/terminalStore";
-import { FpBarEntry, LiqTapeEvent, SweepZonePrediction } from "../types/terminal";
+import { ASSET_META, FpBarEntry, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 import { notifyBrowserSweep, playSweepRadarChime } from "./audioAlerts";
 
 const OKX_CTVAL_FALLBACK: Record<string, number> = {
   BTC: 0.01, ETH: 0.1, SOL: 1, XRP: 100, DOGE: 1000, ADA: 100,
-  XAU: 0.001, INJ: 1, SUI: 1, AVAX: 1, LINK: 1, BNB: 0.01,
+  XAU: 0.001, XAG: 1, INJ: 1, SUI: 1, AVAX: 1, LINK: 1, BNB: 0.01,
+  LTC: 1, DOT: 1, UNI: 1, AAVE: 0.1, BCH: 0.1, NEAR: 10, XLM: 100,
+  TRX: 1000, HYPE: 1, ZEC: 0.1, TAO: 0.01, APT: 1, ARB: 10, OP: 1,
+  TIA: 1, SEI: 10, HBAR: 100, WLD: 1, ENA: 10, PENDLE: 1, RENDER: 1,
+  ONDO: 10, WIF: 10, TRUMP: 1, PAXG: 0.01,
+  "1000PEPE": 10000, "1000SHIB": 1000, "1000BONK": 100,
 };
 
 export interface ChartSyncHooks {
@@ -393,8 +398,11 @@ export function connectMultiLiqWs() {
   if (bybitPingTimer) { clearInterval(bybitPingTimer); bybitPingTimer = 0; }
   const activePair = `${s.sym.replace(/USDT$/, "")}USDT`;
   const activeOkxInst = `${s.sym.replace(/USDT$/, "")}-USDT-SWAP`;
+  const assetMeta = ASSET_META[s.sym];
+  const isCryptoOrSpotVenue = !assetMeta || assetMeta.assetClass === "crypto" || s.sym === "XAU";
   const bSyms = Array.from(new Set([
-    activePair, "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "INJUSDT", "SUIUSDT", "XAUUSDT",
+    ...(isCryptoOrSpotVenue ? [activePair] : []),
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "INJUSDT", "SUIUSDT", "XAUUSDT",
   ]));
   if (!bybitWsBlocked) {
     try {
@@ -404,10 +412,11 @@ export function connectMultiLiqWs() {
       bws.onopen = () => {
         opened = true;
         if (bybitWs !== bws) return;
-        bws.send(JSON.stringify({
-          op: "subscribe",
-          args: [...bSyms.map((x) => `allLiquidation.${x}`), `publicTrade.${activePair}`, `orderbook.50.${activePair}`],
-        }));
+        const bArgs = [
+          ...bSyms.map((x) => `allLiquidation.${x}`),
+          ...(isCryptoOrSpotVenue ? [`publicTrade.${activePair}`, `orderbook.50.${activePair}`] : []),
+        ];
+        bws.send(JSON.stringify({ op: "subscribe", args: bArgs }));
         bybitPingTimer = window.setInterval(() => {
           if (bws.readyState === WebSocket.OPEN) { try { bws.send(JSON.stringify({ op: "ping" })); } catch {} }
         }, 20000);
@@ -459,8 +468,7 @@ export function connectMultiLiqWs() {
         op: "subscribe",
         args: [
           { channel: "liquidation-orders", instType: "SWAP" },
-          { channel: "trades", instId: activeOkxInst },
-          { channel: "books5", instId: activeOkxInst },
+          ...(isCryptoOrSpotVenue ? [{ channel: "trades", instId: activeOkxInst }, { channel: "books5", instId: activeOkxInst }] : []),
         ],
       }));
     };
@@ -1045,9 +1053,11 @@ export async function loadSweepRadar() {
   sweepRadarAbort = new AbortController();
   useTerminalStore.setState({ sweepRadarLoading: true });
   try {
-    const symsSet = new Set(["BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "BNB", "AVAX", s.sym]);
-    const symsParam = Array.from(symsSet).slice(0, 10).join(",");
-    const url = `/api/liq/sweep-radar?syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
+    const packId = s.sweepRadarPack || "core";
+    const packEntry = RADAR_PACK_OPTIONS.find((p) => p.id === packId) || RADAR_PACK_OPTIONS[0];
+    const symsSet = new Set([...(packEntry?.syms || []), s.sym]);
+    const symsParam = Array.from(symsSet).slice(0, 20).join(",");
+    const url = `/api/liq/sweep-radar?pack=${encodeURIComponent(packId)}&syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
     const resp = await fetch(url, { signal: sweepRadarAbort.signal });
     const j = await resp.json();
     if (j?.ok) {

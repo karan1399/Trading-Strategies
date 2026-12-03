@@ -118,7 +118,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "replay_stats": state.get("replay_stats", {}),
     }
 
-SYM_RE = re.compile(r"^[A-Za-z0-9]{2,15}$")
+SYM_RE = re.compile(r"^[A-Za-z0-9]{1,15}$")
 START_TIME = time.time()
 
 
@@ -507,13 +507,28 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
-        if parsed.path == "/api/liq/sweep-radar":
-            from liquidation_terminal.server.inhouse_sweep_hazard import DEFAULT_RADAR_SYMS, fetch_multi_asset_sweep_radar
+        if parsed.path == "/api/liq/universe":
+            from liquidation_terminal.server.inhouse_sweep_hazard import DEFAULT_RADAR_SYMS, RADAR_PACKS
 
-            raw_syms = qs.get("syms", [",".join(DEFAULT_RADAR_SYMS)])[0]
-            syms_list = [x.strip().upper() for x in raw_syms.split(",") if x.strip() and SYM_RE.match(x.strip().upper())][:12]
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "default_radar_syms": list(DEFAULT_RADAR_SYMS),
+                    "packs": {k: list(v) for k, v in RADAR_PACKS.items()},
+                },
+            )
+            return
+
+        if parsed.path == "/api/liq/sweep-radar":
+            from liquidation_terminal.server.inhouse_sweep_hazard import DEFAULT_RADAR_SYMS, RADAR_PACKS, fetch_multi_asset_sweep_radar
+
+            pack = qs.get("pack", [""])[0].lower().strip()
+            pack_syms = RADAR_PACKS.get(pack)
+            raw_syms = qs.get("syms", [",".join(pack_syms or DEFAULT_RADAR_SYMS)])[0]
+            syms_list = [x.strip().upper() for x in raw_syms.split(",") if x.strip() and SYM_RE.match(x.strip().upper())][:20]
             if not syms_list:
-                syms_list = list(DEFAULT_RADAR_SYMS)
+                syms_list = list(pack_syms or DEFAULT_RADAR_SYMS)
             mode = qs.get("mode", ["coin"])[0].lower().strip()
             if mode not in ("coin", "pair"):
                 mode = "coin"
@@ -526,8 +541,8 @@ class LiqHandler(BaseHTTPRequestHandler):
 
             try:
                 payload = CACHE.get_or_build(
-                    ("sweep-radar", tuple(syms_list), model, mode),
-                    ttl_s=15.0,
+                    ("sweep-radar", pack, tuple(syms_list), model, mode),
+                    ttl_s=30.0,
                     builder=lambda: fetch_multi_asset_sweep_radar(syms=syms_list, model_id=model, mode=mode),
                 )
                 self._send_json(200, payload)

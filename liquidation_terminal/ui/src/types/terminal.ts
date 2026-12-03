@@ -418,12 +418,172 @@ export interface SweepRadarPayload {
   items: SweepRadarItem[];
 }
 
-export const SYMBOLS = [
-  "BTC", "ETH", "SOL", "XAU", "XRP",
-  "BNB", "DOGE", "ADA", "AVAX", "LINK",
-  "LTC", "DOT", "UNI", "AAVE", "BCH",
-  "NEAR", "XLM", "XMR", "INJ", "SUI", "XAG", "XPT", "CL",
+export type AssetClassId = "crypto" | "commodity" | "index" | "equity";
+
+export type SweepRadarPack =
+  | "core"
+  | "crypto"
+  | "commodities"
+  | "indices"
+  | "equities"
+  | "all";
+
+export interface AssetCatalogEntry {
+  sym: string;
+  label: string;
+  assetClass: AssetClassId;
+  subClass: string;
+}
+
+export interface AssetGroup {
+  id: AssetClassId;
+  title: string;
+  badge: string;
+  items: AssetCatalogEntry[];
+}
+
+export const ASSET_GROUPS: AssetGroup[] = [
+  {
+    id: "crypto",
+    title: "Crypto Perpetuals (Majors · L1 · DeFi · AI · Meme)",
+    badge: "CRYPTO",
+    items: [
+      { sym: "BTC", label: "Bitcoin", assetClass: "crypto", subClass: "Major" },
+      { sym: "ETH", label: "Ethereum", assetClass: "crypto", subClass: "Major" },
+      { sym: "SOL", label: "Solana", assetClass: "crypto", subClass: "Major" },
+      { sym: "XRP", label: "XRP", assetClass: "crypto", subClass: "Major" },
+      { sym: "BNB", label: "BNB", assetClass: "crypto", subClass: "Major" },
+      { sym: "DOGE", label: "Dogecoin", assetClass: "crypto", subClass: "Meme" },
+      { sym: "ADA", label: "Cardano", assetClass: "crypto", subClass: "L1" },
+      { sym: "AVAX", label: "Avalanche", assetClass: "crypto", subClass: "L1" },
+      { sym: "LINK", label: "Chainlink", assetClass: "crypto", subClass: "Oracle" },
+      { sym: "LTC", label: "Litecoin", assetClass: "crypto", subClass: "Major" },
+      { sym: "DOT", label: "Polkadot", assetClass: "crypto", subClass: "L1" },
+      { sym: "UNI", label: "Uniswap", assetClass: "crypto", subClass: "DeFi" },
+      { sym: "AAVE", label: "Aave", assetClass: "crypto", subClass: "DeFi" },
+      { sym: "BCH", label: "Bitcoin Cash", assetClass: "crypto", subClass: "Major" },
+      { sym: "NEAR", label: "NEAR Protocol", assetClass: "crypto", subClass: "L1/AI" },
+      { sym: "XLM", label: "Stellar", assetClass: "crypto", subClass: "Major" },
+      { sym: "XMR", label: "Monero", assetClass: "crypto", subClass: "Privacy" },
+      { sym: "INJ", label: "Injective", assetClass: "crypto", subClass: "DeFi" },
+      { sym: "SUI", label: "Sui", assetClass: "crypto", subClass: "L1" },
+      { sym: "HYPE", label: "Hyperliquid", assetClass: "crypto", subClass: "Perp DEX" },
+      { sym: "1000PEPE", label: "Pepe (1000x)", assetClass: "crypto", subClass: "Meme" },
+      { sym: "1000SHIB", label: "Shiba Inu (1000x)", assetClass: "crypto", subClass: "Meme" },
+      { sym: "1000BONK", label: "Bonk (1000x)", assetClass: "crypto", subClass: "Meme" },
+      { sym: "WIF", label: "dogwifhat", assetClass: "crypto", subClass: "Meme" },
+      { sym: "ZEC", label: "Zcash", assetClass: "crypto", subClass: "Privacy" },
+      { sym: "TAO", label: "Bittensor", assetClass: "crypto", subClass: "AI" },
+      { sym: "TRX", label: "TRON", assetClass: "crypto", subClass: "L1" },
+      { sym: "APT", label: "Aptos", assetClass: "crypto", subClass: "L1" },
+      { sym: "ARB", label: "Arbitrum", assetClass: "crypto", subClass: "L2" },
+      { sym: "OP", label: "Optimism", assetClass: "crypto", subClass: "L2" },
+      { sym: "TIA", label: "Celestia", assetClass: "crypto", subClass: "Modular" },
+      { sym: "SEI", label: "Sei", assetClass: "crypto", subClass: "L1" },
+      { sym: "HBAR", label: "Hedera", assetClass: "crypto", subClass: "L1" },
+      { sym: "WLD", label: "Worldcoin", assetClass: "crypto", subClass: "AI" },
+      { sym: "ENA", label: "Ethena", assetClass: "crypto", subClass: "DeFi" },
+      { sym: "PENDLE", label: "Pendle", assetClass: "crypto", subClass: "DeFi" },
+      { sym: "RENDER", label: "Render", assetClass: "crypto", subClass: "AI" },
+      { sym: "ONDO", label: "Ondo Finance", assetClass: "crypto", subClass: "RWA" },
+      { sym: "TRUMP", label: "Official Trump", assetClass: "crypto", subClass: "Meme" },
+      { sym: "FARTCOIN", label: "Fartcoin", assetClass: "crypto", subClass: "Meme" },
+      { sym: "PAXG", label: "PAX Gold", assetClass: "crypto", subClass: "Gold Token" },
+    ],
+  },
+  {
+    id: "commodity",
+    title: "Metals & Energy (TradFi Perps)",
+    badge: "COMMODITY",
+    items: [
+      { sym: "XAU", label: "Gold", assetClass: "commodity", subClass: "Precious Metal" },
+      { sym: "XAG", label: "Silver", assetClass: "commodity", subClass: "Precious Metal" },
+      { sym: "XPT", label: "Platinum", assetClass: "commodity", subClass: "Precious Metal" },
+      { sym: "XPD", label: "Palladium", assetClass: "commodity", subClass: "Precious Metal" },
+      { sym: "CL", label: "WTI Crude Oil", assetClass: "commodity", subClass: "Energy" },
+      { sym: "BZ", label: "Brent Crude Oil", assetClass: "commodity", subClass: "Energy" },
+      { sym: "NATGAS", label: "Natural Gas", assetClass: "commodity", subClass: "Energy" },
+      { sym: "COPPER", label: "Copper", assetClass: "commodity", subClass: "Industrial Metal" },
+    ],
+  },
+  {
+    id: "index",
+    title: "Index & Thematic ETFs (TradFi Perps)",
+    badge: "ETF",
+    items: [
+      { sym: "SPY", label: "S&P 500 ETF", assetClass: "index", subClass: "US Broad Index" },
+      { sym: "QQQ", label: "Nasdaq 100 ETF", assetClass: "index", subClass: "US Tech Index" },
+      { sym: "IWM", label: "Russell 2000 ETF", assetClass: "index", subClass: "US Small Cap" },
+      { sym: "SOXL", label: "3x Semis Bull", assetClass: "index", subClass: "Leveraged Semis" },
+      { sym: "SOXS", label: "3x Semis Bear", assetClass: "index", subClass: "Inverse Semis" },
+      { sym: "TQQQ", label: "3x Nasdaq Bull", assetClass: "index", subClass: "Leveraged Tech" },
+      { sym: "SMH", label: "Semiconductor ETF", assetClass: "index", subClass: "Semis" },
+      { sym: "XLE", label: "Energy Select ETF", assetClass: "index", subClass: "Energy" },
+      { sym: "GDX", label: "Gold Miners ETF", assetClass: "index", subClass: "Miners" },
+      { sym: "IBIT", label: "iShares Bitcoin ETF", assetClass: "index", subClass: "Spot BTC ETF" },
+      { sym: "EWY", label: "MSCI South Korea ETF", assetClass: "index", subClass: "Asia Index" },
+      { sym: "EWJ", label: "MSCI Japan ETF", assetClass: "index", subClass: "Asia Index" },
+      { sym: "KORU", label: "3x South Korea Bull", assetClass: "index", subClass: "Leveraged Asia" },
+    ],
+  },
+  {
+    id: "equity",
+    title: "Equities, Crypto Proxies & Pre-IPO (TradFi Perps)",
+    badge: "EQUITY",
+    items: [
+      { sym: "NVDA", label: "NVIDIA", assetClass: "equity", subClass: "Mag7 / AI" },
+      { sym: "AAPL", label: "Apple", assetClass: "equity", subClass: "Mag7" },
+      { sym: "MSFT", label: "Microsoft", assetClass: "equity", subClass: "Mag7" },
+      { sym: "GOOGL", label: "Alphabet", assetClass: "equity", subClass: "Mag7" },
+      { sym: "AMZN", label: "Amazon", assetClass: "equity", subClass: "Mag7" },
+      { sym: "META", label: "Meta Platforms", assetClass: "equity", subClass: "Mag7" },
+      { sym: "TSLA", label: "Tesla", assetClass: "equity", subClass: "Mag7 / EV" },
+      { sym: "AMD", label: "AMD", assetClass: "equity", subClass: "Semis" },
+      { sym: "AVGO", label: "Broadcom", assetClass: "equity", subClass: "Semis" },
+      { sym: "TSM", label: "TSMC", assetClass: "equity", subClass: "Semis" },
+      { sym: "INTC", label: "Intel", assetClass: "equity", subClass: "Semis" },
+      { sym: "MU", label: "Micron", assetClass: "equity", subClass: "Memory" },
+      { sym: "SNDK", label: "SanDisk", assetClass: "equity", subClass: "Memory" },
+      { sym: "ARM", label: "Arm Holdings", assetClass: "equity", subClass: "Semis" },
+      { sym: "ASML", label: "ASML", assetClass: "equity", subClass: "Semis" },
+      { sym: "ORCL", label: "Oracle", assetClass: "equity", subClass: "Cloud / AI" },
+      { sym: "PLTR", label: "Palantir", assetClass: "equity", subClass: "AI / Defense" },
+      { sym: "NFLX", label: "Netflix", assetClass: "equity", subClass: "Media" },
+      { sym: "CRWD", label: "CrowdStrike", assetClass: "equity", subClass: "Cybersecurity" },
+      { sym: "SMCI", label: "Super Micro", assetClass: "equity", subClass: "AI Servers" },
+      { sym: "DELL", label: "Dell Technologies", assetClass: "equity", subClass: "AI Infra" },
+      { sym: "MSTR", label: "Strategy (MicroStrategy)", assetClass: "equity", subClass: "Crypto Proxy" },
+      { sym: "COIN", label: "Coinbase", assetClass: "equity", subClass: "Crypto Proxy" },
+      { sym: "HOOD", label: "Robinhood", assetClass: "equity", subClass: "Broker / Crypto" },
+      { sym: "CRCL", label: "Circle", assetClass: "equity", subClass: "Crypto Proxy" },
+      { sym: "JPM", label: "JPMorgan Chase", assetClass: "equity", subClass: "Financials" },
+      { sym: "GS", label: "Goldman Sachs", assetClass: "equity", subClass: "Financials" },
+      { sym: "XOM", label: "Exxon Mobil", assetClass: "equity", subClass: "Energy" },
+      { sym: "LLY", label: "Eli Lilly", assetClass: "equity", subClass: "Healthcare" },
+      { sym: "BABA", label: "Alibaba", assetClass: "equity", subClass: "China Tech" },
+      { sym: "CRWV", label: "CoreWeave", assetClass: "equity", subClass: "AI Compute" },
+      { sym: "NBIS", label: "Nebius Group", assetClass: "equity", subClass: "AI Compute" },
+      { sym: "SPCX", label: "SpaceX Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
+      { sym: "OPENAI", label: "OpenAI Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
+      { sym: "ANT", label: "Anthropic Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
+    ],
+  },
 ];
+
+export const ASSET_META: Record<string, AssetCatalogEntry> = Object.fromEntries(
+  ASSET_GROUPS.flatMap((g) => g.items.map((item) => [item.sym, item])),
+);
+
+export const RADAR_PACK_OPTIONS: Array<{ id: SweepRadarPack; label: string; syms: string[] }> = [
+  { id: "core", label: "Core Cross-Asset", syms: ["BTC", "ETH", "SOL", "XAU", "XAG", "CL", "SPY", "QQQ", "NVDA", "TSLA", "MSTR", "HYPE"] },
+  { id: "crypto", label: "Crypto Hot", syms: ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "SUI", "HYPE", "1000PEPE", "ZEC", "TAO", "AVAX"] },
+  { id: "commodities", label: "Metals & Oil", syms: ["XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER", "PAXG"] },
+  { id: "indices", label: "Indices & ETFs", syms: ["SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ"] },
+  { id: "equities", label: "Top Stocks", syms: ["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "PLTR", "MSTR", "COIN", "HOOD"] },
+  { id: "all", label: "All Leaders (20)", syms: ["BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "NATGAS", "COPPER", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "AAPL", "MSTR", "COIN"] },
+];
+
+export const SYMBOLS = ASSET_GROUPS.flatMap((g) => g.items.map((item) => item.sym));
 
 export const SIG_COLORS: Record<string, { badge: string; marker: string; label: string }> = {
   fin:  { badge: "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/45", marker: "#a855f7", label: "FIN 0x" },

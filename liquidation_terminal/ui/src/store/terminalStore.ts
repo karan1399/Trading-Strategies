@@ -12,6 +12,7 @@ import {
   IcebergOrderEvent,
   LadderPreview,
   LiqTapeEvent,
+  SweepRadarPack,
   SweepRadarPayload,
   SweepTimingPayload,
   WhalesPayload,
@@ -107,6 +108,7 @@ export interface TerminalState {
   sweepTimerMode: "median" | "danger";
   sweepAlertsOn: boolean;
   sweepAlertLeadMin: 15 | 30 | 60;
+  sweepRadarPack: SweepRadarPack;
 
   livePrice: number | null;
   lastCandleOpen: number | null;
@@ -261,6 +263,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   sweepTimerMode: (lsGet("sweepTimerMode", "median") === "danger" ? "danger" : "median"),
   sweepAlertsOn: lsGet("sweepAlertsOn", "1") !== "0",
   sweepAlertLeadMin: (Number(lsGet("sweepAlertLeadMin", "30")) === 15 ? 15 : Number(lsGet("sweepAlertLeadMin", "30")) === 60 ? 60 : 30),
+  sweepRadarPack: ((["core", "crypto", "commodities", "indices", "equities", "all"].includes(lsGet("sweepRadarPack", "core")) ? lsGet("sweepRadarPack", "core") : "core") as SweepRadarPack),
 
   livePrice: null,
   lastCandleOpen: null,

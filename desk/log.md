@@ -20401,3 +20401,7 @@ Synced live MT5 #5126976 execution & `/thinking-red-team` backtest verification 
 - Adjusted for `-$13.63` basis (`Delta PAXGUSD 3622.23` vs `Binance XAUUSDT 3635.86`), raised `PAXGUSD` leverage `50x -> 75x` (isolated liq `~+0.83%` strictly outside `+0.55%` SL), and placed atomic `post_only=True` GTC bracket `#1735344674`: `SELL 16` (`0.016 PAXG`) @ `3629.50 | SL 3649.50 (mark_price, 3.99x ATR15) | TP 3583.50 (2.30R) | Risk $0.320 (₹27.2 @ 85 / ₹29.6 @ 92.6)`.
 
 [2026-12-02T10:50:00Z] EXECUTE | DELTA_INDIA | PAXGUSD SELL LIMIT 16 @ 3629.50 (75x isolated, post_only=true, gtc) | SL=3649.50 (mark_price) TP=3583.50 (2.30R) | Risk=$0.320 (~₹27.20 @ 85/USD) | OrderID=#1735350904 (client_order_id=c31_paxg_short_v2, replacing #1735344674 cancelled_by_user at 10:48:30Z)
+
+
+[2026-12-03T09:16:37Z] EXECUTE | DELTA_INDIA | BTCUSD SELL LIMIT 1 @ 57340 (60x isolated, post_only=true, gtc) | SL=58020 TP=55680 (2.44R) | Risk=$0.6800 | OrderID=#1738763539 (cid=c39_btc_short_v1)
+[2026-12-03T09:16:37Z] EXECUTE | DELTA_INDIA | ETHUSD SELL LIMIT 1 @ 1608.5 (50x isolated, post_only=true, gtc) | SL=1627.5 TP=1556 (2.76R) | Risk=$0.1900 | OrderID=#1738763587 (cid=c39_eth_short_v1) | OpenOrders=3 (+XAUTUSD #1738434211) | DeltaBal=$2.7223 OrdMgn=$2.6096 Avail=$0.0094

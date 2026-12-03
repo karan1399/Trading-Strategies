@@ -4,7 +4,7 @@ import { ChartController } from "../charts/LegendChartEngine";
 import { playSweepRadarChime } from "../services/audioAlerts";
 import { loadSweepRadar, loadSweepTiming } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { SweepZonePrediction } from "../types/terminal";
+import { ASSET_META, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import {
   computeLiveZoneCountdownSec,
   fmtPx,
@@ -392,15 +392,39 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
         {/* Multi-Asset Sweep Radar Watchlist */}
         <div className="space-y-1.5 pt-1 border-t border-sky-400/[0.12]">
           <div className="flex items-center justify-between text-[10px] font-bold text-[#9db0d1] uppercase tracking-wider">
-            <span>All-Asset Sweep Radar</span>
+            <span>Multi-Class Sweep Radar</span>
             <span className="font-mono text-[9px] text-[#64789c] normal-case">
               Sorted by shortest ETA
             </span>
           </div>
 
+          <div className="flex flex-wrap gap-1">
+            {RADAR_PACK_OPTIONS.map((pk) => {
+              const active = s.sweepRadarPack === pk.id;
+              return (
+                <button
+                  key={pk.id}
+                  id={`radarPack_${pk.id}`}
+                  onClick={() => {
+                    try { localStorage.setItem("sweepRadarPack", pk.id); } catch {}
+                    s.setFilterState({ sweepRadarPack: pk.id });
+                    void loadSweepRadar();
+                  }}
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border transition cursor-pointer ${
+                    active
+                      ? "bg-sky-500/25 text-sky-200 border-sky-400/50"
+                      : "bg-white/[0.03] text-[#64789c] border-white/[0.08] hover:text-[#eef4ff]"
+                  }`}
+                >
+                  {pk.label}
+                </button>
+              );
+            })}
+          </div>
+
           {sortedRadarItems.length === 0 ? (
             <div className="py-3 text-center text-[10.5px] text-[#64789c]">
-              {s.sweepRadarLoading ? "Scanning 8 perpetual heatmaps..." : "Click refresh to scan all assets."}
+              {s.sweepRadarLoading ? "Scanning perpetual heatmaps across pack..." : "Click refresh to scan pack assets."}
             </div>
           ) : (
             <div className="space-y-1">
@@ -442,6 +466,11 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="font-extrabold text-[11px] text-[#eef4ff]">{item.sym}</span>
+                        {ASSET_META[item.sym] && ASSET_META[item.sym].assetClass !== "crypto" && (
+                          <span className="px-1 py-[0.5px] rounded text-[8px] font-mono bg-sky-500/15 text-sky-300 border border-sky-400/25 uppercase">
+                            {ASSET_META[item.sym].assetClass === "commodity" ? "COMM" : ASSET_META[item.sym].assetClass === "index" ? "ETF" : "EQ"}
+                          </span>
+                        )}
                         <span className={`px-1 py-[0.5px] rounded text-[8.5px] font-bold ${
                           isShort ? "bg-[#00e5a8]/20 text-[#00e5a8]" : "bg-[#ff3b6b]/20 text-[#ff8aa6]"
                         }`}>

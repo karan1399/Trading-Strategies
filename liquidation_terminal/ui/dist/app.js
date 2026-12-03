@@ -20454,16 +20454,26 @@ function fmtUsd(v) {
         return `${s}$${(a / 1e3).toFixed(1)}K`;
     return `${s}$${a.toFixed(0)}`;
 }
-function fmtPx(p, _step) {
+function fmtPx(p, step) {
     if (p === null || p === undefined || !Number.isFinite(p))
         return "--";
+    const stepDec = step && step > 0 && step < 1
+        ? Math.min(8, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)))
+        : 0;
+    let dec = 5;
     if (p >= 1000)
-        return p.toFixed(1);
-    if (p >= 50)
-        return p.toFixed(2);
-    if (p >= 1)
-        return p.toFixed(3);
-    return p.toFixed(5);
+        dec = 1;
+    else if (p >= 50)
+        dec = 2;
+    else if (p >= 1)
+        dec = 3;
+    else if (p < 0.0001)
+        dec = 8;
+    else if (p < 0.01)
+        dec = 7;
+    else if (p < 0.1)
+        dec = 6;
+    return p.toFixed(Math.min(8, Math.max(dec, stepDec)));
 }
 function fmtQtyCompact(v) {
     const a = Math.abs(v);
@@ -20500,7 +20510,7 @@ function tickIdxHalfUp(px, step) {
         return 0;
     return Math.floor(px / step + 0.5 + 1e-12);
 }
-function binPriceHalfUp(px, step, decimals = 6) {
+function binPriceHalfUp(px, step, decimals = 8) {
     if (!(step > 0))
         return Number(px.toFixed(decimals));
     return Number((tickIdxHalfUp(px, step) * step).toFixed(decimals));
@@ -20966,6 +20976,7 @@ const useTerminalStore = create((set, get) => ({
     sweepTimerMode: (lsGet("sweepTimerMode", "median") === "danger" ? "danger" : "median"),
     sweepAlertsOn: lsGet("sweepAlertsOn", "1") !== "0",
     sweepAlertLeadMin: (Number(lsGet("sweepAlertLeadMin", "30")) === 15 ? 15 : Number(lsGet("sweepAlertLeadMin", "30")) === 60 ? 60 : 30),
+    sweepRadarPack: (["core", "crypto", "commodities", "indices", "equities", "all"].includes(lsGet("sweepRadarPack", "core")) ? lsGet("sweepRadarPack", "core") : "core"),
     livePrice: null,
     lastCandleOpen: null,
     lastFundingRatePct: null,
@@ -21322,13 +21333,166 @@ const useTerminalStore = create((set, get) => ({
     },
 }));
 
+;// ./liquidation_terminal/ui/.build-tmp/types/terminal.js
+const ASSET_GROUPS = [
+    {
+        id: "crypto",
+        title: "Crypto Perpetuals (Majors · L1 · DeFi · AI · Meme)",
+        badge: "CRYPTO",
+        items: [
+            { sym: "BTC", label: "Bitcoin", assetClass: "crypto", subClass: "Major" },
+            { sym: "ETH", label: "Ethereum", assetClass: "crypto", subClass: "Major" },
+            { sym: "SOL", label: "Solana", assetClass: "crypto", subClass: "Major" },
+            { sym: "XRP", label: "XRP", assetClass: "crypto", subClass: "Major" },
+            { sym: "BNB", label: "BNB", assetClass: "crypto", subClass: "Major" },
+            { sym: "DOGE", label: "Dogecoin", assetClass: "crypto", subClass: "Meme" },
+            { sym: "ADA", label: "Cardano", assetClass: "crypto", subClass: "L1" },
+            { sym: "AVAX", label: "Avalanche", assetClass: "crypto", subClass: "L1" },
+            { sym: "LINK", label: "Chainlink", assetClass: "crypto", subClass: "Oracle" },
+            { sym: "LTC", label: "Litecoin", assetClass: "crypto", subClass: "Major" },
+            { sym: "DOT", label: "Polkadot", assetClass: "crypto", subClass: "L1" },
+            { sym: "UNI", label: "Uniswap", assetClass: "crypto", subClass: "DeFi" },
+            { sym: "AAVE", label: "Aave", assetClass: "crypto", subClass: "DeFi" },
+            { sym: "BCH", label: "Bitcoin Cash", assetClass: "crypto", subClass: "Major" },
+            { sym: "NEAR", label: "NEAR Protocol", assetClass: "crypto", subClass: "L1/AI" },
+            { sym: "XLM", label: "Stellar", assetClass: "crypto", subClass: "Major" },
+            { sym: "XMR", label: "Monero", assetClass: "crypto", subClass: "Privacy" },
+            { sym: "INJ", label: "Injective", assetClass: "crypto", subClass: "DeFi" },
+            { sym: "SUI", label: "Sui", assetClass: "crypto", subClass: "L1" },
+            { sym: "HYPE", label: "Hyperliquid", assetClass: "crypto", subClass: "Perp DEX" },
+            { sym: "1000PEPE", label: "Pepe (1000x)", assetClass: "crypto", subClass: "Meme" },
+            { sym: "1000SHIB", label: "Shiba Inu (1000x)", assetClass: "crypto", subClass: "Meme" },
+            { sym: "1000BONK", label: "Bonk (1000x)", assetClass: "crypto", subClass: "Meme" },
+            { sym: "WIF", label: "dogwifhat", assetClass: "crypto", subClass: "Meme" },
+            { sym: "ZEC", label: "Zcash", assetClass: "crypto", subClass: "Privacy" },
+            { sym: "TAO", label: "Bittensor", assetClass: "crypto", subClass: "AI" },
+            { sym: "TRX", label: "TRON", assetClass: "crypto", subClass: "L1" },
+            { sym: "APT", label: "Aptos", assetClass: "crypto", subClass: "L1" },
+            { sym: "ARB", label: "Arbitrum", assetClass: "crypto", subClass: "L2" },
+            { sym: "OP", label: "Optimism", assetClass: "crypto", subClass: "L2" },
+            { sym: "TIA", label: "Celestia", assetClass: "crypto", subClass: "Modular" },
+            { sym: "SEI", label: "Sei", assetClass: "crypto", subClass: "L1" },
+            { sym: "HBAR", label: "Hedera", assetClass: "crypto", subClass: "L1" },
+            { sym: "WLD", label: "Worldcoin", assetClass: "crypto", subClass: "AI" },
+            { sym: "ENA", label: "Ethena", assetClass: "crypto", subClass: "DeFi" },
+            { sym: "PENDLE", label: "Pendle", assetClass: "crypto", subClass: "DeFi" },
+            { sym: "RENDER", label: "Render", assetClass: "crypto", subClass: "AI" },
+            { sym: "ONDO", label: "Ondo Finance", assetClass: "crypto", subClass: "RWA" },
+            { sym: "TRUMP", label: "Official Trump", assetClass: "crypto", subClass: "Meme" },
+            { sym: "FARTCOIN", label: "Fartcoin", assetClass: "crypto", subClass: "Meme" },
+            { sym: "PAXG", label: "PAX Gold", assetClass: "crypto", subClass: "Gold Token" },
+        ],
+    },
+    {
+        id: "commodity",
+        title: "Metals & Energy (TradFi Perps)",
+        badge: "COMMODITY",
+        items: [
+            { sym: "XAU", label: "Gold", assetClass: "commodity", subClass: "Precious Metal" },
+            { sym: "XAG", label: "Silver", assetClass: "commodity", subClass: "Precious Metal" },
+            { sym: "XPT", label: "Platinum", assetClass: "commodity", subClass: "Precious Metal" },
+            { sym: "XPD", label: "Palladium", assetClass: "commodity", subClass: "Precious Metal" },
+            { sym: "CL", label: "WTI Crude Oil", assetClass: "commodity", subClass: "Energy" },
+            { sym: "BZ", label: "Brent Crude Oil", assetClass: "commodity", subClass: "Energy" },
+            { sym: "NATGAS", label: "Natural Gas", assetClass: "commodity", subClass: "Energy" },
+            { sym: "COPPER", label: "Copper", assetClass: "commodity", subClass: "Industrial Metal" },
+        ],
+    },
+    {
+        id: "index",
+        title: "Index & Thematic ETFs (TradFi Perps)",
+        badge: "ETF",
+        items: [
+            { sym: "SPY", label: "S&P 500 ETF", assetClass: "index", subClass: "US Broad Index" },
+            { sym: "QQQ", label: "Nasdaq 100 ETF", assetClass: "index", subClass: "US Tech Index" },
+            { sym: "IWM", label: "Russell 2000 ETF", assetClass: "index", subClass: "US Small Cap" },
+            { sym: "SOXL", label: "3x Semis Bull", assetClass: "index", subClass: "Leveraged Semis" },
+            { sym: "SOXS", label: "3x Semis Bear", assetClass: "index", subClass: "Inverse Semis" },
+            { sym: "TQQQ", label: "3x Nasdaq Bull", assetClass: "index", subClass: "Leveraged Tech" },
+            { sym: "SMH", label: "Semiconductor ETF", assetClass: "index", subClass: "Semis" },
+            { sym: "XLE", label: "Energy Select ETF", assetClass: "index", subClass: "Energy" },
+            { sym: "GDX", label: "Gold Miners ETF", assetClass: "index", subClass: "Miners" },
+            { sym: "IBIT", label: "iShares Bitcoin ETF", assetClass: "index", subClass: "Spot BTC ETF" },
+            { sym: "EWY", label: "MSCI South Korea ETF", assetClass: "index", subClass: "Asia Index" },
+            { sym: "EWJ", label: "MSCI Japan ETF", assetClass: "index", subClass: "Asia Index" },
+            { sym: "KORU", label: "3x South Korea Bull", assetClass: "index", subClass: "Leveraged Asia" },
+        ],
+    },
+    {
+        id: "equity",
+        title: "Equities, Crypto Proxies & Pre-IPO (TradFi Perps)",
+        badge: "EQUITY",
+        items: [
+            { sym: "NVDA", label: "NVIDIA", assetClass: "equity", subClass: "Mag7 / AI" },
+            { sym: "AAPL", label: "Apple", assetClass: "equity", subClass: "Mag7" },
+            { sym: "MSFT", label: "Microsoft", assetClass: "equity", subClass: "Mag7" },
+            { sym: "GOOGL", label: "Alphabet", assetClass: "equity", subClass: "Mag7" },
+            { sym: "AMZN", label: "Amazon", assetClass: "equity", subClass: "Mag7" },
+            { sym: "META", label: "Meta Platforms", assetClass: "equity", subClass: "Mag7" },
+            { sym: "TSLA", label: "Tesla", assetClass: "equity", subClass: "Mag7 / EV" },
+            { sym: "AMD", label: "AMD", assetClass: "equity", subClass: "Semis" },
+            { sym: "AVGO", label: "Broadcom", assetClass: "equity", subClass: "Semis" },
+            { sym: "TSM", label: "TSMC", assetClass: "equity", subClass: "Semis" },
+            { sym: "INTC", label: "Intel", assetClass: "equity", subClass: "Semis" },
+            { sym: "MU", label: "Micron", assetClass: "equity", subClass: "Memory" },
+            { sym: "SNDK", label: "SanDisk", assetClass: "equity", subClass: "Memory" },
+            { sym: "ARM", label: "Arm Holdings", assetClass: "equity", subClass: "Semis" },
+            { sym: "ASML", label: "ASML", assetClass: "equity", subClass: "Semis" },
+            { sym: "ORCL", label: "Oracle", assetClass: "equity", subClass: "Cloud / AI" },
+            { sym: "PLTR", label: "Palantir", assetClass: "equity", subClass: "AI / Defense" },
+            { sym: "NFLX", label: "Netflix", assetClass: "equity", subClass: "Media" },
+            { sym: "CRWD", label: "CrowdStrike", assetClass: "equity", subClass: "Cybersecurity" },
+            { sym: "SMCI", label: "Super Micro", assetClass: "equity", subClass: "AI Servers" },
+            { sym: "DELL", label: "Dell Technologies", assetClass: "equity", subClass: "AI Infra" },
+            { sym: "MSTR", label: "Strategy (MicroStrategy)", assetClass: "equity", subClass: "Crypto Proxy" },
+            { sym: "COIN", label: "Coinbase", assetClass: "equity", subClass: "Crypto Proxy" },
+            { sym: "HOOD", label: "Robinhood", assetClass: "equity", subClass: "Broker / Crypto" },
+            { sym: "CRCL", label: "Circle", assetClass: "equity", subClass: "Crypto Proxy" },
+            { sym: "JPM", label: "JPMorgan Chase", assetClass: "equity", subClass: "Financials" },
+            { sym: "GS", label: "Goldman Sachs", assetClass: "equity", subClass: "Financials" },
+            { sym: "XOM", label: "Exxon Mobil", assetClass: "equity", subClass: "Energy" },
+            { sym: "LLY", label: "Eli Lilly", assetClass: "equity", subClass: "Healthcare" },
+            { sym: "BABA", label: "Alibaba", assetClass: "equity", subClass: "China Tech" },
+            { sym: "CRWV", label: "CoreWeave", assetClass: "equity", subClass: "AI Compute" },
+            { sym: "NBIS", label: "Nebius Group", assetClass: "equity", subClass: "AI Compute" },
+            { sym: "SPCX", label: "SpaceX Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
+            { sym: "OPENAI", label: "OpenAI Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
+            { sym: "ANT", label: "Anthropic Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
+        ],
+    },
+];
+const ASSET_META = Object.fromEntries(ASSET_GROUPS.flatMap((g) => g.items.map((item) => [item.sym, item])));
+const RADAR_PACK_OPTIONS = [
+    { id: "core", label: "Core Cross-Asset", syms: ["BTC", "ETH", "SOL", "XAU", "XAG", "CL", "SPY", "QQQ", "NVDA", "TSLA", "MSTR", "HYPE"] },
+    { id: "crypto", label: "Crypto Hot", syms: ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "SUI", "HYPE", "1000PEPE", "ZEC", "TAO", "AVAX"] },
+    { id: "commodities", label: "Metals & Oil", syms: ["XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER", "PAXG"] },
+    { id: "indices", label: "Indices & ETFs", syms: ["SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ"] },
+    { id: "equities", label: "Top Stocks", syms: ["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "PLTR", "MSTR", "COIN", "HOOD"] },
+    { id: "all", label: "All Leaders (20)", syms: ["BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "NATGAS", "COPPER", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "AAPL", "MSTR", "COIN"] },
+];
+const SYMBOLS = ASSET_GROUPS.flatMap((g) => g.items.map((item) => item.sym));
+const SIG_COLORS = {
+    fin: { badge: "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/45", marker: "#a855f7", label: "FIN 0x" },
+    trap: { badge: "bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/45", marker: "#fbbf24", label: "TRAP" },
+    abs: { badge: "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/45", marker: "#00e5a8", label: "ABS" },
+    exh: { badge: "bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/45", marker: "#22d3ee", label: "EXH" },
+    div: { badge: "bg-blue-500/20 text-blue-300 ring-1 ring-blue-400/45", marker: "#60a5fa", label: "DIV" },
+    sdiv: { badge: "bg-fuchsia-500/20 text-fuchsia-300 ring-1 ring-fuchsia-400/45", marker: "#e879f9", label: "SDIV" },
+};
+
 ;// ./liquidation_terminal/ui/.build-tmp/services/wsManager.js
+
 
 
 
 const OKX_CTVAL_FALLBACK = {
     BTC: 0.01, ETH: 0.1, SOL: 1, XRP: 100, DOGE: 1000, ADA: 100,
-    XAU: 0.001, INJ: 1, SUI: 1, AVAX: 1, LINK: 1, BNB: 0.01,
+    XAU: 0.001, XAG: 1, INJ: 1, SUI: 1, AVAX: 1, LINK: 1, BNB: 0.01,
+    LTC: 1, DOT: 1, UNI: 1, AAVE: 0.1, BCH: 0.1, NEAR: 10, XLM: 100,
+    TRX: 1000, HYPE: 1, ZEC: 0.1, TAO: 0.01, APT: 1, ARB: 10, OP: 1,
+    TIA: 1, SEI: 10, HBAR: 100, WLD: 1, ENA: 10, PENDLE: 1, RENDER: 1,
+    ONDO: 10, WIF: 10, TRUMP: 1, PAXG: 0.01,
+    "1000PEPE": 10000, "1000SHIB": 1000, "1000BONK": 100,
 };
 let _chartHooks = null;
 function registerChartHooks(hooks) {
@@ -21698,8 +21862,11 @@ function connectMultiLiqWs() {
     }
     const activePair = `${s.sym.replace(/USDT$/, "")}USDT`;
     const activeOkxInst = `${s.sym.replace(/USDT$/, "")}-USDT-SWAP`;
+    const assetMeta = ASSET_META[s.sym];
+    const isCryptoOrSpotVenue = !assetMeta || assetMeta.assetClass === "crypto" || s.sym === "XAU";
     const bSyms = Array.from(new Set([
-        activePair, "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "INJUSDT", "SUIUSDT", "XAUUSDT",
+        ...(isCryptoOrSpotVenue ? [activePair] : []),
+        "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "INJUSDT", "SUIUSDT", "XAUUSDT",
     ]));
     if (!bybitWsBlocked) {
         try {
@@ -21710,10 +21877,11 @@ function connectMultiLiqWs() {
                 opened = true;
                 if (bybitWs !== bws)
                     return;
-                bws.send(JSON.stringify({
-                    op: "subscribe",
-                    args: [...bSyms.map((x) => `allLiquidation.${x}`), `publicTrade.${activePair}`, `orderbook.50.${activePair}`],
-                }));
+                const bArgs = [
+                    ...bSyms.map((x) => `allLiquidation.${x}`),
+                    ...(isCryptoOrSpotVenue ? [`publicTrade.${activePair}`, `orderbook.50.${activePair}`] : []),
+                ];
+                bws.send(JSON.stringify({ op: "subscribe", args: bArgs }));
                 bybitPingTimer = window.setInterval(() => {
                     if (bws.readyState === WebSocket.OPEN) {
                         try {
@@ -21781,8 +21949,7 @@ function connectMultiLiqWs() {
                 op: "subscribe",
                 args: [
                     { channel: "liquidation-orders", instType: "SWAP" },
-                    { channel: "trades", instId: activeOkxInst },
-                    { channel: "books5", instId: activeOkxInst },
+                    ...(isCryptoOrSpotVenue ? [{ channel: "trades", instId: activeOkxInst }, { channel: "books5", instId: activeOkxInst }] : []),
                 ],
             }));
         };
@@ -22406,9 +22573,11 @@ async function loadSweepRadar() {
     sweepRadarAbort = new AbortController();
     useTerminalStore.setState({ sweepRadarLoading: true });
     try {
-        const symsSet = new Set(["BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "BNB", "AVAX", s.sym]);
-        const symsParam = Array.from(symsSet).slice(0, 10).join(",");
-        const url = `/api/liq/sweep-radar?syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
+        const packId = s.sweepRadarPack || "core";
+        const packEntry = RADAR_PACK_OPTIONS.find((p) => p.id === packId) || RADAR_PACK_OPTIONS[0];
+        const symsSet = new Set([...(packEntry?.syms || []), s.sym]);
+        const symsParam = Array.from(symsSet).slice(0, 20).join(",");
+        const url = `/api/liq/sweep-radar?pack=${encodeURIComponent(packId)}&syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
         const resp = await fetch(url, { signal: sweepRadarAbort.signal });
         const j = await resp.json();
         if (j?.ok) {
@@ -24019,13 +24188,16 @@ function mountLegendCharts(mainEl, subEl, wtEl, onHoverWall, onCrosshairHud) {
             const isNeon = s.heatPalette === "neon";
             const bullCol = isNeon ? "#00FF66" : "#00e5a8";
             const bearCol = isNeon ? "#8B3DFF" : "#ff3b6b";
+            const lp = Number(d.lastPrice || 0);
+            const pfPrec = lp >= 1000 ? 1 : lp >= 20 ? 2 : lp >= 1 ? 4 : lp >= 0.1 ? 5 : lp >= 0.01 ? 6 : lp >= 0.0001 ? 7 : 8;
+            const pfMinMove = lp >= 1000 ? 0.1 : lp >= 20 ? 0.01 : Number((10 ** -pfPrec).toFixed(pfPrec));
             candleSeries.applyOptions({
                 visible: true,
                 upColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
                 downColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
                 wickUpColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
                 wickDownColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
-                priceFormat: { type: "price", precision: d.lastPrice >= 1000 ? 1 : d.lastPrice >= 20 ? 2 : 4, minMove: d.lastPrice >= 1000 ? 0.1 : 0.01 },
+                priceFormat: { type: "price", precision: pfPrec, minMove: pfMinMove },
             });
             candleSeries.setData(d.candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
             const e89 = calcEmaSeries(d.candles, 89);
@@ -44927,22 +45099,6 @@ const Zap = createLucideIcon("zap", zap_iconNode);
 
 //# sourceMappingURL=zap.js.map
 
-;// ./liquidation_terminal/ui/.build-tmp/types/terminal.js
-const SYMBOLS = [
-    "BTC", "ETH", "SOL", "XAU", "XRP",
-    "BNB", "DOGE", "ADA", "AVAX", "LINK",
-    "LTC", "DOT", "UNI", "AAVE", "BCH",
-    "NEAR", "XLM", "XMR", "INJ", "SUI", "XAG", "XPT", "CL",
-];
-const SIG_COLORS = {
-    fin: { badge: "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/45", marker: "#a855f7", label: "FIN 0x" },
-    trap: { badge: "bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/45", marker: "#fbbf24", label: "TRAP" },
-    abs: { badge: "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/45", marker: "#00e5a8", label: "ABS" },
-    exh: { badge: "bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/45", marker: "#22d3ee", label: "EXH" },
-    div: { badge: "bg-blue-500/20 text-blue-300 ring-1 ring-blue-400/45", marker: "#60a5fa", label: "DIV" },
-    sdiv: { badge: "bg-fuchsia-500/20 text-fuchsia-300 ring-1 ring-fuchsia-400/45", marker: "#e879f9", label: "SDIV" },
-};
-
 ;// ./liquidation_terminal/ui/.build-tmp/components/CommandPaletteModal.js
 
 
@@ -44971,7 +45127,7 @@ const CommandPaletteModal = () => {
         fn();
         s.setCommandOpen(false);
     };
-    return ((0,jsx_runtime.jsx)("div", { className: "fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-[#04070f]/75 backdrop-blur-sm", onClick: () => s.setCommandOpen(false), children: (0,jsx_runtime.jsx)("div", { className: "w-full max-w-[520px] rounded-2xl bg-[#0f172a]/95 border border-sky-400/30 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden", onClick: (e) => e.stopPropagation(), children: (0,jsx_runtime.jsxs)(_e, { label: "DeepCharts Command Palette", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2 px-3.5 py-2.5 border-b border-sky-400/[0.14]", children: [(0,jsx_runtime.jsx)(Search, { className: "w-4 h-4 text-cyan-300 shrink-0" }), (0,jsx_runtime.jsx)(_e.Input, { autoFocus: true, placeholder: "Switch symbol (BTC, XAU, SOL), timeframe, or side tab...", className: "w-full bg-transparent text-[13px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("kbd", { className: "px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-[#64789c]", children: "ESC" })] }), (0,jsx_runtime.jsxs)(_e.List, { className: "max-h-[340px] overflow-y-auto p-2 text-[12px] space-y-1", children: [(0,jsx_runtime.jsx)(_e.Empty, { className: "py-6 text-center text-[#64789c]", children: "No matching command or ticker." }), (0,jsx_runtime.jsx)(_e.Group, { heading: "Quick Switch Asset", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: SYMBOLS.map((sym) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `symbol ${sym}USDT ${sym}`, onSelect: () => closeAnd(() => { s.setSym(sym); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { className: "flex items-center gap-2 font-semibold", children: [(0,jsx_runtime.jsx)(TrendingUp, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " ", sym, "USDT Perpetual"] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-cyan-300", children: "Switch Chart" })] }, sym))) }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Timeframes & Chart Mode", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [["5m", "15m", "30m", "1h", "2h", "4h", "1d"].map((tf) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `timeframe ${tf}`, onSelect: () => closeAnd(() => { s.setTf(tf); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { children: ["Timeframe: ", (0,jsx_runtime.jsx)("b", { children: tf.toUpperCase() })] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-[#9db0d1]", children: "Reload Bar Series" })] }, tf))), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint mode bid ask", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("bid_ask"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-cyan-300" }), " Footprint: Bid \u00D7 Ask Cluster Ladder"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint delta profile mode", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("delta_profile"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " Footprint: Delta Profile Mode"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint volume delta mode", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("vol_delta"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-sky-300" }), " Footprint: Volume + Delta Mode"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint heat ladder mode", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("heat_ladder"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-amber-300" }), " Footprint: Thermal Heat Ladder Mode"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart candles liq mode", onSelect: () => closeAnd(() => s.setChartType("candles")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-sky-300" }), " Switch to Candles + Thermal VolBook"] })] }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Order-Flow Dock & Analytics", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [(0,jsx_runtime.jsxs)(_e.Item, { value: "tab live icebergs side", onSelect: () => closeAnd(() => s.setSideTab("ice")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Snowflake, { className: "w-3.5 h-3.5 text-cyan-300" }), " Open Live Icebergs Scanner"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab volbook deepdom", onSelect: () => closeAnd(() => s.setSideTab("dom")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " Open VolBook DeepDOM Orderbook"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab whales hyperliquid hyperdash", onSelect: () => closeAnd(() => s.setSideTab("whales")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Zap, { className: "w-3.5 h-3.5 text-amber-300" }), " Open Live Hyperliquid / Hyperdash Whale Orders"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab sweep radar reverse countdown timer liquidation predictor", onSelect: () => closeAnd(() => s.setSideTab("sweep")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Zap, { className: "w-3.5 h-3.5 text-amber-300" }), " Open Multi-Asset Sweep Predictor & Reverse Timers"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "toggle sweep zone reverse countdown timers overlay", onSelect: () => closeAnd(() => s.toggleFlag("showSweepTimers")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-cyan-300" }), " Toggle Heatmap Sweep Zone Reverse Timers [T]"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "drawer gex options confluence", onSelect: () => closeAnd(() => s.setDrawer(true, "conf")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-fuchsia-300" }), " Open Multi-TF Confluence & GEX Matrix"] })] })] })] }) }) }));
+    return ((0,jsx_runtime.jsx)("div", { className: "fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-[#04070f]/75 backdrop-blur-sm", onClick: () => s.setCommandOpen(false), children: (0,jsx_runtime.jsx)("div", { className: "w-full max-w-[520px] rounded-2xl bg-[#0f172a]/95 border border-sky-400/30 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden", onClick: (e) => e.stopPropagation(), children: (0,jsx_runtime.jsxs)(_e, { label: "DeepCharts Command Palette", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2 px-3.5 py-2.5 border-b border-sky-400/[0.14]", children: [(0,jsx_runtime.jsx)(Search, { className: "w-4 h-4 text-cyan-300 shrink-0" }), (0,jsx_runtime.jsx)(_e.Input, { autoFocus: true, placeholder: "Search crypto, metals, oil, ETFs, stocks (BTC, XAU, BZ, SPY, NVDA, HYPE)...", className: "w-full bg-transparent text-[13px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("kbd", { className: "px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-[#64789c]", children: "ESC" })] }), (0,jsx_runtime.jsxs)(_e.List, { className: "max-h-[340px] overflow-y-auto p-2 text-[12px] space-y-1", children: [(0,jsx_runtime.jsx)(_e.Empty, { className: "py-6 text-center text-[#64789c]", children: "No matching command or ticker." }), ASSET_GROUPS.map((grp) => ((0,jsx_runtime.jsx)(_e.Group, { heading: grp.title, className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: grp.items.map((item) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `symbol ${item.sym} ${item.sym}USDT ${item.label} ${item.assetClass} ${item.subClass}`, onSelect: () => closeAnd(() => { s.setSym(item.sym); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { className: "flex items-center gap-2 font-semibold", children: [(0,jsx_runtime.jsx)(TrendingUp, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), (0,jsx_runtime.jsxs)("span", { children: [item.sym, "USDT"] }), (0,jsx_runtime.jsx)("span", { className: "text-[11px] font-normal text-[#9db0d1]", children: item.label })] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-cyan-300 font-mono", children: item.subClass })] }, item.sym))) }, grp.id))), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Timeframes & Chart Mode", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [["5m", "15m", "30m", "1h", "2h", "4h", "1d"].map((tf) => ((0,jsx_runtime.jsxs)(_e.Item, { value: `timeframe ${tf}`, onSelect: () => closeAnd(() => { s.setTf(tf); }), className: "flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsxs)("span", { children: ["Timeframe: ", (0,jsx_runtime.jsx)("b", { children: tf.toUpperCase() })] }), (0,jsx_runtime.jsx)("span", { className: "text-[10px] text-[#9db0d1]", children: "Reload Bar Series" })] }, tf))), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint mode bid ask", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("bid_ask"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-cyan-300" }), " Footprint: Bid \u00D7 Ask Cluster Ladder"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint delta profile mode", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("delta_profile"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " Footprint: Delta Profile Mode"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint volume delta mode", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("vol_delta"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-sky-300" }), " Footprint: Volume + Delta Mode"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart footprint heat ladder mode", onSelect: () => closeAnd(() => { s.setChartType("footprint"); s.setFpClusterMode("heat_ladder"); }), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-amber-300" }), " Footprint: Thermal Heat Ladder Mode"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "chart candles liq mode", onSelect: () => closeAnd(() => s.setChartType("candles")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-sky-300" }), " Switch to Candles + Thermal VolBook"] })] }), (0,jsx_runtime.jsxs)(_e.Group, { heading: "Order-Flow Dock & Analytics", className: "text-[10px] font-bold uppercase tracking-wider text-[#64789c] px-2 py-1", children: [(0,jsx_runtime.jsxs)(_e.Item, { value: "tab live icebergs side", onSelect: () => closeAnd(() => s.setSideTab("ice")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Snowflake, { className: "w-3.5 h-3.5 text-cyan-300" }), " Open Live Icebergs Scanner"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab volbook deepdom", onSelect: () => closeAnd(() => s.setSideTab("dom")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Layers, { className: "w-3.5 h-3.5 text-[#00e5a8]" }), " Open VolBook DeepDOM Orderbook"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab whales hyperliquid hyperdash", onSelect: () => closeAnd(() => s.setSideTab("whales")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Zap, { className: "w-3.5 h-3.5 text-amber-300" }), " Open Live Hyperliquid / Hyperdash Whale Orders"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "tab sweep radar reverse countdown timer liquidation predictor", onSelect: () => closeAnd(() => s.setSideTab("sweep")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Zap, { className: "w-3.5 h-3.5 text-amber-300" }), " Open Multi-Asset Sweep Predictor & Reverse Timers"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "toggle sweep zone reverse countdown timers overlay", onSelect: () => closeAnd(() => s.toggleFlag("showSweepTimers")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-cyan-300" }), " Toggle Heatmap Sweep Zone Reverse Timers [T]"] }), (0,jsx_runtime.jsxs)(_e.Item, { value: "drawer gex options confluence", onSelect: () => closeAnd(() => s.setDrawer(true, "conf")), className: "flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]", children: [(0,jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-fuchsia-300" }), " Open Multi-TF Confluence & GEX Matrix"] })] })] })] }) }) }));
 };
 
 ;// ./node_modules/lucide-react/dist/esm/icons/chart-candlestick.js
@@ -45357,6 +45513,7 @@ const BellOff = createLucideIcon("bell-off", bell_off_iconNode);
 
 
 
+
 function regimeBadgeStyle(regime, remSec) {
     if (remSec === 0) {
         return {
@@ -45499,7 +45656,19 @@ const SweepRadarPanel = ({ chartCtrl }) => {
                                                 const pct = Math.round((z.sweep_prob[hk] || 0) * 100);
                                                 return ((0,jsx_runtime.jsxs)("div", { className: "rounded bg-white/[0.04] py-0.5 border border-white/[0.05]", children: [(0,jsx_runtime.jsx)("div", { className: "text-[#64789c] text-[8px]", children: hk }), (0,jsx_runtime.jsxs)("div", { className: pct >= 50 ? "text-amber-300 font-bold" : pct >= 28 ? "text-cyan-200 font-semibold" : "text-[#9db0d1]", children: [pct, "%"] })] }, hk));
                                             }) }), z.top_drivers?.length > 0 && ((0,jsx_runtime.jsx)("div", { className: "text-[8.5px] text-[#9db0d1] leading-snug border-t border-white/[0.06] pt-1", children: z.top_drivers.slice(0, 2).join(" · ") }))] }, `${z.side}:${z.wall_price}`));
-                            }))] }), (0,jsx_runtime.jsxs)("div", { className: "space-y-1.5 pt-1 border-t border-sky-400/[0.12]", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[10px] font-bold text-[#9db0d1] uppercase tracking-wider", children: [(0,jsx_runtime.jsx)("span", { children: "All-Asset Sweep Radar" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9px] text-[#64789c] normal-case", children: "Sorted by shortest ETA" })] }), sortedRadarItems.length === 0 ? ((0,jsx_runtime.jsx)("div", { className: "py-3 text-center text-[10.5px] text-[#64789c]", children: s.sweepRadarLoading ? "Scanning 8 perpetual heatmaps..." : "Click refresh to scan all assets." })) : ((0,jsx_runtime.jsx)("div", { className: "space-y-1", children: sortedRadarItems.map((item) => {
+                            }))] }), (0,jsx_runtime.jsxs)("div", { className: "space-y-1.5 pt-1 border-t border-sky-400/[0.12]", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center justify-between text-[10px] font-bold text-[#9db0d1] uppercase tracking-wider", children: [(0,jsx_runtime.jsx)("span", { children: "Multi-Class Sweep Radar" }), (0,jsx_runtime.jsx)("span", { className: "font-mono text-[9px] text-[#64789c] normal-case", children: "Sorted by shortest ETA" })] }), (0,jsx_runtime.jsx)("div", { className: "flex flex-wrap gap-1", children: RADAR_PACK_OPTIONS.map((pk) => {
+                                    const active = s.sweepRadarPack === pk.id;
+                                    return ((0,jsx_runtime.jsx)("button", { id: `radarPack_${pk.id}`, onClick: () => {
+                                            try {
+                                                localStorage.setItem("sweepRadarPack", pk.id);
+                                            }
+                                            catch { }
+                                            s.setFilterState({ sweepRadarPack: pk.id });
+                                            void loadSweepRadar();
+                                        }, className: `px-1.5 py-0.5 rounded text-[9px] font-semibold border transition cursor-pointer ${active
+                                            ? "bg-sky-500/25 text-sky-200 border-sky-400/50"
+                                            : "bg-white/[0.03] text-[#64789c] border-white/[0.08] hover:text-[#eef4ff]"}`, children: pk.label }, pk.id));
+                                }) }), sortedRadarItems.length === 0 ? ((0,jsx_runtime.jsx)("div", { className: "py-3 text-center text-[10.5px] text-[#64789c]", children: s.sweepRadarLoading ? "Scanning perpetual heatmaps across pack..." : "Click refresh to scan pack assets." })) : ((0,jsx_runtime.jsx)("div", { className: "space-y-1", children: sortedRadarItems.map((item) => {
                                     const hz = item.hottest_zone;
                                     const liveSp = item.sym === s.sym ? s.livePrice : null;
                                     const remSec = computeLiveZoneCountdownSec(hz, item.computed_at_ms, item.spot_price, liveSp, s.sweepTimerMode, nowMs);
@@ -45518,7 +45687,7 @@ const SweepRadarPanel = ({ chartCtrl }) => {
                                             ? "bg-sky-500/15 border-sky-400/45"
                                             : remSec <= 1800
                                                 ? "bg-amber-500/[0.08] border-amber-400/35 hover:bg-amber-500/15"
-                                                : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.06]"}`, title: `Switch to ${item.sym} — ${hz.side.toUpperCase()} sweep zone $${fmtPx(hz.zone_low)}–$${fmtPx(hz.zone_high)}`, children: [(0,jsx_runtime.jsxs)("div", { className: "min-w-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5", children: [(0,jsx_runtime.jsx)("span", { className: "font-extrabold text-[11px] text-[#eef4ff]", children: item.sym }), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[0.5px] rounded text-[8.5px] font-bold ${isShort ? "bg-[#00e5a8]/20 text-[#00e5a8]" : "bg-[#ff3b6b]/20 text-[#ff8aa6]"}`, children: isShort ? "SHORT ↑" : "LONG ↓" }), (0,jsx_runtime.jsxs)("span", { className: "font-mono text-[9.5px] text-[#9db0d1] tab-num truncate", children: ["$", fmtPx(hz.wall_price), " (", isShort ? "+" : "-", hz.dist_pct.toFixed(2), "%)"] })] }), (0,jsx_runtime.jsxs)("div", { className: "font-mono text-[8.5px] text-[#64789c] tab-num", children: ["Zone ", fmtUsd(hz.zone_usd), " \u00B7 P(4h) ", p4, "% \u00B7 ", hz.barrier_sigma.toFixed(1), "\u03C3"] })] }), (0,jsx_runtime.jsxs)("div", { className: "text-right shrink-0", children: [(0,jsx_runtime.jsx)("div", { className: `font-mono text-[11px] font-extrabold tab-num ${remSec === 0 ? "text-amber-300 animate-pulse" : remSec <= 1800 ? "text-amber-200" : "text-cyan-200"}`, children: cdStr }), (0,jsx_runtime.jsx)("div", { className: "font-mono text-[8.5px] text-[#64789c]", children: hz.hazard_regime.replace("_", " ").slice(0, 12) })] })] }, item.sym));
+                                                : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.06]"}`, title: `Switch to ${item.sym} — ${hz.side.toUpperCase()} sweep zone $${fmtPx(hz.zone_low)}–$${fmtPx(hz.zone_high)}`, children: [(0,jsx_runtime.jsxs)("div", { className: "min-w-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5", children: [(0,jsx_runtime.jsx)("span", { className: "font-extrabold text-[11px] text-[#eef4ff]", children: item.sym }), ASSET_META[item.sym] && ASSET_META[item.sym].assetClass !== "crypto" && ((0,jsx_runtime.jsx)("span", { className: "px-1 py-[0.5px] rounded text-[8px] font-mono bg-sky-500/15 text-sky-300 border border-sky-400/25 uppercase", children: ASSET_META[item.sym].assetClass === "commodity" ? "COMM" : ASSET_META[item.sym].assetClass === "index" ? "ETF" : "EQ" })), (0,jsx_runtime.jsx)("span", { className: `px-1 py-[0.5px] rounded text-[8.5px] font-bold ${isShort ? "bg-[#00e5a8]/20 text-[#00e5a8]" : "bg-[#ff3b6b]/20 text-[#ff8aa6]"}`, children: isShort ? "SHORT ↑" : "LONG ↓" }), (0,jsx_runtime.jsxs)("span", { className: "font-mono text-[9.5px] text-[#9db0d1] tab-num truncate", children: ["$", fmtPx(hz.wall_price), " (", isShort ? "+" : "-", hz.dist_pct.toFixed(2), "%)"] })] }), (0,jsx_runtime.jsxs)("div", { className: "font-mono text-[8.5px] text-[#64789c] tab-num", children: ["Zone ", fmtUsd(hz.zone_usd), " \u00B7 P(4h) ", p4, "% \u00B7 ", hz.barrier_sigma.toFixed(1), "\u03C3"] })] }), (0,jsx_runtime.jsxs)("div", { className: "text-right shrink-0", children: [(0,jsx_runtime.jsx)("div", { className: `font-mono text-[11px] font-extrabold tab-num ${remSec === 0 ? "text-amber-300 animate-pulse" : remSec <= 1800 ? "text-amber-200" : "text-cyan-200"}`, children: cdStr }), (0,jsx_runtime.jsx)("div", { className: "font-mono text-[8.5px] text-[#64789c]", children: hz.hazard_regime.replace("_", " ").slice(0, 12) })] })] }, item.sym));
                                 }) }))] })] })] }));
 };
 
@@ -45987,11 +46156,11 @@ const WorkspaceHeader = ({ chartCtrl }) => {
                                 }, className: "hidden md:inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 cursor-pointer transition-all", children: [(0,jsx_runtime.jsx)(ZoomIn, { className: "w-3.5 h-3.5" }), " Zoom FP"] }), (0,jsx_runtime.jsxs)("button", { id: "zenBtn", onClick: () => {
                                     s.toggleFlag("zenMode");
                                     requestAnimationFrame(() => chartCtrl.current?.resize());
-                                }, className: `px-2 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-all inline-flex items-center gap-1 ${s.zenMode ? "bg-sky-500/25 text-white border-sky-400/50" : "bg-[#0f172a] hover:bg-[#16223b] text-[#9db0d1] border-sky-400/[0.12]"}`, children: [(0,jsx_runtime.jsx)(Maximize2, { className: "w-3 h-3" }), " Expand"] }), (0,jsx_runtime.jsx)("button", { id: "autoScaleBtn", onClick: () => chartCtrl.current?.resetAllScales(true), className: "px-2 py-1 text-[11px] font-medium rounded-md bg-[#0f172a] hover:bg-[#16223b] text-cyan-300 border border-sky-400/[0.12] cursor-pointer", children: "Auto Y" }), (0,jsx_runtime.jsxs)("button", { id: "refreshBtn", onClick: () => loadAll(true), className: "inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-600/25 hover:bg-blue-600/40 text-sky-100 border border-sky-400/40 cursor-pointer", children: [(0,jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${s.syncing ? "animate-spin" : ""}` }), " Sync"] })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-sky-400/[0.08]", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2 flex-wrap min-w-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.16]", children: [(0,jsx_runtime.jsxs)("div", { className: "flex flex-col leading-none", children: [(0,jsx_runtime.jsx)("span", { className: "text-[9px] font-semibold uppercase tracking-wider text-[#64789c]", children: "Multi-Venue Perp" }), (0,jsx_runtime.jsxs)("select", { id: "symSelect", value: SYMBOLS.includes(s.sym) ? s.sym : "", onChange: (e) => { if (e.target.value)
-                                                    switchSymbol(e.target.value); }, className: "bg-transparent text-[#eef4ff] text-[12px] font-bold focus:outline-none cursor-pointer -ml-0.5", children: [!SYMBOLS.includes(s.sym) && (0,jsx_runtime.jsxs)("option", { value: "", className: "bg-[#0f172a]", children: [s.sym, "USDT"] }), SYMBOLS.map((sym) => ((0,jsx_runtime.jsxs)("option", { value: sym, className: "bg-[#0f172a]", children: [sym, "USDT"] }, sym)))] })] }), (0,jsx_runtime.jsx)("div", { className: "h-5 w-px bg-sky-400/[0.14] mx-0.5" }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center bg-[#060913] border border-sky-400/[0.12] rounded-md overflow-hidden", children: [(0,jsx_runtime.jsx)(Search, { className: "w-3 h-3 ml-1.5 text-[#64789c]" }), (0,jsx_runtime.jsx)("input", { id: "customSym", type: "text", value: tickerInput, onChange: (e) => setTickerInput(e.target.value), onKeyDown: (e) => { if (e.key === "Enter" && tickerInput.trim()) {
+                                }, className: `px-2 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-all inline-flex items-center gap-1 ${s.zenMode ? "bg-sky-500/25 text-white border-sky-400/50" : "bg-[#0f172a] hover:bg-[#16223b] text-[#9db0d1] border-sky-400/[0.12]"}`, children: [(0,jsx_runtime.jsx)(Maximize2, { className: "w-3 h-3" }), " Expand"] }), (0,jsx_runtime.jsx)("button", { id: "autoScaleBtn", onClick: () => chartCtrl.current?.resetAllScales(true), className: "px-2 py-1 text-[11px] font-medium rounded-md bg-[#0f172a] hover:bg-[#16223b] text-cyan-300 border border-sky-400/[0.12] cursor-pointer", children: "Auto Y" }), (0,jsx_runtime.jsxs)("button", { id: "refreshBtn", onClick: () => loadAll(true), className: "inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-600/25 hover:bg-blue-600/40 text-sky-100 border border-sky-400/40 cursor-pointer", children: [(0,jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${s.syncing ? "animate-spin" : ""}` }), " Sync"] })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-sky-400/[0.08]", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-2 flex-wrap min-w-0", children: [(0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.16]", children: [(0,jsx_runtime.jsxs)("div", { className: "flex flex-col leading-none", children: [(0,jsx_runtime.jsx)("span", { className: "text-[9px] font-semibold uppercase tracking-wider text-[#64789c]", children: ASSET_META[s.sym] ? `${ASSET_META[s.sym].assetClass.toUpperCase()} · ${ASSET_META[s.sym].subClass}` : "Binance Perp" }), (0,jsx_runtime.jsxs)("select", { id: "symSelect", value: SYMBOLS.includes(s.sym) ? s.sym : "", onChange: (e) => { if (e.target.value)
+                                                    switchSymbol(e.target.value); }, className: "bg-transparent text-[#eef4ff] text-[12px] font-bold focus:outline-none cursor-pointer -ml-0.5 max-w-[175px] truncate", children: [!SYMBOLS.includes(s.sym) && (0,jsx_runtime.jsxs)("option", { value: "", className: "bg-[#0f172a]", children: [s.sym, "USDT \u00B7 Custom"] }), ASSET_GROUPS.map((grp) => ((0,jsx_runtime.jsx)("optgroup", { label: grp.title, className: "bg-[#0b1220] text-[#9db0d1]", children: grp.items.map((item) => ((0,jsx_runtime.jsxs)("option", { value: item.sym, className: "bg-[#0f172a] text-[#eef4ff]", children: [item.sym, "USDT \u00B7 ", item.label] }, item.sym))) }, grp.id)))] })] }), (0,jsx_runtime.jsx)("div", { className: "h-5 w-px bg-sky-400/[0.14] mx-0.5" }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center bg-[#060913] border border-sky-400/[0.12] rounded-md overflow-hidden", children: [(0,jsx_runtime.jsx)(Search, { className: "w-3 h-3 ml-1.5 text-[#64789c]" }), (0,jsx_runtime.jsx)("input", { id: "customSym", type: "text", value: tickerInput, onChange: (e) => setTickerInput(e.target.value), onKeyDown: (e) => { if (e.key === "Enter" && tickerInput.trim()) {
                                                     switchSymbol(tickerInput);
                                                     setTickerInput("");
-                                                } }, placeholder: "Ticker...", className: "w-16 bg-transparent px-1.5 py-0.5 text-[11px] font-semibold text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("button", { id: "goCustomBtn", onClick: () => { if (tickerInput.trim()) {
+                                                } }, placeholder: "Any Binance...", className: "w-20 bg-transparent px-1.5 py-0.5 text-[11px] font-semibold text-[#eef4ff] placeholder-[#64789c] focus:outline-none" }), (0,jsx_runtime.jsx)("button", { id: "goCustomBtn", onClick: () => { if (tickerInput.trim()) {
                                                     switchSymbol(tickerInput);
                                                     setTickerInput("");
                                                 } }, className: "px-1.5 py-0.5 bg-sky-500/15 hover:bg-sky-500/30 text-[10.5px] font-semibold text-cyan-200 cursor-pointer", children: "Go" })] })] }), (0,jsx_runtime.jsxs)("div", { className: "flex items-center gap-1.5", children: [(0,jsx_runtime.jsx)("span", { id: "livePrice", className: `text-[17px] font-extrabold tab-num tracking-tight ${isUp ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`, children: s.livePrice != null ? `$${fmtPx(s.livePrice, d?.priceStep)}` : "--" }), (0,jsx_runtime.jsx)("span", { id: "headerCandleCountdown", title: "Time remaining to close current candle", className: `text-[10.5px] font-mono font-bold tab-num px-1.5 py-0.5 rounded border ${isUp ? "bg-[#00e5a8]/12 text-[#00e5a8] border-[#00e5a8]/30" : "bg-[#ff3b6b]/12 text-[#ff8aa6] border-[#ff3b6b]/30"}`, children: candleCd }), (0,jsx_runtime.jsx)("span", { id: "livePct24", className: `text-[11px] font-bold tab-num px-1.5 py-0.5 rounded ${Number(pct24 ?? 0) >= 0 ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff3b6b]"}`, children: Number.isFinite(pct24) ? `${pct24 >= 0 ? "+" : ""}${Number(pct24).toFixed(2)}%` : "--" }), (0,jsx_runtime.jsxs)("span", { id: "wsBadge", className: `inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${s.wsStatus === "WS LIVE"

@@ -8,12 +8,19 @@ export function fmtUsd(v: number): string {
   return `${s}$${a.toFixed(0)}`;
 }
 
-export function fmtPx(p: number | null | undefined, _step?: number): string {
+export function fmtPx(p: number | null | undefined, step?: number): string {
   if (p === null || p === undefined || !Number.isFinite(p)) return "--";
-  if (p >= 1000) return p.toFixed(1);
-  if (p >= 50) return p.toFixed(2);
-  if (p >= 1) return p.toFixed(3);
-  return p.toFixed(5);
+  const stepDec = step && step > 0 && step < 1
+    ? Math.min(8, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)))
+    : 0;
+  let dec = 5;
+  if (p >= 1000) dec = 1;
+  else if (p >= 50) dec = 2;
+  else if (p >= 1) dec = 3;
+  else if (p < 0.0001) dec = 8;
+  else if (p < 0.01) dec = 7;
+  else if (p < 0.1) dec = 6;
+  return p.toFixed(Math.min(8, Math.max(dec, stepDec)));
 }
 
 export function fmtQtyCompact(v: number): string {
@@ -46,7 +53,7 @@ export function tickIdxHalfUp(px: number, step: number): number {
   return Math.floor(px / step + 0.5 + 1e-12);
 }
 
-export function binPriceHalfUp(px: number, step: number, decimals = 6): number {
+export function binPriceHalfUp(px: number, step: number, decimals = 8): number {
   if (!(step > 0)) return Number(px.toFixed(decimals));
   return Number((tickIdxHalfUp(px, step) * step).toFixed(decimals));
 }

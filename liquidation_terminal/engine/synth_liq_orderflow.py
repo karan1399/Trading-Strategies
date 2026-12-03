@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+
+from . import LGB_PREDICT_LOCK
 import pandas as pd
 from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import spearmanr
@@ -691,9 +693,10 @@ def predict_side_from_bundle(
     fnames = list(side_bundle.get("feature_names", ALL_FEATURE_NAMES))
     X_ml_df = pd.DataFrame(X_ml, columns=fnames)
     clf = side_bundle.get("hurdle_clf")
-    p_act = clf.predict_proba(X_ml_df)[:, 1] if clf is not None else np.ones(len(X_eq), dtype=np.float64)
-    gate = np.where(p_act < 0.35, p_act / 0.35, 1.0)
-    r_pred = sum(wt * mdl.predict(X_ml_df) for _, wt, mdl in side_bundle["resid_models"])
+    with LGB_PREDICT_LOCK:
+        p_act = clf.predict_proba(X_ml_df)[:, 1] if clf is not None else np.ones(len(X_eq), dtype=np.float64)
+        gate = np.where(p_act < 0.35, p_act / 0.35, 1.0)
+        r_pred = sum(wt * mdl.predict(X_ml_df) for _, wt, mdl in side_bundle["resid_models"])
     scl_algo = float(side_bundle.get("algo_scale", 1.0))
     pred_algo = np.expm1(np.clip(gam * eta + r_pred, 0.0, cap)) * S_REF_USD * gate * scl_algo
     return np.maximum(0.0, pred_eq), np.maximum(0.0, pred_algo)

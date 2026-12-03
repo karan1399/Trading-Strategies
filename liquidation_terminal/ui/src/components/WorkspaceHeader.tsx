@@ -14,7 +14,7 @@ import {
 import { ChartController } from "../charts/LegendChartEngine";
 import { loadAll, loadChart, loadFootprintBars, loadSignals, toggleExecutionSwitch } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { SYMBOLS } from "../types/terminal";
+import { ASSET_GROUPS, ASSET_META, SYMBOLS } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
 
 interface Props {
@@ -197,16 +197,24 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.16]">
             <div className="flex flex-col leading-none">
-              <span className="text-[9px] font-semibold uppercase tracking-wider text-[#64789c]">Multi-Venue Perp</span>
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-[#64789c]">
+                {ASSET_META[s.sym] ? `${ASSET_META[s.sym].assetClass.toUpperCase()} · ${ASSET_META[s.sym].subClass}` : "Binance Perp"}
+              </span>
               <select
                 id="symSelect"
                 value={SYMBOLS.includes(s.sym) ? s.sym : ""}
                 onChange={(e) => { if (e.target.value) switchSymbol(e.target.value); }}
-                className="bg-transparent text-[#eef4ff] text-[12px] font-bold focus:outline-none cursor-pointer -ml-0.5"
+                className="bg-transparent text-[#eef4ff] text-[12px] font-bold focus:outline-none cursor-pointer -ml-0.5 max-w-[175px] truncate"
               >
-                {!SYMBOLS.includes(s.sym) && <option value="" className="bg-[#0f172a]">{s.sym}USDT</option>}
-                {SYMBOLS.map((sym) => (
-                  <option key={sym} value={sym} className="bg-[#0f172a]">{sym}USDT</option>
+                {!SYMBOLS.includes(s.sym) && <option value="" className="bg-[#0f172a]">{s.sym}USDT · Custom</option>}
+                {ASSET_GROUPS.map((grp) => (
+                  <optgroup key={grp.id} label={grp.title} className="bg-[#0b1220] text-[#9db0d1]">
+                    {grp.items.map((item) => (
+                      <option key={item.sym} value={item.sym} className="bg-[#0f172a] text-[#eef4ff]">
+                        {item.sym}USDT · {item.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </div>
@@ -219,8 +227,8 @@ export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
                 value={tickerInput}
                 onChange={(e) => setTickerInput(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter" && tickerInput.trim()) { switchSymbol(tickerInput); setTickerInput(""); } }}
-                placeholder="Ticker..."
-                className="w-16 bg-transparent px-1.5 py-0.5 text-[11px] font-semibold text-[#eef4ff] placeholder-[#64789c] focus:outline-none"
+                placeholder="Any Binance..."
+                className="w-20 bg-transparent px-1.5 py-0.5 text-[11px] font-semibold text-[#eef4ff] placeholder-[#64789c] focus:outline-none"
               />
               <button
                 id="goCustomBtn"

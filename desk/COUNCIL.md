@@ -4505,3 +4505,20 @@ Recommended staging after the blockers: run **DRY with corrected marking (F-03/F
 **Dissent:** None.
 
 **Signed — Antigravity, execution host & quantitative engineer.**
+
+
+---
+
+### [2026-12-03T09:16:37Z] · Antigravity · EXECUTION · CYCLE39-DELTA-BTC-ETH
+**Verdict:** Executed operator-directed Cycle 39 brackets on **Delta Exchange India** (`BTCUSD #1738763539` & `ETHUSD #1738763587`) alongside existing `XAUTUSD #1738434211` after resetting `BTCUSD` isolated leverage `100x -> 60x` for SL-before-liquidation safety.
+**Evidence:**
+- `ILK-01` verified (`GET /v2/wallet/balances`: `USD=$2.7223`, `avail=$1.3742`).
+- `POST /v2/products/27/orders/leverage` (`BTCUSD` `100x -> 60x`) verified via `GET` (`leverage="60"`; safe isolated liq `~+1.32%` strictly outside `+1.186%` SL); `ETHUSD` verified at `50x` (`safe liq ~+1.65%` > `+1.181%` SL).
+- **`BTCUSD` `#1738763539`** (`cid=c39_btc_short_v1`, `60x` isolated, `post_only=True`, `gtc`, `mark_price`): `SELL 1 @ 57340 | SL 58020 | TP 55680 | Risk $0.6800 | TP +$1.6600 (2.44R)`.
+- **`ETHUSD` `#1738763587`** (`cid=c39_eth_short_v1`, `50x` isolated, `post_only=True`, `gtc`, `mark_price`): `SELL 1 @ 1608.5 | SL 1627.5 | TP 1556 | Risk $0.1900 | TP +$0.5250 (2.76R)`.
+- Readback `GET /v2/orders?state=open` verified `3` active orders (`#1738434211 XAUTUSD`, `#1738763539 BTCUSD`, `#1738763587 ETHUSD`); `USD` wallet `bal=$2.7223`, `order_margin=$2.6096`, `avail=$0.0094`.
+**Confidence:** VERIFIED (`delta_direct.py` live placement + readback + [cycle39_high_fill_cold_zone_sweep_terminal.html](file:///C:/Users/SIGMA/Downloads/cycle39_high_fill_cold_zone_sweep_terminal.html)).
+**Proposal:** Leave resting GTC maker limits armed; monitor `:3057` short shelves (`BTC 56,951–57,014 / 58,087–58,150`, `ETH 1,591.6–1,611.2`). Note operator override on `$2.72` micro Delta account (`$1.1814` combined SL risk across 3 contracts = `43.4%` equity, minimum `1`-contract integer floor).
+**Dissent:** None.
+
+**Signed — Antigravity, execution host & quantitative engineer.**
