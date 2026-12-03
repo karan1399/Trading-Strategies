@@ -1,0 +1,53 @@
+name: browser-login
+
+on:
+  workflow_dispatch:
+    inputs:
+      hd_url:
+        description: 'Hyperdash magic-link verify URL'
+        required: true
+        type: string
+      cc_email:
+        description: 'Coinglass email'
+        required: true
+        type: string
+      cc_pass:
+        description: 'Coinglass password'
+        required: true
+        type: string
+
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Playwright + Chromium
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm i playwright@latest --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Run login scenario
+        env:
+          HD_URL: ${{ inputs.hd_url }}
+          CC_EMAIL: ${{ inputs.cc_email }}
+          CC_PASS: ${{ inputs.cc_pass }}
+        run: node .github/scripts/login.mjs
+
+      - name: Commit results
+        run: |
+          git config user.name "browser-login-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add .github/scripts/login-results/ 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "no results to commit"
+          else
+            git commit -m "browser-login results"
+            git push
+          fi
+        continue-on-error: true
