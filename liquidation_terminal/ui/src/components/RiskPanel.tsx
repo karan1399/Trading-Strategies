@@ -100,7 +100,8 @@ export const RiskPanel = React.memo(function RiskPanel() {
           <div className={`risk-card-value ${state.halted ? "tone-down" : "tone-up"}`}>{(cfg.circuitBreakerDd * 100).toFixed(0)}%</div>
           <div className="risk-card-sub">
             <span>{state.halted ? "HALTED" : "ARMED"}</span>
-            <span>{state.halted ? "halt new entries" : "watching drawdown"}</span>
+            {" "}
+            <span>{state.halted ? "entries paused" : "DD guard"}</span>
           </div>
         </div>
       </div>
@@ -145,7 +146,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
               <span>Target <b className="tone-up">{fmtPx(sr.target)}</b></span>
               <span>Risk <b>${sr.riskUsd.toFixed(2)} ({(sr.riskPct * 100).toFixed(2)}%)</b></span>
               <span>Size <b>{sr.size.toFixed(4)} units</b></span>
-              <span>Notional <b>${fmtUsd(sr.notional)}</b></span>
+              <span>Notional <b>{fmtUsd(sr.notional)}</b></span>
               <span>Win prob <b>{(sr.winProb * 100).toFixed(0)}%</b></span>
               <span>Kelly <b>{(sr.kellyFraction * 100).toFixed(0)}%</b></span>
             </div>

@@ -410,7 +410,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
             ] as const).map(([id, label]) => (
               <button
                 key={id}
-                onClick={() => s.setDrawer(true, id)}
+                onClick={() => s.setDrawer(s.studioTab !== id, id)}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition border whitespace-nowrap ${
                   s.studioTab === id
                     ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
@@ -444,7 +444,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
         <div className={`${s.studioTab === "signals" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#060913]/50 border-b border-sky-400/[0.08] shrink-0 flex-wrap">
             <div className="flex items-center gap-1">
-              {["all", "buy", "sell", "lqb", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
+              {["all", "buy", "sell", "lqb", "lqr", "krj", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
                 <button
                   key={f}
                   onClick={() => s.setFilterState({ sigFilter: f })}
@@ -460,7 +460,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
               {studyRows.slice(0, 4).map((st) => (
                 <span key={st.type} className="hidden xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] text-[9.5px] font-mono text-[#9db0d1]">
                   <strong className="text-sky-300">{st.short}</strong>
-                  <span>{st.win12Pct != null ? `${st.win12Pct.toFixed(0)}%w` : "--"}</span>
+                  <span>{st.win12Pct != null ? `${st.win12Pct.toFixed(0)}% win` : "--"}</span>
                 </span>
               ))}
               <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#060913] border border-sky-400/[0.16]">
@@ -480,7 +480,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
               data={signals}
               columns={signalCols}
               onRowClick={(sig) => {
-                useTerminalStore.setState({ selectedSigIdx: sig.i, ...(sig.t === "lqb" ? { customHudText: null } : {}) });
+                useTerminalStore.setState({ selectedSigIdx: sig.i, ...(sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" ? { customHudText: null } : {}) });
                 if (sig.ladder) {
                   s.showLadderPreview(sig.ladder, `${s.sym} @ ${sig.utc}`, "SIGNAL BAR", sig.printStr || null);
                 }

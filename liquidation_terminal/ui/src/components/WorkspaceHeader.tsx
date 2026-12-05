@@ -11,7 +11,7 @@ import {
 import { TerminalState, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
-import { computeLiqZScore } from "../utils/liqZScore";
+import { computeSeparateLiqZScores } from "../utils/liqZScore";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
@@ -150,18 +150,17 @@ export function MarketOverview() {
   const stats = s.data?.behaviorStats;
   const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
-  // Liquidation Z-Score: the hovered candle's total liquidation USD (long+short)
-  // standardized against the trailing 96-candle rolling window (candles STRICTLY
-  // preceding it). Falls back to the last candle when nothing is hovered.
-  // z = (x_t - mean(96 prior)) / std(96 prior); |z| > 2 = extreme liquidation spike.
-  const liqZ = useMemo(() => {
+  // Separate Long and Short Liquidation Z-Scores against each side's own trailing
+  // 96-candle history (hovered candle, or last candle when nothing is hovered).
+  const sepLiqZ = useMemo(() => {
     const candles = s.data?.candles;
     if (!candles || candles.length < 2) return null;
     const targetIdx = s.hoverIdx >= 0 && s.hoverIdx < candles.length ? s.hoverIdx : candles.length - 1;
-    const r = computeLiqZScore(candles, targetIdx, 96);
-    if (!r) return null;
-    return { z: r.z, cur: r.cur, window: r.window };
+    return computeSeparateLiqZScores(candles, targetIdx, 96);
   }, [s.data, s.hoverIdx]);
+  const fmtZ = (z: number) => `${z >= 0 ? "+" : ""}${Math.abs(z) >= 10 ? z.toFixed(1) : z.toFixed(2)}σ`;
+  const zSideTone = (z: number, side: "long" | "short") =>
+    z > 2 ? (side === "long" ? "tone-up" : "tone-down") : z >= 1 ? "tone-warm" : "muted";
 
   return (
     <section className="market-overview" aria-label="Market overview">
@@ -179,20 +178,25 @@ export function MarketOverview() {
         </div>
       </div>
       <div id="kpiRibbon" className="market-metrics">
-        <Metric label="24h volume" value={showUsd(s.liveStats?.vol24hUsd)} detail={s.domSnapshot ? `Spread ${s.domSnapshot.spreadBps} bps` : undefined} />
-        <Metric label="Open interest" value={showUsd(s.liveStats?.liveOiUsd)} detail={s.domSnapshot ? `Book skew ${s.domSnapshot.imbalancePct}%` : undefined} />
-        <Metric label="Long liquidation est." value={showUsd(overview?.longs)} tone="tone-down" detail={stats ? `${stats.by_side?.long?.active ?? 0} active levels` : undefined} />
-        <Metric label="Short liquidation est." value={showUsd(overview?.shorts)} tone="tone-up" detail={stats ? `${stats.by_side?.short?.active ?? 0} active levels` : undefined} />
+        <Metric label="24h Vol" value={showUsd(s.liveStats?.vol24hUsd)} detail={s.domSnapshot ? `Spr ${s.domSnapshot.spreadBps}bps` : undefined} />
+        <Metric label="Open Int" value={showUsd(s.liveStats?.liveOiUsd)} detail={s.domSnapshot ? `Skew ${s.domSnapshot.imbalancePct}%` : undefined} />
+        <Metric label="Long Liq Est" value={showUsd(overview?.longs)} tone="tone-down" detail={sepLiqZ ? `Z ${fmtZ(sepLiqZ.long.z)}${stats ? ` · ${stats.by_side?.long?.active ?? 0} lvls` : ""}` : stats ? `${stats.by_side?.long?.active ?? 0} lvls` : undefined} />
+        <Metric label="Short Liq Est" value={showUsd(overview?.shorts)} tone="tone-up" detail={sepLiqZ ? `Z ${fmtZ(sepLiqZ.short.z)}${stats ? ` · ${stats.by_side?.short?.active ?? 0} lvls` : ""}` : stats ? `${stats.by_side?.short?.active ?? 0} lvls` : undefined} />
         <Metric
-          label="Liquidation Z-Score"
-          value={liqZ == null ? "—" : `${liqZ.z >= 0 ? "+" : ""}${liqZ.z.toFixed(2)}σ`}
-          tone={liqZ != null && Math.abs(liqZ.z) >= 2 ? (liqZ.z >= 0 ? "tone-down" : "tone-up") : liqZ != null && Math.abs(liqZ.z) >= 1 ? "tone-warm" : "muted"}
-          detail={liqZ == null ? undefined : `Roll ${liqZ.window} · ${fmtUsd(liqZ.cur)}`}
+          label="Liq Z (L/S)"
+          value={sepLiqZ == null ? "—" : (
+            <span style={{ fontSize: "0.84em" }}>
+              <span className={zSideTone(sepLiqZ.long.z, "long")}>L {fmtZ(sepLiqZ.long.z)}</span>
+              <span className="muted"> / </span>
+              <span className={zSideTone(sepLiqZ.short.z, "short")}>S {fmtZ(sepLiqZ.short.z)}</span>
+            </span>
+          )}
+          detail={sepLiqZ == null ? undefined : `${s.hoverIdx >= 0 ? "Hov" : "Bar"} R${sepLiqZ.long.window} · ${fmtUsd(sepLiqZ.long.cur)} / ${fmtUsd(sepLiqZ.short.cur)}`}
         />
-        <Metric label={fx ? "FX policy carry" : "Funding rate"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
-          detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)} σ carry / vol`) : fundingClock ? `Reset ${fundingClock}` : undefined} />
-        <Metric label="Live delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
-          tone={s.liveDelta < 0 ? "tone-down" : "tone-up"} detail={<span id="headerCandleCountdown">Bar closes in {formatCandleCountdown(s.tf, now)}</span>} />
+        <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
+          detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)}σ carry`) : fundingClock ? `In ${fundingClock}` : undefined} />
+        <Metric label="Live Delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
+          tone={s.liveDelta < 0 ? "tone-down" : "tone-up"} detail={<span id="headerCandleCountdown">Close {formatCandleCountdown(s.tf, now)}</span>} />
       </div>
     </section>
   );

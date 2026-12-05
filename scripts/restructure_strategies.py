@@ -10,6 +10,7 @@
 import json
 import shutil
 from pathlib import Path
+from historical_data.paths import BINANCE_DIR, portfolio_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 STRAT_DIR = ROOT / "strategies"
@@ -17,7 +18,7 @@ ARCHIVE_DIR = STRAT_DIR / "archive" / "unprofitable"
 ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
 
 # 1. Load accounts from prop_26_5k
-ACC_DIR = ROOT / "exchange_feed" / "data" / "prop_26_5k" / "accounts"
+ACC_DIR = portfolio_dir("prop_26_5k", BINANCE_DIR) / "accounts"
 acc_files = sorted(ACC_DIR.glob("Acc_*.json"))
 account_data = {}
 for p in acc_files:

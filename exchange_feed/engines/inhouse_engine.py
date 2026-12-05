@@ -31,6 +31,7 @@ from exchange_feed.engines.coinglass_parity import (
 from exchange_feed.engines.footprint_engine import TF_SECONDS, _compute_va
 from exchange_feed.data_pipeline.live_sync import SYNC_STATE, get_live_buffer_df
 from exchange_feed.data_pipeline.metrics_store import enrich_raw_bars_with_metrics
+from historical_data.paths import agg_tail_path
 
 _OI_CACHE: dict[str, tuple[float, dict[int, float]]] = {}
 # Cache parsed parquet m1 bars keyed by (symbol, mtime_ns, size, lookback_bars)
@@ -118,7 +119,7 @@ def _df_to_m1_bars(df) -> list[dict[str, Any]]:
 def load_inhouse_m1(symbol: str, lookback_bars: int = 4500, data_dir: Path = DATA_DIR) -> list[dict[str, Any]]:
     """Load recent 1m Binance fp bars from parquet (mtime-cached) + live un-flushed WS memory buffer."""
     sym = symbol.upper()
-    path = data_dir / f"{sym}_agg_footprint.parquet"
+    path = agg_tail_path(sym, data_dir)
     base_bars: list[dict[str, Any]] = []
 
     if path.is_file():

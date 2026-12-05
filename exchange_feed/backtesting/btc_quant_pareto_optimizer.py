@@ -50,6 +50,7 @@ from exchange_feed.backtesting.portfolio_engine import (
     load_asset_tfs_cached,
 )
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
+from historical_data.paths import report_path
 from strategies.core.fp_features import build_fp_context
 from strategies.core.indicators import ema_arr, rolling_std_arr, sma_arr, wilder_atr, adx_arr
 from strategies.delta_divergence import DeltaDivergenceStrategy
@@ -60,7 +61,7 @@ from strategies.s08_vol_target_overlay.overlay import vol_of_conviction_risk_usd
 ARTIFACT_PNG = Path(
     r"C:\Users\SIGMA\.gemini\antigravity\brain\4ed94c81-b1da-4868-8a7c-aec85386790d\btc_quant_pareto_frontier.png"
 )
-REPORT_JSON = DATA_DIR / "btc_quant_pareto_report.json"
+REPORT_JSON = report_path("btc_quant_pareto_report.json", DATA_DIR)
 
 ALPHA_BUCKETS: dict[str, str] = {
     "of_initiative_breakout": "BREAKOUT",

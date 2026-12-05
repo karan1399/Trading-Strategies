@@ -51,6 +51,7 @@ from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTr
 
 _LIVE_STORE: LiveTradeStore | None = None
 _STORE_LOCK = threading.Lock()
+_SPIKE_FEED_SEM = threading.Semaphore(8)
 _SESSION_CSRF_TOKEN: str = secrets.token_urlsafe(24)
 
 
@@ -129,7 +130,9 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 watches.append({**w, "sym": rs, "tf": w.get("tf") or tf})
             total_b = int(sig_p.get("totalBars") or 0)
             for sg in sig_p.get("signals") or []:
-                if sg.get("t") == "lqb" and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= 4:
+                s_type = sg.get("t")
+                max_age = 8 if (s_type == "krj" and sg.get("signalTf") == "1h") else 4
+                if s_type in ("lqb", "lqr", "krj") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
                     confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
         except Exception:
             continue
@@ -366,16 +369,20 @@ class LiqHandler(BaseHTTPRequestHandler):
                 bar_4h = now_i // 14400
 
                 def _build_sf():
-                    trend = CACHE.get_or_build(
-                        ("spike-feed-4h", sym, bar_4h),
-                        ttl_s=900.0,
-                        builder=lambda: [
-                            {"time": int(c["ts"]), "close": float(c["c"])}
-                            for c in fetch_binance_klines(sym, "4h", 300)
-                            if float(c.get("c") or 0.0) > 0.0
-                        ],
-                    )
-                    return build_spike_feed_payload(sym, trend_candles=trend)
+                    with _SPIKE_FEED_SEM:
+                        try:
+                            trend = CACHE.get_or_build(
+                                ("spike-feed-4h", sym, bar_4h),
+                                ttl_s=900.0,
+                                builder=lambda: [
+                                    {"time": int(c["ts"]), "close": float(c["c"])}
+                                    for c in fetch_binance_klines(sym, "4h", 300)
+                                    if float(c.get("c") or 0.0) > 0.0
+                                ],
+                            )
+                        except Exception:
+                            trend = []
+                        return build_spike_feed_payload(sym, trend_candles=trend)
 
                 payload = CACHE.get_or_build(
                     ("spike-feed", sym, bar_15m),
@@ -627,11 +634,15 @@ class LiqHandler(BaseHTTPRequestHandler):
 
             try:
                 def _build_st():
-                    cp = CACHE.get_or_build(
-                        ("chart", sym, tf, win, model, mode),
-                        ttl_s=8.0,
-                        builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
-                    )
+                    cp = None
+                    try:
+                        cp = CACHE.get_or_build(
+                            ("chart", sym, tf, win, model, mode),
+                            ttl_s=8.0,
+                            builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
+                        )
+                    except Exception:
+                        cp = None
                     return fetch_live_sweep_timing(sym=sym, chart_payload=cp)
 
                 payload = CACHE.get_or_build(

@@ -26,8 +26,9 @@ from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.data_pipeline.dump_26_prop_universe import UNIVERSE_26
 from exchange_feed.data_pipeline.history_dumper import run_history_dump
 from exchange_feed.data_pipeline.vision_backfill import run_backfill
+from historical_data.paths import agg_tail_path, orderflow_tf_path, spec_path
 
-MUTUAL_SPECS_PATH = DATA_DIR / "mt5_mutual_specs.json"
+MUTUAL_SPECS_PATH = spec_path("mt5_mutual_specs.json", DATA_DIR)
 
 # Tight / borderline viable mutual MT5 <-> Binance crypto symbols not yet in UNIVERSE_26
 EXTRA_MUTUAL_CRYPTO: tuple[dict[str, str], ...] = (
@@ -86,7 +87,7 @@ def snapshot_all_mutual_specs() -> dict[str, dict[str, Any]]:
                 "swap_short": float(inf.swap_short),
                 "updated_ts": int(datetime.now(timezone.utc).timestamp()),
             }
-        MUTUAL_SPECS_PATH.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        spec_path("mt5_mutual_specs.json", DATA_DIR, for_write=True).write_text(json.dumps(out, indent=2), encoding="utf-8")
     finally:
         mt5.shutdown()
     return out
@@ -107,8 +108,8 @@ def dump_extra_mutual(workers: int = 4, tail_days: int = 30, force: bool = False
         if not sp.get("mt5_available"):
             print(f"[mutual-dump] SKIP {sym} ({row['mt5']}) — unavailable on MT5", flush=True)
             continue
-        cache_4h = DATA_DIR / "cache" / f"{sym}_4h.parquet"
-        agg_p = DATA_DIR / f"{sym}_agg_footprint.parquet"
+        cache_4h = orderflow_tf_path(sym, "4H", DATA_DIR)
+        agg_p = agg_tail_path(sym, DATA_DIR)
         if not force and cache_4h.is_file() and agg_p.is_file() and cache_4h.stat().st_size > 50_000:
             print(f"[mutual-dump] {sym:10s} CACHED ({cache_4h.stat().st_size/1e6:.2f}MB)", flush=True)
             continue

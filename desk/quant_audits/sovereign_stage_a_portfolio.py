@@ -12,6 +12,7 @@ import pandas as pd
 from desk.quant_audits.sovereign_engine_step_replay import EQUITY, local_fp, utc
 from engine.unified_alpha_pilot import SymbolSpec, lots_for_risk
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import simulate_shared_account
+from historical_data.paths import spec_path
 
 
 FIT = utc("2024-01-01")
@@ -21,8 +22,8 @@ STOP = utc("2026-11-21")
 
 
 def instrument_map():
-    spec_path = Path("exchange_feed/data/mt5_mutual_specs.json")
-    specs = json.loads(spec_path.read_text(encoding="utf-8"))
+    s_path = spec_path("mt5_mutual_specs.json")
+    specs = json.loads(s_path.read_text(encoding="utf-8"))
     usable = {}
     for symbol, meta in specs.items():
         if not meta.get("mt5_available"):

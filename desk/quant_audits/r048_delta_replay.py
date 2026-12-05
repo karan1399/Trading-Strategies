@@ -9,11 +9,12 @@ import numpy as np
 import pandas as pd
 
 from historical_data.delta_exchange.delta_pa_live_trader import compute_safe_contracts
+from historical_data.paths import DELTA_DIR, delta_catalog_path, delta_ohlc_dir, delta_ohlc_path, delta_report_path
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import simulate_shared_account
 from scripts import delta_pa_trend_optimizer as model
 
 
-DATA = Path("historical_data") / "delta_exchange"
+DATA = DELTA_DIR
 END = int(pd.Timestamp("2026-11-27", tz="UTC").timestamp())
 SEPT = int(pd.Timestamp("2026-09-01", tz="UTC").timestamp())
 START = int(pd.Timestamp("2024-01-01", tz="UTC").timestamp())
@@ -26,7 +27,7 @@ def arrays(frame, keys, dtype):
 
 def read_frame(symbol, tf):
     tf_seconds = {"1H": 3600, "4H": 14400}[tf]
-    path = DATA / f"ohlc_{tf.lower()}" / f"{symbol}.parquet"
+    path = delta_ohlc_path(symbol, tf, DATA)
     df = pd.read_parquet(path).sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
     return df[df["timestamp"] + tf_seconds < END]
 
@@ -94,11 +95,11 @@ def replay_book(pool, start, end, entry_rank, use_contracts, extra_cost):
 
 
 def main():
-    products = {r["symbol"]: r for r in json.loads((DATA / "delta_products_catalog.json").read_text("utf-8"))}
-    prior = json.loads((DATA / "delta_pa_optimization_report.json").read_text("utf-8"))
+    products = {r["symbol"]: r for r in json.loads(delta_catalog_path("delta_products_catalog.json", DATA).read_text("utf-8"))}
+    prior = json.loads(delta_report_path("delta_pa_optimization_report.json", DATA).read_text("utf-8"))
     coverage = {}
     results = {}
-    for path in sorted((DATA / "ohlc_4h").glob("*.parquet")):
+    for path in sorted(delta_ohlc_dir("4H", DATA).glob("*.parquet")):
         symbol = path.stem
         if symbol not in products:
             continue

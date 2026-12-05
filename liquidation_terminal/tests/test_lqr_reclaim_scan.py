@@ -226,3 +226,31 @@ def test_lqr_flows_through_live_scan_bos_path():
     assert lqr_sigs[0]["short"] == "LQR"
     # The live study matrix must include an LQR row (SIGNAL_META wired in).
     assert "lqr" in res.get("study", {}) or "lqr" in {s["t"] for s in res.get("signals", [])}
+
+
+def test_separate_long_and_short_z_and_latest_candle_radar():
+    """Long and short liquidation Z-scores stay independent, and latest closed candle Z>2 enters radar safely."""
+    n, k = 1600, 1570
+    candles = _build_candles(n, k, "short")
+    # Giant earlier long liquidation must NOT suppress short-liq Z > 2.0 at bar k.
+    candles[k - 55]["synthLongLiqUsd"] = 2_000_000.0
+    candles[k]["synthShortLiqUsd"] = 60_000.0
+    candles[k]["synthLongLiqUsd"] = 0.0
+    confirmed, _watch = _scan(candles)
+    short_sigs = [s for s in confirmed if s["side"] == "sell"]
+    assert len(short_sigs) == 1
+    assert short_sigs[0]["extra"]["liqZ"] == short_sigs[0]["extra"]["shortLiqZ"] > 2.0
+
+    # Putting a fresh short-liq spike on the VERY LATEST closed bar (n - 2) must enter watch without ValueError.
+    candles_latest = _build_candles(n, k, "short")
+    for cd in candles_latest:
+        cd["synthLongLiqUsd"] = 900.0 + (cd["time"] % 7) * 40.0
+        cd["synthShortLiqUsd"] = 900.0 + (cd["time"] % 7) * 40.0
+    last_closed = len(candles_latest) - 2
+    candles_latest[last_closed]["synthShortLiqUsd"] = 80_000.0
+    conf2, watch2 = _scan(candles_latest)
+    assert len(conf2) == 0
+    assert len(watch2) == 1
+    assert watch2[0]["side"] == "sell"
+    assert watch2[0]["barsElapsed"] == 0
+    assert watch2[0]["liqZ"] == watch2[0]["shortLiqZ"] > 2.0

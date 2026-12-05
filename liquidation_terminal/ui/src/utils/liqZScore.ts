@@ -31,6 +31,25 @@ export interface SideLiqZResult {
   window: number;
 }
 
+export interface SeparateLiqZResult {
+  long: SideLiqZResult;
+  short: SideLiqZResult;
+}
+
+/**
+ * Compute SEPARATE trailing Z-scores for long liquidations and short liquidations.
+ */
+export function computeSeparateLiqZScores(
+  candles: any[] | null | undefined,
+  targetIdx: number,
+  window = 96,
+): SeparateLiqZResult | null {
+  const long = computeSideLiqZScore(candles, targetIdx, "long", window);
+  const short = computeSideLiqZScore(candles, targetIdx, "short", window);
+  if (!long || !short) return null;
+  return { long, short };
+}
+
 function candleLiqTotal(c: any): number {
   return Number(c?.synthLongLiqUsd || 0) + Number(c?.synthShortLiqUsd || 0);
 }

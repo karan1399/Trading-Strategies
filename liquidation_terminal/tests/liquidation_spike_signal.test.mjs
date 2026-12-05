@@ -6,6 +6,7 @@ import {
   TREND_BAR_SECONDS,
   scanLiquidationSpikeSignals,
 } from "../ui/src/utils/liquidationSpikeSignal.ts";
+import { computeSeparateLiqZScores } from "../ui/src/utils/liqZScore.ts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll } from "../ui/src/utils/tradeSpikeFeed.ts";
 
 const firstBar = TREND_BAR_SECONDS * 300;
@@ -184,4 +185,44 @@ test("confluence alignment is side-specific (long uses opposite CLV / VWZ / zero
   assert.ok(signal);
   assert.equal(signal.tier, "A");
   assert.deepEqual(signal.confluence.sort(), ["clv", "vwz", "zero"]);
+});
+
+test("computes separate long/short liquidation Z-scores and uses each side respectively for liq break", () => {
+  // 1. Massive earlier LONG liquidation ($20M at idx 20) does NOT pollute Short-Liq Z-score:
+  //    short spike ($500k) breaks lower -> triggers SHORT Liq break with short zScore > 2.
+  const shortSample = fixture("short");
+  for (let i = 0; i < 96; i++) {
+    shortSample.candles[i].synthShortLiqUsd = 90_000 + (i % 5) * 5_000;
+    shortSample.candles[i].synthLongLiqUsd = 90_000 + (i % 5) * 5_000;
+  }
+  shortSample.candles[20].synthLongLiqUsd = 20_000_000;
+  shortSample.candles[96].synthShortLiqUsd = 500_000;
+  shortSample.candles[96].synthLongLiqUsd = 0;
+  shortSample.candles[97].close = 98.75; // breaks below spikeLow
+  const sep = computeSeparateLiqZScores(shortSample.candles, 96, 96);
+  assert.ok(sep);
+  assert.ok(sep.short.z > 2.0, `expected separate short Z > 2, got ${sep.short.z}`);
+  assert.ok(sep.long.z < 0, `expected separate long Z < 0, got ${sep.long.z}`);
+  const shortOut = scan(shortSample);
+  assert.equal(shortOut.signals.length, 1);
+  assert.equal(shortOut.signals[0].side, "short");
+  assert.ok((shortOut.signals[0].zScore ?? 0) > 2.0);
+
+  // 2. When that side's own 96-bar Z-score <= 2.0 (30 prior 490k bars -> Z = 1.54), do NOT trigger even if >= P95.
+  const noisy = fixture("short");
+  for (let i = 0; i < 30; i++) noisy.candles[i].synthShortLiqUsd = 490_000;
+  noisy.candles[96].synthShortLiqUsd = 500_000;
+  noisy.candles[97].close = 98.75;
+  const noisyOut = scan(noisy);
+  assert.equal(noisyOut.watches.length, 0);
+  assert.equal(noisyOut.signals.length, 0);
+
+  // 3. Directional lock: short-liq spike breaking HIGHER never triggers long/short; long-liq breaking LOWER never triggers.
+  const wrongBreakShort = fixture("short");
+  wrongBreakShort.candles[97].close = 101.25; // breaks above spikeHigh instead of below spikeLow
+  assert.equal(scan(wrongBreakShort).signals.length, 0);
+
+  const wrongBreakLong = fixture("long");
+  wrongBreakLong.candles[97].close = 98.75; // breaks below spikeLow instead of above spikeHigh
+  assert.equal(scan(wrongBreakLong).signals.length, 0);
 });

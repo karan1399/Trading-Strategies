@@ -498,6 +498,8 @@ class SovereignCoreEngine(core.M4LiveEngine):
         bpath = (ROOT / bpath_raw) if (bpath_raw and not Path(str(bpath_raw)).is_absolute()) else (
             Path(bpath_raw) if bpath_raw else FINAL_BUNDLE_PATH
         )
+        if not bpath.is_file() and FINAL_BUNDLE_PATH.is_file():
+            bpath = FINAL_BUNDLE_PATH
         vec = build_live_ml_feature_vector(
             tf_df, bar_idx=-1, side=float(side), sleeve=str(pair["sid"]),
             tf_k=tf_k, sp_bps=sp_bps_live, is_metal=is_met,

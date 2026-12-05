@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import time
 import urllib.error
 import urllib.request
@@ -21,9 +22,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR, compute_adaptive_tick_bucket
+from historical_data.paths import (
+    agg_monthly_dir,
+    backfill_status_path,
+    funding_path,
+    klines_path,
+)
 
-MONTHLY_DIR = DATA_DIR / "monthly"
-HIST_STATUS_PATH = DATA_DIR / "history_backfill_status.json"
+MONTHLY_DIR = agg_monthly_dir(base_dir=DATA_DIR)
+HIST_STATUS_PATH = backfill_status_path("history_backfill_status.json", DATA_DIR)
 VISION_ROOT = "https://data.binance.vision/data/futures/um/monthly"
 
 
@@ -55,33 +62,82 @@ def _download_bytes(url: str, timeout: float = 30.0) -> bytes:
         return resp.read()
 
 
-def _download_file(url: str, dst: Path, timeout: float = 120.0, retries: int = 5) -> None:
+def _download_file(url: str, dst: Path, timeout: float = 35.0, retries: int = 12) -> None:
+    """Download ``url`` to ``dst`` with HTTP Range resume and content-length verification."""
     last_exc: Exception | None = None
+    expected_total: int | None = None
     for attempt in range(retries):
+        offset = dst.stat().st_size if dst.is_file() else 0
+        if expected_total is not None and offset == expected_total and offset > 0:
+            return
+        headers = {"User-Agent": "exchange_feed/2.0"}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "exchange_feed/2.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp, open(dst, "wb") as f:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                hdrs = getattr(resp, "headers", None) or {}
+                mode = "wb"
+                if offset > 0 and status == 206:
+                    cr = hdrs.get("Content-Range") or hdrs.get("content-range")
+                    if cr:
+                        m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", str(cr).strip(), re.I)
+                        if not m or int(m.group(1)) != offset:
+                            if dst.is_file():
+                                dst.unlink()
+                            raise RuntimeError(f"Range mismatch: expected start {offset}, got {cr}")
+                        if m.group(3) != "*":
+                            expected_total = int(m.group(3))
+                    mode = "ab"
+                else:
+                    cl = hdrs.get("Content-Length") or hdrs.get("content-length")
+                    if cl is not None and str(cl).isdigit():
+                        expected_total = int(cl)
+                    offset = 0
+                with open(dst, mode) as f:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            actual = dst.stat().st_size if dst.is_file() else 0
+            if expected_total is not None and actual != expected_total:
+                if actual > expected_total and dst.is_file():
+                    dst.unlink()
+                raise EOFError(f"Incomplete download {actual}/{expected_total} bytes")
             return
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code in (400, 404):
+                if dst.is_file():
+                    try:
+                        dst.unlink()
+                    except OSError:
+                        pass
                 raise FileNotFoundError(f"HTTP {exc.code} for {url}") from exc
+            if exc.code == 416:
+                actual = dst.stat().st_size if dst.is_file() else 0
+                if expected_total is not None and actual == expected_total and actual > 0:
+                    return
+                if dst.is_file():
+                    try:
+                        dst.unlink()
+                    except OSError:
+                        pass
         except Exception as exc:
             last_exc = exc
-        if dst.is_file():
-            try:
-                dst.unlink()
-            except OSError:
-                pass
         if attempt + 1 < retries:
-            wait_s = min(60.0, 5.0 * (2 ** attempt))
+            wait_s = min(20.0, 2.0 * (attempt + 1))
             print(f"[hist-dump] retry {attempt+1}/{retries} in {wait_s:.0f}s for {dst.name}: {last_exc}", flush=True)
             time.sleep(wait_s)
+    if dst.is_file():
+        try:
+            dst.unlink()
+        except OSError:
+            pass
     raise RuntimeError(f"Failed download after {retries} attempts: {last_exc}")
 
 
@@ -135,7 +191,7 @@ def dump_funding_history(symbol: str = "BTCUSDT", start_ym: str = "2021-01", dat
         .reset_index(drop=True)
     )
     data_dir.mkdir(parents=True, exist_ok=True)
-    out_path = data_dir / f"{sym}_funding_8h.parquet"
+    out_path = funding_path(sym, data_dir, for_write=True)
     tmp_path = out_path.with_name(f".{sym}_funding_8h.tmp.{os.getpid()}.parquet")
     pq.write_table(pa.Table.from_pandas(full, preserve_index=False), tmp_path, compression="snappy")
     os.replace(tmp_path, out_path)
@@ -196,7 +252,7 @@ def dump_klines_1m_history(symbol: str = "BTCUSDT", start_ym: str = "2021-01", d
         .reset_index(drop=True)
     )
     data_dir.mkdir(parents=True, exist_ok=True)
-    out_path = data_dir / f"{sym}_klines_1m.parquet"
+    out_path = klines_path(sym, "1M", data_dir, for_write=True)
     tmp_path = out_path.with_name(f".{sym}_klines_1m.tmp.{os.getpid()}.parquet")
     pq.write_table(pa.Table.from_pandas(full, preserve_index=False), tmp_path, compression="snappy")
     os.replace(tmp_path, out_path)
@@ -206,13 +262,14 @@ def dump_klines_1m_history(symbol: str = "BTCUSDT", start_ym: str = "2021-01", d
 def aggregate_month_aggtrades(
     symbol: str,
     ym: str,
-    out_dir: Path = MONTHLY_DIR,
+    out_dir: Path | None = None,
     tick_bucket: float | None = None,
 ) -> Path:
     """Download one monthly aggTrades ZIP to temp file, stream-parse in chunks, and write monthly footprint parquet."""
     sym = symbol.upper()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{sym}_{ym}.parquet"
+    target_dir = Path(out_dir) if out_dir is not None else agg_monthly_dir(sym, DATA_DIR, for_write=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"{sym}_{ym}.parquet"
     if out_path.is_file() and out_path.stat().st_size > 100_000:
         return out_path
 
@@ -221,11 +278,11 @@ def aggregate_month_aggtrades(
         tick_bucket = 2.5 if yr <= 2023 else 5.0
 
     url = f"{VISION_ROOT}/aggTrades/{sym}/{sym}-aggTrades-{ym}.zip"
-    tmp_zip = out_dir / f".tmp_{sym}_{ym}_{os.getpid()}.zip"
+    tmp_zip = target_dir / f".tmp_{sym}_{ym}_{os.getpid()}.zip"
     t0 = time.time()
     try:
         try:
-            _download_file(url, tmp_zip, timeout=300.0)
+            _download_file(url, tmp_zip, timeout=35.0, retries=12)
         except FileNotFoundError:
             return out_path
         dl_sec = time.time() - t0
@@ -344,7 +401,7 @@ def run_history_dump(symbol: str = "BTCUSDT", start_ym: str = "2021-01", end_ym:
                 done += 1
             except Exception as exc:
                 print(f"[hist-dump] ERROR {sym} {ym}: {exc}", flush=True)
-            HIST_STATUS_PATH.write_text(json.dumps({
+            backfill_status_path("history_backfill_status.json", DATA_DIR, for_write=True).write_text(json.dumps({
                 "symbol": sym, "done": done, "total": total, "last_month": ym, "updated": int(time.time())
             }, indent=2), encoding="utf-8")
 

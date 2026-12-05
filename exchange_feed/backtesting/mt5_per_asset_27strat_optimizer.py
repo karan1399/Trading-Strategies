@@ -56,6 +56,7 @@ from exchange_feed.backtesting.portfolio_engine import (
 )
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.data_pipeline.dump_26_prop_universe import SPECS_26_PATH
+from historical_data.paths import portfolio_dir
 from strategies.core.fp_features import build_fp_context
 from strategies.core.indicators import adx_arr, ema_arr, rolling_std_arr, sma_arr, wilder_atr
 from strategies.delta_divergence import DeltaDivergenceStrategy
@@ -67,7 +68,7 @@ from strategies.s08_vol_target_overlay.overlay import vol_of_conviction_risk_usd
 from strategies.vwap_of_reclaim import VwapOrderFlowReclaimStrategy
 from strategies.zero_auction_reversal import ZeroAuctionReversalStrategy
 
-MT5_DIR = DATA_DIR / "mt5_portfolio"
+MT5_DIR = portfolio_dir("mt5_portfolio", DATA_DIR)
 CFG_DIR = MT5_DIR / "configs"
 TRADES_DIR = MT5_DIR / "trades"
 STAGE1_SUMMARY = MT5_DIR / "stage1_summary.json"

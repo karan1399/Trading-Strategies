@@ -19,11 +19,12 @@ from exchange_feed.backtesting.strategy_26_5k_optimizer import discover_chart_st
 from strategies.s11_of_initiative_breakout.strategy import (
     OrderFlowInitiativeBreakoutStrategy, completed_d1_directions,
 )
+from historical_data.paths import BINANCE_DIR, m1_ohlc_path, orderflow_tf_path, portfolio_dir, spec_path
 
 
-DATA = Path("exchange_feed/data")
-PROP = DATA / "prop_26_5k"
-MT5 = DATA / "mt5_portfolio"
+DATA = BINANCE_DIR
+PROP = portfolio_dir("prop_26_5k", DATA)
+MT5 = portfolio_dir("mt5_portfolio", DATA)
 START = 1609459200
 SPLIT = 1704067200
 LATE = 1735689600
@@ -144,7 +145,7 @@ def ownership_audit():
 
 
 def cached(symbol, timeframe):
-    return pd.read_parquet(DATA / "cache" / f"{symbol}_{timeframe.lower()}.parquet")
+    return pd.read_parquet(orderflow_tf_path(symbol, timeframe, DATA))
 
 
 def native(symbol, timeframe):
@@ -236,7 +237,7 @@ def shadow_native_replacement(symbol, chart, unified, mutual):
 def v3b_audit():
     cfg = read("engine/config_m4_v3b.json")
     gov = cfg["governor"]
-    mutual = read(DATA / "mt5_mutual_specs.json")
+    mutual = read(spec_path("mt5_mutual_specs.json", DATA))
     unified = read("engine/config.json")["symbol_specs_fallback"]
     chart = discover_chart_strategies()
     pairs = [p for p in cfg["pairs"] if p["enabled"]]
@@ -412,14 +413,14 @@ def prefix_audit():
 
 
 def initiative_parity_replay():
-    mutual = read(DATA / "mt5_mutual_specs.json")
+    mutual = read(spec_path("mt5_mutual_specs.json", DATA))
     strategy = OrderFlowInitiativeBreakoutStrategy()
     results = {}
     for base in ("BTC", "ETH", "SOL"):
         conf = read(Path("strategies/s11_of_initiative_breakout") / f"{base}.json")
         symbol = conf["symbol"]
         g4 = cached(symbol, "4H")
-        frame = pd.read_parquet(DATA / "cache" / f"{symbol}_m1.parquet",
+        frame = pd.read_parquet(m1_ohlc_path(symbol, DATA),
                                 columns=["bar_1m", "o", "h", "l", "c"])
         m1 = tuple(np.ascontiguousarray(frame[k].to_numpy()) for k in ("bar_1m", "o", "h", "l", "c"))
         bars = _df_to_bars(g4)

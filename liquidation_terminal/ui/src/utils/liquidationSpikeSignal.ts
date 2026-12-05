@@ -19,6 +19,7 @@ export interface PriceCandle {
 }
 
 export interface LiquidationCandle extends PriceCandle {
+  open?: number;
   high: number;
   low: number;
   qvol: number;
@@ -35,6 +36,16 @@ export interface LiquidationCandle extends PriceCandle {
 }
 
 export type SpikeSide = "long" | "short";
+export type SpikePolarity = "neg" | "pos";
+
+export function spikePolarity(side: SpikeSide): SpikePolarity {
+  return side === "long" ? "neg" : "pos";
+}
+
+export const POLARITY_LABEL: Record<SpikePolarity, string> = {
+  neg: "NEG",
+  pos: "POS",
+};
 export type LiquidationSource = "legend" | "synth_mv" | "synth_of" | "synth_wt";
 export type ConvictionTier = "A" | "B" | "C";
 
@@ -54,6 +65,7 @@ export interface LiquidationSpike {
   thresholdUsd: number;
   liquidationUsd: number;
   source: LiquidationSource;
+  zScore?: number;
 }
 
 export interface TradeSpikeSignal extends LiquidationSpike {
@@ -218,6 +230,12 @@ export function scanLiquidationSpikeSignals(
       const thresholdUsd = Math.max(percentile(values, .95), 3 * percentile(values, .50), minNotional);
       const liquidationUsd = bar[field as keyof LiquidationCandle] as number;
       if (!Number.isFinite(liquidationUsd) || liquidationUsd <= 0 || liquidationUsd < thresholdUsd) continue;
+      // Separate per-side Z-score (96-bar rolling window of ONLY this side's liquidations):
+      // Short liquidation Z > 2 watches/breaks lower -> SHORT; Long liquidation Z > 2 watches/breaks higher -> LONG.
+      const meanSide = values.reduce((acc, v) => acc + v, 0) / values.length;
+      const stdSide = Math.sqrt(values.reduce((acc, v) => acc + (v - meanSide) ** 2, 0) / values.length);
+      const sideZ = stdSide > 1e-9 ? (liquidationUsd - meanSide) / stdSide : (liquidationUsd > meanSide ? Infinity : 0);
+      if (!(sideZ > 2.0)) continue;
 
       // Confluence gate: only arm a watch when enough order-flow confirmations
       // line up with the setup side. Without features, arm unconditionally
@@ -227,6 +245,7 @@ export function scanLiquidationSpikeSignals(
       watches[side] = {
         sym, side, spikeAt: bar.time, spikeHigh: bar.high, spikeLow: bar.low,
         thresholdUsd, liquidationUsd, source: bar.liqSource as LiquidationSource,
+        zScore: Number.isFinite(sideZ) ? Number(sideZ.toFixed(2)) : 99,
         _conf: conf.keys, _hasFeat: conf.hasFeatures,
       };
     }

@@ -28,10 +28,11 @@ from engine.unified_alpha_pilot import SymbolSpec, lots_for_risk, spec_from_mt5
 from exchange_feed.backtesting.fast_kernels import sim_1m_trades_nb
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import simulate_shared_account
 from strategies.s11_of_initiative_breakout.strategy import OrderFlowInitiativeBreakoutStrategy
+from historical_data.paths import BINANCE_DIR, m1_ohlc_path, portfolio_dir, spec_path
 
 
 STRATEGIES_DIR = ROOT / "strategies"
-DATA_DIR = ROOT / "exchange_feed" / "data"
+DATA_DIR = BINANCE_DIR
 DEFAULT_OUT = Path(__file__).resolve().with_name("strategies_parallel_results.json")
 
 TS_2024 = int(pd.Timestamp("2024-01-01", tz="UTC").timestamp())
@@ -82,7 +83,7 @@ def _replay_s11_d1_trades(recipe: dict[str, Any], mutual: dict[str, Any]) -> lis
     """Fresh 1m-exact causal replay for the 3 D1-gated s11 Initiative Breakout recipes."""
     sym = recipe["symbol"]
     g4 = rv.cached(sym, "4H")
-    m1_df = pd.read_parquet(DATA_DIR / "cache" / f"{sym}_m1.parquet", columns=["bar_1m", "o", "h", "l", "c"])
+    m1_df = pd.read_parquet(m1_ohlc_path(sym, DATA_DIR), columns=["bar_1m", "o", "h", "l", "c"])
     m1 = tuple(np.ascontiguousarray(m1_df[k].to_numpy()) for k in ("bar_1m", "o", "h", "l", "c"))
     bars = rv._df_to_bars(g4)
     arr = rv._prep_arrs(g4)
@@ -136,7 +137,7 @@ def _replay_s11_d1_trades(recipe: dict[str, Any], mutual: dict[str, Any]) -> lis
 def build_parallel_trade_pools() -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Build causal trade pools for Core-45, Screened-62, and All-94 strategy recipes."""
     recipes = load_all_strategy_recipes()
-    mutual = rv.read(DATA_DIR / "mt5_mutual_specs.json")
+    mutual = rv.read(spec_path("mt5_mutual_specs.json", DATA_DIR))
 
     prop_cache: dict[str, pd.DataFrame] = {}
     mt5_cache: dict[str, pd.DataFrame] = {}
@@ -179,7 +180,7 @@ def build_parallel_trade_pools() -> tuple[dict[str, list[dict[str, Any]]], list[
             for src in order:
                 cache = mt5_cache if src == "mt5_portfolio" else prop_cache
                 if sym not in cache:
-                    fp = DATA_DIR / src / "trades" / f"{sym}.parquet"
+                    fp = portfolio_dir(src, DATA_DIR) / "trades" / f"{sym}.parquet"
                     cache[sym] = pd.read_parquet(fp) if fp.is_file() else pd.DataFrame()
                 sub = rv.exact(cache[sym], strat, tf, cfg_s)
                 if not sub.empty:

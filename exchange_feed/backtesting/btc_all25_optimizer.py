@@ -32,6 +32,7 @@ from exchange_feed.backtesting.portfolio_engine import (
     load_asset_tfs_cached,
 )
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
+from historical_data.paths import report_path
 from strategies.core.fp_features import build_fp_context
 from strategies.core.indicators import adx_arr, ema_arr, er_arr, rolling_std_arr, rsi_wilder_arr, sma_arr, wilder_atr, williams_r_arr
 from strategies.core.registry import generic_strategy_name, load_signal_fn
@@ -39,7 +40,7 @@ from strategies.core.registry import generic_strategy_name, load_signal_fn
 ARTIFACT_PNG = Path(
     r"C:\Users\SIGMA\.gemini\antigravity\brain\4ed94c81-b1da-4868-8a7c-aec85386790d\btc_all25_equity_mc.png"
 )
-REPORT_JSON = DATA_DIR / "btc_all25_optimization_report.json"
+REPORT_JSON = report_path("btc_all25_optimization_report.json", DATA_DIR)
 
 
 def _resample_m1(m1_ts: np.ndarray, m1_o: np.ndarray, m1_h: np.ndarray, m1_l: np.ndarray, m1_c: np.ndarray, tf_sec: int) -> pd.DataFrame:

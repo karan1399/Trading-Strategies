@@ -188,9 +188,12 @@ let chartAbort: AbortController | null = null;
 let sigAbort: AbortController | null = null;
 let fpAbort: AbortController | null = null;
 let confAbort: AbortController | null = null;
-let iceAbort: AbortController | null = null;
-let whalesAbort: AbortController | null = null;
-let domAbort: AbortController | null = null;
+let iceReq: { key: string; controller: AbortController } | null = null;
+let deepReq: { key: string; controller: AbortController } | null = null;
+let quantReq: { key: string; controller: AbortController } | null = null;
+let domReq: { key: string; controller: AbortController } | null = null;
+let whalesReq: { key: string; controller: AbortController } | null = null;
+let gexReq: { key: string; controller: AbortController } | null = null;
 let chartSeq = 0;
 let lastFpSpanKey = "";
 
@@ -942,49 +945,60 @@ export async function loadLiqTape() {
 
 export async function loadIcebergs() {
   const s = useTerminalStore.getState();
-  if (iceAbort) iceAbort.abort();
-  iceAbort = new AbortController();
   const reqSym = s.sym;
   const minUsd = Math.max(5000, Number(s.iceThreshUsd || 5000));
+  const reqKey = `${reqSym}:${minUsd}`;
+  if (iceReq?.key === reqKey) return;
+  iceReq?.controller.abort();
+  const controller = new AbortController();
+  iceReq = { key: reqKey, controller };
   try {
-    const resp = await fetch(`/api/liq/icebergs?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: iceAbort.signal });
+    const resp = await fetch(`/api/liq/icebergs?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
       useTerminalStore.getState().addIcebergEvents(j.events, useTerminalStore.getState().iceSeeded);
       useTerminalStore.setState({ iceSeeded: true });
       _chartHooks?.onRedrawOverlay();
     }
-  } catch {}
+  } catch {} finally {
+    if (iceReq?.controller === controller) iceReq = null;
+  }
 }
 
-let deepAbort: AbortController | null = null;
 export async function loadDeepTrades() {
   const s = useTerminalStore.getState();
-  if (deepAbort) deepAbort.abort();
-  deepAbort = new AbortController();
   const reqSym = s.sym;
   const minUsd = Math.max(5000, Number(s.deepTradesMinUsd || 15000));
+  const reqKey = `${reqSym}:${minUsd}`;
+  if (deepReq?.key === reqKey) return;
+  deepReq?.controller.abort();
+  const controller = new AbortController();
+  deepReq = { key: reqKey, controller };
   try {
-    const resp = await fetch(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: deepAbort.signal });
+    const resp = await fetch(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
       useTerminalStore.getState().addDeepTradeEvents(j.events, useTerminalStore.getState().deepTradesSeeded);
       useTerminalStore.setState({ deepTradesSeeded: true });
     }
-  } catch {}
+  } catch {} finally {
+    if (deepReq?.controller === controller) deepReq = null;
+  }
 }
 
-let quantAbort: AbortController | null = null;
 export async function loadQuantTelemetry() {
   const s = useTerminalStore.getState();
-  if (quantAbort) quantAbort.abort();
-  quantAbort = new AbortController();
   const reqSym = s.sym;
+  const reqKey = `${reqSym}:${s.tf}:${s.win}`;
+  if (quantReq?.key === reqKey) return;
+  quantReq?.controller.abort();
+  const controller = new AbortController();
+  quantReq = { key: reqKey, controller };
   useTerminalStore.setState({ quantLoading: true });
   try {
     const resp = await fetch(
       `/api/liq/quant?sym=${encodeURIComponent(reqSym)}&tf=${encodeURIComponent(s.tf)}&window=${encodeURIComponent(s.win)}`,
-      { signal: quantAbort.signal },
+      { signal: controller.signal },
     );
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym) {
@@ -994,33 +1008,42 @@ export async function loadQuantTelemetry() {
     }
   } catch (err: any) {
     if (err?.name !== "AbortError") useTerminalStore.setState({ quantLoading: false });
+  } finally {
+    if (quantReq?.controller === controller) quantReq = null;
   }
 }
 
 export async function loadDomSnapshot() {
   const s = useTerminalStore.getState();
-  if (domAbort) domAbort.abort();
-  domAbort = new AbortController();
   const reqSym = s.sym;
+  if (domReq?.key === reqSym) return;
+  domReq?.controller.abort();
+  const controller = new AbortController();
+  domReq = { key: reqSym, controller };
   try {
-    const resp = await fetch(`/api/liq/dom?sym=${encodeURIComponent(reqSym)}&levels=20`, { signal: domAbort.signal });
+    const resp = await fetch(`/api/liq/dom?sym=${encodeURIComponent(reqSym)}&levels=20`, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym) {
       useTerminalStore.setState({ domSnapshot: j });
     }
-  } catch {}
+  } catch {} finally {
+    if (domReq?.controller === controller) domReq = null;
+  }
 }
 
 export async function loadWhales() {
   const s = useTerminalStore.getState();
-  if (whalesAbort) whalesAbort.abort();
-  whalesAbort = new AbortController();
   const reqSym = s.sym;
   const scope = s.whalesScope || "sym";
   const minUsd = Math.max(1000, Number(s.whalesMinUsd || 25000));
   const namedOnly = s.whalesFilter === "named" ? "1" : "0";
   const smartOnly = s.whalesFilter === "smart" ? "1" : "0";
   const custom = s.customWhaleRaw || "";
+  const reqKey = `${reqSym}:${scope}:${minUsd}:${namedOnly}:${smartOnly}:${custom}`;
+  if (whalesReq?.key === reqKey) return;
+  whalesReq?.controller.abort();
+  const controller = new AbortController();
+  whalesReq = { key: reqKey, controller };
   useTerminalStore.setState({ whalesLoading: true });
   try {
     const url =
@@ -1031,7 +1054,7 @@ export async function loadWhales() {
       `&named_only=${namedOnly}` +
       `&smart_only=${smartOnly}` +
       `&custom=${encodeURIComponent(custom)}`;
-    const resp = await fetch(url, { signal: whalesAbort.signal });
+    const resp = await fetch(url, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym) {
       useTerminalStore.setState({ whalesData: j, whalesLoading: false });
@@ -1043,26 +1066,31 @@ export async function loadWhales() {
     if (err?.name !== "AbortError") {
       useTerminalStore.setState({ whalesLoading: false });
     }
+  } finally {
+    if (whalesReq?.controller === controller) whalesReq = null;
   }
 }
 
-let gexAbort: AbortController | null = null;
 export async function loadGexLevels() {
   const s = useTerminalStore.getState();
-  if (gexAbort) gexAbort.abort();
-  gexAbort = new AbortController();
   const reqSym = s.sym;
+  if (gexReq?.key === reqSym) return;
+  gexReq?.controller.abort();
+  const controller = new AbortController();
+  gexReq = { key: reqSym, controller };
   try {
-    const resp = await fetch(`/api/liq/gex?sym=${encodeURIComponent(reqSym)}`, { signal: gexAbort.signal });
+    const resp = await fetch(`/api/liq/gex?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym) {
       useTerminalStore.setState({ gexData: j });
       _chartHooks?.onEngineOrPinChanged();
     }
-  } catch {}
+  } catch {} finally {
+    if (gexReq?.controller === controller) gexReq = null;
+  }
 }
 
-let sweepTimingAbort: AbortController | null = null;
+let sweepTimingReq: { key: string; controller: AbortController } | null = null;
 let sweepRadarAbort: AbortController | null = null;
 let bosRadarAbort: AbortController | null = null;
 const _alertedSweepStages = new Map<string, number>();
@@ -1091,27 +1119,33 @@ export function evaluateBosSignalAlerts() {
     const tb = Number(sd.totalBars || 0);
     const fx = isFxSym(s.sym);
     for (const w of sd.activeBosWatches || []) {
-      if (fx && w.liqSource !== "fx_stop_pool_estimate") continue;
-      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
+      const isKiss = w.t === "krj";
+      if (!isKiss && fx && w.liqSource !== "fx_stop_pool_estimate") continue;
+      if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) continue;
       if (w.grade !== "A+" && w.grade !== "A") continue;
-      const k = `bosw:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
+      const k = `${w.t || "bos"}w:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
+      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
       const vwLbl = w.setupMode === "TREND_SQZ_15M" ? (w.side === "buy" ? "+SD SQZ" : "-SD FLUSH") : (w.side === "buy" ? "-2SD VWAP" : "+2SD VWAP");
-      const stateLbl = w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS";
+      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS");
       const title = `👁 [${w.grade}·${modeLbl}] ${s.sym} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel, s.data?.priceStep, s.data?.priceDecimals)})`;
-      const sub = `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
+      const sub = isKiss
+        ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
+        : `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
       pushToast(k, "watch", w.side, title, sub, s.sym);
     }
     for (const sig of (sd.signals || []) as FpSignal[]) {
-      if (sig.t !== "lqb" || !sig.isClosed) continue;
-      if (fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
-      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
+      const isKiss = sig.t === "krj";
+      if ((sig.t !== "lqb" && sig.t !== "lqr" && !isKiss) || !sig.isClosed) continue;
+      if (!isKiss && fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
+      if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) continue;
       const barsAgo = tb - 2 - Number(sig.i || 0);
       if (barsAgo > 2) continue;
-      const k = `bosc:${s.sym}:${sig.signalTf || s.tf}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} BOS ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
+      const k = `${sig.t}c:${s.sym}:${sig.signalTf || s.tf}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
+      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
+      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} ${isKiss ? "Reject" : sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
+      const sub = isKiss
+        ? `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`
+        : `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
       pushToast(k, "confirm", sig.side, title, sub, s.sym);
     }
   }
@@ -1121,25 +1155,54 @@ export function evaluateBosSignalAlerts() {
   if (br?.ok) {
     for (const sig of br.confirmed || []) {
       const sy = sig.sym || s.sym;
-      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
+      const isKiss = sig.t === "krj";
+      if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) continue;
       if (sig.grade !== "A+" && sig.grade !== "A") continue;
-      const k = `bosc:${sy}:${sig.tf || sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-      const title = `[${sig.grade}] ${sy} ${modeLbl} BOS ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
+      const k = `${sig.t || "lqb"}c:${sy}:${sig.tf || sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
+      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
+      const title = `[${sig.grade}] ${sy} ${modeLbl} ${isKiss ? "Reject" : sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
+      const sub = isKiss
+        ? `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`
+        : `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
       pushToast(k, "confirm", sig.side, title, sub, sy);
     }
     for (const w of br.watches || []) {
       const sy = w.sym || s.sym;
-      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
-      if (w.grade !== "A+") continue;
-      const k = `bosw:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-      const stateLbl = w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS";
+      const isKiss = w.t === "krj";
+      if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) continue;
+      if (w.grade !== "A+" && (!isKiss || w.grade !== "A")) continue;
+      const k = `${w.t || "bos"}w:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
+      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
+      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS");
       const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
-      const sub = `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
+      const sub = isKiss
+        ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
+        : `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
       pushToast(k, "watch", w.side, title, sub, sy);
     }
+  }
+
+  // 3. Evaluate 97-market live Kiss & Reject stream
+  for (const w of s.liveKissWatches || []) {
+    const sy = w.sym || s.sym;
+    if (w.grade !== "A+" && w.grade !== "A") continue;
+    const k = `krjw:${sy}:${w.tf || "1h"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
+    const modeLbl = w.setupMode === "KISS_15M" ? "15M KISS" : "1H KISS";
+    const stateLbl = w.formingBreaksWatch ? "REJECTING" : "KISSING";
+    const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
+    const sub = `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`;
+    pushToast(k, "watch", w.side, title, sub, sy);
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const sig of s.liveKissSignals || []) {
+    const sy = sig.sym || s.sym;
+    const confTs = Number(sig.causalConfirmTs || sig.ts || 0);
+    if (nowSec - confTs > 5400) continue;
+    const k = `krjc:${sy}:${sig.signalTf || "1h"}:${confTs}:${sig.side}`;
+    const modeLbl = sig.setupMode === "KISS_15M" ? "15M KISS" : "1H KISS";
+    const title = `[${sig.grade || "A"}] ${sy} ${modeLbl} Reject ${sig.side === "buy" ? "long" : "short"}`;
+    const sub = `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`;
+    pushToast(k, "confirm", sig.side, title, sub, sy);
   }
 }
 
@@ -1225,22 +1288,27 @@ export function evaluateSweepZoneAlerts(nowMs: number = Date.now()) {
 
 export async function loadSweepTiming() {
   const s = useTerminalStore.getState();
-  if (sweepTimingAbort) sweepTimingAbort.abort();
-  sweepTimingAbort = new AbortController();
   const reqSym = s.sym;
+  const reqKey = `${reqSym}:${s.tf}:${s.win}:${s.model}:${s.mode}`;
+  if (sweepTimingReq?.key === reqKey) return;
+  sweepTimingReq?.controller.abort();
+  const controller = new AbortController();
+  sweepTimingReq = { key: reqKey, controller };
   try {
     const url =
       `/api/liq/sweep-timing?sym=${encodeURIComponent(reqSym)}` +
       `&tf=${encodeURIComponent(s.tf)}&window=${encodeURIComponent(s.win)}` +
       `&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetch(url, { signal: sweepTimingAbort.signal });
+    const resp = await fetch(url, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym) {
       useTerminalStore.setState({ sweepTiming: j });
       evaluateSweepZoneAlerts();
       _chartHooks?.onRedrawOverlay();
     }
-  } catch {}
+  } catch {} finally {
+    if (sweepTimingReq?.controller === controller) sweepTimingReq = null;
+  }
 }
 
 export async function loadSweepRadar() {

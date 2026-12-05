@@ -16,7 +16,7 @@ import {
 } from "../utils/formatters";
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
-import { computeLiqZScore } from "../utils/liqZScore";
+import { computeSeparateLiqZScores } from "../utils/liqZScore";
 
 declare const LightweightCharts: any;
 
@@ -82,6 +82,8 @@ const PILL_META: Record<string, { buyBg: string; sellBg: string; buyTxt: string;
   exh:  { buyBg: "rgba(56, 189, 248, 0.92)", sellBg: "rgba(244, 63, 94, 0.92)",  buyTxt: "Exh",  sellTxt: "Exh" },
   div:  { buyBg: "rgba(59, 130, 246, 0.92)", sellBg: "rgba(232, 121, 249, 0.92)", buyTxt: "Div",  sellTxt: "Div" },
   sdiv: { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(255, 59, 107, 0.95)",  buyTxt: "Bull SDiv", sellTxt: "Bear SDiv" },
+  lqr:  { buyBg: "rgba(34, 211, 238, 0.92)", sellBg: "rgba(244, 114, 182, 0.92)", buyTxt: "LQR",       sellTxt: "LQR" },
+  krj:  { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(245, 158, 11, 0.95)",  buyTxt: "KRJ",       sellTxt: "KRJ" },
 };
 
 export interface HoverWallState {
@@ -127,9 +129,10 @@ export function mountLegendCharts(
   onHoverWall: (w: HoverWallState) => void,
   onCrosshairHud: (h: HoverHudPayload | null) => void,
 ): ChartController {
-  const dcLayout = { background: { color: "#0b0e17" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
+  const dcLayout = { background: { color: "#000000" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
   const gridCol = "#1b2030";
-  const dcGrid = { vertLines: { color: gridCol }, horzLines: { color: gridCol } };
+  // Grid removed — clean black chart (desk aesthetic).
+  const dcGrid = { vertLines: { visible: false }, horzLines: { visible: false } };
   const borderCol = "#252a3b";
 
   const mainChart = LightweightCharts.createChart(mainEl, {
@@ -878,10 +881,11 @@ export function mountLegendCharts(
                     const pm = PILL_META[sig.t] || PILL_META.div;
                     const label = isBuy ? pm.buyTxt : pm.sellTxt;
                     const bgCol = isBuy ? pm.buyBg : pm.sellBg;
-                    const pw = ctx.measureText(label).width + 12, ph = 16;
+                    ctx.font = `700 9.5px "JetBrains Mono", ui-monospace, monospace`;
+                    const pw = ctx.measureText(label).width + 14, ph = 17;
                     const x0 = Math.max(4, Math.min(W - pw - 6, sx - pw / 2)), x1 = x0 + pw;
                     const boxes = isBuy ? botBoxes : topBoxes;
-                    let py = isBuy ? ay + 12 : ay - (hasDeltaHdr ? 26 : 12);
+                    let py = isBuy ? ay + 13 : ay - (hasDeltaHdr ? 27 : 13);
                     for (let st = 0; st < 4; st++) {
                       const hit = boxes.some((b) => !(x1 + 3 < b.x0 || x0 - 3 > b.x1) && Math.abs(b.y - py) < ph + 3);
                       if (!hit) break;
@@ -890,9 +894,18 @@ export function mountLegendCharts(
                     if (py < 12 || py > H - 12) continue;
                     boxes.push({ x0, x1, y: py });
                     usedBeamBoxes.push({ x0, x1, y: py, halfH: ph / 2 + 1 });
+                    // Modern pill: soft glow + subtle border + crisp label
+                    ctx.save();
+                    ctx.shadowColor = bgCol;
+                    ctx.shadowBlur = 8;
                     ctx.fillStyle = bgCol;
-                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 4); ctx.fill();
-                    ctx.fillStyle = "#060913";
+                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.fill();
+                    ctx.restore();
+                    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+                    ctx.lineWidth = 0.75;
+                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.stroke();
+                    ctx.fillStyle = "#0a0a0f";
+                    ctx.textAlign = "center";
                     ctx.fillText(label, x0 + pw / 2, py + 0.5);
                   }
                   ctx.restore();
@@ -1540,22 +1553,32 @@ export function mountLegendCharts(
     const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
     if (s.showSignals && s.sigData?.signals) {
       for (const sig of s.sigData.signals as FpSignal[]) {
-        const knownAt = sig.t === "lqb" ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
+        const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj";
+        const knownAt = isPlanSig ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
         if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
-        if (sig.t !== "lqb" && visCount <= 135) continue;
+        if (!isPlanSig && visCount <= 135) continue;
         const isBuy = sig.side === "buy";
         const isLqb = sig.t === "lqb";
+        const isLqr = sig.t === "lqr";
         const col = isLqb
           ? (isBuy ? "#00e5a8" : "#ff3b6b")
-          : !detailed ? undefined : sig.t === "fin"
-            ? (isBuy ? "#22d3ee" : "#a855f7")
-            : "#38bdf8";
+          : isLqr
+            ? (isBuy ? "#22d3ee" : "#f472b6")
+            : sig.t === "krj"
+              ? "#f59e0b"
+              : !detailed ? undefined : sig.t === "fin"
+                ? (isBuy ? "#22d3ee" : "#a855f7")
+                : "#38bdf8";
         const tfTag = sig.signalTf === "1h" ? "1H" : sig.signalTf === "15m" ? "15M" : "";
         const txt = isLqb
           ? detailed ? `${tfTag} BOS ${sig.grade || ""}`.trim() : sig.grade === "A+" ? "A+" : undefined
-          : sig.t === "fin"
-            ? (isBuy ? "0xB" : "0xT")
-            : sig.short;
+          : isLqr
+            ? detailed ? `${tfTag} LQR ${sig.grade || ""}`.trim() : "LQR"
+            : sig.t === "krj"
+              ? detailed ? `${tfTag} KRJ ${sig.grade || ""}`.trim() : "KRJ"
+              : sig.t === "fin"
+                ? (isBuy ? "0xB" : "0xT")
+                : sig.short;
         markers.push({
           time: sig.ts, position: isBuy ? "belowBar" : "aboveBar",
           color: col,
@@ -1590,7 +1613,7 @@ export function mountLegendCharts(
         markers.push({
           time: signal.confirmBarAt, position: long ? "belowBar" : "aboveBar",
           color: long ? "#55ddb4" : "#ff829f", shape: long ? "arrowUp" : "arrowDown",
-          text: detailed || signal.id === s.selectedTradeSpikeId ? "Liq break" : undefined,
+          text: detailed || signal.id === s.selectedTradeSpikeId ? `${long ? "L-Liq" : "S-Liq"} break${Number.isFinite(signal.zScore) ? ` Z${signal.zScore!.toFixed(1)}` : ""}` : undefined,
         });
       }
       const watch = s.selectedTradeWatch;
@@ -1599,7 +1622,7 @@ export function mountLegendCharts(
         markers.push({
           time: watch.spikeAt, position: long ? "aboveBar" : "belowBar",
           color: "#fbbf24", shape: "circle",
-          text: `Watch ${long ? ">" : "<"} ${fmtPx(long ? watch.spikeHigh : watch.spikeLow, d.priceStep, d.priceDecimals)}`,
+          text: `Watch ${long ? ">" : "<"} ${fmtPx(long ? watch.spikeHigh : watch.spikeLow, d.priceStep, d.priceDecimals)}${Number.isFinite(watch.zScore) ? ` (${long ? "L" : "S"} Z${watch.zScore!.toFixed(1)})` : ""}`,
         });
       }
     }
@@ -1656,7 +1679,7 @@ export function mountLegendCharts(
       const bullCol = isNeon ? "#00FF66" : "#00e5a8";
       const bearCol = isNeon ? "#8B3DFF" : "#ff3b6b";
       const lp = Number(d.lastPrice || 0);
-      const explicitDec = Number(d.priceDecimals);
+      const explicitDec = d.priceDecimals != null && d.priceDecimals !== "" ? Number(d.priceDecimals) : NaN;
       const pfPrec =
         Number.isFinite(explicitDec) && explicitDec >= 0
           ? explicitDec
@@ -1730,6 +1753,13 @@ export function mountLegendCharts(
       vwapLowerSeries.setData([]);
       vwapUpper2Series.setData([]);
       vwapLower2Series.setData([]);
+      sweptLongSeries.setData([]);
+      sweptShortSeries.setData([]);
+      doiSeries.setData([]);
+      cvdSeries.setData([]);
+      wtHistSeries.setData([]);
+      wt1Series.setData([]);
+      wt2Series.setData([]);
       candleSeries.setMarkers([]);
       while (enginePriceLines.length) {
         try { candleSeries.removePriceLine(enginePriceLines.pop()); } catch {}
@@ -1766,13 +1796,11 @@ export function mountLegendCharts(
 
     if (st.heatPalette !== prev.heatPalette) {
       const isNeon = st.heatPalette === "neon";
-      const isClassic = st.heatPalette === "classic";
-      const bgCol = isNeon ? "#000000" : isClassic ? "#060913" : dcLayout.background.color;
-      const grCol = isNeon ? "rgba(81, 47, 235, 0.08)" : gridCol;
+      const bgCol = "#000000";
       const bdCol = isNeon ? "rgba(81, 47, 235, 0.24)" : borderCol;
       const themeOpt = {
         layout: { background: { color: bgCol }, textColor: isNeon ? "#cbd5e1" : "#9db0d1" },
-        grid: { vertLines: { color: grCol }, horzLines: { color: grCol } },
+        grid: { vertLines: { visible: false }, horzLines: { visible: false } },
         timeScale: { borderColor: bdCol },
         rightPriceScale: { borderColor: bdCol },
       };
@@ -1920,9 +1948,10 @@ export function mountLegendCharts(
       }
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
-        const zr = computeLiqZScore(d.candles, hoverIdx, 96);
-        const zStr = zr ? ` · Z ${zr.z >= 0 ? "+" : ""}${zr.z.toFixed(2)}σ` : "";
-        subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}${zStr}`;
+        const sep = computeSeparateLiqZScores(d.candles, hoverIdx, 96);
+        const lzStr = sep ? ` (Z ${sep.long.z >= 0 ? "+" : ""}${sep.long.z.toFixed(2)}σ)` : "";
+        const szStr = sep ? ` (Z ${sep.short.z >= 0 ? "+" : ""}${sep.short.z.toFixed(2)}σ)` : "";
+        subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))}${lzStr} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}${szStr}`;
       }
     }
     onCrosshairHud({ ohlcHtml, subLiqText, fpSummary });

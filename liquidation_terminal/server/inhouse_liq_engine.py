@@ -1864,26 +1864,51 @@ def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any
     raw_books = mdata["rawBooks"]
     bin_step = float(mdata["binStep"])
 
-    best_bids = [b[0] for v in raw_books.values() for b in v["buy"]]
-    best_asks = [a[0] for v in raw_books.values() for a in v["sell"]]
-    best_bid = max(best_bids) if best_bids else 0.0
-    best_ask = min(best_asks) if best_asks else 0.0
-    mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else float(mdata["midPrice"])
+    venue_bbo: Dict[str, Tuple[float, float, float]] = {}
+    for venue, vb in raw_books.items():
+        if vb.get("buy") and vb.get("sell"):
+            v_bid = max(x[0] for x in vb["buy"])
+            v_ask = min(x[0] for x in vb["sell"])
+            if v_bid > 0 and v_ask > v_bid:
+                venue_bbo[venue] = (v_bid, v_ask, 0.5 * (v_bid + v_ask))
+
+    primary_venue: Optional[str] = None
+    for cand in ("binance", "kraken", "okx", "bybit", "gate", "hyperliquid"):
+        if cand in venue_bbo:
+            primary_venue = cand
+            break
+
+    if primary_venue is not None:
+        best_bid, best_ask, mid = venue_bbo[primary_venue]
+    else:
+        best_bids = [b[0] for v in raw_books.values() for b in v["buy"]]
+        best_asks = [a[0] for v in raw_books.values() for a in v["sell"]]
+        best_bid = max(best_bids) if best_bids else 0.0
+        best_ask = min(best_asks) if best_asks else 0.0
+        mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else float(mdata["midPrice"])
+        if best_bid > 0 and best_ask > 0 and best_bid >= best_ask and mid > 0:
+            # Synthesize non-crossed BBO around mid if no single venue had both sides
+            best_bid = min(best_bid, mid)
+            best_ask = max(best_ask, mid)
+
     if best_bid > 0 and best_ask > best_bid and mid > 0:
         spread_bps = round(((best_ask - best_bid) / mid) * 10000.0, 2)
-    elif best_bid > 0 and best_ask > 0 and mid > 0:
-        # Cross-venue basis inversion (e.g. Venue A bid > Venue B ask): fall back to tightest single-venue spread >= 0
-        venue_sps: List[float] = []
-        for vb in raw_books.values():
-            if vb["buy"] and vb["sell"]:
-                v_bid = max(x[0] for x in vb["buy"])
-                v_ask = min(x[0] for x in vb["sell"])
-                v_mid = 0.5 * (v_bid + v_ask)
-                if v_ask >= v_bid > 0 and v_mid > 0:
-                    venue_sps.append(((v_ask - v_bid) / v_mid) * 10000.0)
-        spread_bps = round(min(venue_sps), 2) if venue_sps else 0.0
     else:
         spread_bps = 0.0
+
+    # Keep secondary venues only when their midpoint aligns within 20 bps of the anchor book
+    # (prevents HIP-3 perp basis on FX or stale cross-venue quotes from crossing/widening the DOM).
+    allowed_venues: set[str] = set()
+    for venue, vb in raw_books.items():
+        if venue == primary_venue or primary_venue is None:
+            allowed_venues.add(venue)
+            continue
+        if venue in venue_bbo and mid > 0:
+            _, _, v_mid = venue_bbo[venue]
+            if abs(v_mid - mid) / mid <= 0.0020:
+                allowed_venues.add(venue)
+        elif vb.get("buy") or vb.get("sell"):
+            allowed_venues.add(venue)
 
     buckets: Dict[Tuple[str, float], Dict[str, float]] = {}
     if bin_step > 0:
@@ -1891,13 +1916,24 @@ def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any
             "binance": "bnUsd", "okx": "okxUsd", "bybit": "bybUsd", "gate": "gtUsd",
             "kraken": "krUsd", "hyperliquid": "hlUsd",
         }
+        bid_ceiling = best_ask if best_ask > 0 else float("inf")
+        ask_floor = best_bid if best_bid > 0 else 0.0
         for venue, bmap in raw_books.items():
+            if venue not in allowed_venues:
+                continue
             v_key = venue_col.get(venue)
             if not v_key:
                 continue
             for sk in ("buy", "sell"):
                 for px, qty, usd in bmap[sk]:
-                    bpx = _bin_price_half_up(px, bin_step)
+                    if sk == "buy":
+                        if px >= bid_ceiling or (mid > 0 and best_ask > best_bid and px > best_bid + 0.5 * (best_ask - best_bid)):
+                            continue
+                        bpx = round(math.floor((px / bin_step) + 1e-12) * bin_step, 8)
+                    else:
+                        if px <= ask_floor or (mid > 0 and best_ask > best_bid and px < best_ask - 0.5 * (best_ask - best_bid)):
+                            continue
+                        bpx = round(math.ceil((px / bin_step) - 1e-12) * bin_step, 8)
                     row = buckets.setdefault(
                         (sk, bpx),
                         {"bnUsd": 0.0, "okxUsd": 0.0, "bybUsd": 0.0, "gtUsd": 0.0, "krUsd": 0.0, "hlUsd": 0.0, "totalUsd": 0.0, "totalQty": 0.0},
@@ -2497,6 +2533,46 @@ def build_light_bos_candles(
         "barMinutes": bar_min,
         "generatedAt": int(time.time()),
         "candles": rows,
+        "liqDivergence": _compute_liq_divergence(kl, synth_wt, of_l, of_s),
+    }
+
+
+def _compute_liq_divergence(
+    kl: List[Dict[str, Any]],
+    synth_wt: Dict[str, Any],
+    of_l: List[Optional[float]],
+    of_s: List[Optional[float]],
+    window: int = 96,
+) -> Dict[str, Any]:
+    """Live model-vs-orderflow divergence monitor."""
+    n = len(kl)
+    start = max(0, n - window)
+    synth_tot: List[float] = []
+    of_tot: List[float] = []
+    for i in range(start, n):
+        st = float(synth_wt["synth_l"][i]) + float(synth_wt["synth_s"][i])
+        ot = None
+        if of_l[i] is not None and of_s[i] is not None:
+            ot = float(of_l[i]) + float(of_s[i])
+        synth_tot.append(st)
+        if ot is not None:
+            of_tot.append(ot)
+    if len(of_tot) < 10:
+        return {"ok": False, "reason": "insufficient orderflow overlap", "divergenceZ": 0.0,
+                "synthMean": 0.0, "orderflowMean": 0.0, "flagged": False}
+    import numpy as _np
+
+    s_mean = float(_np.mean(synth_tot))
+    o_mean = float(_np.mean(of_tot))
+    pooled = float(_np.sqrt((_np.var(synth_tot) + _np.var(of_tot)) / 2.0))
+    z = float((s_mean - o_mean) / pooled) if pooled > 1e-9 else 0.0
+    return {
+        "ok": True,
+        "window": len(synth_tot),
+        "divergenceZ": round(z, 2),
+        "synthMean": round(s_mean, 1),
+        "orderflowMean": round(o_mean, 1),
+        "flagged": bool(abs(z) >= 2.0),
     }
 
 

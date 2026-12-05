@@ -16,6 +16,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
+from historical_data.paths import agg_tail_path
 from exchange_feed.engines.footprint_engine import _compute_va, auto_row_size
 
 CG_LOCAL_BASE = "http://127.0.0.1:3000"
@@ -459,7 +460,7 @@ def _fetch_raw_series(symbol: str, cg_itv: str, limit: int) -> list[dict[str, An
 
 def _load_m1_from_parquet(symbol: str, max_bars: int = 1000, data_dir: Path = DATA_DIR) -> list[dict[str, Any]]:
     """Build native m1 fp bars from local Binance parquet when upstream m1 orderflow is rate-limited."""
-    path = data_dir / f"{symbol.upper()}_agg_footprint.parquet"
+    path = agg_tail_path(symbol, data_dir)
     if not path.is_file():
         return []
     df = pq.read_table(path).to_pandas()
@@ -503,7 +504,7 @@ def _load_m1_from_parquet(symbol: str, max_bars: int = 1000, data_dir: Path = DA
 
 def _intrabar_delta_map(symbol: str, tf_sec: int, unit: str, data_dir: Path = DATA_DIR) -> dict[int, tuple[float, float]]:
     """Compute time-ordered intrabar Max Delta / Min Delta excursions from local 1m parquet."""
-    path = data_dir / f"{symbol.upper()}_agg_footprint.parquet"
+    path = agg_tail_path(symbol, data_dir)
     if not path.is_file():
         return {}
     cols = ["bar_1m", "buy_qty", "sell_qty", "buy_usd", "sell_usd", "buy_trades", "sell_trades"]

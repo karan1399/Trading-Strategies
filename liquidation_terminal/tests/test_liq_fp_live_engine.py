@@ -2179,6 +2179,28 @@ def test_sub_dollar_causal_leverage_pool_and_crossed_dom_spread(monkeypatch):
     )
     dom = eng.fetch_live_dom_snapshot("SOL", levels=10)
     assert dom["spreadBps"] >= 0.0
+    assert dom["bestBid"] < dom["bestAsk"]
+    assert all(b["price"] < a["price"] for b in dom["bids"] for a in dom["asks"])
+
+    # Basis-skewed FX book (Kraken spot 1.0785/1.0786 vs HL perp 1.0842/1.0845) must stay uncrossed
+    monkeypatch.setattr(
+        eng,
+        "_fetch_multi_venue_market_data",
+        lambda sym, need_trades=False, need_depth=True: {
+            "binStep": 0.0005,
+            "midPrice": 1.07855,
+            "rawBooks": {
+                "kraken": {"buy": [(1.0785, 50000.0, 53925.0)], "sell": [(1.0786, 50000.0, 53930.0)]},
+                "hyperliquid": {"buy": [(1.0842, 40000.0, 43368.0)], "sell": [(1.0845, 40000.0, 43380.0)]},
+            },
+            "venueTrades": {},
+            "depthMaps": {},
+        },
+    )
+    fx_dom = eng.fetch_live_dom_snapshot("EURUSD", levels=10)
+    assert fx_dom["spreadBps"] >= 0.0
+    assert fx_dom["bestBid"] == 1.0785 and fx_dom["bestAsk"] == 1.0786
+    assert all(b["price"] < a["price"] for b in fx_dom["bids"] for a in fx_dom["asks"])
 
 
 
