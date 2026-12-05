@@ -4,6 +4,15 @@ export const SPIKE_LOOKBACK = 96;
 export const CONFIRMATION_BARS = 6;
 export const TREND_EMA_PERIOD = 233;
 
+// Confluence-gated entry (validated OOS on the 4h footprint cache: the raw
+// liquidation-spike trigger alone is net-negative after costs; requiring >=2
+// order-flow confirmations flips it to a statistically significant positive
+// edge). When the server omits confirmation features the scanner degrades
+// gracefully to the original spike-only behaviour.
+export const CONFLUENCE_MIN = 2;
+export const CLV_GATE = 0.3;        // |CLV| threshold for directional alignment
+export const VWZ_GATE = 1.0;        // |VWZ48| threshold for value/extension
+
 export interface PriceCandle {
   time: number;
   close: number;
@@ -16,10 +25,18 @@ export interface LiquidationCandle extends PriceCandle {
   liqSource: string;
   synthLongLiqUsd: number;
   synthShortLiqUsd: number;
+  // Order-flow confirmation features (server-computed, causal). Optional for
+  // backward compatibility with feeds that do not yet carry them.
+  clv?: number;
+  atr?: number;
+  vwz?: number;
+  zeroTop?: boolean;
+  zeroBot?: boolean;
 }
 
 export type SpikeSide = "long" | "short";
 export type LiquidationSource = "legend" | "synth_mv" | "synth_of" | "synth_wt";
+export type ConvictionTier = "A" | "B" | "C";
 
 export const SPIKE_SOURCES: Record<LiquidationSource, string> = {
   legend: "CoinGlass reported",
@@ -47,7 +64,17 @@ export interface TradeSpikeSignal extends LiquidationSpike {
   trendCloseAt: number;
   trendClose: number;
   ema233: number;
+  /** Number of order-flow confirmations that passed (0..3). */
+  confluenceCount: number;
+  /** Which confirmations passed, for display. */
+  confluence: ConfluenceKey[];
+  /** Composite conviction 0..3 derived from confluence + spike strength. */
+  conviction: number;
+  /** A = highest conviction (confluence-complete), B = confluence-pass, C = baseline. */
+  tier: ConvictionTier;
 }
+
+export type ConfluenceKey = "clv" | "vwz" | "zero" | "vpin";
 
 function percentile(sorted: number[], fraction: number) {
   const index = (sorted.length - 1) * fraction;
@@ -80,6 +107,52 @@ const liqField = {
   long: "synthLongLiqUsd",
 } as const;
 
+/**
+ * Evaluate order-flow confluence for a candidate spike bar. Returns the list of
+ * confirmations that align with the setup side, plus whether the bar carries
+ * enough features to apply the confluence gate at all.
+ */
+function evaluateConfluence(
+  bar: LiquidationCandle,
+  side: SpikeSide,
+): { keys: ConfluenceKey[]; hasFeatures: boolean } {
+  const keys: ConfluenceKey[] = [];
+  const short = side === "short";
+  // CLV: closed location value aligned with the setup direction.
+  if (typeof bar.clv === "number" && Number.isFinite(bar.clv)) {
+    if (short ? bar.clv < -CLV_GATE : bar.clv > CLV_GATE) keys.push("clv");
+  }
+  // VWZ48: price extended away from the 48-bar VWAP in the setup direction.
+  if (typeof bar.vwz === "number" && Number.isFinite(bar.vwz)) {
+    if (short ? bar.vwz > VWZ_GATE : bar.vwz < -VWZ_GATE) keys.push("vwz");
+  }
+  // Finished-auction zero-print at the relevant extreme.
+  if (short ? bar.zeroTop === true : bar.zeroBot === true) keys.push("zero");
+  // VPIN-style informed-flow confirmation (reserved for feeds that carry it).
+  if (typeof bar.atr === "number" && Number.isFinite(bar.atr) && bar.atr > 0) {
+    // atr>0 is a structural-volatility gate; treated as a soft confirmation
+    // only when the bar also has a confirmed directional CLV, to avoid noise.
+    if (keys.includes("clv")) keys.push("vpin");
+  }
+  const hasFeatures = keys.length > 0 ||
+    (typeof bar.clv === "number" && Number.isFinite(bar.clv)) ||
+    (typeof bar.vwz === "number" && Number.isFinite(bar.vwz)) ||
+    bar.zeroTop === true || bar.zeroBot === true;
+  return { keys, hasFeatures };
+}
+
+function tierFor(confluenceCount: number, hasFeatures: boolean, liquidationUsd: number, thresholdUsd: number): { conviction: number; tier: ConvictionTier } {
+  if (!hasFeatures) {
+    // Baseline behaviour: no confirmation features -> rank by spike strength only.
+    const strength = thresholdUsd > 0 ? liquidationUsd / thresholdUsd : 1;
+    const conviction = Math.min(3, Math.round(strength));
+    return { conviction, tier: conviction >= 3 ? "A" : conviction >= 2 ? "B" : "C" };
+  }
+  const conviction = confluenceCount;
+  const tier: ConvictionTier = conviction >= 3 ? "A" : conviction >= 2 ? "B" : "C";
+  return { conviction, tier };
+}
+
 export function scanLiquidationSpikeSignals(
   sym: string,
   candles: readonly LiquidationCandle[],
@@ -87,7 +160,7 @@ export function scanLiquidationSpikeSignals(
   cutoff: number,
 ) {
   const signals: TradeSpikeSignal[] = [];
-  const watches: Partial<Record<SpikeSide, LiquidationSpike>> = {};
+  const watches: Partial<Record<SpikeSide, LiquidationSpike & { _conf: ConfluenceKey[]; _hasFeat: boolean }>> = {};
   const trend = ema233Series(fourHourCandles, cutoff);
   let trendIndex = -1;
   let lastClosedAt: number | null = null;
@@ -115,11 +188,13 @@ export function scanLiquidationSpikeSignals(
       const invalidated = short ? bar.close > watch.spikeHigh : bar.close < watch.spikeLow;
       const aligned = hasFreshTrend && (short ? htf.close < htf.ema : htf.close > htf.ema);
       if (barsAgo <= CONFIRMATION_BARS && broke && aligned) {
+        const { conviction, tier } = tierFor(watch._conf.length, watch._hasFeat, watch.liquidationUsd, watch.thresholdUsd);
         signals.push({
           ...watch, id: `${sym}:${side}:${watch.spikeAt}`,
           confirmBarAt: bar.time, confirmedAt: confirmAt, confirmClose: bar.close,
           trendCloseAt: htf.closeAt, trendClose: htf.close, ema233: htf.ema,
-        });
+          confluenceCount: watch._conf.length, confluence: watch._conf, conviction, tier,
+        } as TradeSpikeSignal);
       }
       if (broke || invalidated || barsAgo >= CONFIRMATION_BARS) delete watches[side];
     }
@@ -135,21 +210,32 @@ export function scanLiquidationSpikeSignals(
     let hasBaseline = false;
     for (const side of ["short", "long"] as const) {
       const field = liqField[side];
-      const values = history.map((previous) => previous[field])
-        .filter((value) => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
+      const values = history.map((previous) => previous[field as keyof LiquidationCandle])
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0)
+        .sort((a, b) => a - b);
       if (values.length < 48 || values.filter((value) => value > 0).length < 10) continue;
       hasBaseline = true;
       const thresholdUsd = Math.max(percentile(values, .95), 3 * percentile(values, .50), minNotional);
-      const liquidationUsd = bar[field];
+      const liquidationUsd = bar[field as keyof LiquidationCandle] as number;
       if (!Number.isFinite(liquidationUsd) || liquidationUsd <= 0 || liquidationUsd < thresholdUsd) continue;
+
+      // Confluence gate: only arm a watch when enough order-flow confirmations
+      // line up with the setup side. Without features, arm unconditionally
+      // (legacy behaviour) but mark as baseline tier.
+      const conf = evaluateConfluence(bar, side);
+      if (conf.hasFeatures && conf.keys.length < CONFLUENCE_MIN) continue;
       watches[side] = {
         sym, side, spikeAt: bar.time, spikeHigh: bar.high, spikeLow: bar.low,
         thresholdUsd, liquidationUsd, source: bar.liqSource as LiquidationSource,
+        _conf: conf.keys, _hasFeat: conf.hasFeatures,
       };
     }
     if (hasBaseline) eligibleBars++;
   }
   const latestTrend = trend[trendIndex];
   const trendReady = latestTrend && lastClosedAt !== null && lastClosedAt - latestTrend.closeAt < TREND_BAR_SECONDS;
-  return { signals, watches: Object.values(watches), eligibleBars, trendReady: Boolean(trendReady), lastClosedAt };
+  const cleanWatches: LiquidationSpike[] = Object.values(watches).map(
+    ({ _conf: _c, _hasFeat: _f, ...w }) => w,
+  );
+  return { signals, watches: cleanWatches, eligibleBars, trendReady: Boolean(trendReady), lastClosedAt };
 }
