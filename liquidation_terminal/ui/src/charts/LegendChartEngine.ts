@@ -16,6 +16,7 @@ import {
 } from "../utils/formatters";
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
+import { computeLiqZScore } from "../utils/liqZScore";
 
 declare const LightweightCharts: any;
 
@@ -1855,10 +1856,15 @@ export function mountLegendCharts(
   mainChart.subscribeCrosshairMove((param: any) => {
     const s = useTerminalStore.getState();
     const d = s.data;
-    if (!d || !param.point) { onHoverWall({ wall: null, x: 0, y: 0 }); onCrosshairHud(null); return; }
+    if (!d || !param.point) { useTerminalStore.setState({ hoverIdx: -1 }); onHoverWall({ wall: null, x: 0, y: 0 }); onCrosshairHud(null); return; }
     const price = candleSeries.coordinateToPrice(param.point.y);
     const time = param.time;
     if (price === null || !Number.isFinite(price)) return;
+
+    // Publish the hovered candle index so the header Z-score (and any other
+    // hover-driven readout) tracks the crosshair instead of the last bar.
+    const hoverIdx = time ? (tsToIdx.get(time) ?? -1) : -1;
+    useTerminalStore.setState({ hoverIdx });
 
     let near: WallRow | null = null;
     if ((s.chartType === "candles" || s.chartType === "fp_liq") && d.walls) {
@@ -1914,7 +1920,9 @@ export function mountLegendCharts(
       }
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
-        subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}`;
+        const zr = computeLiqZScore(d.candles, hoverIdx, 96);
+        const zStr = zr ? ` · Z ${zr.z >= 0 ? "+" : ""}${zr.z.toFixed(2)}σ` : "";
+        subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}${zStr}`;
       }
     }
     onCrosshairHud({ ohlcHtml, subLiqText, fpSummary });
