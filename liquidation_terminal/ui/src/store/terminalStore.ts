@@ -152,7 +152,7 @@ export interface TerminalState {
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade";
+  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade" | "risk";
   tradeSpikeSignals: TradeSpikeSignal[];
   tradeSpikeWatches: LiquidationSpike[];
   tradeSpikeCoverage: TradeSpikeCoverage;

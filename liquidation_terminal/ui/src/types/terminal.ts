@@ -84,6 +84,8 @@ export interface FpSignal {
   ema89Aligned?: boolean;
   htfAligned?: boolean;
   grade?: "A+" | "A" | "B" | string;
+  probability?: number;
+  expectedR?: number;
   vwapZ?: number;
   liqUsd?: number;
   liqZ?: number;
@@ -116,6 +118,8 @@ export interface ActiveBosWatch {
   tf?: string;
   side: "buy" | "sell";
   grade: "A+" | "A" | "B" | string;
+  probability?: number;
+  expectedR?: number;
   setupMode?: string;
   zWindow?: number;
   qvolZ?: number;

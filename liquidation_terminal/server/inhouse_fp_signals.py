@@ -1356,6 +1356,9 @@ def _scan_tf_bos_events(
                         "barsToBos": j - i,
                         "ema89Aligned": ema89_ok,
                         "htfAligned": htf_ok,
+                        "probability": _bos_probability(grade, liq_z, wz, qvz[i], ema89_ok, htf_ok, setup_mode),
+                        "expectedR": _bos_expected_r(retest_entry, sl, tp_2r,
+                                                    _bos_probability(grade, liq_z, wz, qvz[i], ema89_ok, htf_ok, setup_mode)),
                     },
                 })
             elif not invalidated and (last_closed_idx - i) <= 2:
@@ -1402,9 +1405,55 @@ def _scan_tf_bos_events(
                         "estTpVwap": round(vwap[-1], 6) if vwap[-1] > 0 else round(est_tp2r, 6),
                         "ema89Aligned": ema89_ok,
                         "htfAligned": htf_ok,
+                        "probability": _bos_probability(grade, liq_z, wz, qvz[i], ema89_ok, htf_ok, setup_mode),
+                        "expectedR": _bos_expected_r(watch_lvl, est_sl, est_tp2r,
+                                                    _bos_probability(grade, liq_z, wz, qvz[i], ema89_ok, htf_ok, setup_mode)),
                     })
 
     return confirmed, watches
+
+
+# --------------------------------------------------------------------- #
+# Signal quality: ensemble probability + expected-R (Track C)
+# --------------------------------------------------------------------- #
+def _bos_probability(
+    grade: str,
+    liq_z: float,
+    vwap_z: float,
+    qvol_z: float,
+    ema89_ok: bool,
+    htf_ok: bool,
+    setup_mode: str,
+) -> float:
+    """Ensemble probability [0,1] that a BOS setup resolves in favor.
+
+    Weighted blend of the validated quality dimensions:
+      * grade (A+/A/B)          — weight 0.35
+      * |liqZ| liquidation spike — weight 0.25
+      * |vwapZ| value extension  — weight 0.20
+      * |qvolZ| volume z         — weight 0.10
+      * alignment (EMA89/HTF)   — weight 0.10
+    COUNTER_1H setups get a small selectivity bump (historically higher hit
+    rate than 15M trend modes).
+    """
+    grade_w = {"A+": 1.0, "A": 0.72, "B": 0.45}.get(grade, 0.45)
+    liq_w = float(np.clip(abs(liq_z) / 4.0, 0.0, 1.0))
+    vwap_w = float(np.clip(abs(vwap_z) / 3.0, 0.0, 1.0))
+    qvol_w = float(np.clip(abs(qvol_z) / 2.5, 0.0, 1.0))
+    align_w = 0.5 * (float(ema89_ok) + float(htf_ok))
+    score = 0.35 * grade_w + 0.25 * liq_w + 0.20 * vwap_w + 0.10 * qvol_w + 0.10 * align_w
+    if setup_mode == "COUNTER_1H":
+        score = min(1.0, score * 1.06)
+    return float(round(score, 3))
+
+
+def _bos_expected_r(entry: float, stop: float, target: float, prob: float) -> float:
+    """Expected R multiple: win_prob * TP_R - loss_prob * 1.0."""
+    risk = abs(entry - stop)
+    if risk <= 1e-9:
+        return 0.0
+    tp_r = abs(target - entry) / risk
+    return float(round(prob * tp_r - (1.0 - prob), 3))
 
 
 def _detect_liq_vwap_bos(

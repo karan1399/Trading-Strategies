@@ -10,6 +10,7 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  ShieldCheck,
   Snowflake,
   Volume2,
   VolumeX,
@@ -22,6 +23,7 @@ import { loadDeepTrades, loadIcebergs, loadLiqTape, loadSweepRadar, loadSweepTim
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
+import { RiskPanel } from "./RiskPanel";
 import { SweepRadarPanel } from "./SweepRadarPanel";
 import { TradeSignalsPanel } from "./TradeSignalsPanel";
 import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
@@ -454,6 +456,20 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         >
           <Clock className="w-3 h-3 shrink-0 text-amber-300" />
           <span>Sweep</span>
+        </button>
+        <button
+          id="sideTabRiskBtn"
+          aria-pressed={s.sideTab === "risk"}
+          onClick={() => s.setSideTab("risk")}
+          className={`flex items-center justify-center rounded-lg text-[10px] font-semibold border px-2 py-1.5 ${
+            s.sideTab === "risk"
+              ? "bg-emerald-400/20 text-emerald-200 border-emerald-400/50 shadow-[0_0_10px_rgba(16,185,129,0.18)]"
+              : "bg-white/[0.03] text-emerald-200/85 border-transparent hover:bg-emerald-400/10"
+          }`}
+          title="Risk & Portfolio Layer — sizing, drawdown, circuit-breaker"
+        >
+          <ShieldCheck className="w-3 h-3 shrink-0 text-emerald-300" />
+          <span>Risk</span>
         </button>
       </div>
 
@@ -1456,6 +1472,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
 
       {/* PANEL 5: MULTI-ASSET LIQUIDATION SWEEP PREDICTOR & REVERSE COUNTDOWN TIMER */}
       {s.sideTab === "sweep" && <SweepRadarPanel chartCtrl={chartCtrl} />}
+      {s.sideTab === "risk" && <RiskPanel />}
       {s.sideTab === "trade" && <TradeSignalsPanel onInspect={onInspectTradeSignal} onInspectWatch={onInspectTradeWatch} onInspectBosWatch={onInspectBosWatch} onInspectBosSignal={onInspectBosSignal} />}
 
       {/* Quick Footer Telemetry Strip */}

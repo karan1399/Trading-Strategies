@@ -2497,6 +2497,53 @@ def build_light_bos_candles(
         "barMinutes": bar_min,
         "generatedAt": int(time.time()),
         "candles": rows,
+        "liqDivergence": _compute_liq_divergence(kl, synth_wt, of_l, of_s),
+    }
+
+
+def _compute_liq_divergence(
+    kl: List[Dict[str, Any]],
+    synth_wt: Dict[str, Any],
+    of_l: List[Optional[float]],
+    of_s: List[Optional[float]],
+    window: int = 96,
+) -> Dict[str, Any]:
+    """Live model-vs-orderflow divergence monitor (Track C).
+
+    Compares the pure synthetic (tf_direct) liquidation total against the
+    orderflow-implied liquidation total over the trailing window. A large
+    |z| means the live synthetic feed has drifted from the validated
+    orderflow reconstruction — every signal derived from it degrades, so the
+    desk is alerted. Returns the divergence z, both means, and a flag.
+    """
+    n = len(kl)
+    start = max(0, n - window)
+    synth_tot: List[float] = []
+    of_tot: List[float] = []
+    for i in range(start, n):
+        st = float(synth_wt["synth_l"][i]) + float(synth_wt["synth_s"][i])
+        ot = None
+        if of_l[i] is not None and of_s[i] is not None:
+            ot = float(of_l[i]) + float(of_s[i])
+        synth_tot.append(st)
+        if ot is not None:
+            of_tot.append(ot)
+    if len(of_tot) < 10:
+        return {"ok": False, "reason": "insufficient orderflow overlap", "divergenceZ": 0.0,
+                "synthMean": 0.0, "orderflowMean": 0.0, "flagged": False}
+    import numpy as _np
+
+    s_mean = float(_np.mean(synth_tot))
+    o_mean = float(_np.mean(of_tot))
+    pooled = float(_np.sqrt((_np.var(synth_tot) + _np.var(of_tot)) / 2.0))
+    z = float((s_mean - o_mean) / pooled) if pooled > 1e-9 else 0.0
+    return {
+        "ok": True,
+        "window": len(synth_tot),
+        "divergenceZ": round(z, 2),
+        "synthMean": round(s_mean, 1),
+        "orderflowMean": round(o_mean, 1),
+        "flagged": bool(abs(z) >= 2.0),
     }
 
 

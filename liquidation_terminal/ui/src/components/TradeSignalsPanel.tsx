@@ -161,6 +161,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               <div className="trade-bos-value">
                 <strong>{fmtUsd(watch.liqUsd)}</strong>
                 <span>LiqZ {Number(watch.liqZ || 0).toFixed(1)}</span>
+                <span className="trade-bos-prob">P{(Number(watch.probability || 0) * 100).toFixed(0)}% · {Number(watch.expectedR || 0).toFixed(1)}R</span>
               </div>
               <ChevronRight size={13} aria-hidden="true" />
             </button>
@@ -194,6 +195,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               <div className="trade-bos-value">
                 <strong>{fmtUsd(sig.liqUsd)}</strong>
                 <span>{formatUtc(sig.causalConfirmTs || sig.ts)}</span>
+                <span className="trade-bos-prob">P{(Number(sig.probability || 0) * 100).toFixed(0)}% · {Number(sig.expectedR || 0).toFixed(1)}R</span>
               </div>
               <ChevronRight size={13} aria-hidden="true" />
             </button>

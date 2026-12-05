@@ -1,0 +1,159 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Gauge, ShieldCheck, TrendingDown, Wallet, Activity } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import { useTerminalStore } from "../store/terminalStore";
+import { ActiveBosWatch, FpSignal } from "../types/terminal";
+import { DEFAULT_RISK_CONFIG, RiskConfig, riskState, sizeSignal, SignalRisk } from "../utils/riskCalc";
+import { fmtPx, fmtUsd } from "../utils/formatters";
+
+const LS_KEY = "lt_risk_config";
+
+function loadCfg(): RiskConfig {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (raw) return { ...DEFAULT_RISK_CONFIG, ...JSON.parse(raw) };
+  } catch { /* ignore */ }
+  return DEFAULT_RISK_CONFIG;
+}
+
+export const RiskPanel = React.memo(function RiskPanel() {
+  const { sigData, bosRadar, data } = useTerminalStore(useShallow((s) => ({ sigData: s.sigData, bosRadar: s.bosRadar, data: s.data })));
+  const [cfg, setCfg] = useState<RiskConfig>(loadCfg);
+  const [realizedPnl, setRealizedPnl] = useState(0);
+  const [peakEquity, setPeakEquity] = useState(cfg.equity);
+  const [manual, setManual] = useState({ entry: "", stop: "", target: "", winProb: "" });
+
+  useEffect(() => {
+    localStorage.setItem(LS_KEY, JSON.stringify(cfg));
+    setPeakEquity((p) => Math.max(p, cfg.equity));
+  }, [cfg]);
+
+  // auto-fill from the strongest BOS signal for the current symbol
+  const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {
+    const watches = (sigData?.activeBosWatches || []).filter((w) => w.grade === "A+" || w.grade === "A") as ActiveBosWatch[];
+    if (watches.length) {
+      const w = watches[0];
+      return { kind: "watch", side: w.side, entry: w.watchLevel, stop: w.estSl, target: w.estTp2r, prob: w.probability };
+    }
+    const confirmed = (sigData?.signals || []).filter((s) => s.t === "lqb" && s.isClosed && (s.grade === "A+" || s.grade === "A")) as FpSignal[];
+    if (confirmed.length) {
+      const s = confirmed[0];
+      return { kind: "confirm", side: s.side, entry: s.retestEntry, stop: s.sl, target: s.tp2r, prob: s.probability };
+    }
+    return null;
+  }, [sigData]);
+
+  const dir = candidate?.side === "sell" ? -1 : 1;
+  const manualEntry = manual.entry !== "" ? Number(manual.entry) : candidate?.entry ?? 0;
+  const manualStop = manual.stop !== "" ? Number(manual.stop) : candidate?.stop ?? 0;
+  const manualTarget = manual.target !== "" ? Number(manual.target) : candidate?.target ?? 0;
+  const manualProb = manual.winProb !== "" ? Number(manual.winProb) : candidate?.prob;
+
+  const sr = useMemo<SignalRisk | null>(() => {
+    if (manualEntry <= 0 || manualStop <= 0 || manualTarget <= 0) return null;
+    return sizeSignal(dir, manualEntry, manualStop, manualTarget, manualProb, undefined, cfg, 0);
+  }, [manualEntry, manualStop, manualTarget, manualProb, dir, cfg]);
+
+  const state = riskState(cfg, realizedPnl, sr?.approved ? sr.notional : 0, peakEquity);
+
+  const setNum = (key: keyof RiskConfig, v: number) => setCfg((c) => ({ ...c, [key]: v }));
+
+  return (
+    <section className="trade-signals-panel" aria-label="Risk & portfolio layer">
+      <div className="trade-monitor-banner">
+        <span className="trade-monitor-status tone-up"><ShieldCheck size={13} aria-hidden="true" /> Risk & Portfolio Layer</span>
+        <span className="trade-monitor-status tone-warm">{state.halted ? "CIRCUIT-BREAKER HALTED" : "ACTIVE"}</span>
+      </div>
+
+      <div className="risk-grid">
+        <div className="risk-card">
+          <span className="risk-card-label"><Wallet size={12} aria-hidden="true" /> Account</span>
+          <div className="risk-card-value">${cfg.equity.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
+          <div className="risk-card-sub">
+            <span>Drawdown <b className={state.drawdownPct >= 0.10 ? "tone-down" : ""}>{(state.drawdownPct * 100).toFixed(2)}%</b></span>
+            <span>Peak ${state.peakEquity.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+          </div>
+        </div>
+        <div className="risk-card">
+          <span className="risk-card-label"><Gauge size={12} aria-hidden="true" /> Exposure</span>
+          <div className="risk-card-value">{(state.exposurePct * 100).toFixed(1)}%</div>
+          <div className="risk-card-sub">
+            <span>Cap {(cfg.exposureCapPct * 100).toFixed(0)}%</span>
+            <span>Realized ${realizedPnl.toFixed(2)}</span>
+          </div>
+        </div>
+        <div className="risk-card">
+          <span className="risk-card-label"><TrendingDown size={12} aria-hidden="true" /> Circuit-breaker</span>
+          <div className={`risk-card-value ${state.halted ? "tone-down" : "tone-up"}`}>{(cfg.circuitBreakerDd * 100).toFixed(0)}%</div>
+          <div className="risk-card-sub">
+            <span>{state.halted ? "HALTED" : "ARMED"}</span>
+            <span>{state.halted ? "halt new entries" : "watching drawdown"}</span>
+          </div>
+        </div>
+      </div>
+
+      {(() => {
+        const div = (data && (data as any).liqDivergence) as { flagged?: boolean; divergenceZ?: number; synthMean?: number; orderflowMean?: number; ok?: boolean } | undefined;
+        if (!div || !div.ok) return null;
+        return (
+          <div className={`risk-divergence ${div.flagged ? "is-flagged" : "is-ok"}`}>
+            <Activity size={13} aria-hidden="true" />
+            <span>Liq divergence <b>z={div.divergenceZ}</b></span>
+            <span>synth ${div.synthMean} vs orderflow ${div.orderflowMean}</span>
+            <span className="risk-divergence-flag">{div.flagged ? "DRIFT ALERT" : "in sync"}</span>
+          </div>
+        );
+      })()}
+
+      <details className="trade-rule" open>
+        <summary>Risk protocol (constitution)</summary>
+        <div className="risk-form">
+          <label>Equity <input type="number" value={cfg.equity} onChange={(e) => setNum("equity", Number(e.target.value))} /></label>
+          <label>Equity risk % <input type="number" step="0.1" value={cfg.equityRiskCeiling * 100} onChange={(e) => setNum("equityRiskCeiling", Number(e.target.value) / 100)} /></label>
+          <label>$ risk / trade <input type="number" step="0.5" value={cfg.perTradeRiskUsd} onChange={(e) => setNum("perTradeRiskUsd", Number(e.target.value))} /></label>
+          <label>Min expected R <input type="number" step="0.1" value={cfg.minExpectedR} onChange={(e) => setNum("minExpectedR", Number(e.target.value))} /></label>
+          <label>Max concurrent <input type="number" value={cfg.maxConcurrent} onChange={(e) => setNum("maxConcurrent", Number(e.target.value))} /></label>
+          <label>Circuit-breaker DD% <input type="number" step="1" value={cfg.circuitBreakerDd * 100} onChange={(e) => setNum("circuitBreakerDd", Number(e.target.value) / 100)} /></label>
+        </div>
+      </details>
+
+      <div className="trade-log-heading"><h3>Signal sizing {candidate ? `· ${candidate.kind === "watch" ? "BOS watch" : "BOS confirm"} auto-filled` : ""}</h3></div>
+      <div className="trade-log-list">
+        {sr ? (
+          <div className={`risk-sizing ${sr.approved ? "is-ok" : "is-reject"}`}>
+            <div className="risk-sizing-head">
+              <span className={`trade-side ${dir === 1 ? "tone-up" : "tone-down"}`}>{dir === 1 ? "LONG" : "SHORT"}</span>
+              <strong>{sr.approved ? "APPROVED" : "REJECTED"}</strong>
+              <span className="risk-exp-r">ExpR <b>{sr.expectedR.toFixed(2)}R</b></span>
+            </div>
+            <div className="risk-sizing-grid">
+              <span>Entry <b>{fmtPx(sr.entry)}</b></span>
+              <span>Stop <b className="tone-down">{fmtPx(sr.stop)}</b></span>
+              <span>Target <b className="tone-up">{fmtPx(sr.target)}</b></span>
+              <span>Risk <b>${sr.riskUsd.toFixed(2)} ({(sr.riskPct * 100).toFixed(2)}%)</b></span>
+              <span>Size <b>{sr.size.toFixed(4)} units</b></span>
+              <span>Notional <b>${fmtUsd(sr.notional)}</b></span>
+              <span>Win prob <b>{(sr.winProb * 100).toFixed(0)}%</b></span>
+              <span>Kelly <b>{(sr.kellyFraction * 100).toFixed(0)}%</b></span>
+            </div>
+            {!sr.approved && (
+              <div className="risk-reject"><AlertTriangle size={12} aria-hidden="true" /> {sr.rejectReason}</div>
+            )}
+          </div>
+        ) : (
+          <div className="trade-log-empty">
+            <Gauge size={20} aria-hidden="true" />
+            <strong>No signal to size</strong>
+            <span>Enter entry/stop/target manually, or wait for an A+/A BOS setup on the current symbol.</span>
+          </div>
+        )}
+        <div className="risk-manual">
+          <label>Entry <input type="number" placeholder={candidate ? String(candidate.entry) : ""} value={manual.entry} onChange={(e) => setManual((m) => ({ ...m, entry: e.target.value }))} /></label>
+          <label>Stop <input type="number" placeholder={candidate ? String(candidate.stop) : ""} value={manual.stop} onChange={(e) => setManual((m) => ({ ...m, stop: e.target.value }))} /></label>
+          <label>Target <input type="number" placeholder={candidate ? String(candidate.target) : ""} value={manual.target} onChange={(e) => setManual((m) => ({ ...m, target: e.target.value }))} /></label>
+          <label>Win prob <input type="number" step="0.05" placeholder={candidate?.prob != null ? String(candidate.prob) : "0.55"} value={manual.winProb} onChange={(e) => setManual((m) => ({ ...m, winProb: e.target.value }))} /></label>
+        </div>
+      </div>
+    </section>
+  );
+});
