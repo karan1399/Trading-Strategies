@@ -2369,6 +2369,82 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
     }
 
 
+def _round_opt(val: Optional[float]) -> Optional[float]:
+    if val is None or not math.isfinite(float(val)):
+        return None
+    return round(float(val), 6)
+
+
+def _enrich_orderflow_features(kl: List[Dict[str, Any]]) -> Tuple[List[Optional[float]], List[Optional[float]], List[Optional[float]], List[bool], List[bool]]:
+    """Compute causal order-flow confirmation features for lightweight spike scanning.
+
+    All features are point-in-time (use only bars at index <= i):
+      * clv    : Closed Location Value = ((c-l)-(h-c))/(h-l) in [-1, 1]  (exact).
+      * atr    : 14-bar average true range (structural volatility for stop shelves).
+      * vwz    : 48-bar VWAP z-score = (close - vwap48) / std48 (scale-free).
+      * zeroTop/zeroBot : Finished-auction proxy at the bar extremes. A finished
+        auction HIGH (no bids at the top tick) is buyer exhaustion -> supports a
+        short; a finished auction LOW is seller exhaustion -> supports a long.
+        Proxy from OHLCV + taker-buy share: close pinned to the extreme AND the
+        taker-buy share confirms the exhaustion (high taker-buy at the high /
+        low taker-buy at the low). This is the OHLCV-only approximation of the
+        footprint zero-print the live chart computes from the full ladder.
+    """
+    n = len(kl)
+    clv: List[Optional[float]] = [None] * n
+    atr: List[Optional[float]] = [None] * n
+    vwz: List[Optional[float]] = [None] * n
+    zero_top: List[bool] = [False] * n
+    zero_bot: List[bool] = [False] * n
+    if n < 16:
+        return clv, atr, vwz, zero_top, zero_bot
+
+    o = [float(c.get("o", 0.0) or 0.0) for c in kl]
+    h = [float(c.get("h", 0.0) or 0.0) for c in kl]
+    l = [float(c.get("l", 0.0) or 0.0) for c in kl]
+    c = [float(c.get("c", 0.0) or 0.0) for c in kl]
+    qvol = [float(c.get("qvol", 0.0) or 0.0) for c in kl]
+    tbq = [float(c.get("taker_buy_qvol", 0.0) or 0.0) for c in kl]
+
+    true_range: List[float] = [0.0] * n
+    for i in range(n):
+        hi = h[i]
+        lo = l[i]
+        pc = c[i - 1] if i > 0 else c[i]
+        true_range[i] = max(hi - lo, abs(hi - pc), abs(lo - pc))
+    atr_period = 14
+    for i in range(n):
+        if i < atr_period - 1:
+            continue
+        seg = true_range[i - atr_period + 1:i + 1]
+        atr[i] = float(sum(seg) / len(seg)) if seg else None
+
+    vwz_window = 48
+    close_arr = c
+    for i in range(n):
+        rng = h[i] - l[i]
+        if rng > 0:
+            clv[i] = ((c[i] - l[i]) - (h[i] - c[i])) / rng
+        if i < vwz_window:
+            continue
+        cw = close_arr[i - vwz_window:i]
+        qw = qvol[i - vwz_window:i]
+        total = sum(qw)
+        if total <= 0:
+            continue
+        vwap = sum(q * px for q, px in zip(qw, cw)) / total
+        std = float(np.std(cw, ddof=1)) if len(cw) > 1 else 0.0
+        if std > 0:
+            vwz[i] = (c[i] - vwap) / std
+        # finished-auction proxy at the extremes
+        tb_share = (tbq[i] / qvol[i]) if qvol[i] > 0 else 0.5
+        is_high_ext = rng > 0 and (h[i] - c[i]) <= 0.10 * rng
+        is_low_ext = rng > 0 and (c[i] - l[i]) <= 0.10 * rng
+        zero_top[i] = bool(is_high_ext and tb_share >= 0.60)
+        zero_bot[i] = bool(is_low_ext and tb_share <= 0.40)
+    return clv, atr, vwz, zero_top, zero_bot
+
+
 def build_light_bos_candles(
     sym: str,
     tf: str = "15m",
@@ -2387,6 +2463,7 @@ def build_light_bos_candles(
     synth_wt = predict_tf_direct_liquidations(
         kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
     )
+    clv_arr, atr_arr, vwz_arr, zero_top, zero_bot = _enrich_orderflow_features(kl)
     rows: List[Dict[str, Any]] = []
     for i, c in enumerate(kl):
         l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
@@ -2405,6 +2482,13 @@ def build_light_bos_candles(
                 "synthLongLiqUsd": round(l_val, 1),
                 "synthShortLiqUsd": round(s_val, 1),
                 "liqSource": of_src[i],
+                # Order-flow confirmation features for the confluence-gated Trade
+                # Signals upgrade (validated OOS on the 4h footprint cache).
+                "clv": _round_opt(clv_arr[i]),
+                "atr": _round_opt(atr_arr[i]),
+                "vwz": _round_opt(vwz_arr[i]),
+                "zeroTop": zero_top[i],
+                "zeroBot": zero_bot[i],
             }
         )
     return {

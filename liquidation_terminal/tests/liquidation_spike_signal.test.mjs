@@ -122,3 +122,66 @@ test("mergeTradeSpikeSignals surfaces unseen current-bar confirmations, skips di
 
   assert.equal(nextTradeSpikePoll(1805, 4) > 1805, true);
 });
+
+// ---- Confluence-gated entry (validated OOS upgrade) ----
+
+function fixtureWithFeatures(side = "short", feats) {
+  const sample = fixture(side);
+  // Attach confluence features to every bar (history bars irrelevant to gate,
+  // but the spike bar at index 96 is what the gate evaluates).
+  for (const c of sample.candles) Object.assign(c, feats);
+  return sample;
+}
+
+test("confluence gate is skipped when the feed carries no confirmation features (legacy behaviour)", () => {
+  const sample = fixture("short");
+  sample.candles[97].close = 98.75;
+  const [signal] = scan(sample).signals;
+  assert.ok(signal);
+  assert.equal(signal.tier, "A"); // ranked by spike strength (2.0M / 0.3M -> 3)
+  assert.deepEqual(signal.confluence, []);
+});
+
+test("discards a spike with fewer than two aligned confirmations", () => {
+  // Only CLV aligns for a short -> 1 confirmation -> gate blocks the watch.
+  const sample = fixtureWithFeatures("short", { clv: -0.6, vwz: 0.0, zeroTop: false });
+  sample.candles[97].close = 98.75;
+  assert.equal(scan(sample).signals.length, 0);
+  assert.equal(scan(sample).watches.length, 0);
+});
+
+test("arms a watch and tiers B when exactly two confirmations align", () => {
+  // CLV + VWZ align for a short -> 2 confirmations -> tier B.
+  const sample = fixtureWithFeatures("short", { clv: -0.6, vwz: 1.4, zeroTop: false });
+  sample.candles[97].close = 98.75;
+  const result = scan(sample);
+  assert.equal(result.signals.length, 1);
+  const [signal] = result.signals;
+  assert.equal(signal.tier, "B");
+  assert.equal(signal.confluenceCount, 2);
+  assert.deepEqual(signal.confluence.sort(), ["clv", "vwz"]);
+});
+
+test("tiers A and records all three confirmations when CLV + VWZ + zero-print align", () => {
+  const sample = fixtureWithFeatures("short", { clv: -0.6, vwz: 1.4, zeroTop: true });
+  sample.candles[97].close = 98.75;
+  const [signal] = scan(sample).signals;
+  assert.ok(signal);
+  assert.equal(signal.tier, "A");
+  assert.equal(signal.confluenceCount, 3);
+  assert.deepEqual(signal.confluence.sort(), ["clv", "vwz", "zero"]);
+});
+
+test("confluence alignment is side-specific (long uses opposite CLV / VWZ / zeroBot)", () => {
+  // A long spike needs clv>0.3, vwz<-1.0, zeroBot. Wrong-side features block it.
+  const wrong = fixtureWithFeatures("long", { clv: -0.6, vwz: 1.4, zeroTop: true });
+  wrong.candles[97].close = 101.25;
+  assert.equal(scan(wrong).signals.length, 0);
+
+  const right = fixtureWithFeatures("long", { clv: 0.6, vwz: -1.4, zeroBot: true });
+  right.candles[97].close = 101.25;
+  const [signal] = scan(right).signals;
+  assert.ok(signal);
+  assert.equal(signal.tier, "A");
+  assert.deepEqual(signal.confluence.sort(), ["clv", "vwz", "zero"]);
+});
