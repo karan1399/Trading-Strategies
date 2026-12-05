@@ -1109,6 +1109,39 @@ def _rolling_liq_z_profile(
     return z_out, qvz_out, w_eff
 
 
+# Threshold for the negative-Z liquidation gate: liquidation at least this far
+# below the rolling mean (suppressed) opens the 15m BOS-along-HTF-trend entry.
+_NEG_Z_THRESH = -1.0
+
+
+def _rolling_liq_z_signed(
+    arr: List[float],
+    last_closed_idx: int,
+    w: int = _BOS_W,
+) -> List[float]:
+    """Causal signed W=96 Z-score for a liquidation series (long or short).
+
+    Unlike the spike detector (_rolling_liq_z_profile), this is SIGNED and
+    populated for every bar: a NEGATIVE z means liquidation on this side is
+    suppressed (below the rolling mean) — the "quiet liquidation" condition
+    that gates clean 15m BOS-along-HTF-trend entries. Positive z = spike.
+    """
+    n = len(arr)
+    z_out = [0.0] * n
+    if last_closed_idx < w:
+        return z_out
+    for i in range(w, last_closed_idx + 1):
+        hist = arr[i - w : i]
+        mean = sum(hist) / w
+        var = sum((x - mean) ** 2 for x in hist) / w
+        std = math.sqrt(max(0.0, var))
+        if std <= 1e-9:
+            z_out[i] = 0.0
+        else:
+            z_out[i] = (arr[i] - mean) / std
+    return z_out
+
+
 def _resample_to_1h(candles: List[Dict[str, Any]], bar_minutes: int) -> List[Dict[str, Any]]:
     """Aggregate complete UTC hours and retain the final hour as the forming bar."""
     if not candles or not (0 < bar_minutes < 60) or 60 % bar_minutes:
@@ -1226,6 +1259,11 @@ def _scan_tf_bos_events(
 
     lz, qvz, w_eff = _rolling_liq_z_profile(long_liqs, short_liqs, qvols, last_closed_idx, w=_BOS_W)
     sz, _, _ = _rolling_liq_z_profile(short_liqs, long_liqs, qvols, last_closed_idx, w=_BOS_W)
+    # Signed Z-scores (negative = suppressed) per side — gate for 15m BOS along HTF trend.
+    long_z_signed = _rolling_liq_z_signed(long_liqs, last_closed_idx, w=_BOS_W)
+    short_z_signed = _rolling_liq_z_signed(short_liqs, last_closed_idx, w=_BOS_W)
+    long_z_neg = [min(0.0, z) for z in long_z_signed]
+    short_z_neg = [min(0.0, z) for z in short_z_signed]
     if last_closed_idx < w_eff + 2:
         return [], []
 
@@ -1251,14 +1289,14 @@ def _scan_tf_bos_events(
             bull_ema = closes[i] > ema89[i] > ema233[i]
             bear_ema = closes[i] < ema89[i] < ema233[i]
             if is_mc:
-                if bull_ema and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.1:
+                if bull_ema and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.1 and short_z_neg[i] <= _NEG_Z_THRESH:
                     candidates.append(("buy", short_liqs[i], sz[i], max(z_high[i], z_high[i - 1]), "TREND_SQZ_15M"))
-                if bear_ema and lz[i] >= 2.0 and min(z_low[i], z_low[i - 1]) <= -1.1:
+                if bear_ema and lz[i] >= 2.0 and min(z_low[i], z_low[i - 1]) <= -1.1 and long_z_neg[i] <= _NEG_Z_THRESH:
                     candidates.append(("sell", long_liqs[i], lz[i], min(z_low[i], z_low[i - 1]), "TREND_SQZ_15M"))
             else:
-                if bull_ema and h4_bull[i] and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.2:
+                if bull_ema and h4_bull[i] and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.2 and short_z_neg[i] <= _NEG_Z_THRESH:
                     candidates.append(("buy", short_liqs[i], sz[i], max(z_high[i], z_high[i - 1]), "TREND_SQZ_15M"))
-                elif allow_pb and h4_bull[i] and closes[i] > ema233[i] and lz[i] >= 2.0 and min(z_low[i], z_low[i - 1]) <= -0.8 and wlo >= 0.15:
+                elif allow_pb and h4_bull[i] and closes[i] > ema233[i] and lz[i] >= 2.0 and min(z_low[i], z_low[i - 1]) <= -0.8 and wlo >= 0.15 and short_z_neg[i] <= _NEG_Z_THRESH:
                     candidates.append(("buy", long_liqs[i], lz[i], min(z_low[i], z_low[i - 1]), "TREND_PB_15M"))
         else:
             # Against-Trend: strictly 1H Asymmetric Exhaustion Reversals
@@ -1360,6 +1398,8 @@ def _scan_tf_bos_events(
                         "vwapZ": round(wz, 2),
                         "liqUsd": round(dom_usd, 1),
                         "liqZ": round(liq_z, 2),
+                        "longLiqZNeg": round(long_z_neg[i], 2),
+                        "shortLiqZNeg": round(short_z_neg[i], 2),
                         "grade": grade,
                         "barsToBos": j - i,
                         "ema89Aligned": ema89_ok,
@@ -1405,6 +1445,8 @@ def _scan_tf_bos_events(
                         "vwapZ": round(wz, 2),
                         "liqUsd": round(dom_usd, 1),
                         "liqZ": round(liq_z, 2),
+                        "longLiqZNeg": round(long_z_neg[i], 2),
+                        "shortLiqZNeg": round(short_z_neg[i], 2),
                         "barsElapsed": last_closed_idx - i,
                         "barsRemaining": 3 - (last_closed_idx - i),
                         "estRetestEntry": round(watch_lvl, 6),

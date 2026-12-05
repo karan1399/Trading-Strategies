@@ -1,10 +1,11 @@
 import React, { useState } from "react";
-import { Activity, Bell, BellOff, ChevronRight, Clock3, HelpCircle, Layers, Volume2 } from "lucide-react";
+import { Activity, Bell, BellOff, ChevronRight, Clock3, Gauge, HelpCircle, Layers, Volume2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
 import { useTerminalStore } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal, spikePolarity } from "../utils/liquidationSpikeSignal";
+import { computeLiqZNeg } from "../utils/liqZScore";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
 const utcTime = new Intl.DateTimeFormat("en-GB", {
@@ -43,7 +44,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 }) {
   const {
     sym, signals, watches, coverage, sound, setSound, replay,
-    sigData, bosRadar, liveKissWatches, liveKissSignals,
+    sigData, bosRadar, liveKissWatches, liveKissSignals, data,
   } = useTerminalStore(useShallow((s) => ({
     sym: s.sym,
     signals: s.tradeSpikeSignals,
@@ -56,6 +57,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     bosRadar: s.bosRadar,
     liveKissWatches: s.liveKissWatches,
     liveKissSignals: s.liveKissSignals,
+    data: s.data,
   })));
 
   const [marketOnly, setMarketOnly] = useState(false);
@@ -117,6 +119,13 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const scopedConfirmed = allConfirmed.filter((s) => matchScope(s.sym) && matchSide(s.side));
   const scopedSpikeWatches = watches.filter((w) => matchScope(w.sym) && matchSide(w.side));
   const scopedSpikeRows = signals.filter((s) => matchScope(s.sym) && matchSide(s.side));
+
+  // Negative Z-score liquidation (suppressed) for long & short — the gate for
+  // 15m BOS-along-HTF-trend entries. Computed from the latest chart candle.
+  const candles = data?.candles;
+  const lastIdx = candles && candles.length ? candles.length - 1 : -1;
+  const longNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "long") : null;
+  const shortNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "short") : null;
 
   const krjCount = scopedWatches.filter((w) => w.t === "krj").length + scopedConfirmed.filter((s) => s.t === "krj").length;
   const bosCount = scopedWatches.filter((w) => w.t !== "krj").length + scopedConfirmed.filter((s) => s.t !== "krj").length;
@@ -254,6 +263,32 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         )}
       </div>
 
+      {/* Negative Z-Score Liquidation gate card (long & short) */}
+      {(longNegZ || shortNegZ) && (
+        <div className="negz-card" aria-label="Negative liquidation Z-score gate">
+          <div className="negate-z-head">
+            <span><Gauge size={12} aria-hidden="true" /> Negative Liq Z-Score Gate</span>
+            <small>15m BOS · along HTF trend</small>
+          </div>
+          <div className="negate-z-grid">
+            <div className={`negate-z-cell ${longNegZ?.suppressed ? "is-ready" : ""}`}>
+              <span className="negate-z-label tone-down">Long-Liq</span>
+              <span className="negate-z-val">{longNegZ == null ? "—" : `${longNegZ.negZ.toFixed(2)}σ`}</span>
+              <span className="negate-z-state">{longNegZ?.suppressed ? "SUPPRESSED · gate open" : "active"}</span>
+            </div>
+            <div className={`negate-z-cell ${shortNegZ?.suppressed ? "is-ready" : ""}`}>
+              <span className="negate-z-label tone-up">Short-Liq</span>
+              <span className="negate-z-val">{shortNegZ == null ? "—" : `${shortNegZ.negZ.toFixed(2)}σ`}</span>
+              <span className="negate-z-state">{shortNegZ?.suppressed ? "SUPPRESSED · gate open" : "active"}</span>
+            </div>
+          </div>
+          <p className="negate-z-note">
+            15m BOS Liq Break along the HTF trend is taken only when the opposing-side liquidation is suppressed
+            (neg Z ≤ −1σ): long entries require short-liq suppression, short entries require long-liq suppression.
+          </p>
+        </div>
+      )}
+
       {/* SINGLE UNIFIED SCROLLABLE VIEWPORT */}
       <div className="trade-scroll-viewport" role="region" aria-label="Scrollable signals and watches">
         {visibleSetupWatches.length > 0 && (
@@ -314,6 +349,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     <div className="sig-foot-rest">
                       <span>{isKiss ? `Est SL ${fmtPx(watch.estSl)} · 2R ${fmtPx(watch.estTp2r)}` : `Est SL ${fmtPx(watch.estSl)} · VWAP ${Number(watch.vwapZ || 0).toFixed(1)}σ`}</span>
                       <span className="sig-ev-chip">EV +{Number(watch.expectedR || 0).toFixed(1)}R</span>
+                      {!isKiss && (() => {
+                        const gateZ = watch.side === "buy" ? Number(watch.shortLiqZNeg || 0) : Number(watch.longLiqZNeg || 0);
+                        const open = gateZ <= -1.0;
+                        return <span className={`sig-gate-chip ${open ? "is-open" : "is-closed"}`}>Gate {open ? "OPEN" : "closed"} {gateZ.toFixed(1)}σ</span>;
+                      })()}
                     </div>
                     <div className="sig-foot-hover">
                       <span>{isKiss ? (watch.trailRule || "BE@+1R · 2.5x ATR") : `Liq ${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}</span>
@@ -380,6 +420,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                       <span className="sig-ev-chip">
                         P{(Number(sig.probability || 0) * 100).toFixed(0)}% · EV +{Number(sig.expectedR || 0).toFixed(1)}R
                       </span>
+                      {!isKiss && (() => {
+                        const gateZ = sig.side === "buy" ? Number(sig.shortLiqZNeg || 0) : Number(sig.longLiqZNeg || 0);
+                        const open = gateZ <= -1.0;
+                        return <span className={`sig-gate-chip ${open ? "is-open" : "is-closed"}`}>Gate {open ? "OPEN" : "closed"} {gateZ.toFixed(1)}σ</span>;
+                      })()}
                     </div>
                     <div className="sig-foot-hover">
                       <span>

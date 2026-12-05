@@ -22,8 +22,64 @@ export interface LiqZResult {
   window: number;
 }
 
+/** Signed Z-score for a SINGLE liquidation side (long or short). */
+export interface SideLiqZResult {
+  /** Signed Z-score: negative = liquidation suppressed (below rolling mean), positive = spike. */
+  z: number;
+  /** Liquidation USD of the target candle for this side. */
+  cur: number;
+  window: number;
+}
+
 function candleLiqTotal(c: any): number {
   return Number(c?.synthLongLiqUsd || 0) + Number(c?.synthShortLiqUsd || 0);
+}
+
+function sideLiq(c: any, side: "long" | "short"): number {
+  return Number(c?.[side === "long" ? "synthLongLiqUsd" : "synthShortLiqUsd"] || 0);
+}
+
+/**
+ * Compute the signed liquidation Z-score for ONE side (long or short) of the
+ * candle at `targetIdx`, standardized against the N candles STRICTLY preceding
+ * it. Unlike the total Z-score, this is signed: a NEGATIVE z means liquidation
+ * on this side is suppressed (below the rolling mean) — the "quiet liquidation"
+ * condition used to gate clean 15m BOS-along-HTF-trend entries.
+ */
+export function computeSideLiqZScore(
+  candles: any[] | null | undefined,
+  targetIdx: number,
+  side: "long" | "short",
+  window = 96,
+): SideLiqZResult | null {
+  if (!candles || candles.length < 2) return null;
+  const idx = targetIdx >= 0 && targetIdx < candles.length ? targetIdx : candles.length - 1;
+  const cur = sideLiq(candles[idx], side);
+  const winStart = Math.max(0, idx - window);
+  const arr: number[] = [];
+  for (let i = winStart; i < idx; i++) arr.push(sideLiq(candles[i], side));
+  if (arr.length < 5) return { z: 0, cur, window: arr.length };
+  let sum = 0;
+  for (const v of arr) sum += v;
+  const mean = sum / arr.length;
+  let varSum = 0;
+  for (const v of arr) varSum += (v - mean) ** 2;
+  const std = Math.sqrt(varSum / arr.length);
+  const z = std > 1e-9 ? (cur - mean) / std : 0;
+  return { z, cur, window: arr.length };
+}
+
+/** Negative-Z result: the suppressed (z < 0) magnitude for a side, or 0. */
+export function computeLiqZNeg(
+  candles: any[] | null | undefined,
+  targetIdx: number,
+  side: "long" | "short",
+  window = 96,
+): { negZ: number; cur: number; window: number; suppressed: boolean } | null {
+  const r = computeSideLiqZScore(candles, targetIdx, side, window);
+  if (!r) return null;
+  const negZ = Math.min(0, r.z);
+  return { negZ, cur: r.cur, window: r.window, suppressed: r.z <= -1.0 };
 }
 
 /**

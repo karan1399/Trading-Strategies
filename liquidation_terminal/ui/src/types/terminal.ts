@@ -86,6 +86,8 @@ export interface FpSignal {
   grade?: "A+" | "A" | "B" | string;
   probability?: number;
   expectedR?: number;
+  longLiqZNeg?: number;
+  shortLiqZNeg?: number;
   vwapZ?: number;
   liqUsd?: number;
   liqZ?: number;
@@ -126,6 +128,8 @@ export interface ActiveBosWatch {
   grade: "A+" | "A" | "B" | string;
   probability?: number;
   expectedR?: number;
+  longLiqZNeg?: number;
+  shortLiqZNeg?: number;
   setupMode?: string;
   beLevel?: number;
   trailRule?: string;
