@@ -132,9 +132,10 @@ export function mountLegendCharts(
   onHoverWall: (w: HoverWallState) => void,
   onCrosshairHud: (h: HoverHudPayload | null) => void,
 ): ChartController {
-  const dcLayout = { background: { color: "#0b0e17" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
+  const dcLayout = { background: { color: "#000000" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
   const gridCol = "#1b2030";
-  const dcGrid = { vertLines: { color: gridCol }, horzLines: { color: gridCol } };
+  // Grid removed — clean black chart (desk aesthetic).
+  const dcGrid = { vertLines: { visible: false }, horzLines: { visible: false } };
   const borderCol = "#252a3b";
 
   const mainChart = LightweightCharts.createChart(mainEl, {
@@ -890,10 +891,11 @@ export function mountLegendCharts(
                     const pm = PILL_META[sig.t] || PILL_META.div;
                     const label = isBuy ? pm.buyTxt : pm.sellTxt;
                     const bgCol = isBuy ? pm.buyBg : pm.sellBg;
-                    const pw = ctx.measureText(label).width + 12, ph = 16;
+                    ctx.font = `700 9.5px "JetBrains Mono", ui-monospace, monospace`;
+                    const pw = ctx.measureText(label).width + 14, ph = 17;
                     const x0 = Math.max(4, Math.min(W - pw - 6, sx - pw / 2)), x1 = x0 + pw;
                     const boxes = isBuy ? botBoxes : topBoxes;
-                    let py = isBuy ? ay + 12 : ay - (hasDeltaHdr ? 26 : 12);
+                    let py = isBuy ? ay + 13 : ay - (hasDeltaHdr ? 27 : 13);
                     for (let st = 0; st < 4; st++) {
                       const hit = boxes.some((b) => !(x1 + 3 < b.x0 || x0 - 3 > b.x1) && Math.abs(b.y - py) < ph + 3);
                       if (!hit) break;
@@ -902,9 +904,18 @@ export function mountLegendCharts(
                     if (py < 12 || py > H - 12) continue;
                     boxes.push({ x0, x1, y: py });
                     usedBeamBoxes.push({ x0, x1, y: py, halfH: ph / 2 + 1 });
+                    // Modern pill: soft glow + subtle border + crisp label
+                    ctx.save();
+                    ctx.shadowColor = bgCol;
+                    ctx.shadowBlur = 8;
                     ctx.fillStyle = bgCol;
-                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 4); ctx.fill();
-                    ctx.fillStyle = "#060913";
+                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.fill();
+                    ctx.restore();
+                    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+                    ctx.lineWidth = 0.75;
+                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.stroke();
+                    ctx.fillStyle = "#0a0a0f";
+                    ctx.textAlign = "center";
                     ctx.fillText(label, x0 + pw / 2, py + 0.5);
                   }
                   ctx.restore();
@@ -1860,12 +1871,11 @@ export function mountLegendCharts(
     if (st.heatPalette !== prev.heatPalette) {
       const isNeon = st.heatPalette === "neon";
       const isClassic = st.heatPalette === "classic";
-      const bgCol = isNeon ? "#000000" : isClassic ? "#060913" : dcLayout.background.color;
-      const grCol = isNeon ? "rgba(81, 47, 235, 0.08)" : gridCol;
+      const bgCol = "#000000";
       const bdCol = isNeon ? "rgba(81, 47, 235, 0.24)" : borderCol;
       const themeOpt = {
         layout: { background: { color: bgCol }, textColor: isNeon ? "#cbd5e1" : "#9db0d1" },
-        grid: { vertLines: { color: grCol }, horzLines: { color: grCol } },
+        grid: { vertLines: { visible: false }, horzLines: { visible: false } },
         timeScale: { borderColor: bdCol },
         rightPriceScale: { borderColor: bdCol },
       };

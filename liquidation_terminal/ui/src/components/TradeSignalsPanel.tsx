@@ -4,7 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
 import { useTerminalStore } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
-import { LiquidationSpike, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
+import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal, spikePolarity } from "../utils/liquidationSpikeSignal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
 const utcTime = new Intl.DateTimeFormat("en-GB", {
@@ -398,14 +398,19 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
         {showSpikesSection && scopedSpikeWatches.length > 0 && (
           <>
-            <div className="trade-sec-divider is-watch">
-              <span>15m Spike Watches ({scopedSpikeWatches.length})</span>
-              <small>Pending close break</small>
-            </div>
-            {scopedSpikeWatches.map((watch) => (
+            {(["neg", "pos"] as const).map((pol) => {
+              const polWatches = scopedSpikeWatches.filter((w) => spikePolarity(w.side) === pol);
+              if (!polWatches.length) return null;
+              return (
+                <div key={`spw-${pol}`}>
+                  <div className={`trade-sec-divider is-watch is-${pol}`}>
+                    <span>{pol === "neg" ? "Negative · Long-Liq" : "Positive · Short-Liq"} Watches ({polWatches.length})</span>
+                    <small>Pending close break</small>
+                  </div>
+                  {polWatches.map((watch) => (
               <button
                 type="button"
-                className="trade-watch"
+                className="trade-watch sig-center"
                 key={`${watch.sym}:${watch.side}:${watch.spikeAt}`}
                 onClick={() => onInspectWatch?.(watch)}
               >
@@ -413,6 +418,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   <span className={`trade-side ${watch.side === "long" ? "tone-up" : "tone-down"}`}>
                     {watch.side === "long" ? "LONG" : "SHORT"}
                   </span>
+                  <span className={`sig-polarity is-${spikePolarity(watch.side)}`}>{POLARITY_LABEL[spikePolarity(watch.side)]}</span>
                   <strong className="sig-sym">{watch.sym}</strong>
                   <span className="sig-state-pill"><Clock3 size={10} aria-hidden="true" /> Spike</span>
                   <time className="sig-time">{formatUtc(watch.spikeAt + SPIKE_BAR_SECONDS)}</time>
@@ -431,21 +437,29 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     <span className="sig-k">Venue</span>
                     <span className="sig-v">{SPIKE_SOURCES[watch.source]}</span>
                   </div>
+                  </div>
+                </button>
+              ))}
                 </div>
-              </button>
-            ))}
+              );
+            })}
           </>
         )}
 
         {showSpikesSection && scopedSpikeRows.length > 0 && (
           <>
-            <div className="trade-sec-divider">
-              <span>15m Liquidation Spike Log ({scopedSpikeRows.length})</span>
-              <small>Confirmed breakouts</small>
-            </div>
-            {scopedSpikeRows.map((signal) => (
+            {(["neg", "pos"] as const).map((pol) => {
+              const polRows = scopedSpikeRows.filter((r) => spikePolarity(r.side) === pol);
+              if (!polRows.length) return null;
+              return (
+                <div key={`splog-${pol}`}>
+                  <div className={`trade-sec-divider is-${pol}`}>
+                    <span>{pol === "neg" ? "Negative · Long-Liq Log" : "Positive · Short-Liq Log"} ({polRows.length})</span>
+                    <small>Confirmed breakouts</small>
+                  </div>
+                  {polRows.map((signal) => (
               <button
-                className="trade-log-card"
+                className="trade-log-card sig-center"
                 onClick={() => onInspect(signal)}
                 key={signal.id}
                 type="button"
@@ -454,6 +468,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   <span className={`trade-side ${signal.side === "long" ? "tone-up" : "tone-down"}`}>
                     {signal.side === "long" ? "LONG" : "SHORT"}
                   </span>
+                  <span className={`sig-polarity is-${spikePolarity(signal.side)}`}>{POLARITY_LABEL[spikePolarity(signal.side)]}</span>
                   <strong className="sig-sym">{signal.sym}</strong>
                   {signal.tier && (
                     <span
@@ -501,11 +516,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   </div>
                   <div className="sig-foot-hover">
                     <span>{(signal.liquidationUsd / Math.max(1, signal.thresholdUsd)).toFixed(2)}x thr · Conf {signal.confluenceCount ?? 0}/3</span>
-                    <span className="sig-hover-cta">Open 15m candle →</span>
+                      <span className="sig-hover-cta">Open 15m candle →</span>
+                    </div>
                   </div>
+                </button>
+              ))}
                 </div>
-              </button>
-            ))}
+              );
+            })}
           </>
         )}
 

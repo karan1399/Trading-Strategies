@@ -33,7 +33,7 @@ import {
 import { useTerminalStore } from "./store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "./types/terminal";
 import { bosConfirmedAt, displayedBosPlan } from "./utils/bosPlan";
-import { LiquidationSpike, SPIKE_BAR_SECONDS, TradeSpikeSignal } from "./utils/liquidationSpikeSignal";
+import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, TradeSpikeSignal, spikePolarity } from "./utils/liquidationSpikeSignal";
 import {
   computeLiveZoneCountdownSec,
   fmtPx,
@@ -745,38 +745,48 @@ export const App: React.FC = () => {
               id="hitToastContainer"
               className="absolute right-16 top-2 z-30 flex flex-col gap-1.5 max-w-[276px]"
             >
-              {s.tradeSpikeAlerts.map(({ signal }) => (
-                <div
-                  key={`spike:${signal.id}`}
-                  className={`trade-spike-popup ${signal.side === "long" ? "is-long" : "is-short"}`}
-                  role="alert"
-                >
-                  <button
-                    type="button"
-                    className="trade-spike-popup-main"
-                    onClick={() => {
-                      inspectTradeSpike(signal);
-                      s.dismissTradeSpikeAlert(signal.id);
-                    }}
+              {s.tradeSpikeAlerts.map(({ signal }) => {
+                const pol = spikePolarity(signal.side);
+                return (
+                  <div
+                    key={`spike:${signal.id}`}
+                    className={`trade-spike-popup ${signal.side === "long" ? "is-long" : "is-short"}`}
+                    role="alert"
                   >
-                    <div className="trade-spike-popup-title">
-                      <Radio size={12} aria-hidden="true" />
-                      <span>{signal.sym} · {signal.side === "long" ? "Long" : "Short"} Spike Break</span>
-                    </div>
-                    <div className="trade-spike-popup-sub">
-                      {formatPopupUtc(signal.confirmedAt)} · Spike {fmtUsd(signal.liquidationUsd)} · Break {fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)} · Jump to {signal.sym} 15m
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    className="trade-spike-popup-close"
-                    aria-label={`Dismiss ${signal.sym} spike alert`}
-                    onClick={() => s.dismissTradeSpikeAlert(signal.id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      className="trade-spike-popup-main"
+                      onClick={() => {
+                        inspectTradeSpike(signal);
+                        s.dismissTradeSpikeAlert(signal.id);
+                      }}
+                    >
+                      <div className="trade-spike-popup-title">
+                        <Radio size={12} aria-hidden="true" />
+                        <span className="trade-spike-popup-sym">{signal.sym}</span>
+                        <span className={`trade-spike-popup-pol is-${pol}`}>{POLARITY_LABEL[pol]}</span>
+                        <span className="trade-spike-popup-dir">{signal.side === "long" ? "Long-Liq" : "Short-Liq"} Break</span>
+                      </div>
+                      <div className="trade-spike-popup-sub">
+                        <span className="trade-spike-popup-time">{formatPopupUtc(signal.confirmedAt)}</span>
+                        <span className="trade-spike-popup-sep">·</span>
+                        <span>Spike {fmtUsd(signal.liquidationUsd)}</span>
+                        <span className="trade-spike-popup-sep">·</span>
+                        <span>Break {fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)}</span>
+                      </div>
+                      <div className="trade-spike-popup-cta">Jump to {signal.sym} 15m →</div>
+                    </button>
+                    <button
+                      type="button"
+                      className="trade-spike-popup-close"
+                      aria-label={`Dismiss ${signal.sym} spike alert`}
+                      onClick={() => s.dismissTradeSpikeAlert(signal.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
               {s.hitToasts.map((t) => (
                 <button
                   key={t.id}
