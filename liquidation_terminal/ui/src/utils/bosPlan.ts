@@ -9,7 +9,7 @@ export function bosConfirmedAt(sig: FpSignal, chartBarSec: number): number {
 }
 
 export function displayedBosPlan(state: PlanState): FpSignal | undefined {
-  if (!state.showSignals) return;
+  if (!state.showSignals || !state.enabledSigTypes.includes("lqb")) return;
   const candles = state.data?.candles;
   if (!candles?.length) return;
   const barSec = (state.data.barMinutes || 15) * 60;
@@ -17,8 +17,7 @@ export function displayedBosPlan(state: PlanState): FpSignal | undefined {
   const end = (candles[lastIndex]?.time ?? 0) + (state.replayBarIdx >= 0 ? barSec : 0);
   let recent: FpSignal | undefined;
   for (const sig of (state.sigData?.signals ?? []) as FpSignal[]) {
-    const isPlanSig = sig.t === "lqb" || sig.t === "krj";
-    if (!isPlanSig || !state.enabledSigTypes.includes(sig.t) || sig.isClosed === false || !sig.retestEntry || !sig.sl || !sig.tp2r) continue;
+    if (sig.t !== "lqb" || sig.isClosed === false || !sig.retestEntry || !sig.sl || !sig.tp2r) continue;
     const confirmed = bosConfirmedAt(sig, barSec);
     const age = end - confirmed;
     if (age < 0) continue;

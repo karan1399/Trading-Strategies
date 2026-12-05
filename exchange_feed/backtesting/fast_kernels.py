@@ -779,100 +779,19 @@ def agg_tf_meta_and_cg_nb(
     )
 
 
-@njit(cache=True, nogil=True)
-def agg_tf_va_levels_nb(
-    g_ts: np.ndarray,
-    g_ticks: np.ndarray,
-    lvl_ts: np.ndarray,
-    lvl_pb: np.ndarray,
-    lvl_bv: np.ndarray,
-    lvl_sv: np.ndarray,
-    pct: float = 0.70,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute 70% Volume Value Area (VAL, VAH) by greedy POC expansion from pure aggTrades cells."""
-    n_g = len(g_ts)
-    val_out = np.full(n_g, np.nan, dtype=np.float64)
-    vah_out = np.full(n_g, np.nan, dtype=np.float64)
-    n_l = len(lvl_ts)
-    if n_g == 0 or n_l == 0:
-        return val_out, vah_out
-
-    gi = 0
-    li = 0
-    while li < n_l:
-        cur_ts = int(lvl_ts[li])
-        lj = li + 1
-        while lj < n_l and int(lvl_ts[lj]) == cur_ts:
-            lj += 1
-        while gi < n_g and int(g_ts[gi]) < cur_ts:
-            gi += 1
-        if gi < n_g and int(g_ts[gi]) == cur_ts:
-            tick = g_ticks[gi]
-            if tick > 0.0:
-                lo = lvl_pb[li]
-                hi_p = lvl_pb[lj - 1]
-                nb = int(round((hi_p - lo) / tick)) + 1
-                if nb < 1:
-                    nb = 1
-                if nb > 20000:
-                    nb = 20000
-                tot = np.zeros(nb, dtype=np.float64)
-                total = 0.0
-                for k in range(li, lj):
-                    idx = int(round((lvl_pb[k] - lo) / tick))
-                    if idx < 0:
-                        idx = 0
-                    elif idx >= nb:
-                        idx = nb - 1
-                    v = lvl_bv[k] + lvl_sv[k]
-                    tot[idx] += v
-                    total += v
-                if total > 0.0:
-                    best_k = 0
-                    best_v = tot[0]
-                    for k in range(1, nb):
-                        if tot[k] > best_v:
-                            best_v = tot[k]
-                            best_k = k
-                    target = total * pct
-                    acc = best_v
-                    lo_k = best_k
-                    hi_k = best_k
-                    while acc < target and (lo_k > 0 or hi_k < nb - 1):
-                        lv = tot[lo_k - 1] if lo_k > 0 else -1.0
-                        rv = tot[hi_k + 1] if hi_k < nb - 1 else -1.0
-                        if rv >= lv and hi_k < nb - 1:
-                            hi_k += 1
-                            acc += rv
-                        elif lo_k > 0:
-                            lo_k -= 1
-                            acc += lv
-                        else:
-                            break
-                    val_out[gi] = lo + lo_k * tick
-                    vah_out[gi] = lo + hi_k * tick
-        li = lj
-    return val_out, vah_out
-
-
-def _process_one_parquet_chunk_specs(
+def _process_one_parquet_chunk(
     path_str: str,
-    tf_specs: tuple[tuple[str, int, float, float], ...],
+    cols: list[str],
     min_bar: int = -1,
     adaptive_tick: bool = True,
-    build_4h_ladder: bool = False,
-) -> tuple[Any, dict[str, Any], Any]:
-    """Read one monthly (or tail) parquet via PyArrow and reduce M1, requested TFs, and optional 4H ladder."""
+) -> tuple[Any, Any, Any]:
+    """Read one monthly (or tail) parquet via PyArrow and reduce 1m + 2H + 4H in Numba (nogil)."""
     import polars as pl
-
-    cols = ["bar_1m", "price_bucket", "buy_trades", "sell_trades", "buy_qty", "sell_qty", "open", "high", "low", "close"]
-    if build_4h_ladder:
-        cols = cols + ["buy_usd", "sell_usd"]
 
     flt = [("bar_1m", ">", min_bar)] if min_bar >= 0 else None
     tbl = pq.read_table(path_str, columns=cols, filters=flt)
     if tbl.num_rows == 0:
-        return None, {}, None
+        return None, None, None
     b1 = tbl["bar_1m"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
     pb = tbl["price_bucket"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
     bt = tbl["buy_trades"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
@@ -883,138 +802,41 @@ def _process_one_parquet_chunk_specs(
     ha = tbl["high"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
     la = tbl["low"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
     ca = tbl["close"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-    bu = tbl["buy_usd"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False) if build_4h_ladder else None
-    su = tbl["sell_usd"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False) if build_4h_ladder else None
 
+    # Ensure monotonic sort if unordered tail
     if len(b1) > 1 and np.any(b1[1:] < b1[:-1]):
         order = np.lexsort((pb, b1))
         b1, pb, bt, st, bq, sq, oa, ha, la, ca = (
             b1[order], pb[order], bt[order], st[order], bq[order], sq[order], oa[order], ha[order], la[order], ca[order],
         )
-        if build_4h_ladder and bu is not None and su is not None:
-            bu, su = bu[order], su[order]
 
-    m1_tup = None
-    tf_results: dict[str, Any] = {}
-    for tag, tf_sec, bps_tick, fixed_tick in tf_specs:
-        r_tf = reduce_month_tf_nb(b1, pb, bt, st, bq, sq, oa, ha, la, ca, int(tf_sec), float(bps_tick), adaptive_tick, float(fixed_tick))
-        if m1_tup is None:
-            m1_tup = r_tf[:5]
-        c_pl = (
-            pl.DataFrame({"ts": r_tf[14], "pb": r_tf[15], "bv": r_tf[16], "sv": r_tf[17]})
-            .group_by(["ts", "pb"])
-            .sum()
-        )
-        tf_results[tag] = (r_tf[5:14], c_pl)
+    r2 = reduce_month_tf_nb(b1, pb, bt, st, bq, sq, oa, ha, la, ca, 7200, 10.0, adaptive_tick, 60.0)
+    r4 = reduce_month_tf_nb(b1, pb, bt, st, bq, sq, oa, ha, la, ca, 14400, 16.0, adaptive_tick, 100.0)
 
-    ladder_pl = None
-    if build_4h_ladder and bu is not None and su is not None:
-        ladder_pl = (
-            pl.DataFrame({
-                "ts": (b1 // 14400) * 14400,
-                "price_bucket": pb,
-                "buy_trades": bt,
-                "sell_trades": st,
-                "buy_qty": bq,
-                "sell_qty": sq,
-                "buy_usd": bu,
-                "sell_usd": su,
-            })
-            .group_by(["ts", "price_bucket"])
-            .sum()
-        )
-
-    return m1_tup, tf_results, ladder_pl
-
-
-def _assemble_single_tf_dict(
-    b_parts: list[Any],
-    c_parts: list[Any],
-    tf_sec: int,
-    include_va: bool = False,
-) -> dict[str, np.ndarray]:
-    import polars as pl
-
-    dur_m = tf_sec // 60
-    ts_a = np.concatenate([p[0] for p in b_parts])
-    tk_a = np.concatenate([p[1] for p in b_parts])
-    o_a = np.concatenate([p[2] for p in b_parts])
-    h_a = np.concatenate([p[3] for p in b_parts])
-    l_a = np.concatenate([p[4] for p in b_parts])
-    c_a = np.concatenate([p[5] for p in b_parts])
-    bv_a = np.concatenate([p[6] for p in b_parts])
-    sv_a = np.concatenate([p[7] for p in b_parts])
-    nt_a = np.concatenate([p[8] for p in b_parts])
-    g_pl = (
-        pl.DataFrame({"ts": ts_a, "tk": tk_a, "o": o_a, "h": h_a, "l": l_a, "c": c_a, "bv": bv_a, "sv": sv_a, "nt": nt_a})
-        .group_by("ts")
-        .agg([
-            pl.col("tk").first().alias("tk"),
-            pl.col("o").first().alias("o"),
-            pl.col("h").max().alias("h"),
-            pl.col("l").min().alias("l"),
-            pl.col("c").last().alias("c"),
-            pl.col("bv").sum().alias("bv"),
-            pl.col("sv").sum().alias("sv"),
-            pl.col("nt").sum().alias("nt"),
-        ])
-        .sort("ts")
-    )
-    c_pl = (
-        pl.concat(c_parts)
+    c2 = (
+        pl.DataFrame({"ts": r2[14], "pb": r2[15], "bv": r2[16], "sv": r2[17]})
         .group_by(["ts", "pb"])
         .sum()
-        .sort(["ts", "pb"])
     )
-    g_ts = g_pl["ts"].to_numpy()
-    g_tk = g_pl["tk"].to_numpy()
-    g_o = g_pl["o"].to_numpy()
-    g_h = g_pl["h"].to_numpy()
-    g_l = g_pl["l"].to_numpy()
-    g_c = g_pl["c"].to_numpy()
-    l_ts = c_pl["ts"].to_numpy()
-    l_pb = c_pl["pb"].to_numpy()
-    l_bv = c_pl["bv"].to_numpy()
-    l_sv = c_pl["sv"].to_numpy()
-    meta = agg_tf_meta_and_cg_nb(g_ts, g_o, g_h, g_l, g_c, g_tk, l_ts, l_pb, l_bv, l_sv)
-    g_bv = g_pl["bv"].to_numpy()
-    g_sv = g_pl["sv"].to_numpy()
-    g_nt = g_pl["nt"].to_numpy()
-    out = {
-        "ts": g_ts, "o": g_o, "h": g_h, "l": g_l, "c": g_c,
-        "bv": g_bv, "sv": g_sv, "v": g_bv + g_sv, "nt": g_nt,
-        "end_ts": g_ts + tf_sec, "dur_m": np.full(len(g_ts), dur_m, dtype=np.int64),
-        "poc": meta[0], "zero_top": meta[1], "zero_bot": meta[2], "buy_imb": meta[3], "sell_imb": meta[4],
-        "cg_abs_b": meta[5], "cg_abs_s": meta[6], "cg_div_b": meta[7], "cg_div_s": meta[8],
-        "cg_exh_b": meta[9], "cg_exh_s": meta[10], "cg_trap_b": meta[11], "cg_trap_s": meta[12],
-        "cg_sdiv_b": meta[13], "cg_sdiv_s": meta[14],
-    }
-    if include_va:
-        val_a, vah_a = agg_tf_va_levels_nb(g_ts, g_tk, l_ts, l_pb, l_bv, l_sv, 0.70)
-        out["val"] = val_a
-        out["vah"] = vah_a
-        out["tick_size"] = g_tk
-    return out
+    c4 = (
+        pl.DataFrame({"ts": r4[14], "pb": r4[15], "bv": r4[16], "sv": r4[17]})
+        .group_by(["ts", "pb"])
+        .sum()
+    )
+    m1_tup = r2[:5]
+    b2_tup = r2[5:14]
+    b4_tup = r4[5:14]
+    return m1_tup, (b2_tup, c2), (b4_tup, c4)
 
 
-def parallel_build_asset_multi_tf_arrays(
+def parallel_build_asset_tf_arrays(
     monthly_paths: list[str],
     tail_path: str | None,
-    tf_specs: tuple[tuple[str, int, float, float], ...] = (
-        ("5M", 300, 2.5, 10.0),
-        ("15M", 900, 4.0, 20.0),
-        ("1H", 3600, 6.5, 40.0),
-        ("2H", 7200, 10.0, 60.0),
-        ("4H", 14400, 16.0, 100.0),
-    ),
     adaptive_tick: bool = True,
-    max_workers: int = 4,
-    build_4h_ladder: bool = True,
-    include_va: bool = True,
-) -> tuple[dict[str, np.ndarray], dict[str, dict[str, np.ndarray]], Any]:
-    """Parallel multi-month PyArrow + Numba + Polars reduction into M1, arbitrary TFs, and 4H tick ladder."""
-    import polars as pl
-
+    max_workers: int = 6,
+) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, Any]]:
+    """Parallel multi-month PyArrow + Numba + Polars reduction into M1, 2H, and 4H arrays."""
+    cols = ["bar_1m", "price_bucket", "buy_trades", "sell_trades", "buy_qty", "sell_qty", "open", "high", "low", "close"]
     max_m_bar = -1
     if monthly_paths:
         last_b = pq.read_table(monthly_paths[-1], columns=["bar_1m"])["bar_1m"].to_numpy(zero_copy_only=False)
@@ -1027,35 +849,29 @@ def parallel_build_asset_multi_tf_arrays(
 
     results: list[Any] = [None] * len(jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(jobs)))) as ex:
-        futs = {
-            ex.submit(
-                _process_one_parquet_chunk_specs, path_s, tf_specs, mb, adaptive_tick, build_4h_ladder
-            ): idx
-            for idx, (path_s, mb) in enumerate(jobs)
-        }
+        futs = {ex.submit(_process_one_parquet_chunk, path_s, cols, mb, adaptive_tick): idx for idx, (path_s, mb) in enumerate(jobs)}
         for fut in concurrent.futures.as_completed(futs):
             results[futs[fut]] = fut.result()
 
+    import polars as pl
+
     m1_ts_l, m1_o_l, m1_h_l, m1_l_l, m1_c_l = [], [], [], [], []
-    ladder_parts = []
-    b_map: dict[str, list[Any]] = {tag: [] for tag, *_ in tf_specs}
-    c_map: dict[str, list[Any]] = {tag: [] for tag, *_ in tf_specs}
+    b2_parts, c2_parts = [], []
+    b4_parts, c4_parts = [], []
     for res in results:
         if not res or res[0] is None:
             continue
-        m1_t, tf_res, lad_pl = res
+        m1_t, d2, d4 = res
         m1_ts_l.append(m1_t[0])
         m1_o_l.append(m1_t[1])
         m1_h_l.append(m1_t[2])
         m1_l_l.append(m1_t[3])
         m1_c_l.append(m1_t[4])
-        for tag, (b_tup, c_pl) in tf_res.items():
-            b_map[tag].append(b_tup)
-            c_map[tag].append(c_pl)
-        if lad_pl is not None:
-            ladder_parts.append(lad_pl)
+        b2_parts.append(d2[0])
+        c2_parts.append(d2[1])
+        b4_parts.append(d4[0])
+        c4_parts.append(d4[1])
 
-    del results
     m1_df = pl.DataFrame({
         "bar_1m": np.concatenate(m1_ts_l),
         "o": np.concatenate(m1_o_l),
@@ -1063,6 +879,62 @@ def parallel_build_asset_multi_tf_arrays(
         "l": np.concatenate(m1_l_l),
         "c": np.concatenate(m1_c_l),
     }).unique(subset=["bar_1m"], keep="last").sort("bar_1m")
+
+    def _assemble_tf(b_parts, c_parts, dur_m: int) -> dict[str, np.ndarray]:
+        ts_a = np.concatenate([p[0] for p in b_parts])
+        tk_a = np.concatenate([p[1] for p in b_parts])
+        o_a = np.concatenate([p[2] for p in b_parts])
+        h_a = np.concatenate([p[3] for p in b_parts])
+        l_a = np.concatenate([p[4] for p in b_parts])
+        c_a = np.concatenate([p[5] for p in b_parts])
+        bv_a = np.concatenate([p[6] for p in b_parts])
+        sv_a = np.concatenate([p[7] for p in b_parts])
+        nt_a = np.concatenate([p[8] for p in b_parts])
+        g_pl = (
+            pl.DataFrame({"ts": ts_a, "tk": tk_a, "o": o_a, "h": h_a, "l": l_a, "c": c_a, "bv": bv_a, "sv": sv_a, "nt": nt_a})
+            .group_by("ts")
+            .agg([
+                pl.col("tk").first().alias("tk"),
+                pl.col("o").first().alias("o"),
+                pl.col("h").max().alias("h"),
+                pl.col("l").min().alias("l"),
+                pl.col("c").last().alias("c"),
+                pl.col("bv").sum().alias("bv"),
+                pl.col("sv").sum().alias("sv"),
+                pl.col("nt").sum().alias("nt"),
+            ])
+            .sort("ts")
+        )
+        c_pl = (
+            pl.concat(c_parts)
+            .group_by(["ts", "pb"])
+            .sum()
+            .sort(["ts", "pb"])
+        )
+        g_ts = g_pl["ts"].to_numpy()
+        g_tk = g_pl["tk"].to_numpy()
+        g_o = g_pl["o"].to_numpy()
+        g_h = g_pl["h"].to_numpy()
+        g_l = g_pl["l"].to_numpy()
+        g_c = g_pl["c"].to_numpy()
+        meta = agg_tf_meta_and_cg_nb(
+            g_ts, g_o, g_h, g_l, g_c, g_tk,
+            c_pl["ts"].to_numpy(), c_pl["pb"].to_numpy(), c_pl["bv"].to_numpy(), c_pl["sv"].to_numpy(),
+        )
+        g_bv = g_pl["bv"].to_numpy()
+        g_sv = g_pl["sv"].to_numpy()
+        g_nt = g_pl["nt"].to_numpy()
+        tf_sec = dur_m * 60
+        return {
+            "ts": g_ts, "o": g_o, "h": g_h, "l": g_l, "c": g_c,
+            "bv": g_bv, "sv": g_sv, "v": g_bv + g_sv, "nt": g_nt,
+            "end_ts": g_ts + tf_sec, "dur_m": np.full(len(g_ts), dur_m, dtype=np.int64),
+            "poc": meta[0], "zero_top": meta[1], "zero_bot": meta[2], "buy_imb": meta[3], "sell_imb": meta[4],
+            "cg_abs_b": meta[5], "cg_abs_s": meta[6], "cg_div_b": meta[7], "cg_div_s": meta[8],
+            "cg_exh_b": meta[9], "cg_exh_s": meta[10], "cg_trap_b": meta[11], "cg_trap_s": meta[12],
+            "cg_sdiv_b": meta[13], "cg_sdiv_s": meta[14],
+        }
+
     m1_dict = {
         "bar_1m": m1_df["bar_1m"].to_numpy(),
         "o": m1_df["o"].to_numpy(),
@@ -1070,63 +942,7 @@ def parallel_build_asset_multi_tf_arrays(
         "l": m1_df["l"].to_numpy(),
         "c": m1_df["c"].to_numpy(),
     }
-    del m1_ts_l, m1_o_l, m1_h_l, m1_l_l, m1_c_l, m1_df
-
-    tf_out: dict[str, dict[str, np.ndarray]] = {}
-    for tag, tf_sec, _, _ in tf_specs:
-        tf_out[tag] = _assemble_single_tf_dict(b_map[tag], c_map[tag], int(tf_sec), include_va=include_va)
-        b_map[tag] = []
-        c_map[tag] = []
-
-    ladder_df = None
-    if build_4h_ladder and ladder_parts:
-        ladder_df = (
-            pl.concat(ladder_parts)
-            .group_by(["ts", "price_bucket"])
-            .sum()
-            .sort(["ts", "price_bucket"])
-        )
-    del ladder_parts
-    return m1_dict, tf_out, ladder_df
-
-
-def _process_one_parquet_chunk(
-    path_str: str,
-    cols: list[str],
-    min_bar: int = -1,
-    adaptive_tick: bool = True,
-) -> tuple[Any, Any, Any]:
-    """Read one monthly (or tail) parquet via PyArrow and reduce 1m + 2H + 4H in Numba (nogil)."""
-    _ = cols
-    m1_tup, tf_res, _ = _process_one_parquet_chunk_specs(
-        path_str,
-        (("2H", 7200, 10.0, 60.0), ("4H", 14400, 16.0, 100.0)),
-        min_bar=min_bar,
-        adaptive_tick=adaptive_tick,
-        build_4h_ladder=False,
-    )
-    if m1_tup is None:
-        return None, None, None
-    return m1_tup, tf_res["2H"], tf_res["4H"]
-
-
-def parallel_build_asset_tf_arrays(
-    monthly_paths: list[str],
-    tail_path: str | None,
-    adaptive_tick: bool = True,
-    max_workers: int = 6,
-) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, Any]]:
-    """Parallel multi-month PyArrow + Numba + Polars reduction into M1, 2H, and 4H arrays."""
-    m1_dict, tf_out, _ = parallel_build_asset_multi_tf_arrays(
-        monthly_paths,
-        tail_path,
-        tf_specs=(("2H", 7200, 10.0, 60.0), ("4H", 14400, 16.0, 100.0)),
-        adaptive_tick=adaptive_tick,
-        max_workers=max_workers,
-        build_4h_ladder=False,
-        include_va=False,
-    )
-    return m1_dict, tf_out["2H"], tf_out["4H"]
+    return m1_dict, _assemble_tf(b2_parts, c2_parts, 120), _assemble_tf(b4_parts, c4_parts, 240)
 
 
 @njit(cache=True, nogil=True)

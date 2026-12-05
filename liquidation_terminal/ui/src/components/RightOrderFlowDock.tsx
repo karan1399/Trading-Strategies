@@ -10,7 +10,6 @@ import {
   Plus,
   Radar,
   RefreshCw,
-  ShieldCheck,
   Snowflake,
   Volume2,
   VolumeX,
@@ -21,9 +20,8 @@ import { ChartController } from "../charts/LegendChartEngine";
 import { playBigLiqChime } from "../services/audioAlerts";
 import { loadDeepTrades, loadIcebergs, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhales } from "../services/wsManager";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
-import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
+import { isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
-import { RiskPanel } from "./RiskPanel";
 import { SweepRadarPanel } from "./SweepRadarPanel";
 import { TradeSignalsPanel } from "./TradeSignalsPanel";
 import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
@@ -33,8 +31,6 @@ interface Props {
   onCloseMobile: () => void;
   onInspectTradeSignal: (signal: TradeSpikeSignal) => void;
   onInspectTradeWatch: (watch: LiquidationSpike) => void;
-  onInspectBosWatch: (watch: ActiveBosWatch) => void;
-  onInspectBosSignal: (sig: FpSignal) => void;
 }
 
 const VENUES: { key: VenueFilter; label: string }[] = [
@@ -78,7 +74,7 @@ function fmtSignedUsd(v: number | undefined | null): string {
 }
 
 export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: Props) {
-  const { chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch, onInspectBosWatch, onInspectBosSignal } = props;
+  const { chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch } = props;
   const s = useTerminalStore(useShallow((state) => ({
     pxDec: state.data?.priceDecimals, pxStep: state.data?.priceStep,
     bigDeepBanner: state.bigDeepBanner, bigIceBanner: state.bigIceBanner, bigLiqBanner: state.bigLiqBanner, bigLiqThreshUsd: state.bigLiqThreshUsd,
@@ -371,10 +367,10 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         </div>
       )}
 
-      {/* Side Dock 7-Tab Single-Row Rail */}
+      {/* Side Dock 5-Tab Bar */}
       <div className="orderflow-tabs" role="group" aria-label="Order flow views">
         <button id="sideTabTradeBtn" aria-pressed={s.sideTab === "trade"} aria-label="Trade Signals"
-          onClick={() => s.setSideTab("trade")} className="orderflow-tab-btn">
+          onClick={() => s.setSideTab("trade")} className="flex items-center justify-center rounded-lg text-[10px] font-semibold border">
           <span>Signals</span>
           {(s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount) > 0 && (
             <span className="trade-btn-count">{s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount}</span>
@@ -384,38 +380,38 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           id="sideTabLiqBtn"
           aria-pressed={s.sideTab === "liq"}
           onClick={() => s.setSideTab("liq")}
-          className={`orderflow-tab-btn ${
+          className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "liq"
               ? "bg-[#ff3b6b]/15 text-[#ff8aa6] border-[#ff3b6b]/40 shadow-[0_0_10px_rgba(255,59,107,0.16)]"
-              : "text-[#9db0d1]"
+              : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"
           }`}
         >
           <Flame className="w-3 h-3 shrink-0" />
-          <span>Tape</span>
+          <span>Liq tape</span>
         </button>
 
         <button
           id="sideTabIceBtn"
           aria-pressed={s.sideTab === "ice"}
           onClick={() => s.setSideTab("ice")}
-          className={`orderflow-tab-btn ${
+          className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "ice"
               ? "bg-cyan-400/15 text-cyan-200 border-cyan-400/45 shadow-[0_0_10px_rgba(34,211,238,0.18)]"
-              : "text-[#9db0d1]"
+              : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"
           }`}
         >
           <Snowflake className="w-3 h-3 shrink-0" />
-          <span>Ice</span>
+          <span>Icebergs</span>
         </button>
 
         <button
           id="sideTabDomBtn"
           aria-pressed={s.sideTab === "dom"}
           onClick={() => s.setSideTab("dom")}
-          className={`orderflow-tab-btn ${
+          className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "dom"
               ? "bg-sky-500/20 text-sky-200 border-sky-400/45 shadow-[0_0_10px_rgba(56,189,248,0.16)]"
-              : "text-[#9db0d1]"
+              : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"
           }`}
         >
           <BookOpen className="w-3 h-3 shrink-0" />
@@ -429,10 +425,10 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             s.setSideTab("whales");
             if (!s.whalesData) void loadWhales();
           }}
-          className={`orderflow-tab-btn ${
+          className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "whales"
               ? "bg-teal-400/15 text-teal-200 border-teal-400/45 shadow-[0_0_10px_rgba(0,245,212,0.16)]"
-              : "text-[#9db0d1]"
+              : "bg-white/[0.03] text-[#9db0d1] border-transparent hover:bg-white/[0.06]"
           }`}
         >
           <Radar className="w-3 h-3 shrink-0" />
@@ -447,29 +443,15 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             if (!s.sweepTiming) void loadSweepTiming();
             if (!s.sweepRadar) void loadSweepRadar();
           }}
-          className={`orderflow-tab-btn ${
+          className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "sweep"
               ? "bg-amber-400/20 text-amber-200 border-amber-400/50 shadow-[0_0_10px_rgba(251,191,36,0.18)]"
-              : "text-amber-200/85"
+              : "bg-white/[0.03] text-amber-200/85 border-transparent hover:bg-amber-400/10"
           }`}
           title="Multi-Asset Heatmap Sweep Predictor & Live Reverse Countdown Timer"
         >
           <Clock className="w-3 h-3 shrink-0 text-amber-300" />
           <span>Sweep</span>
-        </button>
-        <button
-          id="sideTabRiskBtn"
-          aria-pressed={s.sideTab === "risk"}
-          onClick={() => s.setSideTab("risk")}
-          className={`orderflow-tab-btn ${
-            s.sideTab === "risk"
-              ? "bg-emerald-400/20 text-emerald-200 border-emerald-400/50 shadow-[0_0_10px_rgba(16,185,129,0.18)]"
-              : "text-emerald-200/85"
-          }`}
-          title="Risk & Portfolio Layer — sizing, drawdown, circuit-breaker"
-        >
-          <ShieldCheck className="w-3 h-3 shrink-0 text-emerald-300" />
-          <span>Risk</span>
         </button>
       </div>
 
@@ -1472,8 +1454,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
 
       {/* PANEL 5: MULTI-ASSET LIQUIDATION SWEEP PREDICTOR & REVERSE COUNTDOWN TIMER */}
       {s.sideTab === "sweep" && <SweepRadarPanel chartCtrl={chartCtrl} />}
-      {s.sideTab === "risk" && <RiskPanel />}
-      {s.sideTab === "trade" && <TradeSignalsPanel onInspect={onInspectTradeSignal} onInspectWatch={onInspectTradeWatch} onInspectBosWatch={onInspectBosWatch} onInspectBosSignal={onInspectBosSignal} />}
+      {s.sideTab === "trade" && <TradeSignalsPanel onInspect={onInspectTradeSignal} onInspectWatch={onInspectTradeWatch} />}
 
       {/* Quick Footer Telemetry Strip */}
       <div className="px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0">

@@ -34,10 +34,9 @@ from exchange_feed.backtesting.fast_kernels import sim_1m_trades_nb
 from exchange_feed.backtesting.multi_asset_optimizer import SPLIT_2024_TS, compute_hac_stats
 from exchange_feed.backtesting.portfolio_engine import _load_funding_arrays, load_asset_tfs_cached
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
-from historical_data.paths import metrics_full_path, metrics_tail_path, report_path
 
-METRICS_FULL_PATH = metrics_full_path("BTCUSDT", DATA_DIR)
-REPORT_PATH = report_path("oi_vwap_sweep_report.json", DATA_DIR)
+METRICS_FULL_PATH = DATA_DIR / "BTCUSDT_metrics_5m_full.parquet"
+REPORT_PATH = DATA_DIR / "oi_vwap_sweep_report.json"
 PNG_PATH = Path(
     r"C:\Users\SIGMA\.gemini\antigravity\brain\4ed94c81-b1da-4868-8a7c-aec85386790d\oi_vwap_sweep_forensics.png"
 )
@@ -67,8 +66,7 @@ def _fetch_day_metrics(sym: str, d_str: str) -> pd.DataFrame | None:
 
 
 def ensure_full_metrics(sym: str = "BTCUSDT", start_d: date = date(2021, 12, 1)) -> pd.DataFrame:
-    out_p = metrics_full_path(sym, DATA_DIR)
-    write_p = metrics_full_path(sym, DATA_DIR, for_write=True)
+    out_p = DATA_DIR / f"{sym}_metrics_5m_full.parquet"
     if out_p.is_file() and out_p.stat().st_size > 100_000:
         df = pq.read_table(out_p).to_pandas()
         if len(df) > 20_000 and int(df["ts"].iloc[0]) >= 1_600_000_000:
@@ -96,7 +94,7 @@ def ensure_full_metrics(sym: str = "BTCUSDT", start_d: date = date(2021, 12, 1))
                 print(f"[metrics] {sym} Progress {done}/{len(days)} (valid days={len(frames)})", flush=True)
 
     # Merge tail from live metrics if present
-    tail_p = metrics_tail_path(sym, DATA_DIR)
+    tail_p = DATA_DIR / f"{sym}_metrics_5m.parquet"
     if tail_p.is_file():
         tdf = pq.read_table(tail_p).to_pandas()
         oi_col = "oi_btc" if "oi_btc" in tdf.columns else ("oi_coin" if "oi_coin" in tdf.columns else "sum_open_interest")
@@ -114,7 +112,7 @@ def ensure_full_metrics(sym: str = "BTCUSDT", start_d: date = date(2021, 12, 1))
         return pd.DataFrame(columns=["ts", "oi_coin", "oi_usd", "top_ls", "global_ls", "taker_ls"])
     full = pd.concat(frames, ignore_index=True).dropna(subset=["ts", "oi_coin"])
     full = full[full["ts"] >= 1_600_000_000].sort_values("ts").drop_duplicates("ts", keep="last").reset_index(drop=True)
-    pq.write_table(pa.Table.from_pandas(full, preserve_index=False), write_p, compression="zstd")
+    pq.write_table(pa.Table.from_pandas(full, preserve_index=False), out_p, compression="zstd")
     t0 = datetime.fromtimestamp(int(full["ts"].iloc[0]), tz=timezone.utc).strftime("%Y-%m-%d")
     t1 = datetime.fromtimestamp(int(full["ts"].iloc[-1]), tz=timezone.utc).strftime("%Y-%m-%d")
     print(f"[metrics] Saved {out_p.name}: {len(full):,} rows ({t0} -> {t1})", flush=True)

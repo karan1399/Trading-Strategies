@@ -63,7 +63,7 @@ export interface FpBarEntry {
 
 export interface FpSignal {
   i: number;
-  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv" | "lqb" | "krj";
+  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv" | "lqb";
   typeName: string;
   short: string;
   side: "buy" | "sell";
@@ -84,10 +84,6 @@ export interface FpSignal {
   ema89Aligned?: boolean;
   htfAligned?: boolean;
   grade?: "A+" | "A" | "B" | string;
-  probability?: number;
-  expectedR?: number;
-  longLiqZNeg?: number;
-  shortLiqZNeg?: number;
   vwapZ?: number;
   liqUsd?: number;
   liqZ?: number;
@@ -99,11 +95,6 @@ export interface FpSignal {
   sl?: number;
   tpVwap?: number;
   tp2r?: number;
-  beLevel?: number;
-  trailRule?: string;
-  linesHit?: string[];
-  rsi14?: number;
-  volRatio?: number;
   barsToBos?: number;
   setupMode?: string;
   signalTf?: string;
@@ -122,20 +113,10 @@ export interface FpSignal {
 
 export interface ActiveBosWatch {
   sym?: string;
-  t?: "lqb" | "krj";
   tf?: string;
   side: "buy" | "sell";
   grade: "A+" | "A" | "B" | string;
-  probability?: number;
-  expectedR?: number;
-  longLiqZNeg?: number;
-  shortLiqZNeg?: number;
   setupMode?: string;
-  beLevel?: number;
-  trailRule?: string;
-  linesHit?: string[];
-  rsi14?: number;
-  volRatio?: number;
   zWindow?: number;
   qvolZ?: number;
   spikeTs: number;

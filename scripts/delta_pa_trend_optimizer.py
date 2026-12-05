@@ -31,11 +31,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import simulate_shared_account
-from historical_data.paths import DELTA_DIR, delta_catalog_path, delta_ohlc_path, delta_report_path
 
-DATA_DIR = DELTA_DIR
-CATALOG_PATH = delta_catalog_path("delta_products_catalog.json", DATA_DIR)
-REPORT_JSON = delta_report_path("delta_pa_optimization_report.json", DATA_DIR, for_write=True)
+DATA_DIR = ROOT / "historical_data" / "delta_exchange"
+CATALOG_PATH = DATA_DIR / "delta_products_catalog.json"
+REPORT_JSON = DATA_DIR / "delta_pa_optimization_report.json"
 DELTA_FIT_TS = int(pd.Timestamp("2026-06-01", tz="UTC").timestamp())
 DELTA_OUTER_TS = int(pd.Timestamp("2026-12-01", tz="UTC").timestamp())
 ARTIFACT_PNG = Path(
@@ -441,8 +440,8 @@ def optimize_delta_symbol(
     prod: dict[str, Any], *, run_mc: bool = True, cost_stress_bps: float = 0.0,
 ) -> dict[str, Any] | None:
     sym = prod["symbol"]
-    p4 = delta_ohlc_path(sym, "4H", DATA_DIR)
-    p1 = delta_ohlc_path(sym, "1H", DATA_DIR)
+    p4 = DATA_DIR / "ohlc_4h" / f"{sym}.parquet"
+    p1 = DATA_DIR / "ohlc_1h" / f"{sym}.parquet"
     if not p4.is_file() or not p1.is_file():
         return None
     df4 = pq.read_table(p4).to_pandas().sort_values("timestamp").reset_index(drop=True)

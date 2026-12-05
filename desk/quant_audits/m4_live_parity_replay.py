@@ -29,11 +29,10 @@ from engine import m4_live_engine as m4
 from engine.unified_alpha_pilot import SymbolSpec, lots_for_risk, spec_from_fallback, spec_from_mt5
 from exchange_feed.backtesting.multi_asset_optimizer import compute_hac_stats
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import prop_mc_20k
-from historical_data.paths import BINANCE_DIR, m1_ohlc_path, orderflow_tf_path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CACHE_DIR = BINANCE_DIR / "4H"
+CACHE_DIR = ROOT / "exchange_feed" / "data" / "cache"
 DEFAULT_OUT = Path(__file__).resolve().with_name("m4_live_parity_results.json")
 
 
@@ -637,9 +636,9 @@ def load_live_market_inputs(
     # 1. Crypto cached bars + 1m intrabar tapes
     crypto_cache: dict[str, tuple[pd.DataFrame, pd.DataFrame, dict[tuple[str, str], dict[str, Any]]]] = {}
     for csym, ms in [("BTCUSDT", "BTCUSD.pi"), ("ETHUSDT", "ETHUSD.pi")]:
-        g2 = pd.read_parquet(orderflow_tf_path(csym, "2H", BINANCE_DIR))
-        g4 = pd.read_parquet(orderflow_tf_path(csym, "4H", BINANCE_DIR))
-        m1 = pd.read_parquet(m1_ohlc_path(csym, BINANCE_DIR))
+        g2 = pd.read_parquet(CACHE_DIR / f"{csym}_2h.parquet")
+        g4 = pd.read_parquet(CACHE_DIR / f"{csym}_4h.parquet")
+        m1 = pd.read_parquet(CACHE_DIR / f"{csym}_m1.parquet")
         tapes[ms] = PriceTape(
             ts=m1["bar_1m"].to_numpy(dtype=np.int64),
             high=m1["h"].to_numpy(dtype=float),

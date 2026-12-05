@@ -24,15 +24,6 @@ import pyarrow.parquet as pq
 
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.engines.coinglass_parity import _ladder_round, compute_cg_signals
-from historical_data.paths import (
-    agg_tail_path,
-    funding_path,
-    klines_path,
-    list_agg_monthly_files,
-    m1_ohlc_path,
-    meta_json_path,
-    orderflow_tf_path,
-)
 from strategies.core.fp_features import build_fp_context
 from strategies.core.indicators import rsi_wilder_arr
 from strategies.s02_rsi2_meanrev.strategy import signal_at as s02_signal_at
@@ -48,7 +39,7 @@ _FUND_CACHE: dict[str, tuple[int, int, np.ndarray, np.ndarray]] = {}
 
 def _load_funding_arrays(symbol: str = "BTCUSDT", data_dir: Path = DATA_DIR) -> tuple[np.ndarray, np.ndarray]:
     sym = symbol.upper()
-    fpath = funding_path(sym, data_dir)
+    fpath = data_dir / f"{sym}_funding_8h.parquet"
     if not fpath.is_file():
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
     st = fpath.stat()
@@ -184,11 +175,11 @@ def _build_tf_from_bucket_df(
 
 def _load_1y_tf_frames(symbol: str = "BTCUSDT", data_dir: Path = DATA_DIR, adaptive_tick: bool = True):
     sym = symbol.upper()
-    path = agg_tail_path(sym, data_dir)
+    path = data_dir / f"{sym}_agg_footprint.parquet"
     if not path.is_file():
         raise FileNotFoundError(f"Missing 1Y footprint parquet: {path}")
-    monthly_paths = list_agg_monthly_files(sym, data_dir)
-    f_path = funding_path(sym, data_dir)
+    monthly_paths = sorted(Path(p) for p in glob.glob(str(data_dir / "monthly" / f"{sym}_*.parquet")))
+    f_path = data_dir / f"{sym}_funding_8h.parquet"
     f_st = f_path.stat() if f_path.is_file() else None
     st = path.stat()
     key = (
@@ -233,37 +224,6 @@ def _load_1y_tf_frames(symbol: str = "BTCUSDT", data_dir: Path = DATA_DIR, adapt
     return g1, g2, g4, m1_ts, m1_o, m1_h, m1_l, m1_c
 
 
-def finish_tf_features_df(d: dict[str, Any] | pd.DataFrame) -> pd.DataFrame:
-    """Compute causal rolling technicals and order-flow ratios from aggregated TF footprint bars."""
-    gf = d.copy() if isinstance(d, pd.DataFrame) else pd.DataFrame(d)
-    gf = gf.sort_values("ts").drop_duplicates("ts", keep="last").reset_index(drop=True)
-    gf["delta"] = gf["bv"] - gf["sv"]
-    gf["d_pct"] = np.where(gf["v"] > 0, gf["delta"] / gf["v"] * 100.0, 0.0)
-    gf["avg_sz"] = np.where(gf["nt"] > 0, gf["v"] / gf["nt"], 0.0)
-    gf["avg_sz_rk"] = gf["avg_sz"].rolling(100).rank(pct=True)
-    gf["tr"] = np.maximum(
-        gf["h"] - gf["l"],
-        np.maximum((gf["h"] - gf["c"].shift(1)).abs(), (gf["l"] - gf["c"].shift(1)).abs()),
-    )
-    gf["atr"] = gf["tr"].rolling(20).mean()
-    gf["clv"] = np.where(
-        gf["h"] > gf["l"],
-        ((gf["c"] - gf["l"]) - (gf["h"] - gf["c"])) / (gf["h"] - gf["l"]),
-        0.0,
-    )
-    gf["ema89"] = gf["c"].ewm(span=89, adjust=False).mean()
-    gf["ema233"] = gf["c"].ewm(span=233, adjust=False).mean()
-    cvd = gf["delta"].cumsum()
-    gf["cvd_z24"] = (cvd - cvd.rolling(24).mean()) / cvd.rolling(24).std().replace(0, np.nan)
-    gf["vpin12"] = gf["delta"].abs().rolling(12).sum() / gf["v"].rolling(12).sum().replace(0, np.nan)
-    gf["vpin_rank"] = gf["vpin12"].rolling(100).rank(pct=True)
-    gf["vpm_rk"] = (gf["v"] / gf["dur_m"].clip(lower=1)).rolling(50).rank(pct=True)
-    vw = (gf["c"] * gf["v"]).rolling(48).sum() / gf["v"].rolling(48).sum().replace(0, np.nan)
-    sd = gf["c"].rolling(48).std().replace(0, np.nan)
-    gf["vwz48"] = (gf["c"] - vw) / sd
-    return gf
-
-
 def load_asset_tfs_cached(
     symbol: str,
     data_dir: Path = DATA_DIR,
@@ -273,13 +233,13 @@ def load_asset_tfs_cached(
     import pyarrow as pa
 
     sym = symbol.upper()
-    path = agg_tail_path(sym, data_dir)
-    k_path = klines_path(sym, "1M", data_dir)
-    monthly_paths = list_agg_monthly_files(sym, data_dir)
+    path = data_dir / f"{sym}_agg_footprint.parquet"
+    k_path = data_dir / f"{sym}_klines_1m.parquet"
+    monthly_paths = sorted(Path(p) for p in glob.glob(str(data_dir / "monthly" / f"{sym}_*.parquet")))
     if not monthly_paths and not path.is_file():
         raise FileNotFoundError(f"No footprint parquets found for {sym} in {data_dir}")
 
-    f_path = funding_path(sym, data_dir)
+    f_path = data_dir / f"{sym}_funding_8h.parquet"
     f_st = f_path.stat() if f_path.is_file() else None
     p_st = path.stat() if path.is_file() else None
     k_st = k_path.stat() if k_path.is_file() else None
@@ -295,14 +255,12 @@ def load_asset_tfs_cached(
         "adaptive": int(adaptive_tick),
         "ver": 3,
     }
-    meta_p = meta_json_path(sym, data_dir)
-    g2_p = orderflow_tf_path(sym, "2H", data_dir)
-    g4_p = orderflow_tf_path(sym, "4H", data_dir)
-    m1_p = m1_ohlc_path(sym, data_dir)
-    meta_write_p = meta_json_path(sym, data_dir, for_write=True)
-    g2_write_p = orderflow_tf_path(sym, "2H", data_dir, for_write=True)
-    g4_write_p = orderflow_tf_path(sym, "4H", data_dir, for_write=True)
-    m1_write_p = m1_ohlc_path(sym, data_dir, for_write=True)
+    cache_dir = data_dir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_p = cache_dir / f"{sym}_meta.json"
+    g2_p = cache_dir / f"{sym}_2h.parquet"
+    g4_p = cache_dir / f"{sym}_4h.parquet"
+    m1_p = cache_dir / f"{sym}_m1.parquet"
 
     hit = False
     if meta_p.is_file() and g2_p.is_file() and g4_p.is_file() and m1_p.is_file():
@@ -336,8 +294,38 @@ def load_asset_tfs_cached(
             max_workers=6,
         )
         m1_slim = pd.DataFrame(m1_d)
-        g2 = finish_tf_features_df(g2_d)
-        g4 = finish_tf_features_df(g4_d)
+
+        def _finish_tf(d: dict[str, Any]) -> pd.DataFrame:
+            gf = pd.DataFrame(d)
+            gf = gf.sort_values("ts").drop_duplicates("ts", keep="last").reset_index(drop=True)
+            gf["delta"] = gf["bv"] - gf["sv"]
+            gf["d_pct"] = np.where(gf["v"] > 0, gf["delta"] / gf["v"] * 100.0, 0.0)
+            gf["avg_sz"] = np.where(gf["nt"] > 0, gf["v"] / gf["nt"], 0.0)
+            gf["avg_sz_rk"] = gf["avg_sz"].rolling(100).rank(pct=True)
+            gf["tr"] = np.maximum(
+                gf["h"] - gf["l"],
+                np.maximum((gf["h"] - gf["c"].shift(1)).abs(), (gf["l"] - gf["c"].shift(1)).abs()),
+            )
+            gf["atr"] = gf["tr"].rolling(20).mean()
+            gf["clv"] = np.where(
+                gf["h"] > gf["l"],
+                ((gf["c"] - gf["l"]) - (gf["h"] - gf["c"])) / (gf["h"] - gf["l"]),
+                0.0,
+            )
+            gf["ema89"] = gf["c"].ewm(span=89, adjust=False).mean()
+            gf["ema233"] = gf["c"].ewm(span=233, adjust=False).mean()
+            cvd = gf["delta"].cumsum()
+            gf["cvd_z24"] = (cvd - cvd.rolling(24).mean()) / cvd.rolling(24).std().replace(0, np.nan)
+            gf["vpin12"] = gf["delta"].abs().rolling(12).sum() / gf["v"].rolling(12).sum().replace(0, np.nan)
+            gf["vpin_rank"] = gf["vpin12"].rolling(100).rank(pct=True)
+            gf["vpm_rk"] = (gf["v"] / gf["dur_m"].clip(lower=1)).rolling(50).rank(pct=True)
+            vw = (gf["c"] * gf["v"]).rolling(48).sum() / gf["v"].rolling(48).sum().replace(0, np.nan)
+            sd = gf["c"].rolling(48).std().replace(0, np.nan)
+            gf["vwz48"] = (gf["c"] - vw) / sd
+            return gf
+
+        g2 = _finish_tf(g2_d)
+        g4 = _finish_tf(g4_d)
         f_ts, f_rt = _load_funding_arrays(sym, data_dir=data_dir)
         if len(f_ts) > 0:
             idx_f = np.searchsorted(f_ts, g4["end_ts"].to_numpy(), side="right") - 1
@@ -348,10 +336,10 @@ def load_asset_tfs_cached(
         raise FileNotFoundError(f"Empty footprint data for {sym}")
 
     import json
-    pq.write_table(pa.Table.from_pandas(g2, preserve_index=False), g2_write_p, compression="snappy")
-    pq.write_table(pa.Table.from_pandas(g4, preserve_index=False), g4_write_p, compression="snappy")
-    pq.write_table(pa.Table.from_pandas(m1_slim, preserve_index=False), m1_write_p, compression="snappy")
-    meta_write_p.write_text(json.dumps(sig), encoding="utf-8")
+    pq.write_table(pa.Table.from_pandas(g2, preserve_index=False), g2_p, compression="snappy")
+    pq.write_table(pa.Table.from_pandas(g4, preserve_index=False), g4_p, compression="snappy")
+    pq.write_table(pa.Table.from_pandas(m1_slim, preserve_index=False), m1_p, compression="snappy")
+    meta_p.write_text(json.dumps(sig), encoding="utf-8")
     return (
         g2, g4,
         m1_slim["bar_1m"].to_numpy(dtype=np.int64),
@@ -365,8 +353,8 @@ def load_asset_tfs_cached(
 def _load_multiyear_frames(symbol: str = "BTCUSDT", data_dir: Path = DATA_DIR):
     """Load 2021-2026 seamless 1m order-flow + funding + 4H frame (falls back to agg_footprint if klines_1m missing)."""
     sym = symbol.upper()
-    k_path = klines_path(sym, "1M", data_dir)
-    a_path = agg_tail_path(sym, data_dir)
+    k_path = data_dir / f"{sym}_klines_1m.parquet"
+    a_path = data_dir / f"{sym}_agg_footprint.parquet"
     if not k_path.is_file():
         g1, g2, g4, m1_ts, m1_o, m1_h, m1_l, m1_c = _load_1y_tf_frames(sym, data_dir=data_dir)
         return g4, m1_ts, m1_o, m1_h, m1_l, m1_c

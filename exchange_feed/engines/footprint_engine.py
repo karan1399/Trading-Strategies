@@ -11,7 +11,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
-from historical_data.paths import agg_tail_path, list_agg_tail_symbols
 
 TF_SECONDS = {
     "1m": 60,
@@ -27,12 +26,7 @@ def list_datasets(data_dir: Path = DATA_DIR) -> list[str]:
     """List available footprint symbols in data_dir."""
     if not data_dir.is_dir():
         return []
-    syms = set(list_agg_tail_symbols(data_dir))
-    for sub in ("4H", "15M", "1H", "5M"):
-        d = data_dir / sub
-        if d.is_dir():
-            syms.update(p.stem for p in d.glob("*.parquet"))
-    return sorted(syms)
+    return sorted(p.name.replace("_agg_footprint.parquet", "") for p in data_dir.glob("*_agg_footprint.parquet"))
 
 
 def auto_row_size(df_1m: pd.DataFrame, timeframe: str) -> float:
@@ -85,7 +79,7 @@ def build_footprint_bars(
     data_dir: Path = DATA_DIR,
 ) -> dict[str, Any]:
     """Load fine-grained parquet and aggregate into Coinglass-style footprint bars."""
-    path = agg_tail_path(symbol, data_dir)
+    path = data_dir / f"{symbol}_agg_footprint.parquet"
     if not path.is_file():
         raise FileNotFoundError(f"Footprint parquet not found: {path}")
 

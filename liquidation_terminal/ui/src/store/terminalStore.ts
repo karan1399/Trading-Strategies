@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import {
-  ActiveBosWatch,
   BosRadarPayload,
   DeepTradeEvent,
   DomSnapshot,
@@ -60,7 +59,6 @@ export interface LayoutSnapshot {
   showVwap: boolean;
   showGex: boolean;
   showEmaRibbon: boolean;
-  showLiqZ: boolean;
   showFpDrawer: boolean;
   zenMode: boolean;
 }
@@ -149,17 +147,14 @@ export interface TerminalState {
   showVwap: boolean;
   showGex: boolean;
   showEmaRibbon: boolean;
-  showLiqZ: boolean;
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade" | "risk";
+  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade";
   tradeSpikeSignals: TradeSpikeSignal[];
   tradeSpikeWatches: LiquidationSpike[];
   tradeSpikeCoverage: TradeSpikeCoverage;
   tradeSpikeAlerts: { signal: TradeSpikeSignal; seenAt: number }[];
-  liveKissWatches: (ActiveBosWatch & { sym: string })[];
-  liveKissSignals: (FpSignal & { sym: string })[];
   dismissTradeSpikeAlert: (id: string) => void;
   tradeSpikeSound: boolean;
   selectedTradeSpikeId: string | null;
@@ -288,7 +283,7 @@ export interface TerminalState {
   setFpClusterMode: (m: FpClusterMode) => void;
   setFpTickMult: (mult: FpTickMult) => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
-  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showLiqZ" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
+  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
   setSideTab: (tab: TerminalState["sideTab"]) => void;
   setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live") => void;
   setDrawerTall: (tall: boolean) => void;
@@ -355,7 +350,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   showVwap: layoutDefault(true, "showVwap"),
   showGex: layoutDefault(true, "showGex"),
   showEmaRibbon: layoutDefault(true, "showEmaRibbon"),
-  showLiqZ: layoutDefault(true, "showLiqZ"),
   showFpDrawer: layoutDefault(true, "showFpDrawer"),
   zenMode: layoutDefault(false, "zenMode"),
 
@@ -364,8 +358,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   tradeSpikeWatches: [],
   tradeSpikeCoverage: { total: 0, ready: 0, pending: 0, delayed: 0, unavailable: 0 },
   tradeSpikeAlerts: [],
-  liveKissWatches: [],
-  liveKissSignals: [],
   dismissTradeSpikeAlert: (id) => {
     rememberDismissedTradeSpike(id);
     set((s) => ({ tradeSpikeAlerts: s.tradeSpikeAlerts.filter((alert) => alert.signal.id !== id) }));
@@ -429,7 +421,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   replayBarIdx: -1,
   customHudText: null,
 
-  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb", "krj"],
+  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb"],
   sigFilter: "all",
   sigSearch: "",
   wallFilter: "all",
@@ -590,7 +582,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       showProfile: s.showProfile, showKeyLevels: s.showKeyLevels, showSignals: s.showSignals,
       showIcebergs: s.showIcebergs, showWhaleOrders: s.showWhaleOrders, showSweepTimers: s.showSweepTimers,
       showVwap: s.showVwap, showGex: s.showGex, showEmaRibbon: s.showEmaRibbon,
-      showLiqZ: s.showLiqZ, showFpDrawer: s.showFpDrawer, zenMode: s.zenMode,
+      showFpDrawer: s.showFpDrawer, zenMode: s.zenMode,
     };
     try {
       localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));
@@ -896,7 +888,7 @@ const _LAYOUT_KEYS: (keyof LayoutSnapshot)[] = [
   "chartLabels", "chartType", "fpClusterMode", "fpTickMult", "fpShowVa", "fpShowImb",
   "fpShowFooterStats", "subMode", "showProfile", "showKeyLevels", "showSignals",
   "showIcebergs", "showWhaleOrders", "showSweepTimers", "showVwap", "showGex",
-  "showEmaRibbon", "showLiqZ", "showFpDrawer", "zenMode",
+  "showEmaRibbon", "showFpDrawer", "zenMode",
 ];
 useTerminalStore.subscribe((state, prev) => {
   let changed = false;
@@ -914,7 +906,6 @@ useTerminalStore.subscribe((state, prev) => {
       showProfile: state.showProfile, showKeyLevels: state.showKeyLevels, showSignals: state.showSignals,
       showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
       showVwap: state.showVwap, showGex: state.showGex, showEmaRibbon: state.showEmaRibbon,
-      showLiqZ: state.showLiqZ,
       showFpDrawer: state.showFpDrawer, zenMode: state.zenMode,
     };
     localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));

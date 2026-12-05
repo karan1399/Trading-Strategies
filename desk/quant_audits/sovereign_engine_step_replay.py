@@ -18,12 +18,11 @@ from engine import unified_alpha_pilot as pilot
 from engine.sovereign_challengers import challenger_signals
 from engine.unified_alpha_pilot import SymbolSpec
 from strategies.s08_vol_target_overlay.overlay import vol_target_risk_usd
-from historical_data.paths import BINANCE_DIR, orderflow_tf_path
 
 
 ROOT = sov.ROOT
 DATA = ROOT / "historical_data" / "mt5_parquet"
-CACHE = BINANCE_DIR / "4H"
+CACHE = ROOT / "exchange_feed" / "data" / "cache"
 SYMBOLS = {"BTCUSD.pi": "BTC", "ETHUSD.pi": "ETH", "USDJPY.pi": "USDJPY",
            "GAUUSD.pi": "GAUUSD", "US2000.p": "US2000"}
 EQUITY = 2501.80
@@ -104,7 +103,7 @@ def native(symbol, tf):
 
 
 def local_fp(symbol, tf):
-    return pd.read_parquet(orderflow_tf_path(symbol, tf, BINANCE_DIR))
+    return pd.read_parquet(CACHE / f"{symbol}_{tf}.parquet")
 
 
 def prepare(cfg):

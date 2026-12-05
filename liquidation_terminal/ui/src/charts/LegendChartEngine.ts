@@ -16,7 +16,6 @@ import {
 } from "../utils/formatters";
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
-import { computeLiqZScore, computeLiqZSeries, LiqZResult } from "../utils/liqZScore";
 
 declare const LightweightCharts: any;
 
@@ -82,7 +81,6 @@ const PILL_META: Record<string, { buyBg: string; sellBg: string; buyTxt: string;
   exh:  { buyBg: "rgba(56, 189, 248, 0.92)", sellBg: "rgba(244, 63, 94, 0.92)",  buyTxt: "Exh",  sellTxt: "Exh" },
   div:  { buyBg: "rgba(59, 130, 246, 0.92)", sellBg: "rgba(232, 121, 249, 0.92)", buyTxt: "Div",  sellTxt: "Div" },
   sdiv: { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(255, 59, 107, 0.95)",  buyTxt: "Bull SDiv", sellTxt: "Bear SDiv" },
-  krj:  { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(245, 158, 11, 0.95)",  buyTxt: "KRJ",       sellTxt: "KRJ" },
 };
 
 export interface HoverWallState {
@@ -109,10 +107,6 @@ export interface HoverHudPayload {
   ohlcHtml?: string;
   subLiqText?: string;
   fpSummary?: HoverFpSummary | null;
-  /** Index of the hovered candle within data.candles, or null when not hovering. */
-  hoverIdx?: number | null;
-  /** Liquidation Z-Score of the hovered candle (96-bar rolling window). */
-  liqZ?: LiqZResult | null;
 }
 
 export interface ChartController {
@@ -132,10 +126,9 @@ export function mountLegendCharts(
   onHoverWall: (w: HoverWallState) => void,
   onCrosshairHud: (h: HoverHudPayload | null) => void,
 ): ChartController {
-  const dcLayout = { background: { color: "#000000" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
+  const dcLayout = { background: { color: "#0b0e17" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
   const gridCol = "#1b2030";
-  // Grid removed — clean black chart (desk aesthetic).
-  const dcGrid = { vertLines: { visible: false }, horzLines: { visible: false } };
+  const dcGrid = { vertLines: { color: gridCol }, horzLines: { color: gridCol } };
   const borderCol = "#252a3b";
 
   const mainChart = LightweightCharts.createChart(mainEl, {
@@ -198,11 +191,6 @@ export function mountLegendCharts(
     color: "rgba(34, 197, 94, 0.68)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
   });
 
-  // Liquidation Z-Score strip is rendered as a Canvas2D overlay at the bottom of
-  // the main chart (see LiqZStripPrimitive). It must NOT be a real price
-  // scale: a custom priceScaleId creates an overlay price scale whose axis and
-  // minimumWidth displace the main price axis and time-scale right offset.
-
   const sweptLongSeries = subChart.addHistogramSeries({ color: "#00e5a8", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
   const sweptShortSeries = subChart.addHistogramSeries({ color: "#fb923c", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
   subChart.priceScale("liq").applyOptions({ visible: true, autoScale: true, scaleMargins: { top: 0.24, bottom: 0.12 } });
@@ -217,8 +205,6 @@ export function mountLegendCharts(
 
   let colHeatMap = new Map<number, [number, number][]>();
   let tsToIdx = new Map<number, number>();
-  /** Liquidation Z-Score series (time + z) rendered as the bottom Canvas2D overlay strip. */
-  let liqZData: { time: number; z: number }[] = [];
   const enginePriceLines: any[] = [];
   let syncingRange = false;
   let fpPanTimer = 0;
@@ -891,11 +877,10 @@ export function mountLegendCharts(
                     const pm = PILL_META[sig.t] || PILL_META.div;
                     const label = isBuy ? pm.buyTxt : pm.sellTxt;
                     const bgCol = isBuy ? pm.buyBg : pm.sellBg;
-                    ctx.font = `700 9.5px "JetBrains Mono", ui-monospace, monospace`;
-                    const pw = ctx.measureText(label).width + 14, ph = 17;
+                    const pw = ctx.measureText(label).width + 12, ph = 16;
                     const x0 = Math.max(4, Math.min(W - pw - 6, sx - pw / 2)), x1 = x0 + pw;
                     const boxes = isBuy ? botBoxes : topBoxes;
-                    let py = isBuy ? ay + 13 : ay - (hasDeltaHdr ? 27 : 13);
+                    let py = isBuy ? ay + 12 : ay - (hasDeltaHdr ? 26 : 12);
                     for (let st = 0; st < 4; st++) {
                       const hit = boxes.some((b) => !(x1 + 3 < b.x0 || x0 - 3 > b.x1) && Math.abs(b.y - py) < ph + 3);
                       if (!hit) break;
@@ -904,18 +889,9 @@ export function mountLegendCharts(
                     if (py < 12 || py > H - 12) continue;
                     boxes.push({ x0, x1, y: py });
                     usedBeamBoxes.push({ x0, x1, y: py, halfH: ph / 2 + 1 });
-                    // Modern pill: soft glow + subtle border + crisp label
-                    ctx.save();
-                    ctx.shadowColor = bgCol;
-                    ctx.shadowBlur = 8;
                     ctx.fillStyle = bgCol;
-                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.fill();
-                    ctx.restore();
-                    ctx.strokeStyle = "rgba(255,255,255,0.14)";
-                    ctx.lineWidth = 0.75;
-                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.stroke();
-                    ctx.fillStyle = "#0a0a0f";
-                    ctx.textAlign = "center";
+                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 4); ctx.fill();
+                    ctx.fillStyle = "#060913";
                     ctx.fillText(label, x0 + pw / 2, py + 0.5);
                   }
                   ctx.restore();
@@ -1429,80 +1405,7 @@ export function mountLegendCharts(
     }
   }
 
-  // Liquidation Z-Score strip — pure Canvas2D overlay drawn above the candles
-  // in the bottom band. Deliberately NOT a price scale: a custom priceScaleId
-  // would create an overlay price scale whose axis and minimumWidth displace
-  // the main price axis and the time-scale right offset (gaps / missing axis).
-  class LiqZStripPrimitive {
-    _chart: any = null;
-    attached({ chart }: any) { this._chart = chart; }
-    paneViews() {
-      const self = this;
-      return [{
-        zOrder() { return "top"; },
-        renderer() {
-          return {
-            draw(target: any) {
-              const s = useTerminalStore.getState();
-              if (!s.showLiqZ || !liqZData.length || !self._chart) return;
-              target.useMediaCoordinateSpace((scope: any) => {
-                const ctx: CanvasRenderingContext2D = scope.context;
-                const W: number = scope.mediaSize.width;
-                const H: number = scope.mediaSize.height;
-                const tsApi = self._chart.timeScale();
-                const stripH = Math.max(12, Math.min(22, Math.round(H * 0.13)));
-                const stripTop = H - stripH;
-                const zeroY = stripTop + stripH * 0.5;
-                const pxPerZ = (stripH * 0.5 - 3) / 4;
-                ctx.save();
-                ctx.fillStyle = "rgba(11, 14, 23, 0.78)";
-                ctx.fillRect(0, stripTop, W, stripH);
-                // ±2σ reference lines + zero baseline
-                for (const rz of [-2, 0, 2]) {
-                  const ry = zeroY - rz * pxPerZ;
-                  ctx.strokeStyle =
-                    rz === 0 ? "rgba(148,163,184,0.32)" : rz > 0 ? "rgba(255,59,107,0.45)" : "rgba(0,229,168,0.45)";
-                  ctx.lineWidth = 1;
-                  ctx.setLineDash(rz === 0 ? [] : [3, 3]);
-                  ctx.beginPath();
-                  ctx.moveTo(0, ry);
-                  ctx.lineTo(W, ry);
-                  ctx.stroke();
-                  ctx.setLineDash([]);
-                }
-                // histogram bars (sign-colored by |z|)
-                const visZ = tsApi.getVisibleLogicalRange();
-                const zBarW = Math.max(2, tsApi.width() / Math.max(6, visZ ? visZ.to - visZ.from : 140));
-                for (const z of liqZData) {
-                  const x = tsApi.timeToCoordinate(z.time);
-                  if (x === null || x < -zBarW || x > W + zBarW) continue;
-                  const h = Math.min(Math.abs(z.z) * pxPerZ, stripH * 0.5 - 3);
-                  if (h <= 0) continue;
-                  ctx.fillStyle =
-                    z.z >= 2 ? "rgba(255,59,107,0.85)"
-                      : z.z <= -2 ? "rgba(0,229,168,0.85)"
-                        : z.z >= 1 ? "rgba(251,146,60,0.7)"
-                          : z.z <= -1 ? "rgba(34,197,94,0.7)"
-                            : "rgba(148,163,184,0.45)";
-                  const top = z.z >= 0 ? zeroY - h : zeroY;
-                  ctx.fillRect(x - zBarW * 0.35, top, Math.max(1.5, zBarW * 0.7), h);
-                }
-                // strip label
-                ctx.fillStyle = "rgba(148,163,184,0.75)";
-                ctx.font = "600 9.5px \"JetBrains Mono\", ui-monospace, monospace";
-                ctx.textBaseline = "bottom";
-                ctx.fillText("LiqZ ±2σ", Math.max(4, W - 62), stripTop - 2);
-                ctx.restore();
-              });
-            },
-          };
-        },
-      }];
-    }
-  }
-
   candleSeries.attachPrimitive(new DeepChartsOverlayPrimitive());
-  candleSeries.attachPrimitive(new LiqZStripPrimitive());
 
   function resetAllScales(fitTime = false) {
     mainChart.priceScale("right").applyOptions({ autoScale: true, mode: 0 });
@@ -1636,27 +1539,22 @@ export function mountLegendCharts(
     const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
     if (s.showSignals && s.sigData?.signals) {
       for (const sig of s.sigData.signals as FpSignal[]) {
-        const isPlanSig = sig.t === "lqb" || sig.t === "krj";
-        const knownAt = isPlanSig ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
+        const knownAt = sig.t === "lqb" ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
         if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
-        if (!isPlanSig && visCount <= 135) continue;
+        if (sig.t !== "lqb" && visCount <= 135) continue;
         const isBuy = sig.side === "buy";
         const isLqb = sig.t === "lqb";
         const col = isLqb
           ? (isBuy ? "#00e5a8" : "#ff3b6b")
-          : sig.t === "krj"
-            ? "#f59e0b"
-            : !detailed ? undefined : sig.t === "fin"
-              ? (isBuy ? "#22d3ee" : "#a855f7")
-              : "#38bdf8";
+          : !detailed ? undefined : sig.t === "fin"
+            ? (isBuy ? "#22d3ee" : "#a855f7")
+            : "#38bdf8";
         const tfTag = sig.signalTf === "1h" ? "1H" : sig.signalTf === "15m" ? "15M" : "";
         const txt = isLqb
           ? detailed ? `${tfTag} BOS ${sig.grade || ""}`.trim() : sig.grade === "A+" ? "A+" : undefined
-          : sig.t === "krj"
-            ? detailed ? `${tfTag} KRJ ${sig.grade || ""}`.trim() : "KRJ"
-            : sig.t === "fin"
-              ? (isBuy ? "0xB" : "0xT")
-              : sig.short;
+          : sig.t === "fin"
+            ? (isBuy ? "0xB" : "0xT")
+            : sig.short;
         markers.push({
           time: sig.ts, position: isBuy ? "belowBar" : "aboveBar",
           color: col,
@@ -1794,9 +1692,6 @@ export function mountLegendCharts(
       vwapLowerSeries.setData(vw.lower1);
       vwapUpper2Series.setData(vw.upper2);
       vwapLower2Series.setData(vw.lower2);
-      // Liquidation Z-Score overlay strip (96-bar rolling window)
-      const zSeries = computeLiqZSeries(d.candles, 96);
-      liqZData = zSeries.map((z) => ({ time: z.time, z: z.z }));
       useTerminalStore.setState({
         lastEma89: e89.length ? e89[e89.length - 1].value : null,
         lastEma233: e233.length ? e233[e233.length - 1].value : null,
@@ -1871,11 +1766,12 @@ export function mountLegendCharts(
     if (st.heatPalette !== prev.heatPalette) {
       const isNeon = st.heatPalette === "neon";
       const isClassic = st.heatPalette === "classic";
-      const bgCol = "#000000";
+      const bgCol = isNeon ? "#000000" : isClassic ? "#060913" : dcLayout.background.color;
+      const grCol = isNeon ? "rgba(81, 47, 235, 0.08)" : gridCol;
       const bdCol = isNeon ? "rgba(81, 47, 235, 0.24)" : borderCol;
       const themeOpt = {
         layout: { background: { color: bgCol }, textColor: isNeon ? "#cbd5e1" : "#9db0d1" },
-        grid: { vertLines: { visible: false }, horzLines: { visible: false } },
+        grid: { vertLines: { color: grCol }, horzLines: { color: grCol } },
         timeScale: { borderColor: bdCol },
         rightPriceScale: { borderColor: bdCol },
       };
@@ -1977,8 +1873,6 @@ export function mountLegendCharts(
     let ohlcHtml: string | undefined;
     let subLiqText: string | undefined;
     let fpSummary: HoverFpSummary | null = null;
-    let hoverIdx: number | null = null;
-    let liqZ: LiqZResult | null = null;
     if (time) {
       const bar = param.seriesData?.get(candleSeries) || d.candles.find((c: any) => c.time === time);
       const fpB = s.fpData?.bars?.[String(time)];
@@ -2021,12 +1915,9 @@ export function mountLegendCharts(
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
         subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}`;
-        const foundIdx = d.candles.findIndex((c: any) => c.time === time);
-        hoverIdx = foundIdx;
-        liqZ = foundIdx >= 0 ? computeLiqZScore(d.candles, foundIdx) : null;
       }
     }
-    onCrosshairHud({ ohlcHtml, subLiqText, fpSummary, hoverIdx, liqZ });
+    onCrosshairHud({ ohlcHtml, subLiqText, fpSummary });
   });
 
   mainChart.subscribeClick((param: any) => {

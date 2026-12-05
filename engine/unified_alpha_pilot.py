@@ -634,8 +634,6 @@ def _ml_score_pilot_signal(
     bpath = Path(bpath_raw) if (bpath_raw and os.path.isabs(bpath_raw)) else (
         Path(ROOT) / bpath_raw if bpath_raw else FINAL_BUNDLE_PATH
     )
-    if not bpath.is_file() and FINAL_BUNDLE_PATH.is_file():
-        bpath = FINAL_BUNDLE_PATH
     if not bpath.is_file():
         return None
 

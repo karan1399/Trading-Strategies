@@ -760,9 +760,7 @@ def test_unified_arrays_preserves_cached_fp_columns():
     import pandas as pd
     from liquidation_terminal.engine.liq_fp_features import compute_unified_arrays
 
-    from historical_data.paths import orderflow_tf_path
-
-    p = orderflow_tf_path("BTCUSDT", "4H")
+    p = Path("historical_data/binance_footprint/cache/BTCUSDT_4h.parquet")
     df = pd.read_parquet(p).iloc[:320].reset_index(drop=True)
     bars = [
         {
@@ -1006,9 +1004,7 @@ def test_live_v3_candidate_eval_and_telemetry_feature_parity():
     from liquidation_terminal.engine.liq_fp_live_engine import evaluate_closed_candidates_v3
     from liquidation_terminal.engine.liq_fp_ml import load_ensemble_v3
 
-    from historical_data.paths import orderflow_tf_path
-
-    p = orderflow_tf_path("BTCUSDT", "4H")
+    p = Path("historical_data/binance_footprint/cache/BTCUSDT_4h.parquet")
     df = pd.read_parquet(p).iloc[:320].reset_index(drop=True)
     bars = [
         {

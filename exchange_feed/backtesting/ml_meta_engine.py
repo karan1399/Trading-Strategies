@@ -31,7 +31,6 @@ from sklearn.preprocessing import StandardScaler
 from exchange_feed.backtesting.multi_asset_optimizer import compute_hac_stats, evaluate_symbol_all_sleeves
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.data_pipeline.mt5_universe import CORE_12_ASSETS, load_mt5_contract_specs
-from historical_data.paths import agg_tail_path, model_path, orderflow_tf_path
 from strategies.core.fp_features import build_fp_context
 
 SEQ_LEN = 16
@@ -241,7 +240,7 @@ def build_ml_dataset(
         # Re-load or use 2H when present in cache via build_fp_context if needed
     # Also load 2H frames quickly from cache where available
     for sym in per_symbol:
-        g2_p = orderflow_tf_path(sym, "2H", DATA_DIR)
+        g2_p = DATA_DIR / "cache" / f"{sym}_2h.parquet"
         if g2_p.is_file():
             import pyarrow.parquet as pq
             g2 = pq.read_table(g2_p).to_pandas()
@@ -430,7 +429,7 @@ def run_ml_meta_exploration(
     import xgboost as xgb
 
     specs = load_mt5_contract_specs(DATA_DIR)
-    avail = [a["binance"] for a in CORE_12_ASSETS if agg_tail_path(a["binance"], DATA_DIR).is_file()]
+    avail = [a["binance"] for a in CORE_12_ASSETS if (DATA_DIR / f"{a['binance']}_agg_footprint.parquet").is_file()]
     if symbols:
         want = {s.upper() for s in symbols}
         avail = [s for s in avail if s in want]
@@ -817,8 +816,8 @@ def _fit_er_ensemble(
     }
 
 
-FINAL_BUNDLE_PATH = model_path("final_live_ml_bundle.pkl", DATA_DIR)
-FINAL_BLUEPRINT_PATH = model_path("final_live_blueprint.json", DATA_DIR)
+FINAL_BUNDLE_PATH = DATA_DIR / "final_live_ml_bundle.pkl"
+FINAL_BLUEPRINT_PATH = DATA_DIR / "final_live_blueprint.json"
 TIGHT_SPREAD_UNIVERSE = ["BTCUSDT", "ETHUSDT", "ZECUSDT", "BCHUSDT", "XAUUSDT", "XAGUSDT"]
 BLEND_TD_WEIGHTS = {
     "HuberLinear_ER": 0.10,
@@ -847,7 +846,7 @@ def run_ml_expected_r_exploration(
     warnings.filterwarnings("ignore", message="X does not have valid feature names")
 
     specs = load_mt5_contract_specs(DATA_DIR)
-    avail = [a["binance"] for a in CORE_12_ASSETS if agg_tail_path(a["binance"], DATA_DIR).is_file()]
+    avail = [a["binance"] for a in CORE_12_ASSETS if (DATA_DIR / f"{a['binance']}_agg_footprint.parquet").is_file()]
     if symbols:
         want = {s.upper() for s in symbols}
         avail = [s for s in avail if s in want]
@@ -1208,7 +1207,7 @@ def train_and_save_final_live_ml(
     warnings.filterwarnings("ignore", message="X does not have valid feature names")
 
     specs = load_mt5_contract_specs(data_dir)
-    avail = [s for s in TIGHT_SPREAD_UNIVERSE if agg_tail_path(s, data_dir).is_file()]
+    avail = [s for s in TIGHT_SPREAD_UNIVERSE if (data_dir / f"{s}_agg_footprint.parquet").is_file()]
     per_symbol = {s: evaluate_symbol_all_sleeves(s, data_dir, cost_mode, specs) for s in avail}
     # Derive Per-Asset All-13 Optimal Recipes directly for the tight-spread universe
     per_asset_opt = optimize_per_asset_strict_is_oos(per_symbol, data_dir=data_dir, cost_mode=cost_mode, specs_map=specs, mc_runs=2000)
@@ -1312,7 +1311,7 @@ def train_and_save_final_live_ml(
         "ml_walkforward_oos": cv_td,
         "ml_walkforward_opt13_oos": cv_opt13_td,
         "venue_routing": mt5_routing,
-        "bundle_path": str(model_path("final_live_ml_bundle.pkl", data_dir, for_write=True)),
+        "bundle_path": str(FINAL_BUNDLE_PATH),
     }
 
     if save_bundle:
@@ -1333,11 +1332,9 @@ def train_and_save_final_live_ml(
             "trained_ts": now_ts,
             "n_trades": int(closed_mask.sum()),
         }
-        b_out_p = model_path("final_live_ml_bundle.pkl", data_dir, for_write=True)
-        bp_out_p = model_path("final_live_blueprint.json", data_dir, for_write=True)
-        with open(b_out_p, "wb") as bf:
+        with open(FINAL_BUNDLE_PATH, "wb") as bf:
             pickle.dump(bundle_out, bf)
-        bp_out_p.write_text(json.dumps(blueprint, indent=2), encoding="utf-8")
+        FINAL_BLUEPRINT_PATH.write_text(json.dumps(blueprint, indent=2), encoding="utf-8")
         _BUNDLE_CACHE["mtime"] = None
     return blueprint
 
@@ -1352,7 +1349,7 @@ def evaluate_live_mt5_signals(
     import time
 
     specs = load_mt5_contract_specs(data_dir)
-    target_syms = [s.upper() for s in (symbols or TIGHT_SPREAD_UNIVERSE) if agg_tail_path(s.upper(), data_dir).is_file()]
+    target_syms = [s.upper() for s in (symbols or TIGHT_SPREAD_UNIVERSE) if (data_dir / f"{s.upper()}_agg_footprint.parquet").is_file()]
     per_symbol = {s: evaluate_symbol_all_sleeves(s, data_dir, "mt5", specs) for s in target_syms}
 
     # Build BTC reference for cross-asset features

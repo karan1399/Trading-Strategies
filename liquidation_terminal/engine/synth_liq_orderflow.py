@@ -30,7 +30,6 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from . import LGB_PREDICT_LOCK
-from historical_data.paths import klines_path, metrics_full_path
 import pandas as pd
 from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import spearmanr
@@ -882,7 +881,7 @@ def train_and_calibrate_asset(
 
     k1_frames = []
     for p in (
-        klines_path(sym_pair, "1M"),
+        REPO_ROOT / "historical_data" / "binance_footprint" / f"{sym_pair}_klines_1m.parquet",
         REPO_ROOT / "engine" / "data" / "live_cache" / f"{sym_pair}_1m_live.parquet",
     ):
         if p.exists():
@@ -892,7 +891,7 @@ def train_and_calibrate_asset(
         if k1_frames else None
     )
 
-    m5_path = metrics_full_path(sym_pair)
+    m5_path = REPO_ROOT / "historical_data" / "binance_footprint" / f"{sym_pair}_metrics_5m_full.parquet"
     m5f = pd.read_parquet(m5_path).sort_values("ts").reset_index(drop=True) if m5_path.exists() else None
 
     tf_models: dict[str, Any] = {}

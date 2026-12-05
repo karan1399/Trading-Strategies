@@ -17,11 +17,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from liquidation_terminal.engine.liq_fp_ml import _sim_be15_tp3_v3_fast, _sim_chandelier_1m_trade
-from historical_data.paths import BINANCE_DIR, klines_path
 
 DB_DIR = REPO_ROOT / "data" / "orderflow_liq_db"
-BINANCE_FP_DIR = BINANCE_DIR
-LIVE_CACHE_DIR = REPO_ROOT / "engine" / "data" / "live_cache"
+BINANCE_FP_DIR = REPO_ROOT / "historical_data" / "binance_footprint"
+LIVE_CACHE_DIR = REPO_ROOT / "historical_data" / "binance_footprint" / "cache"
 REPORT_PATH = REPO_ROOT / "liquidation_terminal" / "reports" / "liq_htf_mr_360_summary.json"
 DEFAULT_CHART_PATH = REPO_ROOT / "liquidation_terminal" / "reports" / "liq_htf_mr_360_diagnostics.png"
 
@@ -37,7 +36,7 @@ def _load_1m_arrays(sym: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     pair = f"{sym.upper()}USDT"
     paths = [
         p for p in (
-            klines_path(pair, "1M", BINANCE_FP_DIR),
+            BINANCE_FP_DIR / f"{pair}_klines_1m.parquet",
             LIVE_CACHE_DIR / f"{pair}_1m_live.parquet",
         ) if p.exists()
     ]

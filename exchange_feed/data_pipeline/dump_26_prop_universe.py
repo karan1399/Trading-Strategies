@@ -22,9 +22,8 @@ from exchange_feed.backtesting.portfolio_engine import load_asset_tfs_cached
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR, dump_binance_footprint
 from exchange_feed.data_pipeline.history_dumper import run_history_dump
 from exchange_feed.data_pipeline.vision_backfill import run_backfill
-from historical_data.paths import agg_tail_path, mt5_cross_check_path, orderflow_tf_path, spec_path
 
-SPECS_26_PATH = spec_path("prop26_contract_specs.json", DATA_DIR)
+SPECS_26_PATH = DATA_DIR / "prop26_contract_specs.json"
 
 # 20 Liquid Crypto (uniform 2021-01..2026-11) + 6 Binance FAPI Commodities
 UNIVERSE_26: tuple[dict[str, Any], ...] = (
@@ -116,9 +115,9 @@ def snapshot_26_mt5_specs() -> dict[str, dict[str, Any]]:
                 if rates is not None and len(rates) > 0:
                     df_m = pd.DataFrame(rates).rename(columns={"time": "ts", "open": "o", "high": "h", "low": "l", "close": "c", "tick_volume": "v"})
                     df_m = df_m[["ts", "o", "h", "l", "c", "v"]].sort_values("ts").reset_index(drop=True)
-                    pq.write_table(pa.Table.from_pandas(df_m, preserve_index=False), mt5_cross_check_path(bn, DATA_DIR, for_write=True), compression="snappy")
+                    pq.write_table(pa.Table.from_pandas(df_m, preserve_index=False), DATA_DIR / f"{bn}_mt5_h4.parquet", compression="snappy")
                     print(f"[specs] Exported {bn} MT5 H4 cross-check: {len(df_m)} bars", flush=True)
-        spec_path("prop26_contract_specs.json", DATA_DIR, for_write=True).write_text(json.dumps(specs, indent=2), encoding="utf-8")
+        SPECS_26_PATH.write_text(json.dumps(specs, indent=2), encoding="utf-8")
     finally:
         mt5.shutdown()
     return specs
@@ -138,8 +137,8 @@ def dump_all_26(
         sym = row["binance"]
         if symbols_filter and sym not in symbols_filter:
             continue
-        cache_4h = orderflow_tf_path(sym, "4H", DATA_DIR)
-        agg_p = agg_tail_path(sym, DATA_DIR)
+        cache_4h = DATA_DIR / "cache" / f"{sym}_4h.parquet"
+        agg_p = DATA_DIR / f"{sym}_agg_footprint.parquet"
         if only_missing and cache_4h.is_file() and agg_p.is_file() and cache_4h.stat().st_size > 50_000:
             results[sym] = "CACHED"
             print(f"[dump26] {sym:10s} -> already cached ({cache_4h.stat().st_size/1e6:.2f}MB), skipping dump", flush=True)

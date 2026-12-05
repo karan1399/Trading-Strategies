@@ -119,16 +119,7 @@ TF_SEC_TO_NAME = {v: k for k, v in TF_SEC_BY_NAME.items()}
 BINANCE_ITV_BY_SEC = {900: "15m", 3600: "1h", 7200: "2h", 14400: "4h", 86400: "1d"}
 DEFAULT_STATE_PATH = ROOT / "engine" / "data" / "liq_fp_live_state.json"
 DEFAULT_INTERLOCK_DIR = ROOT / "desk" / "events"
-from historical_data.paths import (  # noqa: E402
-    BINANCE_DIR,
-    agg_tail_path,
-    funding_path,
-    klines_path,
-    metrics_full_path,
-    orderflow_tf_path,
-)
-
-BINANCE_FP_DIR = BINANCE_DIR
+BINANCE_FP_DIR = ROOT / "historical_data" / "binance_footprint"
 FAPI_BASE = "https://fapi.binance.com"
 
 # Focused 4-asset universe (BTC, ETH, SOL, XAU) per user directive
@@ -972,15 +963,13 @@ def fetch_closed_tf_bars_and_oi(
     cutoff = int(now_ts if now_ts is not None else time.time())
     itv = BINANCE_ITV_BY_SEC.get(tf_sec, "4h")
     con = duckdb.connect()
-    kf = klines_path(bsym, "1M", BINANCE_FP_DIR)
-    af = agg_tail_path(bsym, BINANCE_FP_DIR)
-    mf = metrics_full_path(bsym, BINANCE_FP_DIR)
-    ff = funding_path(bsym, BINANCE_FP_DIR)
+    kf = BINANCE_FP_DIR / f"{bsym}_klines_1m.parquet"
+    af = BINANCE_FP_DIR / f"{bsym}_agg_footprint.parquet"
+    mf = BINANCE_FP_DIR / f"{bsym}_metrics_5m_full.parquet"
+    ff = BINANCE_FP_DIR / f"{bsym}_funding_8h.parquet"
 
     bars_map: dict[int, dict[str, Any]] = {}
-    tf_tag = {300: "5M", 900: "15M", 3600: "1H", 7200: "2H", 14400: "4H"}.get(tf_sec, "4H")
-    cache_fp = orderflow_tf_path(bsym, tf_tag, BINANCE_FP_DIR)
-    cache_4h_fp = orderflow_tf_path(bsym, "4H", BINANCE_FP_DIR)
+    cache_fp = BINANCE_FP_DIR / "cache" / f"{bsym}_{'2h' if tf_sec == 7200 else '4h'}.parquet"
     max_t_pq = 0
     if kf.exists():
         max_t_pq = int(con.execute(f'SELECT MAX(bar_1m) FROM "{kf}"').fetchone()[0] or 0)
@@ -1012,8 +1001,8 @@ def fetch_closed_tf_bars_and_oi(
                 "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
             }
 
-    # Overlay CoinGlass Footprint cached features (5M/15M/1H/2H/4H) cleanly for exact train/live alignment
-    if tf_sec in (300, 900, 3600, 7200, 14400) and cache_fp.exists():
+    # Overlay CoinGlass Footprint cached features (4H/2H) cleanly for exact train/live alignment
+    if tf_sec in (7200, 14400) and cache_fp.exists():
         try:
             fp_cols = (
                 "poc, zero_top, zero_bot, buy_imb, sell_imb, cg_abs_b, cg_abs_s, cg_div_b, cg_div_s, "
@@ -1044,14 +1033,14 @@ def fetch_closed_tf_bars_and_oi(
                 bars_map[bt] = cur
         except Exception:
             pass
-    elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_4h_fp.exists():
+    elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_fp.exists():
         # Synthesize HTF (e.g. D1 = 86400s) from tracked 4H footprint cache when 1m parquet is absent
         try:
             drows = con.execute(f"""
                 SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
                        FIRST(o ORDER BY ts), MAX(h), MIN(l), LAST(c ORDER BY ts),
                        SUM(v * c), SUM(v), SUM(bv)
-                FROM "{cache_4h_fp}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
+                FROM "{cache_fp}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
             """).fetchall()
             for r in drows:
                 bts = int(r[0])

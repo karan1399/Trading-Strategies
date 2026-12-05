@@ -58,7 +58,6 @@ from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import pro
 from exchange_feed.backtesting.multi_asset_optimizer import compute_hac_stats, evaluate_symbol_all_sleeves
 from exchange_feed.backtesting.portfolio_engine import _dsr_pct, load_asset_tfs_cached
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
-from historical_data.paths import agg_tail_path, orderflow_tf_path
 from exchange_feed.data_pipeline.mt5_universe import load_mt5_contract_specs
 from strategies.core.fp_features import build_fp_context
 from strategies.s08_vol_target_overlay.overlay import vol_of_conviction_risk_usd, vol_target_risk_usd
@@ -389,7 +388,7 @@ def _build_purged_wf_ml_predictions(trades: list[dict[str, Any]]) -> dict[str, t
     specs_fp = load_mt5_contract_specs(DATA_DIR)
     fp_syms_needed = sorted({t["fp_sym"] for t in trades if t.get("fp_sym")})
     train_syms = ["BTCUSDT", "ETHUSDT", "XAUUSDT", "XAGUSDT", "BCHUSDT", "ZECUSDT"]
-    avail_train = [s for s in train_syms if agg_tail_path(s, DATA_DIR).is_file()]
+    avail_train = [s for s in train_syms if (DATA_DIR / f"{s}_agg_footprint.parquet").is_file()]
     per_symbol = {s: evaluate_symbol_all_sleeves(s, DATA_DIR, "mt5", specs_fp) for s in avail_train}
 
     x_df, x_seq, meta_df, feat_names = build_ml_dataset(per_symbol)
@@ -406,11 +405,11 @@ def _build_purged_wf_ml_predictions(trades: list[dict[str, Any]]) -> dict[str, t
         if s in per_symbol:
             g4 = per_symbol[s]["g4"]
         else:
-            g4_p = orderflow_tf_path(s, "4H", DATA_DIR)
+            g4_p = DATA_DIR / "cache" / f"{s}_4h.parquet"
             g4 = pd.read_parquet(g4_p) if g4_p.is_file() else None
         if g4 is not None and not g4.empty:
             fa_map[(s, 4)] = _precompute_tf_feature_arrays(g4, build_fp_context(g4), btc_ref)
-        g2_p = orderflow_tf_path(s, "2H", DATA_DIR)
+        g2_p = DATA_DIR / "cache" / f"{s}_2h.parquet"
         if g2_p.is_file():
             g2 = pd.read_parquet(g2_p)
             if not g2.empty:
@@ -827,9 +826,8 @@ def run_sovereign_hybrid_audit(
         if (ms, row["side"], int(row["ts_in"]) // 14400) in seen_m4_keys:
             continue
         sym_bin = str(row["symbol"])
-        g4_p = orderflow_tf_path(sym_bin, "4H", DATA_DIR)
-        if sym_bin not in s08_g4_cache and g4_p.is_file():
-            s08_g4_cache[sym_bin] = pd.read_parquet(g4_p)
+        if sym_bin not in s08_g4_cache and (DATA_DIR / "cache" / f"{sym_bin}_4h.parquet").is_file():
+            s08_g4_cache[sym_bin] = pd.read_parquet(DATA_DIR / "cache" / f"{sym_bin}_4h.parquet")
         g4 = s08_g4_cache.get(sym_bin)
         bi = int(row.get("bar_i", -1) or -1)
         v_mult = 1.0

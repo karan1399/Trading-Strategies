@@ -31,9 +31,9 @@ import {
   refreshLiveStats,
 } from "./services/wsManager";
 import { useTerminalStore } from "./store/terminalStore";
-import { ActiveBosWatch, FpSignal, isFxSym } from "./types/terminal";
+import { isFxSym } from "./types/terminal";
 import { bosConfirmedAt, displayedBosPlan } from "./utils/bosPlan";
-import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, TradeSpikeSignal, spikePolarity } from "./utils/liquidationSpikeSignal";
+import { LiquidationSpike, SPIKE_BAR_SECONDS, TradeSpikeSignal } from "./utils/liquidationSpikeSignal";
 import {
   computeLiveZoneCountdownSec,
   fmtPx,
@@ -160,53 +160,6 @@ export const App: React.FC = () => {
     }
     closeOrderFlow();
   }, [closeOrderFlow, focusTradeWatch]);
-  const inspectBosWatch = useCallback((watch: ActiveBosWatch) => {
-    const state = useTerminalStore.getState();
-    const isKiss = watch.t === "krj";
-    const bosTf = watch.tf || (watch.setupMode === "KISS_1H" ? "1h" : "15m");
-    const bosSym = watch.sym || state.sym;
-    if (state.sym !== bosSym) state.setSym(bosSym);
-    if (state.tf !== bosTf) state.setTf(bosTf);
-    const sideLbl = watch.side === "buy" ? "LONG" : "SHORT";
-    const modeLbl = watch.setupMode === "COUNTER_1H" ? "1H COUNTER" : watch.setupMode === "KISS_1H" ? "1H KISS" : watch.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
-    const leftLbl = isKiss ? `${watch.barsRemaining}m left` : `${watch.barsRemaining} bars left`;
-    const hud = `${isKiss ? "KISS WATCH" : "BOS WATCH"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${watch.grade} · Close ${watch.side === "buy" ? ">" : "<"} ${fmtPx(watch.watchLevel)} · ${leftLbl}`;
-    useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
-    const after = useTerminalStore.getState();
-    const candles = after.data?.candles || [];
-    if (candles.length) {
-      chartCtrlRef.current?.focusRange(
-        Math.max(candles[0].time, watch.spikeTs - 26 * 3600),
-        Math.min(candles[candles.length - 1].time, watch.spikeTs + 26 * 3600),
-      );
-    }
-    closeOrderFlow();
-  }, [closeOrderFlow]);
-  const inspectBosSignal = useCallback((sig: FpSignal) => {
-    const state = useTerminalStore.getState();
-    const bosTf = sig.signalTf || "15m";
-    const bosSym = (sig as FpSignal & { sym?: string }).sym || state.sym;
-    if (state.sym !== bosSym) state.setSym(bosSym);
-    if (state.tf !== bosTf) state.setTf(bosTf);
-    const daysOld = (Date.now() / 1000 - (sig.causalConfirmTs || sig.ts)) / 86_400;
-    const needWin = daysOld < 6 ? "7d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
-    const sideLbl = sig.side === "buy" ? "LONG" : "SHORT";
-    const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
-    const planTag = sig.t === "krj" ? `Trail ${sig.trailRule || "BE@1R · 2.5xATR"}` : `2R ${fmtPx(sig.tp2r)}`;
-    const hud = `${sig.t === "krj" ? "KISS REJECT" : "BOS CONFIRM"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${sig.grade || "B"} · Entry ${fmtPx(sig.retestEntry)} · ${planTag}`;
-    useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
-    const after = useTerminalStore.getState();
-    const candles = after.data?.candles || [];
-    const focusTs = sig.causalConfirmTs || sig.ts;
-    if (candles.length) {
-      chartCtrlRef.current?.focusRange(
-        Math.max(candles[0].time, focusTs - 26 * 3600),
-        Math.min(candles[candles.length - 1].time, focusTs + 26 * 3600),
-      );
-    }
-    if (after.win !== needWin) after.setWin(needWin);
-    closeOrderFlow();
-  }, [closeOrderFlow]);
 
   useEffect(() => monitorTradeSpikes(), []);
   useEffect(() => {
@@ -506,7 +459,7 @@ export const App: React.FC = () => {
 
   return (
     <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`}>
-      {!s.zenMode && <><WorkspaceHeader /><MarketOverview hoverHud={hoverHud} /></>}
+      {!s.zenMode && <><WorkspaceHeader /><MarketOverview /></>}
       <div className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}>
         <main className="chart-panel" aria-label="Market chart workspace">
           <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} onShowTradeSignals={showTradeSignals} />
@@ -519,14 +472,6 @@ export const App: React.FC = () => {
                 <span className="truncate text-[#eef4ff]" dangerouslySetInnerHTML={{ __html: hoverHud.ohlcHtml }} />
               ) : (
                 <span className="truncate text-[#9db0d1]">{s.customHudText || defaultHudSummary}</span>
-              )}
-              {hoverHud?.liqZ != null && (
-                <span
-                  className={`hud-chip ${Math.abs(hoverHud.liqZ.z) >= 2 ? (hoverHud.liqZ.z >= 0 ? "text-[#ff3b6b] border-[#ff3b6b]/30" : "text-[#00e5a8] border-[#00e5a8]/30") : Math.abs(hoverHud.liqZ.z) >= 1 ? "text-amber-200 border-amber-400/35" : "text-[#9db0d1] border-[#9db0d1]/30"}`}
-                  title={`Liquidation Z-Score: ${hoverHud.liqZ.z >= 0 ? "+" : ""}${hoverHud.liqZ.z.toFixed(2)}σ over ${hoverHud.liqZ.window} prior bars · ${fmtUsd(hoverHud.liqZ.cur)} total liquidation`}
-                >
-                  LiqZ {hoverHud.liqZ.z >= 0 ? "+" : ""}{hoverHud.liqZ.z.toFixed(2)}σ
-                </span>
               )}
               {hoverHud?.fpSummary && (
                 <div className="hidden md:inline-flex items-center gap-1 flex-wrap">
@@ -650,19 +595,18 @@ export const App: React.FC = () => {
             <details className="bos-plan" key={`${s.sym}:${bosPlan.ts}:${bosPlan.side}`}>
               <summary aria-label="Break of structure setup details">
                 <span className={`bos-grade ${legacyFxPlan ? "tone-warm" : bosPlan.side === "buy" ? "tone-up" : "tone-down"}`}>{bosPlan.grade} {bosPlan.side === "buy" ? "Long" : "Short"}</span>
-                <strong>{(bosPlan.signalTf || s.tf).toUpperCase()} {bosPlan.t === "krj" ? "KISS" : "BOS"}</strong>
-                {legacyFxPlan && bosPlan.t !== "krj" && <span className="tone-warm">Legacy FX estimate</span>}
-                <span className="bos-level">{bosPlan.t === "krj" ? "Entry" : "Retest"} <b>{planPx(bosPlan.retestEntry)}</b></span>
+                <strong>{(bosPlan.signalTf || s.tf).toUpperCase()} BOS</strong>
+                {legacyFxPlan && <span className="tone-warm">Legacy FX estimate</span>}
+                <span className="bos-level">Retest <b>{planPx(bosPlan.retestEntry)}</b></span>
                 <span className="bos-level">Stop <b className="tone-down">{planPx(bosPlan.sl)}</b></span>
-                <span className="bos-level">{bosPlan.t === "krj" ? "Trail" : "2R"} <b className="tone-up">{bosPlan.t === "krj" ? (bosPlan.trailRule || "BE@1R · 2.5xATR") : planPx(bosPlan.tp2r)}</b></span>
+                <span className="bos-level">2R <b className="tone-up">{planPx(bosPlan.tp2r)}</b></span>
                 <span className="bos-open-label">Details</span>
               </summary>
               <div className="bos-plan-details">
-                <span>{bosPlan.setupMode === "COUNTER_1H" ? "Counter-trend reversal" : bosPlan.setupMode === "KISS_1H" || bosPlan.setupMode === "KISS_15M" ? `VWAP/EMA Kiss & Reject (${(bosPlan.linesHit || []).join("+") || "EMA"})` : bosPlan.setupMode === "TREND_PB_15M" ? "Trend pullback" : "Trend squeeze"}</span>
-                {bosPlan.t === "krj" && bosPlan.rsi14 != null && <span>RSI(14) <b>{bosPlan.rsi14.toFixed(1)}</b> · Vol <b>{bosPlan.volRatio ?? "--"}x</b></span>}
+                <span>{bosPlan.setupMode === "COUNTER_1H" ? "Counter-trend reversal" : bosPlan.setupMode === "TREND_PB_15M" ? "Trend pullback" : "Trend squeeze"}</span>
                 {bosPlan.vwapZ != null && <span>VWAP stretch <b>{bosPlan.vwapZ.toFixed(2)}σ</b></span>}
                 {bosPlan.liqZ != null && <span>Liquidity score <b>{bosPlan.liqZ.toFixed(2)}</b></span>}
-                <span>{bosPlan.t === "krj" ? "BE @ 1R -> 2.5x ATR Chandelier" : legacyFxPlan ? "Historical heatmap input" : isFxSym(s.sym) ? "FX stop-pool estimate" : "Liquidation estimate"}</span>
+                <span>{legacyFxPlan ? "Historical heatmap input" : isFxSym(s.sym) ? "FX stop-pool estimate" : "Liquidation estimate"}</span>
                 <span>Confirmed {new Date(bosConfirmedAt(bosPlan, (s.data?.barMinutes || 15) * 60) * 1000).toISOString().slice(11, 16)} UTC</span>
                 <span>Retest fill unverified</span>
               </div>
@@ -743,50 +687,40 @@ export const App: React.FC = () => {
             {/* Level Hit & Live Trade Signal Popups */}
             <div
               id="hitToastContainer"
-              className="absolute right-16 top-2 z-30 flex flex-col gap-1.5 max-w-[276px]"
+              className="absolute right-24 top-3 z-30 flex flex-col gap-1.5 max-w-[325px]"
             >
-              {s.tradeSpikeAlerts.map(({ signal }) => {
-                const pol = spikePolarity(signal.side);
-                return (
-                  <div
-                    key={`spike:${signal.id}`}
-                    className={`trade-spike-popup ${signal.side === "long" ? "is-long" : "is-short"}`}
-                    role="alert"
+              {s.tradeSpikeAlerts.map(({ signal }) => (
+                <div
+                  key={`spike:${signal.id}`}
+                  className={`trade-spike-popup ${signal.side === "long" ? "is-long" : "is-short"}`}
+                  role="alert"
+                >
+                  <button
+                    type="button"
+                    className="trade-spike-popup-main"
+                    onClick={() => {
+                      inspectTradeSpike(signal);
+                      s.dismissTradeSpikeAlert(signal.id);
+                    }}
                   >
-                    <button
-                      type="button"
-                      className="trade-spike-popup-main"
-                      onClick={() => {
-                        inspectTradeSpike(signal);
-                        s.dismissTradeSpikeAlert(signal.id);
-                      }}
-                    >
-                      <div className="trade-spike-popup-title">
-                        <Radio size={12} aria-hidden="true" />
-                        <span className="trade-spike-popup-sym">{signal.sym}</span>
-                        <span className={`trade-spike-popup-pol is-${pol}`}>{POLARITY_LABEL[pol]}</span>
-                        <span className="trade-spike-popup-dir">{signal.side === "long" ? "Long-Liq" : "Short-Liq"} Break</span>
-                      </div>
-                      <div className="trade-spike-popup-sub">
-                        <span className="trade-spike-popup-time">{formatPopupUtc(signal.confirmedAt)}</span>
-                        <span className="trade-spike-popup-sep">·</span>
-                        <span>Spike {fmtUsd(signal.liquidationUsd)}</span>
-                        <span className="trade-spike-popup-sep">·</span>
-                        <span>Break {fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)}</span>
-                      </div>
-                      <div className="trade-spike-popup-cta">Jump to {signal.sym} 15m →</div>
-                    </button>
-                    <button
-                      type="button"
-                      className="trade-spike-popup-close"
-                      aria-label={`Dismiss ${signal.sym} spike alert`}
-                      onClick={() => s.dismissTradeSpikeAlert(signal.id)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })}
+                    <div className="trade-spike-popup-title">
+                      <Radio size={12} aria-hidden="true" />
+                      <span>{signal.sym} · {signal.side === "long" ? "Long" : "Short"} Spike Break</span>
+                    </div>
+                    <div className="trade-spike-popup-sub">
+                      {formatPopupUtc(signal.confirmedAt)} · Spike {fmtUsd(signal.liquidationUsd)} · Break {fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)} · Jump to {signal.sym} 15m
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="trade-spike-popup-close"
+                    aria-label={`Dismiss ${signal.sym} spike alert`}
+                    onClick={() => s.dismissTradeSpikeAlert(signal.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
               {s.hitToasts.map((t) => (
                 <button
                   key={t.id}
@@ -851,7 +785,7 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        {!s.zenMode && <RightOrderFlowDock chartCtrl={chartCtrlRef} onCloseMobile={closeOrderFlow} onInspectTradeSignal={inspectTradeSpike} onInspectTradeWatch={inspectTradeWatch} onInspectBosWatch={inspectBosWatch} onInspectBosSignal={inspectBosSignal} />}
+        {!s.zenMode && <RightOrderFlowDock chartCtrl={chartCtrlRef} onCloseMobile={closeOrderFlow} onInspectTradeSignal={inspectTradeSpike} onInspectTradeWatch={inspectTradeWatch} />}
       </div>
 
       {/* EXPANDABLE ANALYTICS STUDIO DRAWER */}

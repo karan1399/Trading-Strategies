@@ -19,7 +19,6 @@ export interface PriceCandle {
 }
 
 export interface LiquidationCandle extends PriceCandle {
-  open?: number;
   high: number;
   low: number;
   qvol: number;
@@ -36,24 +35,6 @@ export interface LiquidationCandle extends PriceCandle {
 }
 
 export type SpikeSide = "long" | "short";
-
-/**
- * Liquidation polarity. A long-liquidation spike flushes longs (price falls)
- * → negative polarity. A short-liquidation spike squeezes shorts (price
- * rises) → positive polarity. The setup direction is the *rejection* of that
- * move: a negative long-flush that fails supports a LONG setup; a positive
- * short-squeeze that fails supports a SHORT setup.
- */
-export type SpikePolarity = "neg" | "pos";
-
-export function spikePolarity(side: SpikeSide): SpikePolarity {
-  return side === "long" ? "neg" : "pos";
-}
-
-export const POLARITY_LABEL: Record<SpikePolarity, string> = {
-  neg: "NEG",
-  pos: "POS",
-};
 export type LiquidationSource = "legend" | "synth_mv" | "synth_of" | "synth_wt";
 export type ConvictionTier = "A" | "B" | "C";
 

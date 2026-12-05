@@ -26,14 +26,13 @@ from exchange_feed.backtesting.portfolio_engine import (
 )
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.data_pipeline.mt5_universe import CORE_12_ASSETS, load_mt5_contract_specs
-from historical_data.paths import agg_tail_path, report_path
 from strategies.core.fp_features import build_fp_context
 from strategies.core.registry import load_signal_fn
 from strategies.s08_vol_target_overlay.overlay import vol_of_conviction_risk_usd
 
 SPLIT_2024_TS = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp())
 METALS_START_TS = int(datetime(2025, 12, 11, tzinfo=timezone.utc).timestamp())
-MULTI_REPORT_PATH = report_path("multi_asset_optimal_report.json", DATA_DIR)
+MULTI_REPORT_PATH = DATA_DIR / "multi_asset_optimal_report.json"
 
 EXTRA_STRATEGY_SLEEVES: tuple[tuple[str, str, dict[str, Any], float, float], ...] = (
     ("s01_williams_pullback", "S01-FP Williams %R (4h)", {"fp_mode": True, "fp_sl_atr": 2.0}, 2.5, 0.0),
@@ -1076,7 +1075,7 @@ def run_full_multi_asset_optimization(
 ) -> dict[str, Any]:
     """Execute end-to-end multi-asset screening, causal IS selection, statsmodels audit & 20K MC optimization."""
     specs = load_mt5_contract_specs(data_dir)
-    avail = [a["binance"] for a in CORE_12_ASSETS if agg_tail_path(a["binance"], data_dir).is_file()]
+    avail = [a["binance"] for a in CORE_12_ASSETS if (data_dir / f"{a['binance']}_agg_footprint.parquet").is_file()]
     if symbols:
         wanted = {s.upper() for s in symbols}
         avail = [s for s in avail if s in wanted]

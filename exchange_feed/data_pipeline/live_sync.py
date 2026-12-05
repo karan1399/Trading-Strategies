@@ -18,7 +18,6 @@ import pyarrow.parquet as pq
 import websockets
 
 from exchange_feed.data_pipeline.vision_backfill import DATA_DIR, aggregate_day_zip
-from historical_data.paths import agg_tail_path
 
 FAPI_AGG_URL = "https://fapi.binance.com/fapi/v1/aggTrades"
 _WRITE_LOCK = threading.Lock()
@@ -70,13 +69,12 @@ def atomic_merge_parquet(symbol: str, new_df: pd.DataFrame, data_dir: Path = DAT
     if new_df.empty:
         return 0
     data_dir.mkdir(parents=True, exist_ok=True)
-    out_path = agg_tail_path(symbol, data_dir, for_write=True)
-    read_src = agg_tail_path(symbol, data_dir)
-    tmp_path = out_path.with_name(f".{symbol}_agg_footprint.tmp.{os.getpid()}.parquet")
+    out_path = data_dir / f"{symbol}_agg_footprint.parquet"
+    tmp_path = data_dir / f".{symbol}_agg_footprint.tmp.{os.getpid()}.parquet"
 
     with _WRITE_LOCK:
-        if read_src.is_file():
-            old = pq.read_table(read_src).to_pandas()
+        if out_path.is_file():
+            old = pq.read_table(out_path).to_pandas()
             if not old.empty:
                 merged = (
                     pd.concat([old, new_df], ignore_index=True)
@@ -208,7 +206,7 @@ def _fetch_fapi_gap(symbol: str, start_ms: int, end_ms: int, tick_bucket: float 
 def fill_startup_gap(symbol: str = "BTCUSDT", tick_bucket: float = 5.0, data_dir: Path = DATA_DIR) -> int:
     """Fill ALL gaps between historical Vision days / today's missing bars and current live UTC time."""
     SYNC_STATE["gap_status"] = "checking"
-    out_path = agg_tail_path(symbol, data_dir)
+    out_path = data_dir / f"{symbol}_agg_footprint.parquet"
     now_utc = datetime.now(timezone.utc)
     now_ms = int(now_utc.timestamp() * 1000)
 

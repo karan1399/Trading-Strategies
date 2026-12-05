@@ -30,7 +30,6 @@ import pyarrow.parquet as pq
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.engines.coinglass_parity import auto_threshold, build_derived_bars, merge_fp
 from exchange_feed.engines.footprint_engine import TF_SECONDS, _compute_va
-from historical_data.paths import bars_custom_path, list_bars_custom_files, metrics_tail_path
 
 _METRICS_LOCK = threading.Lock()
 _METRICS_CACHE: dict[str, tuple[int, int, pd.DataFrame]] = {}
@@ -161,7 +160,7 @@ def _atomic_write_parquet(df: pd.DataFrame, out_path: Path, dedup_cols: list[str
 def sync_binance_metrics(symbol: str = "BTCUSDT", days: int = 3, data_dir: Path = DATA_DIR) -> int:
     """Sync Binance 5m OI, Top L/S, Global L/S, Taker L/S, and Funding into <SYMBOL>_metrics_5m.parquet."""
     sym = symbol.upper()
-    out_path = metrics_tail_path(sym, data_dir, for_write=True)
+    out_path = data_dir / f"{sym}_metrics_5m.parquet"
     # Backfill 29d if file doesn't exist yet; otherwise incremental 2d refresh
     fetch_days = 29 if not out_path.is_file() else days
 
@@ -230,7 +229,7 @@ def sync_binance_metrics(symbol: str = "BTCUSDT", days: int = 3, data_dir: Path 
 
 def load_metrics_df(symbol: str = "BTCUSDT", data_dir: Path = DATA_DIR) -> pd.DataFrame:
     sym = symbol.upper()
-    path = metrics_tail_path(sym, data_dir)
+    path = data_dir / f"{sym}_metrics_5m.parquet"
     if not path.is_file():
         return pd.DataFrame()
     st = path.stat()
@@ -395,7 +394,7 @@ def materialize_bar_parquets(
     time_15m = _group_m1_time(m1_bars, TF_SECONDS["15m"], {})
     enrich_raw_bars_with_metrics(time_15m, sym, bar_type="time", tf_sec=900, live_snap=snap, data_dir=data_dir)
     df_15m = _bars_to_materialized_df(time_15m, row_size=20.0, symbol=sym)
-    n_15m = _atomic_write_parquet(df_15m, bars_custom_path(f"{sym}_bars_15m.parquet", data_dir, for_write=True), ["ts"], ["ts"]) if not df_15m.empty else 0
+    n_15m = _atomic_write_parquet(df_15m, data_dir / f"{sym}_bars_15m.parquet", ["ts"], ["ts"]) if not df_15m.empty else 0
 
     # 2. Volume Bars (Auto threshold, e.g. 1000 BTC)
     m1_recent = m1_bars[-15_000:]
@@ -404,7 +403,7 @@ def materialize_bar_parquets(
     enrich_raw_bars_with_metrics(vol_bars, sym, bar_type="vol", tf_sec=900, live_snap=snap, data_dir=data_dir)
     df_vol = _bars_to_materialized_df(vol_bars, row_size=20.0, symbol=sym)
     vol_tag = int(vol_thr) if vol_thr >= 1 else str(vol_thr).replace(".", "_")
-    n_vol = _atomic_write_parquet(df_vol, bars_custom_path(f"{sym}_bars_vol_{vol_tag}.parquet", data_dir, for_write=True), ["ts"], ["ts"]) if not df_vol.empty else 0
+    n_vol = _atomic_write_parquet(df_vol, data_dir / f"{sym}_bars_vol_{vol_tag}.parquet", ["ts"], ["ts"]) if not df_vol.empty else 0
 
     # 3. Range Bars (Auto threshold, e.g. 200)
     rng_thr = auto_threshold(m1_recent, "range")
@@ -412,7 +411,7 @@ def materialize_bar_parquets(
     enrich_raw_bars_with_metrics(rng_bars, sym, bar_type="range", tf_sec=900, live_snap=snap, data_dir=data_dir)
     df_rng = _bars_to_materialized_df(rng_bars, row_size=20.0, symbol=sym)
     rng_tag = int(rng_thr) if rng_thr >= 1 else str(rng_thr).replace(".", "_")
-    n_rng = _atomic_write_parquet(df_rng, bars_custom_path(f"{sym}_bars_range_{rng_tag}.parquet", data_dir, for_write=True), ["ts"], ["ts"]) if not df_rng.empty else 0
+    n_rng = _atomic_write_parquet(df_rng, data_dir / f"{sym}_bars_range_{rng_tag}.parquet", ["ts"], ["ts"]) if not df_rng.empty else 0
 
     return {
         "metrics_5m": len(load_metrics_df(sym, data_dir=data_dir)),
@@ -426,10 +425,7 @@ def list_materialized_parquets(symbol: str = "BTCUSDT", data_dir: Path = DATA_DI
     """Return lightweight inventory of persisted metrics and multi-bar parquet archives."""
     sym = symbol.upper()
     out: dict[str, Any] = {}
-    candidates = [metrics_tail_path(sym, data_dir), *list_bars_custom_files(sym, data_dir)]
-    for p in candidates:
-        if not p.is_file():
-            continue
+    for p in sorted(data_dir.glob(f"{sym}_*.parquet")):
         try:
             meta = pq.read_metadata(p)
             out[p.name] = {"rows": meta.num_rows, "mb": round(p.stat().st_size / 1_048_576, 2)}

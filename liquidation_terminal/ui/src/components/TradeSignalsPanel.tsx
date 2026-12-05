@@ -1,11 +1,10 @@
 import React, { useState } from "react";
-import { Activity, Bell, BellOff, ChevronRight, Clock3, Gauge, HelpCircle, Layers, Volume2 } from "lucide-react";
+import { Activity, Bell, BellOff, ChevronRight, Clock3, Radio } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
 import { useTerminalStore } from "../store/terminalStore";
-import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
-import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal, spikePolarity } from "../utils/liquidationSpikeSignal";
-import { computeLiqZNeg } from "../utils/liqZScore";
+import { isFxSym } from "../types/terminal";
+import { LiquidationSpike, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
 const utcTime = new Intl.DateTimeFormat("en-GB", {
@@ -15,585 +14,153 @@ function formatUtc(seconds: number) {
   return `${utcTime.format(seconds * 1000)} UTC`;
 }
 
-function bosModeLabel(setupMode?: string): string {
-  if (setupMode === "COUNTER_1H") return "1H COUNTER";
-  if (setupMode === "KISS_1H") return "1H KISS";
-  if (setupMode === "KISS_15M") return "15M KISS";
-  if (setupMode === "TREND_SQZ_15M") return "15M SQZ";
-  if (setupMode === "TREND_PB_15M") return "15M PB";
-  return "15M TREND";
-}
-
-function stopPctText(entry?: number, stop?: number): string {
-  const e = Number(entry || 0);
-  const s = Number(stop || 0);
-  if (e <= 0 || s <= 0) return "";
-  return `${((Math.abs(e - s) / e) * 100).toFixed(2)}%`;
-}
-
 export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   onInspect,
   onInspectWatch,
-  onInspectBosWatch,
-  onInspectBosSignal,
 }: {
   onInspect: (signal: TradeSpikeSignal) => void;
   onInspectWatch?: (watch: LiquidationSpike) => void;
-  onInspectBosWatch: (watch: ActiveBosWatch) => void;
-  onInspectBosSignal: (sig: FpSignal) => void;
 }) {
-  const {
-    sym, signals, watches, coverage, sound, setSound, replay,
-    sigData, bosRadar, liveKissWatches, liveKissSignals, data,
-  } = useTerminalStore(useShallow((s) => ({
-    sym: s.sym,
-    signals: s.tradeSpikeSignals,
-    watches: s.tradeSpikeWatches,
-    coverage: s.tradeSpikeCoverage,
-    sound: s.tradeSpikeSound,
-    setSound: s.setTradeSpikeSound,
-    replay: s.replayBarIdx >= 0,
-    sigData: s.sigData,
-    bosRadar: s.bosRadar,
-    liveKissWatches: s.liveKissWatches,
-    liveKissSignals: s.liveKissSignals,
-    data: s.data,
+  const { sym, signals, watches, coverage, sound, setSound, replay } = useTerminalStore(useShallow((s) => ({
+    sym: s.sym, signals: s.tradeSpikeSignals, watches: s.tradeSpikeWatches,
+    coverage: s.tradeSpikeCoverage, sound: s.tradeSpikeSound, setSound: s.setTradeSpikeSound, replay: s.replayBarIdx >= 0,
   })));
-
-  const [marketOnly, setMarketOnly] = useState(false);
-  const [setupTab, setSetupTab] = useState<"all" | "krj" | "bos" | "spikes">("all");
-  const [sideFilter, setSideFilter] = useState<"all" | "buy" | "sell">("all");
-  const [showRules, setShowRules] = useState(false);
-
+  const [scope, setScope] = useState<"all" | "market">("all");
+  const isAll = scope === "all";
+  const rows = isAll ? signals : signals.filter((item) => item.sym === sym);
+  const visibleWatches = isAll ? watches : watches.filter((item) => item.sym === sym);
   const SoundIcon = sound ? Bell : BellOff;
-  const fxOnlySelected = marketOnly && isFxSym(sym);
-
-  // ---- Merge live setups across sigData, bosRadar, and 97-market KRJ scanner ----
-  const minLiqUsd = 50000;
-  const allWatches: (ActiveBosWatch & { sym: string })[] = [];
-  const seenWatch = new Set<string>();
-  const addWatch = (w: ActiveBosWatch) => {
-    const isKiss = w.t === "krj";
-    if (w.grade !== "A+" && w.grade !== "A") return;
-    if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) return;
-    const symbol = w.sym || sym;
-    const tfKey = w.tf || (w.setupMode === "KISS_1H" ? "1h" : "15m");
-    const key = `${isKiss ? "krj" : "lqb"}:${symbol}:${tfKey}:${w.spikeTs}:${w.side}`;
-    if (seenWatch.has(key)) return;
-    seenWatch.add(key);
-    allWatches.push({ ...w, sym: symbol });
-  };
-  for (const w of sigData?.activeBosWatches || []) addWatch(w);
-  for (const w of bosRadar?.watches || []) addWatch({ ...w, sym: w.sym || sym });
-  for (const w of liveKissWatches || []) addWatch(w);
-  allWatches.sort(
-    (a, b) =>
-      (a.grade === "A+" ? 0 : 1) - (b.grade === "A+" ? 0 : 1)
-      || (a.formingBreaksWatch ? 0 : 1) - (b.formingBreaksWatch ? 0 : 1)
-      || Number(b.spikeTs || 0) - Number(a.spikeTs || 0),
-  );
-
-  const allConfirmed: (FpSignal & { sym: string })[] = [];
-  const seenSig = new Set<string>();
-  const addSig = (sig: FpSignal, symbol: string) => {
-    const isKiss = sig.t === "krj";
-    if ((sig.t !== "lqb" && !isKiss) || !sig.isClosed) return;
-    if (sig.grade !== "A+" && sig.grade !== "A") return;
-    if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) return;
-    const tfKey = sig.signalTf || (sig.setupMode === "KISS_1H" ? "1h" : "15m");
-    const key = `${sig.t}:${symbol}:${tfKey}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-    if (seenSig.has(key)) return;
-    seenSig.add(key);
-    allConfirmed.push({ ...sig, sym: symbol });
-  };
-  for (const sig of sigData?.signals || []) addSig(sig, sym);
-  for (const sig of bosRadar?.confirmed || []) addSig(sig, sig.sym || sym);
-  for (const sig of liveKissSignals || []) addSig(sig, sig.sym || sym);
-  allConfirmed.sort((a, b) => (b.causalConfirmTs || b.ts) - (a.causalConfirmTs || a.ts));
-
-  const matchScope = (sName: string) => !marketOnly || sName === sym;
-  const matchSide = (side: "buy" | "sell" | "long" | "short") =>
-    sideFilter === "all" || (sideFilter === "buy" ? (side === "buy" || side === "long") : (side === "sell" || side === "short"));
-
-  const scopedWatches = allWatches.filter((w) => matchScope(w.sym) && matchSide(w.side));
-  const scopedConfirmed = allConfirmed.filter((s) => matchScope(s.sym) && matchSide(s.side));
-  const scopedSpikeWatches = watches.filter((w) => matchScope(w.sym) && matchSide(w.side));
-  const scopedSpikeRows = signals.filter((s) => matchScope(s.sym) && matchSide(s.side));
-
-  // Negative Z-score liquidation (suppressed) for long & short — the gate for
-  // 15m BOS-along-HTF-trend entries. Computed from the latest chart candle.
-  const candles = data?.candles;
-  const lastIdx = candles && candles.length ? candles.length - 1 : -1;
-  const longNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "long") : null;
-  const shortNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "short") : null;
-
-  const krjCount = scopedWatches.filter((w) => w.t === "krj").length + scopedConfirmed.filter((s) => s.t === "krj").length;
-  const bosCount = scopedWatches.filter((w) => w.t !== "krj").length + scopedConfirmed.filter((s) => s.t !== "krj").length;
-  const spikeTotalCount = scopedSpikeWatches.length + scopedSpikeRows.length;
-  const totalCount = krjCount + bosCount + spikeTotalCount;
-
-  const visibleSetupWatches =
-    setupTab === "spikes"
-      ? []
-      : scopedWatches.filter((w) => (setupTab === "all" ? true : setupTab === "krj" ? w.t === "krj" : w.t !== "krj"));
-  const visibleSetupConfirmed =
-    setupTab === "spikes"
-      ? []
-      : scopedConfirmed.filter((s) => (setupTab === "all" ? true : setupTab === "krj" ? s.t === "krj" : s.t !== "krj"));
-  const showSpikesSection = setupTab === "all" || setupTab === "spikes";
-
-  const coverageTitle = coverage.total > 0
-    ? `Ready: ${coverage.ready} · Queued: ${coverage.pending} · Delayed: ${coverage.delayed} · Unavailable: ${coverage.unavailable}`
-    : "Initializing 97-market scanner";
+  const fxOnlySelected = !isAll && isFxSym(sym);
+  const readyHeadline = coverage.total > 0
+    ? `Scanning ${coverage.ready}/${coverage.total} markets`
+    : "Initializing market scan";
 
   return (
     <section className="trade-signals-panel" aria-label="Trade signal monitor">
-      {/* Sticky Compact Controls Header */}
-      <div className="sig-sticky-head">
-        <div className="trade-monitor-banner">
-          <div className="sig-status-group" title={coverageTitle}>
-            <span className={`sig-pulse-dot ${coverage.ready > 0 ? "is-live" : "is-wait"}`} aria-hidden="true" />
-            <span className="sig-status-text">
-              {coverage.total > 0 ? `${coverage.ready}/${coverage.total} Live` : "Scanning…"}
-            </span>
-            {coverage.unavailable > 0 && (
-              <span className="sig-unavail-chip">{coverage.unavailable} off</span>
-            )}
-          </div>
-
-          <div className="trade-sound-controls">
-            <button
-              type="button"
-              className={`sig-mini-pill ${marketOnly ? "is-on" : ""}`}
-              onClick={() => setMarketOnly((v) => !v)}
-              title={marketOnly ? `Showing ${sym} only — click for all markets` : `Filter to ${sym} only`}
-            >
-              {marketOnly ? sym : "All"}
-            </button>
-            <button
-              type="button"
-              className={`sig-mini-pill ${sideFilter === "sell" ? "is-short" : sideFilter === "buy" ? "is-long" : ""}`}
-              onClick={() => setSideFilter((cur) => (cur === "all" ? "sell" : cur === "sell" ? "buy" : "all"))}
-              title="Cycle direction filter: All → Short → Long"
-            >
-              {sideFilter === "all" ? "L+S" : sideFilter === "sell" ? "Short" : "Long"}
-            </button>
-            <button
-              type="button"
-              className={`sig-mini-pill ${sound ? "is-on" : ""}`}
-              role="switch"
-              aria-label="Trade signal sound"
-              aria-checked={sound}
-              onClick={() => { if (!sound) ensureAudioCtx(); setSound(!sound); }}
-              title="Toggle alert chime"
-            >
-              <SoundIcon size={12} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="sig-mini-pill"
-              onClick={() => playBosSignalChime("confirm", "buy", true, true)}
-              title="Test alert chime"
-              aria-label="Test sound"
-            >
-              <Volume2 size={12} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className={`sig-mini-pill ${showRules ? "is-on" : ""}`}
-              onClick={() => setShowRules((v) => !v)}
-              title="Toggle strategy rules summary"
-              aria-label="Strategy rules"
-            >
-              <HelpCircle size={12} aria-hidden="true" />
-            </button>
-          </div>
+      <div className="trade-monitor-banner">
+        <span className={`trade-monitor-status ${coverage.ready > 0 ? "tone-up" : "tone-warm"}`}>
+          <Radio size={13} aria-hidden="true" /> {readyHeadline}
+        </span>
+        <div className="trade-sound-controls">
+          <button type="button" className="shell-button" role="switch" aria-label="Trade signal sound" aria-checked={sound}
+            onClick={() => { if (!sound) ensureAudioCtx(); setSound(!sound); }}>
+            <SoundIcon size={13} aria-hidden="true" /> {sound ? "On" : "Off"}
+          </button>
+          <button type="button" className="shell-button" onClick={() => playBosSignalChime("confirm", "buy", true, true)}>Test sound</button>
         </div>
-
-        <div className="trade-setup-tabs" role="tablist" aria-label="Filter signal feed">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={setupTab === "all"}
-            className={`trade-setup-tab ${setupTab === "all" ? "is-active" : ""}`}
-            onClick={() => setSetupTab("all")}
-          >
-            All <span className="trade-tab-count">{totalCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={setupTab === "krj"}
-            className={`trade-setup-tab is-krj ${setupTab === "krj" ? "is-active" : ""}`}
-            onClick={() => setSetupTab("krj")}
-          >
-            Kiss <span className="trade-tab-count">{krjCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={setupTab === "bos"}
-            className={`trade-setup-tab is-bos ${setupTab === "bos" ? "is-active" : ""}`}
-            onClick={() => setSetupTab("bos")}
-          >
-            BOS <span className="trade-tab-count">{bosCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={setupTab === "spikes"}
-            className={`trade-setup-tab is-spikes ${setupTab === "spikes" ? "is-active" : ""}`}
-            onClick={() => setSetupTab("spikes")}
-          >
-            Spikes <span className="trade-tab-count">{spikeTotalCount}</span>
-          </button>
-        </div>
-
-        {replay && <p className="trade-monitor-note">Replay open — live alerts muted.</p>}
-
-        {showRules && (
-          <div className="trade-rule">
-            <p>
-              <b>Kiss &amp; Reject (KRJ):</b> Follows 4H EMA 233 bias, kisses &amp; rejects Daily VWAP or 1H/4H EMA 89/233 on ≥1.5x vol &amp; RSI 48–68 · BE@+1R + 2.5x ATR Chandelier trail.
-            </p>
-            <p>
-              <b>BOS A+:</b> 15m liquidation spike clearing ≥2/3 gates (|CLV| &gt; 0.3, |VWZ| &gt; 1.0, 0-print) with 4H EMA 233 alignment.
-            </p>
-          </div>
-        )}
       </div>
-
-      {/* Negative Z-Score Liquidation gate card (long & short) */}
-      {(longNegZ || shortNegZ) && (
-        <div className="negz-card" aria-label="Negative liquidation Z-score gate">
-          <div className="negate-z-head">
-            <span><Gauge size={12} aria-hidden="true" /> Negative Liq Z-Score Gate</span>
-            <small>15m BOS · along HTF trend</small>
-          </div>
-          <div className="negate-z-grid">
-            <div className={`negate-z-cell ${longNegZ?.suppressed ? "is-ready" : ""}`}>
-              <span className="negate-z-label tone-down">Long-Liq</span>
-              <span className="negate-z-val">{longNegZ == null ? "—" : `${longNegZ.negZ.toFixed(2)}σ`}</span>
-              <span className="negate-z-state">{longNegZ?.suppressed ? "SUPPRESSED · gate open" : "active"}</span>
-            </div>
-            <div className={`negate-z-cell ${shortNegZ?.suppressed ? "is-ready" : ""}`}>
-              <span className="negate-z-label tone-up">Short-Liq</span>
-              <span className="negate-z-val">{shortNegZ == null ? "—" : `${shortNegZ.negZ.toFixed(2)}σ`}</span>
-              <span className="negate-z-state">{shortNegZ?.suppressed ? "SUPPRESSED · gate open" : "active"}</span>
-            </div>
-          </div>
-          <p className="negate-z-note">
-            15m BOS Liq Break along the HTF trend is taken only when the opposing-side liquidation is suppressed
-            (neg Z ≤ −1σ): long entries require short-liq suppression, short entries require long-liq suppression.
-          </p>
+      {coverage.total > 0 && (
+        <div className="trade-coverage-strip" aria-label="Market scanner coverage">
+          <span className="trade-coverage-pill is-ready">Ready {coverage.ready}</span>
+          {coverage.pending > 0 && <span className="trade-coverage-pill is-pending">Queued {coverage.pending}</span>}
+          {coverage.delayed > 0 && <span className="trade-coverage-pill is-delayed">Delayed {coverage.delayed}</span>}
+          {coverage.unavailable > 0 && (
+            <span className="trade-coverage-pill is-unavailable" title="Markets without 233 closed 4h bars or valid 15m liquidation history">
+              Unavailable {coverage.unavailable}
+            </span>
+          )}
         </div>
       )}
-
-      {/* SINGLE UNIFIED SCROLLABLE VIEWPORT */}
-      <div className="trade-scroll-viewport" role="region" aria-label="Scrollable signals and watches">
-        {visibleSetupWatches.length > 0 && (
-          <>
-            <div className="trade-sec-divider is-watch">
-              <span>Forming Watches ({visibleSetupWatches.length})</span>
-              <small>Live intrabar</small>
-            </div>
-            {visibleSetupWatches.map((watch) => {
-              const isKiss = watch.t === "krj";
-              return (
-                <button
-                  type="button"
-                  className={`trade-bos-card is-watch ${isKiss ? "is-krj" : "is-bos"}`}
-                  key={`bosw:${watch.t || "lqb"}:${watch.sym}:${watch.tf || "15m"}:${watch.spikeTs}:${watch.side}`}
-                  onClick={() => onInspectBosWatch(watch)}
-                >
-                  <div className="sig-card-top">
-                    <span className={`trade-side ${watch.side === "buy" ? "tone-up" : "tone-down"}`}>
-                      {watch.side === "buy" ? "LONG" : "SHORT"}
-                    </span>
-                    <strong className="sig-sym">{watch.sym}</strong>
-                    <span className={`trade-tier trade-tier-${watch.grade === "A+" ? "A" : "B"}`}>{watch.grade}</span>
-                    <span className={`trade-bos-mode ${isKiss ? "is-krj" : ""}`}>{bosModeLabel(watch.setupMode)}</span>
-                    <span className={`sig-state-pill ${watch.formingBreaksWatch ? "is-hot" : ""}`}>
-                      <Clock3 size={10} aria-hidden="true" />
-                      {isKiss
-                        ? (watch.formingBreaksWatch ? `Rej · ${watch.barsRemaining}m` : `Kiss · ${watch.barsRemaining}m`)
-                        : (watch.formingBreaksWatch ? "Breaking" : `${watch.barsRemaining}b`)}
-                    </span>
-                    <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
-                  </div>
-
-                  <div className="sig-kv-grid">
-                    <div className="sig-kv">
-                      <span className="sig-k">Trigger</span>
-                      <span className="sig-v">{watch.side === "buy" ? ">" : "<"} {fmtPx(watch.watchLevel)}</span>
-                    </div>
-                    <div className="sig-kv">
-                      <span className="sig-k">{isKiss ? "Lines · RSI" : "Liq Est · Z"}</span>
-                      <span className="sig-v">
-                        {isKiss
-                          ? `${(watch.linesHit || []).slice(0, 2).join("+") || "VWAP/EMA"} · ${watch.rsi14 ?? "--"}`
-                          : `${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}
-                      </span>
-                    </div>
-                    <div className="sig-kv sig-kv-right">
-                      <span className="sig-k">{isKiss ? "Vol · Prob" : "Win · EV"}</span>
-                      <span className="sig-v tone-up">
-                        {isKiss
-                          ? `${watch.volRatio ?? "--"}x · P${(Number(watch.probability || 0) * 100).toFixed(0)}%`
-                          : `P${(Number(watch.probability || 0) * 100).toFixed(0)}% · +${Number(watch.expectedR || 0).toFixed(1)}R`}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="sig-swap-foot">
-                    <div className="sig-foot-rest">
-                      <span>{isKiss ? `Est SL ${fmtPx(watch.estSl)} · 2R ${fmtPx(watch.estTp2r)}` : `Est SL ${fmtPx(watch.estSl)} · VWAP ${Number(watch.vwapZ || 0).toFixed(1)}σ`}</span>
-                      <span className="sig-ev-chip">EV +{Number(watch.expectedR || 0).toFixed(1)}R</span>
-                      {!isKiss && (() => {
-                        const gateZ = watch.side === "buy" ? Number(watch.shortLiqZNeg || 0) : Number(watch.longLiqZNeg || 0);
-                        const open = gateZ <= -1.0;
-                        return <span className={`sig-gate-chip ${open ? "is-open" : "is-closed"}`}>Gate {open ? "OPEN" : "closed"} {gateZ.toFixed(1)}σ</span>;
-                      })()}
-                    </div>
-                    <div className="sig-foot-hover">
-                      <span>{isKiss ? (watch.trailRule || "BE@+1R · 2.5x ATR") : `Liq ${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}</span>
-                      <span className="sig-hover-cta">Focus {watch.tf || "15m"} chart →</span>
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-          </>
-        )}
-
-        {visibleSetupConfirmed.length > 0 && (
-          <>
-            <div className="trade-sec-divider is-confirm">
-              <span>Confirmed Setups ({visibleSetupConfirmed.length})</span>
-              <small>Click to focus &amp; fill Risk</small>
-            </div>
-            {visibleSetupConfirmed.map((sig) => {
-              const isKiss = sig.t === "krj";
-              const slDist = stopPctText(sig.retestEntry, sig.sl);
-              return (
-                <button
-                  type="button"
-                  className={`trade-bos-card is-confirm ${isKiss ? "is-krj" : "is-bos"}`}
-                  key={`bosc:${sig.t}:${sig.sym}:${sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`}
-                  onClick={() => onInspectBosSignal(sig)}
-                >
-                  <div className="sig-card-top">
-                    <span className={`trade-side ${sig.side === "buy" ? "tone-up" : "tone-down"}`}>
-                      {sig.side === "buy" ? "LONG" : "SHORT"}
-                    </span>
-                    <strong className="sig-sym">{sig.sym}</strong>
-                    <span className={`trade-tier trade-tier-${sig.grade === "A+" ? "A" : "B"}`}>{sig.grade || "B"}</span>
-                    <span className={`trade-bos-mode ${isKiss ? "is-krj" : ""}`}>{bosModeLabel(sig.setupMode)}</span>
-                    <time className="sig-time" dateTime={new Date((sig.causalConfirmTs || sig.ts) * 1000).toISOString()}>
-                      {formatUtc(sig.causalConfirmTs || sig.ts)}
-                    </time>
-                    <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
-                  </div>
-
-                  <div className="sig-kv-grid">
-                    <div className="sig-kv">
-                      <span className="sig-k">Entry</span>
-                      <span className="sig-v">{fmtPx(sig.retestEntry)}</span>
-                    </div>
-                    <div className="sig-kv">
-                      <span className="sig-k">Stop {slDist ? `(${slDist})` : ""}</span>
-                      <span className="sig-v tone-down">{fmtPx(sig.sl)}</span>
-                    </div>
-                    <div className="sig-kv sig-kv-right">
-                      <span className="sig-k">2R Target</span>
-                      <span className="sig-v tone-up">{fmtPx(sig.tp2r)}</span>
-                    </div>
-                  </div>
-
-                  <div className="sig-swap-foot">
-                    <div className="sig-foot-rest">
-                      <span>
-                        {isKiss
-                          ? `${(sig.linesHit || []).join("+") || "VWAP/EMA"} · RSI ${sig.rsi14 ?? "--"} · ${sig.volRatio ?? "--"}x`
-                          : `Liq ${fmtUsd(Number(sig.liqUsd || 0))} · Z${Number(sig.liqZ || 0).toFixed(1)}`}
-                      </span>
-                      <span className="sig-ev-chip">
-                        P{(Number(sig.probability || 0) * 100).toFixed(0)}% · EV +{Number(sig.expectedR || 0).toFixed(1)}R
-                      </span>
-                      {!isKiss && (() => {
-                        const gateZ = sig.side === "buy" ? Number(sig.shortLiqZNeg || 0) : Number(sig.longLiqZNeg || 0);
-                        const open = gateZ <= -1.0;
-                        return <span className={`sig-gate-chip ${open ? "is-open" : "is-closed"}`}>Gate {open ? "OPEN" : "closed"} {gateZ.toFixed(1)}σ</span>;
-                      })()}
-                    </div>
-                    <div className="sig-foot-hover">
-                      <span>
-                        {isKiss
-                          ? `BE@+1R ${sig.beLevel ? fmtPx(sig.beLevel) : "--"} · ${sig.trailRule || "2.5x ATR"}`
-                          : `VWAP ${Number(sig.vwapZ || 0).toFixed(2)}σ · P${(Number(sig.probability || 0) * 100).toFixed(0)}%`}
-                      </span>
-                      <span className="sig-hover-cta">Open &amp; Size →</span>
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-          </>
-        )}
-
-        {showSpikesSection && scopedSpikeWatches.length > 0 && (
-          <>
-            {(["neg", "pos"] as const).map((pol) => {
-              const polWatches = scopedSpikeWatches.filter((w) => spikePolarity(w.side) === pol);
-              if (!polWatches.length) return null;
-              return (
-                <div key={`spw-${pol}`}>
-                  <div className={`trade-sec-divider is-watch is-${pol}`}>
-                    <span>{pol === "neg" ? "Negative · Long-Liq" : "Positive · Short-Liq"} Watches ({polWatches.length})</span>
-                    <small>Pending close break</small>
-                  </div>
-                  {polWatches.map((watch) => (
-              <button
-                type="button"
-                className="trade-watch sig-center"
-                key={`${watch.sym}:${watch.side}:${watch.spikeAt}`}
-                onClick={() => onInspectWatch?.(watch)}
-              >
-                <div className="sig-card-top">
-                  <span className={`trade-side ${watch.side === "long" ? "tone-up" : "tone-down"}`}>
-                    {watch.side === "long" ? "LONG" : "SHORT"}
-                  </span>
-                  <span className={`sig-polarity is-${spikePolarity(watch.side)}`}>{POLARITY_LABEL[spikePolarity(watch.side)]}</span>
-                  <strong className="sig-sym">{watch.sym}</strong>
-                  <span className="sig-state-pill"><Clock3 size={10} aria-hidden="true" /> Spike</span>
-                  <time className="sig-time">{formatUtc(watch.spikeAt + SPIKE_BAR_SECONDS)}</time>
-                  <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
-                </div>
-                <div className="sig-kv-grid">
-                  <div className="sig-kv">
-                    <span className="sig-k">Close Gate</span>
-                    <span className="sig-v">{watch.side === "long" ? ">" : "<"} {fmtPx(watch.side === "long" ? watch.spikeHigh : watch.spikeLow)}</span>
-                  </div>
-                  <div className="sig-kv">
-                    <span className="sig-k">Liq Est</span>
-                    <span className="sig-v">{fmtUsd(watch.liquidationUsd)}</span>
-                  </div>
-                  <div className="sig-kv sig-kv-right">
-                    <span className="sig-k">Venue</span>
-                    <span className="sig-v">{SPIKE_SOURCES[watch.source]}</span>
-                  </div>
-                  </div>
-                </button>
-              ))}
-                </div>
-              );
-            })}
-          </>
-        )}
-
-        {showSpikesSection && scopedSpikeRows.length > 0 && (
-          <>
-            {(["neg", "pos"] as const).map((pol) => {
-              const polRows = scopedSpikeRows.filter((r) => spikePolarity(r.side) === pol);
-              if (!polRows.length) return null;
-              return (
-                <div key={`splog-${pol}`}>
-                  <div className={`trade-sec-divider is-${pol}`}>
-                    <span>{pol === "neg" ? "Negative · Long-Liq Log" : "Positive · Short-Liq Log"} ({polRows.length})</span>
-                    <small>Confirmed breakouts</small>
-                  </div>
-                  {polRows.map((signal) => (
-              <button
-                className="trade-log-card sig-center"
-                onClick={() => onInspect(signal)}
-                key={signal.id}
-                type="button"
-              >
-                <div className="sig-card-top">
-                  <span className={`trade-side ${signal.side === "long" ? "tone-up" : "tone-down"}`}>
-                    {signal.side === "long" ? "LONG" : "SHORT"}
-                  </span>
-                  <span className={`sig-polarity is-${spikePolarity(signal.side)}`}>{POLARITY_LABEL[spikePolarity(signal.side)]}</span>
-                  <strong className="sig-sym">{signal.sym}</strong>
-                  {signal.tier && (
-                    <span
-                      className={`trade-tier trade-tier-${signal.tier}`}
-                      title={`Conviction ${signal.tier} · ${signal.confluenceCount}/3 confirmations`}
-                    >
-                      {signal.tier}
-                    </span>
-                  )}
-                  <time className="sig-time" dateTime={new Date(signal.confirmedAt * 1000).toISOString()}>
-                    {formatUtc(signal.confirmedAt)}
-                  </time>
-                  <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
-                </div>
-
-                <div className="sig-kv-grid is-four">
-                  <div className="sig-kv">
-                    <span className="sig-k">Spike</span>
-                    <span className="sig-v">{fmtUsd(signal.liquidationUsd)}</span>
-                  </div>
-                  <div className="sig-kv">
-                    <span className="sig-k">Thr</span>
-                    <span className="sig-v">{fmtUsd(signal.thresholdUsd)}</span>
-                  </div>
-                  <div className="sig-kv">
-                    <span className="sig-k">Break</span>
-                    <span className="sig-v">{fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)}</span>
-                  </div>
-                  <div className="sig-kv sig-kv-right">
-                    <span className="sig-k">Close</span>
-                    <span className="sig-v">{fmtPx(signal.confirmClose)}</span>
-                  </div>
-                </div>
-
-                <div className="sig-swap-foot">
-                  <div className="sig-foot-rest">
-                    <span>{SPIKE_SOURCES[signal.source]} · 4h EMA233 {fmtPx(signal.ema233)}</span>
-                    {signal.confluence && signal.confluence.length > 0 && (
-                      <span className="trade-conf-chips">
-                        {signal.confluence.map((k) => (
-                          <span key={k} className="trade-conf-chip">{k.toUpperCase()}</span>
-                        ))}
-                      </span>
-                    )}
-                  </div>
-                  <div className="sig-foot-hover">
-                    <span>{(signal.liquidationUsd / Math.max(1, signal.thresholdUsd)).toFixed(2)}x thr · Conf {signal.confluenceCount ?? 0}/3</span>
-                      <span className="sig-hover-cta">Open 15m candle →</span>
-                    </div>
-                  </div>
-                </button>
-              ))}
-                </div>
-              );
-            })}
-          </>
-        )}
-
-        {visibleSetupWatches.length === 0 && visibleSetupConfirmed.length === 0 && (!showSpikesSection || (scopedSpikeWatches.length === 0 && scopedSpikeRows.length === 0)) && (
-          <div className="trade-log-empty">
-            {setupTab === "krj" ? <Layers size={20} aria-hidden="true" /> : <Activity size={20} aria-hidden="true" />}
-            <strong>{coverage.pending > 0 && coverage.ready === 0 ? "Scanning market catalog" : "No signals match filter"}</strong>
-            <span>
-              {fxOnlySelected
-                ? `No exchange liquidation stream for spot FX (${sym}). Try All markets or check Kiss setups.`
-                : setupTab === "krj"
-                  ? `Scanning ${coverage.ready || coverage.total} markets across 1H & TradFi 15M for active VWAP/EMA kiss rejections.`
-                  : "Adjust All / Kiss / BOS / Spikes or direction filter above."}
-            </span>
-            {(marketOnly || sideFilter !== "all") && (
-              <button
-                type="button"
-                className="shell-button"
-                onClick={() => { setMarketOnly(false); setSideFilter("all"); }}
-              >
-                Reset filters
-              </button>
-            )}
+      {replay && <p className="trade-monitor-note">Replay is open. Live alerts are muted.</p>}
+      <details className="trade-rule">
+        <summary>15m spike + confluence gate · close break · 4h EMA 233</summary>
+        <p>Spike threshold is the highest of the 95th percentile, three times median liquidations, and 0.25% of median turnover. Each baseline uses the prior 96 bars for the same market and source.</p>
+        <p>Before a spike arms a watch it must clear the order-flow confluence gate: at least two of three confirmations align with the setup — CLV closed-location value (|CLV| &gt; 0.3), VWZ48 value extension (|VWZ| &gt; 1.0), and a finished-auction zero-print at the relevant extreme. A spike with fewer than two confirmations is discarded. This gate is the validated edge: the raw spike trigger alone is net-negative after costs, while the confluence-gated entry is statistically significant OOS.</p>
+        <p>A short-liquidation spike needs a close below its low within six bars, with the latest closed 4h candle below EMA 233. A long-liquidation spike uses the inverse rule. Signals are tiered by conviction: <b>A</b> = all three confirmations, <b>B</b> = two, <b>C</b> = baseline (feed without confirmation features).</p>
+      </details>
+      {visibleWatches.length > 0 && (
+        <div className="trade-watches" aria-label="Pending setups">
+          <div className="trade-watches-heading">
+            <span>Pending watches ({visibleWatches.length})</span>
+            <small>Click to open 15m chart</small>
           </div>
-        )}
+          {visibleWatches.map((watch) => (
+            <button
+              type="button"
+              className="trade-watch"
+              key={`${watch.sym}:${watch.side}:${watch.spikeAt}`}
+              onClick={() => onInspectWatch?.(watch)}
+              title={`Open ${watch.sym} 15m chart at this pending spike`}
+            >
+              <Clock3 size={14} aria-hidden="true" />
+              <div className="trade-watch-main">
+                <strong>
+                  <span className={watch.side === "long" ? "tone-up" : "tone-down"}>
+                    {watch.sym}
+                  </span>{" "}
+                  · {watch.side === "long" ? "Long" : "Short"} watch
+                </strong>
+                <span>
+                  {watch.side === "long" ? "Close >" : "Close <"} {fmtPx(watch.side === "long" ? watch.spikeHigh : watch.spikeLow)} · {formatUtc(watch.spikeAt + SPIKE_BAR_SECONDS)}
+                </span>
+              </div>
+              <div className="trade-watch-value">
+                <strong>{fmtUsd(watch.liquidationUsd)}</strong>
+                <span>{SPIKE_SOURCES[watch.source]}</span>
+              </div>
+              <ChevronRight size={13} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="trade-log-heading">
+        <h3>Confirmed log ({rows.length})</h3>
+        <label>
+          <span className="sr-only">Signal log market filter</span>
+          <select value={scope} onChange={(event) => setScope(event.target.value === "market" ? "market" : "all")}>
+            <option value="all">All markets</option>
+            <option value="market">{sym} only</option>
+          </select>
+        </label>
+      </div>
+      <div className="trade-log-list">
+        {!rows.length && <div className="trade-log-empty">
+          <Activity size={20} aria-hidden="true" />
+          <strong>{coverage.pending > 0 && coverage.ready === 0 ? "Scanning market catalog" : "No confirmed signals"}</strong>
+          <span>
+            {fxOnlySelected
+              ? `The terminal has no exchange liquidation series for spot FX (${sym}).`
+              : "Confirmed setups from all monitored markets appear here. Click any signal to jump to its 15m chart candle."}
+          </span>
+          {fxOnlySelected && (
+            <button type="button" className="shell-button" onClick={() => setScope("all")}>
+              Show all markets
+            </button>
+          )}
+        </div>}
+        {rows.map((signal) => (
+          <button className="trade-log-card" onClick={() => onInspect(signal)} key={signal.id} type="button"
+            title={`Locate the ${signal.sym} confirmation candle on the 15m chart`}>
+            <span className="trade-row-title">
+              <span className={`trade-side ${signal.side === "long" ? "tone-up" : "tone-down"}`}>{signal.side === "long" ? "Long" : "Short"}</span>
+              <strong>{signal.sym}</strong>
+              {signal.tier && (
+                <span className={`trade-tier trade-tier-${signal.tier}`} title={`Conviction ${signal.tier} · ${signal.confluenceCount}/3 confirmations`}>
+                  {signal.tier}
+                </span>
+              )}
+              <time dateTime={new Date(signal.confirmedAt * 1000).toISOString()}>{formatUtc(signal.confirmedAt)}</time>
+              <ChevronRight size={14} aria-hidden="true" />
+            </span>
+            <span className="trade-row-metrics">
+              <span>Spike <b>{fmtUsd(signal.liquidationUsd)}</b></span>
+              <span>Threshold <b>{fmtUsd(signal.thresholdUsd)}</b></span>
+              <span>Break <b>{fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)}</b></span>
+              <span>Close <b>{fmtPx(signal.confirmClose)}</b></span>
+            </span>
+            <span className="trade-row-context">
+              <span>{SPIKE_SOURCES[signal.source]}</span>
+              <span>4h EMA 233 <b>{fmtPx(signal.ema233)}</b></span>
+              {signal.confluence && signal.confluence.length > 0 && (
+                <span className="trade-conf-chips" title={`Order-flow confirmations: ${signal.confluence.join(", ")}`}>
+                  {signal.confluence.map((k) => (
+                    <span key={k} className="trade-conf-chip">{k.toUpperCase()}</span>
+                  ))}
+                </span>
+              )}
+            </span>
+          </button>
+        ))}
       </div>
     </section>
   );
