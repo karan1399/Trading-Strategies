@@ -20,7 +20,7 @@ import { ChartController } from "../charts/LegendChartEngine";
 import { playBigLiqChime } from "../services/audioAlerts";
 import { loadDeepTrades, loadIcebergs, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhales } from "../services/wsManager";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
-import { isFxSym } from "../types/terminal";
+import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
 import { SweepRadarPanel } from "./SweepRadarPanel";
 import { TradeSignalsPanel } from "./TradeSignalsPanel";
@@ -31,6 +31,8 @@ interface Props {
   onCloseMobile: () => void;
   onInspectTradeSignal: (signal: TradeSpikeSignal) => void;
   onInspectTradeWatch: (watch: LiquidationSpike) => void;
+  onInspectBosWatch: (watch: ActiveBosWatch) => void;
+  onInspectBosSignal: (sig: FpSignal) => void;
 }
 
 const VENUES: { key: VenueFilter; label: string }[] = [
@@ -74,7 +76,7 @@ function fmtSignedUsd(v: number | undefined | null): string {
 }
 
 export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: Props) {
-  const { chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch } = props;
+  const { chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch, onInspectBosWatch, onInspectBosSignal } = props;
   const s = useTerminalStore(useShallow((state) => ({
     pxDec: state.data?.priceDecimals, pxStep: state.data?.priceStep,
     bigDeepBanner: state.bigDeepBanner, bigIceBanner: state.bigIceBanner, bigLiqBanner: state.bigLiqBanner, bigLiqThreshUsd: state.bigLiqThreshUsd,
@@ -1454,7 +1456,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
 
       {/* PANEL 5: MULTI-ASSET LIQUIDATION SWEEP PREDICTOR & REVERSE COUNTDOWN TIMER */}
       {s.sideTab === "sweep" && <SweepRadarPanel chartCtrl={chartCtrl} />}
-      {s.sideTab === "trade" && <TradeSignalsPanel onInspect={onInspectTradeSignal} onInspectWatch={onInspectTradeWatch} />}
+      {s.sideTab === "trade" && <TradeSignalsPanel onInspect={onInspectTradeSignal} onInspectWatch={onInspectTradeWatch} onInspectBosWatch={onInspectBosWatch} onInspectBosSignal={onInspectBosSignal} />}
 
       {/* Quick Footer Telemetry Strip */}
       <div className="px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0">

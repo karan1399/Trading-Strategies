@@ -31,7 +31,7 @@ import {
   refreshLiveStats,
 } from "./services/wsManager";
 import { useTerminalStore } from "./store/terminalStore";
-import { isFxSym } from "./types/terminal";
+import { ActiveBosWatch, FpSignal, isFxSym } from "./types/terminal";
 import { bosConfirmedAt, displayedBosPlan } from "./utils/bosPlan";
 import { LiquidationSpike, SPIKE_BAR_SECONDS, TradeSpikeSignal } from "./utils/liquidationSpikeSignal";
 import {
@@ -160,6 +160,50 @@ export const App: React.FC = () => {
     }
     closeOrderFlow();
   }, [closeOrderFlow, focusTradeWatch]);
+  const inspectBosWatch = useCallback((watch: ActiveBosWatch) => {
+    const state = useTerminalStore.getState();
+    const bosTf = watch.tf || "15m";
+    const bosSym = watch.sym || state.sym;
+    if (state.sym !== bosSym) state.setSym(bosSym);
+    if (state.tf !== bosTf) state.setTf(bosTf);
+    const sideLbl = watch.side === "buy" ? "LONG" : "SHORT";
+    const modeLbl = watch.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
+    const hud = `BOS WATCH: ${bosSym} ${sideLbl} · ${modeLbl} · ${watch.grade} · Close ${watch.side === "buy" ? ">" : "<"} ${fmtPx(watch.watchLevel)} · ${watch.barsRemaining} bars left`;
+    useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
+    const after = useTerminalStore.getState();
+    const candles = after.data?.candles || [];
+    if (candles.length) {
+      chartCtrlRef.current?.focusRange(
+        Math.max(candles[0].time, watch.spikeTs - 26 * 3600),
+        Math.min(candles[candles.length - 1].time, watch.spikeTs + 26 * 3600),
+      );
+    }
+    closeOrderFlow();
+  }, [closeOrderFlow]);
+  const inspectBosSignal = useCallback((sig: FpSignal) => {
+    const state = useTerminalStore.getState();
+    const bosTf = sig.signalTf || "15m";
+    const bosSym = (sig as FpSignal & { sym?: string }).sym || state.sym;
+    if (state.sym !== bosSym) state.setSym(bosSym);
+    if (state.tf !== bosTf) state.setTf(bosTf);
+    const daysOld = (Date.now() / 1000 - (sig.causalConfirmTs || sig.ts)) / 86_400;
+    const needWin = daysOld < 6 ? "7d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
+    const sideLbl = sig.side === "buy" ? "LONG" : "SHORT";
+    const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
+    const hud = `BOS CONFIRM: ${bosSym} ${sideLbl} · ${modeLbl} · ${sig.grade || "B"} · Retest ${fmtPx(sig.retestEntry)} · 2R ${fmtPx(sig.tp2r)}`;
+    useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
+    const after = useTerminalStore.getState();
+    const candles = after.data?.candles || [];
+    const focusTs = sig.causalConfirmTs || sig.ts;
+    if (candles.length) {
+      chartCtrlRef.current?.focusRange(
+        Math.max(candles[0].time, focusTs - 26 * 3600),
+        Math.min(candles[candles.length - 1].time, focusTs + 26 * 3600),
+      );
+    }
+    if (after.win !== needWin) after.setWin(needWin);
+    closeOrderFlow();
+  }, [closeOrderFlow]);
 
   useEffect(() => monitorTradeSpikes(), []);
   useEffect(() => {
@@ -793,7 +837,7 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        {!s.zenMode && <RightOrderFlowDock chartCtrl={chartCtrlRef} onCloseMobile={closeOrderFlow} onInspectTradeSignal={inspectTradeSpike} onInspectTradeWatch={inspectTradeWatch} />}
+        {!s.zenMode && <RightOrderFlowDock chartCtrl={chartCtrlRef} onCloseMobile={closeOrderFlow} onInspectTradeSignal={inspectTradeSpike} onInspectTradeWatch={inspectTradeWatch} onInspectBosWatch={inspectBosWatch} onInspectBosSignal={inspectBosSignal} />}
       </div>
 
       {/* EXPANDABLE ANALYTICS STUDIO DRAWER */}
