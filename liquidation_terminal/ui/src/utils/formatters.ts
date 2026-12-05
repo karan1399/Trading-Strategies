@@ -8,15 +8,18 @@ export function fmtUsd(v: number): string {
   return `${s}$${a.toFixed(0)}`;
 }
 
-export function fmtPx(p: number | null | undefined, step?: number): string {
+export function fmtPx(p: number | null | undefined, step?: number, decimalsOverride?: number): string {
   if (p === null || p === undefined || !Number.isFinite(p)) return "--";
+  if (decimalsOverride != null && decimalsOverride >= 0) {
+    return p.toFixed(Math.min(8, decimalsOverride));
+  }
   const stepDec = step && step > 0 && step < 1
     ? Math.min(8, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)))
     : 0;
   let dec = 5;
   if (p >= 1000) dec = 1;
-  else if (p >= 50) dec = 2;
-  else if (p >= 1) dec = 3;
+  else if (p >= 50) dec = p >= 100 && p <= 260 ? 3 : 2;
+  else if (p >= 1) dec = 4;
   else if (p < 0.0001) dec = 8;
   else if (p < 0.01) dec = 7;
   else if (p < 0.1) dec = 6;
@@ -287,11 +290,15 @@ export function calcSessionVwapBands(candles: any[]): {
   vwap: { time: number; value: number }[];
   upper1: { time: number; value: number }[];
   lower1: { time: number; value: number }[];
+  upper2: { time: number; value: number }[];
+  lower2: { time: number; value: number }[];
 } {
-  if (!candles?.length) return { vwap: [], upper1: [], lower1: [] };
+  if (!candles?.length) return { vwap: [], upper1: [], lower1: [], upper2: [], lower2: [] };
   const vwap: { time: number; value: number }[] = [];
   const upper1: { time: number; value: number }[] = [];
   const lower1: { time: number; value: number }[] = [];
+  const upper2: { time: number; value: number }[] = [];
+  const lower2: { time: number; value: number }[] = [];
   let curDay = "";
   let sumPV = 0;
   let sumV = 0;
@@ -321,12 +328,14 @@ export function calcSessionVwapBands(candles: any[]): {
     vwap.push({ time: ts, value: mean });
     upper1.push({ time: ts, value: mean + std });
     lower1.push({ time: ts, value: mean - std });
+    upper2.push({ time: ts, value: mean + 2.0 * std });
+    lower2.push({ time: ts, value: mean - 2.0 * std });
   }
-  return { vwap, upper1, lower1 };
+  return { vwap, upper1, lower1, upper2, lower2 };
 }
 
 export function makeLevelKey(sym: string, side: string, price: number): string {
-  return `${sym.toUpperCase()}:${side.toLowerCase()}:${Number(price).toFixed(4)}`;
+  return `${sym.toUpperCase()}:${side.toLowerCase()}:${Number(price).toFixed(5)}`;
 }
 
 export function computeLiveZoneCountdownSec(

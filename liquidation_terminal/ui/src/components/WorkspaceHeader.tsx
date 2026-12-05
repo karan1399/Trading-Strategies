@@ -1,532 +1,324 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  Activity,
-  Command,
-  Flame,
-  Layers,
-  Maximize2,
-  RefreshCw,
-  Search,
-  Sparkles,
-  TrendingUp,
-  ZoomIn,
+  Activity, ArrowDownRight, ArrowUpRight, CandlestickChart, ChevronDown, Layers,
+  Maximize2, PanelRight, Radio, RefreshCw, Search, SlidersHorizontal, ZoomIn,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
-import { loadAll, loadChart, loadFootprintBars, loadSignals, toggleExecutionSwitch } from "../services/wsManager";
-import { useTerminalStore } from "../store/terminalStore";
-import { ASSET_GROUPS, ASSET_META, SYMBOLS } from "../types/terminal";
+import {
+  loadAll, loadDeepTrades, loadFootprintBars, loadIcebergs, loadLiqTape, loadWhales, toggleExecutionSwitch,
+} from "../services/wsManager";
+import { TerminalState, useTerminalStore } from "../store/terminalStore";
+import { ASSET_META, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
 }
 
-const TFS = ["5m", "15m", "30m", "1h", "2h", "4h", "1d"];
+const TFS = ["5m", "15m", "30m", "1h", "2h", "4h", "1d"] as const;
 const WINS = [
-  ["24h", "24h"], ["3d", "3d"], ["5d", "5d"], ["7d", "7d"], ["14d", "14d"],
-  ["30d", "1M"], ["90d", "3M"], ["180d", "6M"], ["ytd", "YTD"], ["1y", "1Y"], ["all", "ALL"],
-];
+  ["24h", "24 hours"], ["3d", "3 days"], ["5d", "5 days"], ["7d", "7 days"], ["14d", "14 days"],
+  ["30d", "1 month"], ["90d", "3 months"], ["180d", "6 months"], ["ytd", "Year to date"], ["1y", "1 year"], ["all", "All history"],
+] as const;
+const PANES = [
+  ["all", "All panes"], ["liqs", "Liquidations"], ["wt", "WaveTrend"], ["oicvd", "OI / CVD"], ["off", "Chart only"],
+] as const;
+const OVERLAYS = [
+  ["showEmaRibbon", "EMA ribbon"], ["showVwap", "VWAP bands"],
+  ["showKeyLevels", "Key levels"], ["showProfile", "Liq profile"], ["showSignals", "Signals"],
+  ["showSweepTimers", "Sweep timers"],
+] as const satisfies ReadonlyArray<readonly [keyof TerminalState, string]>;
 
-export const WorkspaceHeader: React.FC<Props> = ({ chartCtrl }) => {
-  const s = useTerminalStore();
-  const [tickerInput, setTickerInput] = useState("");
-  const [countdown, setCountdown] = useState("--:--:--");
-  const [candleCd, setCandleCd] = useState(() => formatCandleCountdown(s.tf));
+function Segmented<T extends string | number>({ label, options, value, onChange, id }: {
+  label: string;
+  options: ReadonlyArray<readonly [T, string]>;
+  value: T;
+  onChange: (value: T) => void;
+  id?: string;
+}) {
+  return (
+    <div id={id} className="lg-seg" role="group" aria-label={label}>
+      {options.map(([key, text]) => (
+        <button key={key} type="button" className={`pill-btn ${value === key ? "active" : ""}`}
+          aria-pressed={value === key} onClick={() => onChange(key)}>{text}</button>
+      ))}
+    </div>
+  );
+}
+
+function Metric({ label, value, detail, tone }: {
+  label: string; value: React.ReactNode; detail?: React.ReactNode; tone?: string;
+}) {
+  return (
+    <div className="market-metric">
+      <span className="metric-label">{label}</span>
+      <strong className={tone}>{value}</strong>
+      {detail && <span className="metric-detail">{detail}</span>}
+    </div>
+  );
+}
+
+export function WorkspaceHeader() {
+  const { liveEngine, syncing, wsStatus } = useTerminalStore(useShallow((s) => ({
+    liveEngine: s.liveEngine, syncing: s.syncing, wsStatus: s.wsStatus,
+  })));
   const [toggling, setToggling] = useState(false);
+  const [executionError, setExecutionError] = useState("");
+  const enabled = Boolean(liveEngine?.execution_enabled);
+  const mt5 = liveEngine?.mt5_status;
+  const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
+  const pnl = liveEngine?.pnl_summary;
+  const engineLabel = !liveEngine ? "Engine status pending" : enabled ? (ready ? "MT5 execution on" : "MT5 armed") : "Dry run";
+  const engineTone = !liveEngine ? "" : enabled && ready ? "tone-up" : "tone-warm";
+  const connected = wsStatus === "WS LIVE" || wsStatus === "MT5+FX LIVE";
 
+  async function changeExecutionMode() {
+    setToggling(true);
+    setExecutionError("");
+    try {
+      await toggleExecutionSwitch();
+    } catch (error) {
+      setExecutionError(error instanceof Error ? error.message : "Execution mode update failed");
+    } finally {
+      setToggling(false);
+    }
+  }
+
+  return (
+    <header className="workspace-header">
+      <div className="workspace-brand">
+        <div className="brand-mark"><Activity size={20} aria-hidden="true" /></div>
+        <div><strong>DeepCharts</strong><span>Liquidation Terminal</span></div>
+      </div>
+      <button id="cmdKBtn" className="workspace-search" onClick={() => useTerminalStore.getState().setCommandOpen(true)}>
+        <Search size={15} aria-hidden="true" /><span>Search markets or commands</span><kbd>Ctrl K</kbd>
+      </button>
+      <div className="workspace-actions">
+        <span id="wsBadge" className={`connection-badge ${connected ? "tone-up" : "tone-warm"}`}>
+          <i aria-hidden="true" />{wsStatus}
+        </span>
+        <button id="topPnlBadge" className="shell-button pnl-button" onClick={() => useTerminalStore.getState().setDrawer(true, "live")}>
+          <span>Live P&amp;L</span>
+          <strong className={pnl ? (Number(pnl.live_total_pnl_usd ?? 0) < 0 ? "tone-down" : "tone-up") : ""}>
+            {pnl ? `$${Number(pnl.live_total_pnl_usd ?? 0).toFixed(2)}`.replace("$-", "-$") : "—"}
+          </strong>
+          <span>Dry</span>
+          <strong className={pnl ? (Number(pnl.dry_total_pnl_usd ?? 0) < 0 ? "tone-down" : "tone-up") : ""}>
+            {pnl ? `$${Number(pnl.dry_total_pnl_usd ?? 0).toFixed(2)}`.replace("$-", "-$") : "—"}
+          </strong>
+        </button>
+        <button id="engineSwitchBtn" className={`shell-button execution-button ${engineTone}`} role="switch"
+          aria-checked={enabled} aria-label={`MT5 auto execution · ${engineLabel}`} disabled={!liveEngine || toggling}
+          title={enabled ? (mt5?.reason || engineLabel) : "Dry run · log only"} onClick={changeExecutionMode}>
+          <i aria-hidden="true" />{toggling ? "Updating…" : engineLabel}
+        </button>
+        <button id="refreshBtn" className="shell-button icon-button" title="Sync workspace" aria-label="Sync workspace"
+          disabled={syncing} onClick={() => void loadAll(true)}>
+          <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
+        </button>
+        {executionError && <span className="execution-error" role="alert">{executionError}</span>}
+      </div>
+    </header>
+  );
+}
+
+export function MarketOverview() {
+  const s = useTerminalStore(useShallow((state) => ({
+    sym: state.sym, tf: state.tf, data: state.data, livePrice: state.livePrice, liveStats: state.liveStats,
+    liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
+    nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
+  })));
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const id = window.setInterval(() => {
-      const nowMs = Date.now();
-      const curState = useTerminalStore.getState();
-      setCandleCd(formatCandleCountdown(curState.tf, nowMs));
-      const ms = curState.nextFundingMs;
-      if (ms > nowMs) {
-        const rem = Math.floor((ms - nowMs) / 1000);
-        const h = String(Math.floor(rem / 3600)).padStart(2, "0");
-        const m = String(Math.floor((rem % 3600) / 60)).padStart(2, "0");
-        const sec = String(rem % 60).padStart(2, "0");
-        setCountdown(`${h}:${m}:${sec}`);
-      } else {
-        setCountdown("--:--:--");
-      }
-    }, 500);
-    return () => clearInterval(id);
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
   }, []);
+  const fx = isFxSym(s.sym);
+  const meta = ASSET_META[s.sym];
+  const change = s.liveStats?.pct24h;
+  const hasChange = Number.isFinite(change);
+  const ChangeIcon = change < 0 ? ArrowDownRight : ArrowUpRight;
+  const carry = s.fxMacro?.supported ? s.fxMacro.policyDiffPct : null;
+  const funding = fx ? carry : s.lastFundingRatePct;
+  const nextFunding = Math.max(0, Math.ceil((s.nextFundingMs - now) / 1000));
+  const fundingClock = nextFunding ? [Math.floor(nextFunding / 3600), Math.floor(nextFunding / 60) % 60, nextFunding % 60]
+    .map((part) => String(part).padStart(2, "0")).join(":") : null;
+  const overview = s.data?.overview;
+  const stats = s.data?.behaviorStats;
+  const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
-  const le = s.liveEngine || {};
-  const enabled = Boolean(le.execution_enabled);
-  const mt5 = le.mt5_status || {};
-  const mt5Ready = Boolean(mt5.account_match && mt5.trade_allowed);
-  const pnl = le.pnl_summary || {};
-  const liveTot = Number(pnl.live_total_pnl_usd || 0);
-  const dryTot = Number(pnl.dry_total_pnl_usd || 0);
+  return (
+    <section className="market-overview" aria-label="Market overview">
+      <div className="market-identity">
+        <button id="symSelect" className="market-picker" onClick={() => s.setCommandOpen(true)} aria-label={`Change market, current market ${s.sym}`}>
+          <span className="market-monogram" aria-hidden="true">{s.sym.slice(0, 1)}</span>
+          <span><strong>{s.sym}{fx ? "" : "/USDT"}</strong><small>{meta?.label || s.sym} · {fx ? "Spot FX" : "Perpetual"}</small></span>
+          <ChevronDown size={15} className="muted" />
+        </button>
+        <div className="market-quote">
+          <strong id="livePrice">{s.livePrice == null ? "—" : `${fx ? "" : "$"}${fmtPx(s.livePrice, s.data?.priceStep, s.data?.priceDecimals)}`}</strong>
+          <span id="livePct24" className={`quote-change ${hasChange ? change < 0 ? "tone-down" : "tone-up" : "muted"}`}>
+            {hasChange ? <><ChangeIcon size={13} />{change >= 0 ? "+" : ""}{change.toFixed(2)}%</> : "—"}
+          </span>
+        </div>
+      </div>
+      <div id="kpiRibbon" className="market-metrics">
+        <Metric label="24h volume" value={showUsd(s.liveStats?.vol24hUsd)} detail={s.domSnapshot ? `Spread ${s.domSnapshot.spreadBps} bps` : undefined} />
+        <Metric label="Open interest" value={showUsd(s.liveStats?.liveOiUsd)} detail={s.domSnapshot ? `Book skew ${s.domSnapshot.imbalancePct}%` : undefined} />
+        <Metric label="Long liquidation est." value={showUsd(overview?.longs)} tone="tone-down" detail={stats ? `${stats.by_side?.long?.active ?? 0} active levels` : undefined} />
+        <Metric label="Short liquidation est." value={showUsd(overview?.shorts)} tone="tone-up" detail={stats ? `${stats.by_side?.short?.active ?? 0} active levels` : undefined} />
+        <Metric label={fx ? "FX policy carry" : "Funding rate"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
+          detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)} σ carry / vol`) : fundingClock ? `Reset ${fundingClock}` : undefined} />
+        <Metric label="Live delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
+          tone={s.liveDelta < 0 ? "tone-down" : "tone-up"} detail={<span id="headerCandleCountdown">Bar closes in {formatCandleCountdown(s.tf, now)}</span>} />
+      </div>
+    </section>
+  );
+}
 
-  const isUp = (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0);
-  const pct24 = s.liveStats?.pct24h;
-  const fRate = s.lastFundingRatePct;
+function ChartStatistics() {
+  const { data, study } = useTerminalStore(useShallow((state) => ({ data: state.data, study: state.sigData?.study?.fin })));
+  const stats = data?.behaviorStats;
+  const pct = (value: number | undefined) => Number.isFinite(value) ? `${value}%` : "—";
+  return (
+    <details className="chart-statistics">
+      <summary>Chart statistics</summary>
+      <dl>
+        <dt>Largest liquidation estimate</dt><dd>{data?.overview ? fmtUsd(data.overview.largestLevel) : "—"}</dd>
+        <dt>Heatmap rows</dt><dd>{data?.rows ?? "—"}</dd>
+        <dt>Per-bar volatility</dt><dd>{pct(data?.volatility?.sigma_bar_pct)}</dd>
+        <dt>Wall hit rate</dt><dd>{pct(stats?.hit_rate_pct)}</dd>
+        <dt>Reversal / cascade rate</dt><dd>{pct(stats?.reversal_rate_pct)} / {pct(stats?.cascade_rate_pct)}</dd>
+        <dt>Median time to hit</dt><dd>{stats?.median_hours_to_hit == null ? "—" : `${stats.median_hours_to_hit}h`}</dd>
+        <dt>FIN signals / 12-bar win rate</dt><dd>{study?.count ?? "—"} / {pct(study?.win12Pct)}</dd>
+        <dt>Open interest coverage</dt><dd>{pct(data?.oiCoveragePct)}</dd>
+      </dl>
+    </details>
+  );
+}
 
-  const d = s.data;
-  const ov = d?.overview;
-  const bs = d?.behaviorStats;
-  const vol = d?.volatility;
-  const finCount = s.sigData?.study?.fin?.count;
-  const finWin = s.sigData?.study?.fin?.win12Pct;
-
-  const gex = s.gexData;
-  const switchSymbol = (sym: string) => {
-    s.setSym(sym);
+export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShowFlow, onShowTradeSignals }: Props & {
+  onShowFlow: () => void;
+  onShowTradeSignals: () => void;
+}) {
+  const s = useTerminalStore(useShallow((state) => ({
+    tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, sensitivity: state.sensitivity,
+    heatPalette: state.heatPalette, chartLabels: state.chartLabels, chartType: state.chartType, subMode: state.subMode, zenMode: state.zenMode,
+    showFpDrawer: state.showFpDrawer, fpClusterMode: state.fpClusterMode, fpTickMult: state.fpTickMult,
+    fpShowVa: state.fpShowVa, fpShowImb: state.fpShowImb, fpShowFooterStats: state.fpShowFooterStats,
+    globalMinUsd: state.globalMinUsd, linkThresholds: state.linkThresholds,
+    showEmaRibbon: state.showEmaRibbon, showVwap: state.showVwap, showGex: state.showGex,
+    showKeyLevels: state.showKeyLevels, showProfile: state.showProfile, showSignals: state.showSignals,
+    showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
+    tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
+    tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
+  })));
+  const settingsRef = useRef<HTMLDetailsElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (settingsRef.current && !settingsRef.current.contains(event.target as Node)) settingsRef.current.open = false;
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [settingsOpen]);
+  const chart = useTerminalStore.getState();
+  const setChartType = (mode: TerminalState["chartType"]) => {
+    chart.setChartType(mode);
+    if (mode !== "candles") void loadFootprintBars();
+  };
+  const refreshFilters = () => {
+    void loadLiqTape();
+    void loadIcebergs();
+    void loadDeepTrades();
+    void loadWhales();
   };
 
   return (
-    <div className="shrink-0 z-30 flex flex-col bg-[#0a101d] border-b border-sky-400/[0.13]">
-      {/* Tier 0: DeepCharts Workspace Bar */}
-      <div className="flex items-center justify-between gap-2 px-3 h-[38px] border-b border-sky-400/[0.08]">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="inline-flex items-center gap-1.5 font-extrabold tracking-tight text-[13.5px] text-[#eef4ff]">
-            <div className="w-5 h-5 rounded-md bg-gradient-to-br from-cyan-400/30 to-blue-600/40 border border-cyan-400/40 flex items-center justify-center shadow-[0_0_14px_rgba(34,211,238,0.22)]">
-              <Sparkles className="w-3 h-3 text-cyan-300" />
-            </div>
-            <span>DeepCharts</span>
-            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-cyan-300 border border-cyan-400/30">PRO</span>
-          </div>
-
-          <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.14] text-[11px] font-semibold">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#00e5a8] shadow-[0_0_8px_#00e5a8]" />
-            <span>Workspace 1 · P3 Live</span>
-            {gex?.available && (
-              <span className={`ml-1 px-1.5 py-0.2 rounded text-[9.5px] font-bold tab-num ${
-                gex.regime === "POSITIVE_GAMMA_PIN" ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff3b6b]"
-              }`}>
-                {gex.regime === "POSITIVE_GAMMA_PIN" ? "+GEX PIN" : "-GEX EXP"} · Flip ${fmtPx(gex.gammaFlipPrice)}
-              </span>
-            )}
-          </div>
-
-          <button
-            id="cmdKBtn"
-            onClick={() => s.setCommandOpen(true)}
-            className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0f172a]/90 hover:bg-[#16223b] border border-sky-400/[0.14] text-[#9db0d1] hover:text-[#eef4ff] text-[11px] cursor-pointer transition-all"
-            title="Open Command Palette (Ctrl+K / Cmd+K)"
-          >
-            <Command className="w-3 h-3 text-cyan-300" />
-            <span>Jump / Commands</span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.06] text-[9.5px] font-mono text-[#64789c]">⌘K</kbd>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            id="engineSwitchBtn"
-            role="switch"
-            aria-checked={enabled ? "true" : "false"}
-            disabled={toggling}
-            onClick={async () => {
-              setToggling(true);
-              await toggleExecutionSwitch();
-              setToggling(false);
-            }}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold rounded-md border cursor-pointer transition-all ${
-              enabled && mt5Ready
-                ? "bg-[#00e5a8]/15 hover:bg-[#00e5a8]/25 text-[#00e5a8] border-[#00e5a8]/45"
-                : enabled
-                  ? "bg-[#ff3b6b]/15 hover:bg-[#ff3b6b]/25 text-rose-200 border-[#ff3b6b]/45"
-                  : "bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-400/40"
-            }`}
-            title="Toggle MT5 Auto Execution (OFF = Dry-Run Log Only, ON = Live Punch on MT5)"
-          >
-            <span id="engineSwitchDot" className={`w-2 h-2 rounded-full ${enabled && mt5Ready ? "bg-[#00e5a8] animate-pulse" : enabled ? "bg-[#ff3b6b] animate-pulse" : "bg-amber-400"}`} />
-            <span id="engineSwitchText">
-              {enabled && mt5Ready ? "LIVE · MT5 PUNCH ON" : enabled ? `LIVE ARMED · ${mt5.reason || "WAIT MT5"}` : "DRY RUN · LOG ONLY"}
-            </span>
-          </button>
-
-          <button
-            id="topPnlBadge"
-            onClick={() => s.setDrawer(true, "live")}
-            className="px-2.5 py-1 text-[11px] font-bold tab-num rounded-md bg-[#0f172a] hover:bg-[#16223b] text-[#eef4ff] border border-sky-400/[0.16] cursor-pointer transition-all"
-          >
-            <span className={liveTot >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>Live {liveTot >= 0 ? "+" : "-"}${Math.abs(liveTot).toFixed(2)}</span>
-            <span className="text-[#64789c] mx-1">|</span>
-            <span className={dryTot >= 0 ? "text-cyan-300" : "text-[#ff3b6b]"}>Dry {dryTot >= 0 ? "+" : "-"}${Math.abs(dryTot).toFixed(2)}</span>
-          </button>
-
-          <button
-            id="zoomFpBtn"
-            onClick={() => {
-              s.setChartType("footprint");
-              if (!s.zenMode) s.toggleFlag("zenMode");
-              if (s.showFpDrawer) s.toggleFlag("showFpDrawer");
-              if (s.subMode !== "off") s.setSubMode("off");
-              loadFootprintBars();
-            }}
-            className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 cursor-pointer transition-all"
-          >
-            <ZoomIn className="w-3.5 h-3.5" /> Zoom FP
-          </button>
-          <button
-            id="zenBtn"
-            onClick={() => {
-              s.toggleFlag("zenMode");
-              requestAnimationFrame(() => chartCtrl.current?.resize());
-            }}
-            className={`px-2 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-all inline-flex items-center gap-1 ${
-              s.zenMode ? "bg-sky-500/25 text-white border-sky-400/50" : "bg-[#0f172a] hover:bg-[#16223b] text-[#9db0d1] border-sky-400/[0.12]"
-            }`}
-          >
-            <Maximize2 className="w-3 h-3" /> Expand
-          </button>
-          <button
-            id="autoScaleBtn"
-            onClick={() => chartCtrl.current?.resetAllScales(true)}
-            className="px-2 py-1 text-[11px] font-medium rounded-md bg-[#0f172a] hover:bg-[#16223b] text-cyan-300 border border-sky-400/[0.12] cursor-pointer"
-          >
-            Auto Y
-          </button>
-          <button
-            id="refreshBtn"
-            onClick={() => loadAll(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-600/25 hover:bg-blue-600/40 text-sky-100 border border-sky-400/40 cursor-pointer"
-          >
-            <RefreshCw className={`w-3 h-3 ${s.syncing ? "animate-spin" : ""}`} /> Sync
-          </button>
+    <div className="chart-toolbar">
+      <div className="chart-toolbar-main">
+        <div className="chart-title"><CandlestickChart size={17} /><h1>Market chart</h1></div>
+        <div className="chart-primary-controls">
+          <Segmented id="tfGrp" label="Timeframe" options={TFS.map((tf) => [tf, tf] as const)} value={s.tf} onChange={chart.setTf} />
+          <Segmented id="chartTypeGrp" label="Chart type" options={[[ "candles", "Candles" ], [ "footprint", "Footprint" ], [ "fp_liq", "FP + Liq" ]]}
+            value={s.chartType} onChange={setChartType} />
         </div>
       </div>
-
-      {/* Tier 1: Symbol Telemetry & Timeframe Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-sky-400/[0.08]">
-        <div className="flex items-center gap-2 flex-wrap min-w-0">
-          <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.16]">
-            <div className="flex flex-col leading-none">
-              <span className="text-[9px] font-semibold uppercase tracking-wider text-[#64789c]">
-                {ASSET_META[s.sym] ? `${ASSET_META[s.sym].assetClass.toUpperCase()} · ${ASSET_META[s.sym].subClass}` : "Binance Perp"}
-              </span>
-              <select
-                id="symSelect"
-                value={SYMBOLS.includes(s.sym) ? s.sym : ""}
-                onChange={(e) => { if (e.target.value) switchSymbol(e.target.value); }}
-                className="bg-transparent text-[#eef4ff] text-[12px] font-bold focus:outline-none cursor-pointer -ml-0.5 max-w-[175px] truncate"
-              >
-                {!SYMBOLS.includes(s.sym) && <option value="" className="bg-[#0f172a]">{s.sym}USDT · Custom</option>}
-                {ASSET_GROUPS.map((grp) => (
-                  <optgroup key={grp.id} label={grp.title} className="bg-[#0b1220] text-[#9db0d1]">
-                    {grp.items.map((item) => (
-                      <option key={item.sym} value={item.sym} className="bg-[#0f172a] text-[#eef4ff]">
-                        {item.sym}USDT · {item.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </div>
-            <div className="h-5 w-px bg-sky-400/[0.14] mx-0.5" />
-            <div className="flex items-center bg-[#060913] border border-sky-400/[0.12] rounded-md overflow-hidden">
-              <Search className="w-3 h-3 ml-1.5 text-[#64789c]" />
-              <input
-                id="customSym"
-                type="text"
-                value={tickerInput}
-                onChange={(e) => setTickerInput(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter" && tickerInput.trim()) { switchSymbol(tickerInput); setTickerInput(""); } }}
-                placeholder="Any Binance..."
-                className="w-20 bg-transparent px-1.5 py-0.5 text-[11px] font-semibold text-[#eef4ff] placeholder-[#64789c] focus:outline-none"
-              />
-              <button
-                id="goCustomBtn"
-                onClick={() => { if (tickerInput.trim()) { switchSymbol(tickerInput); setTickerInput(""); } }}
-                className="px-1.5 py-0.5 bg-sky-500/15 hover:bg-sky-500/30 text-[10.5px] font-semibold text-cyan-200 cursor-pointer"
-              >
-                Go
-              </button>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <span id="livePrice" className={`text-[17px] font-extrabold tab-num tracking-tight ${isUp ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
-              {s.livePrice != null ? `$${fmtPx(s.livePrice, d?.priceStep)}` : "--"}
-            </span>
-            <span
-              id="headerCandleCountdown"
-              title="Time remaining to close current candle"
-              className={`text-[10.5px] font-mono font-bold tab-num px-1.5 py-0.5 rounded border ${
-                isUp ? "bg-[#00e5a8]/12 text-[#00e5a8] border-[#00e5a8]/30" : "bg-[#ff3b6b]/12 text-[#ff8aa6] border-[#ff3b6b]/30"
-              }`}
-            >
-              {candleCd}
-            </span>
-            <span id="livePct24" className={`text-[11px] font-bold tab-num px-1.5 py-0.5 rounded ${
-              Number(pct24 ?? 0) >= 0 ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff3b6b]"
-            }`}>
-              {Number.isFinite(pct24) ? `${pct24 >= 0 ? "+" : ""}${Number(pct24).toFixed(2)}%` : "--"}
-            </span>
-            <span id="wsBadge" className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-              s.wsStatus === "WS LIVE"
-                ? "bg-[#00e5a8]/15 text-[#00e5a8] border-[#00e5a8]/35"
-                : s.wsStatus === "STALE" || s.wsStatus === "REST ONLY"
-                  ? "bg-[#ff3b6b]/15 text-[#ff3b6b] border-[#ff3b6b]/35"
-                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
-            }`}>
-              <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
-              {s.wsStatus}
-            </span>
-            {s.syncing && (
-              <span id="syncChip" className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">Sync</span>
-            )}
-          </div>
-
-          <div className="lg-seg" id="tfGrp">
-            {TFS.map((tf) => (
-              <button
-                key={tf}
-                className={`pill-btn ${s.tf === tf ? "active" : ""}`}
-                onClick={() => { s.setTf(tf); }}
-              >
-                {tf}
-              </button>
-            ))}
-          </div>
-
-          <div className="lg-seg" id="chartTypeGrp">
-            {(["candles", "footprint", "fp_liq"] as const).map((ct) => (
-              <button
-                key={ct}
-                className={`pill-btn ${s.chartType === ct ? (ct === "candles" ? "active" : "active-violet") : ""}`}
-                onClick={() => {
-                  s.setChartType(ct);
-                  if (ct !== "candles") loadFootprintBars();
-                }}
-              >
-                {ct === "candles" ? "Candles + Liq" : ct === "footprint" ? "Footprint" : "FP + Liq"}
-              </button>
-            ))}
-          </div>
-
-          {s.chartType !== "candles" && (
-            <>
-              <div className="lg-seg" id="fpClusterModeGrp" title="Footprint Cluster Visualization Mode">
-                {([
-                  ["bid_ask", "Bid×Ask"],
-                  ["delta_profile", "Δ Profile"],
-                  ["vol_delta", "Vol+Δ"],
-                  ["heat_ladder", "Heat"],
-                ] as const).map(([modeKey, lbl]) => (
-                  <button
-                    key={modeKey}
-                    className={`pill-btn ${s.fpClusterMode === modeKey ? "active-violet" : ""}`}
-                    onClick={() => s.setFpClusterMode(modeKey)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-
-              <div className="lg-seg" id="fpTickMultGrp" title="Footprint Tick Aggregation Multiplier">
-                {([
-                  [0, "Auto"],
-                  [0.5, "0.5×"],
-                  [1, "1×"],
-                  [2, "2×"],
-                  [5, "5×"],
-                  [10, "10×"],
-                ] as const).map(([multVal, lbl]) => (
-                  <button
-                    key={multVal}
-                    className={`pill-btn ${s.fpTickMult === multVal ? "active" : ""}`}
-                    onClick={() => {
-                      s.setFpTickMult(multVal);
-                      setTimeout(() => loadFootprintBars(), 0);
-                    }}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-            </>
+      <div className="chart-actions">
+        <button id="tradeSignalsBtn" className="shell-button chart-trade-button" onClick={onShowTradeSignals}>
+          <Radio size={14} aria-hidden="true" /><span>Trade Signals</span>
+          {(s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount) > 0 && (
+            <span className="trade-btn-count">{s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount}</span>
           )}
-        </div>
-
-        {/* Derivatives & Live Microstructure Strip */}
-        <div className="hidden xl:flex items-center gap-4 px-2 tab-num text-[11px]">
-          <div className="flex flex-col leading-tight">
-            <span className="text-[9.5px] text-[#64789c]">24h Volume</span>
-            <b id="topVol24" className="text-[#eef4ff]">{s.liveStats?.vol24hUsd ? fmtUsd(s.liveStats.vol24hUsd) : "--"}</b>
+        </button>
+        <button className="shell-button mobile-flow-button" onClick={onShowFlow}><PanelRight size={15} /> Order flow</button>
+        <button id="zenBtn" className="shell-button icon-button" title={s.zenMode ? "Exit focus mode (Z)" : "Focus chart (Z)"}
+          aria-label={s.zenMode ? "Exit focus mode" : "Focus chart"} aria-pressed={s.zenMode} onClick={() => chart.toggleFlag("zenMode")}>
+          <Maximize2 size={15} />
+        </button>
+        <details ref={settingsRef} className="chart-settings" onToggle={(event) => setSettingsOpen(event.currentTarget.open)} onBlur={(event) => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+        }} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !event.currentTarget.open) return;
+          event.stopPropagation();
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary className="shell-button"><SlidersHorizontal size={15} /><span>Settings</span></summary>
+          <div className="settings-popover">
+            <div className="settings-heading">Chart settings</div>
+            <div className="settings-grid">
+              <label>History<select id="winGrp" value={s.win} onChange={(e) => chart.setWin(e.target.value)}>{WINS.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+              <label>Liquidation model<select id="modGrp" value={s.model} onChange={(e) => chart.setModel(Number(e.target.value))}>{[1, 2, 3].map((model) => <option value={model} key={model}>Model {model}</option>)}</select></label>
+              <label>Market scope<select id="modeGrp" value={s.mode} onChange={(e) => chart.setMode(e.target.value as TerminalState["mode"])}><option value="coin">Coin · all venues</option><option value="pair">Pair</option></select></label>
+              <label>Liquidation view<select id="lensGrp" value={s.lens} onChange={(e) => chart.setLens(e.target.value as TerminalState["lens"])}><option value="both">Walls + heatmap</option><option value="walls">Walls</option><option value="heat">Heatmap</option><option value="bands">Bands</option></select></label>
+              <label>Sensitivity<select id="sensGrp" value={s.sensitivity} onChange={(e) => chart.setSens(e.target.value as TerminalState["sensitivity"])}><option value="low">Low</option><option value="med">Medium</option><option value="high">High</option></select></label>
+              <label>Heatmap palette<select id="heatPaletteBtn" value={s.heatPalette} onChange={(e) => chart.setHeatPalette(e.target.value as TerminalState["heatPalette"])}><option value="deepcharts">DeepCharts</option><option value="neon">Neon</option><option value="classic">Classic</option></select></label>
+              <label>Chart labels<select value={s.chartLabels} onChange={(e) => chart.setChartLabels(e.target.value as TerminalState["chartLabels"])}><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>
+              <label>Indicator panes<select id="subBtn" value={s.subMode} onChange={(e) => chart.setSubMode(e.target.value as TerminalState["subMode"])}>{PANES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+              <label>Global minimum<select id="globalThreshSel" value={s.globalMinUsd} onChange={(e) => { chart.setUnifiedThreshold(Number(e.target.value), "global"); refreshFilters(); }}>
+                <option value={0}>All notionals</option>{[10000, 25000, 50000, 100000, 250000, 500000, 1000000].map((usd) => <option key={usd} value={usd}>{fmtUsd(usd)}+</option>)}
+              </select></label>
+              {s.chartType !== "candles" && <>
+                <label>Footprint cluster<select id="fpClusterModeGrp" value={s.fpClusterMode} onChange={(e) => chart.setFpClusterMode(e.target.value as TerminalState["fpClusterMode"])}><option value="bid_ask">Bid × ask</option><option value="delta_profile">Delta profile</option><option value="vol_delta">Volume + delta</option><option value="heat_ladder">Heat ladder</option></select></label>
+                <label>Footprint tick<select id="fpTickMultGrp" value={s.fpTickMult} onChange={(e) => { chart.setFpTickMult(Number(e.target.value) as TerminalState["fpTickMult"]); void loadFootprintBars(); }}>{[0, 0.5, 1, 2, 5, 10].map((tick) => <option key={tick} value={tick}>{tick ? `${tick}×` : "Auto"}</option>)}</select></label>
+              </>}
+            </div>
+            <div className="settings-heading">Overlays</div>
+            <div className="settings-toggles">
+              {OVERLAYS.map(([key, title]) => <label key={key}><input type="checkbox" checked={s[key]} onChange={() => chart.toggleFlag(key)} />{title}</label>)}
+              <label><input id="gexToggleBtn" type="checkbox" checked={s.showGex} onChange={() => chart.toggleFlag("showGex")} />GEX levels</label>
+              <label><input id="iceBtn" type="checkbox" checked={s.showIcebergs} onChange={() => chart.toggleFlag("showIcebergs")} />Icebergs</label>
+              <label><input id="whalesToggleBtn" type="checkbox" checked={s.showWhaleOrders} onChange={() => chart.toggleFlag("showWhaleOrders")} />Whale orders</label>
+              <label><input id="fpDrawerBtn" type="checkbox" checked={s.showFpDrawer} onChange={() => chart.toggleFlag("showFpDrawer")} />Footprint ladder</label>
+              <label><input id="linkThreshBtn" type="checkbox" checked={s.linkThresholds} onChange={() => {
+                const next = !s.linkThresholds;
+                try { localStorage.setItem("linkThresholds", next ? "1" : "0"); } catch {}
+                chart.setFilterState({ linkThresholds: next });
+                if (next) { chart.setUnifiedThreshold(s.globalMinUsd, "global"); refreshFilters(); }
+              }} />Link thresholds</label>
+              {s.chartType !== "candles" && <>
+                <label><input type="checkbox" checked={s.fpShowVa} onChange={() => chart.toggleFlag("fpShowVa")} />70% value area</label>
+                <label><input type="checkbox" checked={s.fpShowImb} onChange={() => chart.toggleFlag("fpShowImb")} />300% imbalance</label>
+                <label><input type="checkbox" checked={s.fpShowFooterStats} onChange={() => chart.toggleFlag("fpShowFooterStats")} />Footprint matrix</label>
+              </>}
+            </div>
+            {settingsOpen && <ChartStatistics />}
+            <div className="settings-footer">
+              <button id="autoScaleBtn" className="shell-button" onClick={() => chartCtrl.current?.resetAllScales(true)}><Layers size={14} /> Fit chart</button>
+              <button id="zoomFpBtn" className="shell-button" onClick={(event) => {
+                setChartType("footprint");
+                if (!s.zenMode) chart.toggleFlag("zenMode");
+                if (s.showFpDrawer) chart.toggleFlag("showFpDrawer");
+                chart.setSubMode("off");
+                event.currentTarget.closest("details")?.removeAttribute("open");
+              }}><ZoomIn size={14} /> Focus footprint</button>
+            </div>
           </div>
-          <div className="flex flex-col leading-tight">
-            <span className="text-[9.5px] text-[#64789c]">Open Interest</span>
-            <b id="topOi" className="text-[#eef4ff]">{s.liveStats?.liveOiUsd ? fmtUsd(s.liveStats.liveOiUsd) : "--"}</b>
-          </div>
-          <div className="flex flex-col leading-tight">
-            <span className="text-[9.5px] text-[#64789c]">Spread / Skew</span>
-            <b className={Number(s.domSnapshot?.imbalancePct ?? 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-              {s.domSnapshot ? `${s.domSnapshot.spreadBps} bps · ${s.domSnapshot.imbalancePct >= 0 ? "+" : ""}${s.domSnapshot.imbalancePct}%` : "--"}
-            </b>
-          </div>
-          <div className="flex flex-col leading-tight">
-            <span className="text-[9.5px] text-[#64789c]">Funding / Reset</span>
-            <b id="topFund">
-              {fRate != null ? (
-                <>
-                  <span className={fRate >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>{fRate >= 0 ? "+" : ""}{Number(fRate).toFixed(4)}%</span>
-                  <span className="text-[#64789c] ml-1">{countdown}</span>
-                </>
-              ) : "--"}
-            </b>
-          </div>
-          <div className="flex flex-col leading-tight">
-            <span className="text-[9.5px] text-[#64789c]">Live Δ</span>
-            <b id="topLiveDelta" className={s.liveDelta >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-              {s.liveDelta >= 0 ? "+" : ""}{fmtQtyCompact(s.liveDelta)}
-            </b>
-          </div>
-        </div>
+        </details>
       </div>
-
-      {/* Tier 2: Heatmap Controls + DeepCharts Overlay Toggles */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1 bg-[#080d19]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="lg-seg" id="winGrp">
-            {WINS.map(([w, lbl]) => (
-              <button
-                key={w}
-                className={`pill-btn ${s.win === w ? "active" : ""}`}
-                onClick={() => { s.setWin(w); }}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-
-          <div className="lg-seg" id="modGrp">
-            {[1, 2, 3].map((m) => (
-              <button key={m} className={`pill-btn ${s.model === m ? "active" : ""}`} onClick={() => { s.setModel(m); }}>
-                M{m}
-              </button>
-            ))}
-          </div>
-
-          <div className="lg-seg" id="modeGrp">
-            <button className={`pill-btn ${s.mode === "coin" ? "active" : ""}`} onClick={() => { s.setMode("coin"); }}>Coin (All)</button>
-            <button className={`pill-btn ${s.mode === "pair" ? "active" : ""}`} onClick={() => { s.setMode("pair"); }}>Pair</button>
-          </div>
-
-          {s.chartType !== "candles" && (
-            <div className="lg-seg" id="fpAnalyticsGrp">
-              <button
-                className={`pill-btn ${s.fpShowVa ? "active" : ""}`}
-                onClick={() => s.toggleFlag("fpShowVa")}
-                title="Toggle 70% Value Area [VAL–VAH] Bracket"
-              >
-                70% VA
-              </button>
-              <button
-                className={`pill-btn ${s.fpShowImb ? "active-violet" : ""}`}
-                onClick={() => s.toggleFlag("fpShowImb")}
-                title="Toggle 300% Diagonal & Stacked Imbalance Highlights"
-              >
-                300% Imb
-              </button>
-              <button
-                className={`pill-btn ${s.fpShowFooterStats ? "active" : ""}`}
-                onClick={() => s.toggleFlag("fpShowFooterStats")}
-                title="Toggle Synchronized Footprint Footer Statistics Matrix"
-              >
-                FP Matrix
-              </button>
-            </div>
-          )}
-
-          <div className="lg-seg" id="lensGrp">
-            {(["both", "walls", "heat", "bands"] as const).map((ln) => (
-              <button key={ln} className={`pill-btn ${s.lens === ln ? "active" : ""}`} onClick={() => s.setLens(ln)}>
-                {ln === "both" ? "Walls+Heat" : ln === "walls" ? "Walls" : ln === "heat" ? "Heat" : "Bands"}
-              </button>
-            ))}
-          </div>
-
-          <div className="lg-seg" id="sensGrp">
-            {(["low", "med", "high"] as const).map((sn) => (
-              <button key={sn} className={`pill-btn ${s.sensitivity === sn ? "active" : ""}`} onClick={() => s.setSens(sn)}>
-                {sn.charAt(0).toUpperCase() + sn.slice(1)}
-              </button>
-            ))}
-          </div>
-
-          <button
-            id="heatPaletteBtn"
-            onClick={() => {
-              const nextPal = s.heatPalette === "deepcharts" ? "neon" : s.heatPalette === "neon" ? "classic" : "deepcharts";
-              s.setHeatPalette(nextPal);
-            }}
-            className={`pill-btn border inline-flex items-center gap-1 ${
-              s.heatPalette === "neon"
-                ? "border-[#512FEB]/70 bg-[#512FEB]/25 text-[#f0e9ff]"
-                : "border-sky-400/20 bg-sky-500/10 text-cyan-200"
-            }`}
-            title="Switch Chart & Heatmap Theme (DC Blue / DeepCharts Neon #000 / Classic)"
-          >
-            <Flame className={`w-3 h-3 ${s.heatPalette === "neon" ? "text-[#00ff66]" : "text-amber-300"}`} />
-            {s.heatPalette === "deepcharts" ? "DC Blue" : s.heatPalette === "neon" ? "DC Neon" : "Classic"}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1 flex-wrap">
-          <button id="emaBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showEmaRibbon ? "active" : ""}`} onClick={() => s.toggleFlag("showEmaRibbon")}>EMA: {s.showEmaRibbon ? "ON" : "OFF"}</button>
-          <button id="vwapBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showVwap ? "active" : ""}`} onClick={() => s.toggleFlag("showVwap")}>VWAP: {s.showVwap ? "ON" : "OFF"}</button>
-          <button id="gexBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showGex ? "active-violet" : ""}`} onClick={() => s.toggleFlag("showGex")}>GEX: {s.showGex ? "ON" : "OFF"}</button>
-          <button id="lvlBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showKeyLevels ? "active" : ""}`} onClick={() => s.toggleFlag("showKeyLevels")}>Levels: {s.showKeyLevels ? "ON" : "OFF"}</button>
-          <button id="profBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showProfile ? "active" : ""}`} onClick={() => s.toggleFlag("showProfile")}>Profile: {s.showProfile ? "ON" : "OFF"}</button>
-          <button id="sigBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showSignals ? "active" : ""}`} onClick={() => s.toggleFlag("showSignals")}>Signals: {s.showSignals ? "ON" : "OFF"}</button>
-          <button id="iceBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showIcebergs ? "active-violet" : ""}`} onClick={() => s.toggleFlag("showIcebergs")}>Icebergs: {s.showIcebergs ? "ON" : "OFF"}</button>
-          <button id="whalesBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showWhaleOrders ? "active" : ""}`} onClick={() => s.toggleFlag("showWhaleOrders")}>Whales: {s.showWhaleOrders ? "ON" : "OFF"}</button>
-          <button
-            id="sweepTimerBtn"
-            className={`pill-btn border border-amber-400/25 ${s.showSweepTimers ? "active" : ""}`}
-            onClick={() => s.toggleFlag("showSweepTimers")}
-            title="Toggle Predicted Heatmap Sweep Zones & Live Reverse Countdown Timers (T)"
-          >
-            Sweep ⏱: {s.showSweepTimers ? "ON" : "OFF"}
-          </button>
-          <button
-            id="subBtn"
-            className={`pill-btn border border-sky-400/[0.12] ${s.subMode !== "off" ? "active" : ""}`}
-            onClick={() => {
-              const order: ("all" | "liqs" | "wt" | "oicvd" | "off")[] = ["all", "liqs", "wt", "oicvd", "off"];
-              s.setSubMode(order[(order.indexOf(s.subMode) + 1) % order.length]);
-              requestAnimationFrame(() => chartCtrl.current?.resize());
-            }}
-          >
-            Sub: {s.subMode.toUpperCase()}
-          </button>
-          <button id="fpDrawerBtn" className={`pill-btn border border-sky-400/[0.12] ${s.showFpDrawer ? "active" : ""}`} onClick={() => { s.toggleFlag("showFpDrawer"); requestAnimationFrame(() => chartCtrl.current?.resize()); }}>
-            <Layers className="w-3 h-3 inline mr-1" />Dock
-          </button>
-          {s.replayBarIdx >= 0 && (
-            <button id="replayBtn" onClick={() => useTerminalStore.setState({ replayBarIdx: -1 })} className="px-2 py-0.5 text-[11px] font-bold rounded bg-blue-600 text-white cursor-pointer">
-              LIVE Snapshot
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* KPI Telemetry Ribbon */}
-      {!s.zenMode && (
-        <section id="kpiRibbon" className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1 bg-[#060913] border-t border-sky-400/[0.08] text-[11px] tab-num">
-          <div className="flex items-center gap-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#ff3b6b]" /><span className="text-[#64789c]">Longs:</span><b className="text-rose-300">{ov ? fmtUsd(ov.longs) : "--"}</b><span className="text-[10px] text-[#64789c]">{bs ? `(${bs.by_side.long.active})` : ""}</span></div>
-          <div className="flex items-center gap-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#00e5a8]" /><span className="text-[#64789c]">Shorts:</span><b className="text-[#00e5a8]">{ov ? fmtUsd(ov.shorts) : "--"}</b><span className="text-[10px] text-[#64789c]">{bs ? `(${bs.by_side.short.active})` : ""}</span></div>
-          <div className="flex items-center gap-1.5"><span className="w-1.5 h-1.5 rounded-full bg-amber-300" /><span className="text-[#64789c]">Max:</span><b className="text-amber-300">{ov ? fmtUsd(ov.largestLevel) : "--"}</b><span className="text-[10px] text-[#64789c]">{d ? `(${d.rows}r)` : ""}</span></div>
-          <div className="flex items-center gap-1.5"><span className="text-[#64789c]">Vol:</span><b className="text-[#eef4ff]">{vol ? `${vol.sigma_bar_pct}%` : "--"}</b></div>
-          <div className="flex items-center gap-1.5"><span className="text-[#64789c]">Walls:</span><b className="text-sky-300">{bs ? bs.total_walls : "--"}</b><span className="text-[10px] text-[#64789c]">{bs ? `(${bs.hit_rate_pct}% hit)` : ""}</span></div>
-          <div className="flex items-center gap-1.5"><span className="text-[#64789c]">Rev:</span><b className="text-[#00e5a8]">{bs ? `${bs.reversal_rate_pct}%` : "--"}</b></div>
-          <div className="flex items-center gap-1.5"><span className="text-[#64789c]">Cas:</span><b className="text-[#ff3b6b]">{bs ? `${bs.cascade_rate_pct}%` : "--"}</b></div>
-          <div className="flex items-center gap-1.5 ml-auto">
-            <Activity className="w-3 h-3 text-cyan-300" />
-            <span className="text-[#64789c]">Signals:</span>
-            <b className="text-cyan-300">{finCount !== undefined ? `${finCount} FIN` : bs ? `${bs.median_hours_to_hit}h` : "--"}</b>
-            <span className="text-[10px] text-[#64789c]">
-              {finWin != null && d ? `(${finWin}% W12 · OI ${d.oiCoveragePct}%)` : d ? `(OI ${d.oiCoveragePct}%)` : ""}
-            </span>
-          </div>
-        </section>
-      )}
     </div>
   );
-};
+});

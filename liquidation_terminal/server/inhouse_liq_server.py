@@ -32,16 +32,20 @@ from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     TF_MINUTES,
     WINDOW_DAYS,
     build_chart_payload,
+    build_light_bos_candles,
     build_multi_tf_confluence,
+    build_spike_feed_payload,
     fetch_binance_live_stats,
     fetch_live_deep_trades,
     fetch_live_dom_snapshot,
     fetch_live_gex_levels,
     fetch_live_icebergs,
     fetch_live_liq_tape,
+    fetch_binance_klines,
 )
-from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study  # noqa: E402
+from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study, scan_bos_only  # noqa: E402
 from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders  # noqa: E402
+from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry  # noqa: E402
 from liquidation_terminal.engine.liq_fp_live_engine import CORE_UNIVERSE, DEFAULT_STATE_PATH  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 
@@ -52,6 +56,96 @@ _SESSION_CSRF_TOKEN: str = secrets.token_urlsafe(24)
 
 def get_csrf_token() -> str:
     return _SESSION_CSRF_TOKEN
+
+
+DEFAULT_BOS_RADAR_SYMS: Tuple[str, ...] = ("BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA")
+
+
+def _get_htf_bos_context(
+    rs: str,
+    base_tf: str,
+    base_bar_count: int = 0,
+    fetch_external_h1: bool = True,
+    fetch_external_h4: bool = True,
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[List[Dict[str, float]]]]:
+    """Fetch lightweight cached companion H4 (for EMA89/233 parity) and H1 (only when base chart < 420 bars) without REST bursts."""
+    h4_c: Optional[List[Dict[str, float]]] = None
+    h1_c: Optional[List[Dict[str, Any]]] = None
+    if fetch_external_h4:
+        try:
+            h4_res = CACHE.get_or_build(
+                ("bos-h4", rs),
+                ttl_s=900.0,
+                builder=lambda s_sym=rs: fetch_binance_klines(s_sym, "4h", 300),
+            )
+            h4_c = h4_res if isinstance(h4_res, list) else None
+        except Exception:
+            h4_c = None
+    else:
+        with CACHE._lock:
+            hit = CACHE._data.get(("bos-h4", rs))
+            if hit:
+                h4_c = hit[1]
+    # 7d+ of 15m candles (>= 420 bars) already resamples internally to >= 105 1H bars for W=96 without an extra HTTP call
+    if fetch_external_h1 and TF_MINUTES.get(base_tf, 15) < 60 and base_bar_count < 420:
+        try:
+            h1_light = CACHE.get_or_build(
+                ("bos-light", rs, "1h", "14d"),
+                ttl_s=60.0,
+                builder=lambda s_sym=rs: build_light_bos_candles(s_sym, tf="1h", window="14d"),
+            )
+            h1_c = (h1_light or {}).get("candles") or None
+        except Exception:
+            h1_c = None
+    return h1_c, h4_c
+
+
+def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: str) -> Dict[str, Any]:
+    """Scan core symbols cleanly using warm signals cache or single-pass 7d Dual-TF kline+liq overlay (<4s cold, zero 429 burst)."""
+    watches: List[Dict[str, Any]] = []
+    confirmed: List[Dict[str, Any]] = []
+    scanned = 0
+    radar_win = "7d" if (TF_MINUTES.get(tf, 15) < 60 and win in ("12h", "24h", "1d", "3d")) else win
+    for idx, rs in enumerate(syms_list):
+        try:
+            sig_p = None
+            with CACHE._lock:
+                for w_try in (win, "7d"):
+                    cached_sig = CACHE._data.get(("sigs", rs, tf, w_try, model, mode))
+                    if cached_sig and (time.time() - cached_sig[0]) < 45.0:
+                        sig_p = cached_sig[1]
+                        break
+            if sig_p is None:
+                light = CACHE.get_or_build(
+                    ("bos-light", rs, tf, radar_win),
+                    ttl_s=30.0,
+                    builder=lambda s_sym=rs, w_s=radar_win: build_light_bos_candles(s_sym, tf=tf, window=w_s),
+                )
+                candles_r = light.get("candles") or []
+                h1_c, h4_c = _get_htf_bos_context(rs, tf, base_bar_count=len(candles_r), fetch_external_h1=False, fetch_external_h4=False)
+                sig_p = scan_bos_only(rs, candles_r, light["barMinutes"], h1_candles=h1_c, h4_candles=h4_c)
+            scanned += 1
+            for w in sig_p.get("activeBosWatches") or []:
+                watches.append({**w, "sym": rs, "tf": w.get("tf") or tf})
+            total_b = int(sig_p.get("totalBars") or 0)
+            for sg in sig_p.get("signals") or []:
+                if sg.get("t") == "lqb" and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= 4:
+                    confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
+        except Exception:
+            continue
+        if idx + 1 < len(syms_list):
+            time.sleep(0.04)
+    watches.sort(key=lambda w: (0 if w.get("grade") == "A+" else (1 if w.get("grade") == "A" else 2), -float(w.get("liqUsd") or 0)))
+    confirmed.sort(key=lambda s_it: (-int(s_it.get("ts") or 0), 0 if s_it.get("grade") == "A+" else 1))
+    return {
+        "ok": True,
+        "tf": tf,
+        "window": win,
+        "scanned": scanned,
+        "watches": watches[:20],
+        "confirmed": confirmed[:20],
+        "ts": int(time.time() * 1000),
+    }
 
 
 def _render_index_html() -> bytes:
@@ -180,7 +274,7 @@ class TTLCache:
             return len(self._data)
 
 
-CACHE = TTLCache(max_items=160)
+CACHE = TTLCache(max_items=512)
 
 
 class LiqHandler(BaseHTTPRequestHandler):
@@ -260,6 +354,41 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/spike-feed":
+            from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+
+            if is_fx_symbol(sym):
+                self._send_json(400, {"ok": False, "error": f"Spot FX symbol {sym} has no exchange liquidation feed"})
+                return
+            try:
+                now_i = int(time.time())
+                bar_15m = now_i // 900
+                bar_4h = now_i // 14400
+
+                def _build_sf():
+                    trend = CACHE.get_or_build(
+                        ("spike-feed-4h", sym, bar_4h),
+                        ttl_s=900.0,
+                        builder=lambda: [
+                            {"time": int(c["ts"]), "close": float(c["c"])}
+                            for c in fetch_binance_klines(sym, "4h", 300)
+                            if float(c.get("c") or 0.0) > 0.0
+                        ],
+                    )
+                    return build_spike_feed_payload(sym, trend_candles=trend)
+
+                payload = CACHE.get_or_build(
+                    ("spike-feed", sym, bar_15m),
+                    ttl_s=60.0,
+                    builder=_build_sf,
+                )
+                self._send_json(200, payload)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         if parsed.path == "/api/liq/chart":
             tf = qs.get("tf", ["15m"])[0].lower().strip()
             win = qs.get("window", ["7d"])[0].lower().strip()
@@ -302,11 +431,15 @@ class LiqHandler(BaseHTTPRequestHandler):
                         ttl_s=ttl,
                         builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
                     )
+                    base_candles = chart_p["candles"]
+                    h1_c, h4_c = _get_htf_bos_context(sym, tf, base_bar_count=len(base_candles), fetch_external_h1=True, fetch_external_h4=True)
                     return compute_signals_and_study(
                         sym,
-                        chart_p["candles"],
+                        base_candles,
                         chart_p["barMinutes"],
                         chart_p.get("walls"),
+                        h1_candles=h1_c,
+                        h4_candles=h4_c,
                     )
 
                 payload = CACHE.get_or_build(("sigs", sym, tf, win, model, mode), ttl_s=ttl, builder=_build_sigs)
@@ -391,10 +524,14 @@ class LiqHandler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 120
             try:
+                min_usd = float(qs.get("min_usd", ["0"])[0])
+            except ValueError:
+                min_usd = 0.0
+            try:
                 payload = CACHE.get_or_build(
-                    ("tape", sym, limit),
+                    ("tape", sym, limit, int(min_usd)),
                     ttl_s=1.5,
-                    builder=lambda: fetch_live_liq_tape(sym=sym, limit=limit),
+                    builder=lambda: fetch_live_liq_tape(sym=sym, limit=limit, min_usd=min_usd),
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -550,6 +687,34 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/bos-radar":
+            raw_syms = qs.get("syms", [",".join(DEFAULT_BOS_RADAR_SYMS)])[0]
+            syms_list = [x.strip().upper() for x in raw_syms.split(",") if x.strip() and SYM_RE.match(x.strip().upper())][:14]
+            if not syms_list:
+                syms_list = list(DEFAULT_BOS_RADAR_SYMS)
+            tf = qs.get("tf", ["15m"])[0].lower().strip()
+            win = qs.get("window", ["3d"])[0].lower().strip()
+            mode = qs.get("mode", ["coin"])[0].lower().strip()
+            if mode not in ("coin", "pair"):
+                mode = "coin"
+            try:
+                model = int(qs.get("model", ["1"])[0])
+            except ValueError:
+                model = 1
+            if tf not in TF_MINUTES or win not in WINDOW_DAYS or model not in MODEL_SPECS:
+                self._send_json(400, {"ok": False, "error": "Invalid tf/window/model parameter"})
+                return
+            try:
+                payload = CACHE.get_or_build(
+                    ("bos-radar", tuple(syms_list), tf, win, model, mode),
+                    ttl_s=20.0,
+                    builder=lambda: _build_bos_radar(syms_list, tf, win, model, mode),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         if parsed.path == "/api/liq/whales":
             scope = str(qs.get("scope", ["sym"])[0]).lower()
             if scope not in ("sym", "all"):
@@ -578,6 +743,25 @@ class LiqHandler(BaseHTTPRequestHandler):
                         smart_only=smart_only,
                         custom_raw=custom_raw,
                     ),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/quant":
+            tf = qs.get("tf", ["15m"])[0].lower().strip()
+            win = qs.get("window", ["7d"])[0].lower().strip()
+            if tf not in TF_MINUTES or win not in WINDOW_DAYS:
+                self._send_json(400, {"ok": False, "error": "Invalid tf or window parameter"})
+                return
+            try:
+                eng_state = build_live_engine_payload()
+                eq = float(eng_state.get("equity_usd") or 0.0) or 4882.70
+                payload = CACHE.get_or_build(
+                    ("quant", sym, tf, win),
+                    ttl_s=12.0,
+                    builder=lambda: build_quant_telemetry(sym=sym, tf=tf, window=win, equity_usd=eq),
                 )
                 self._send_json(200, payload)
             except Exception as exc:

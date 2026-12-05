@@ -26,7 +26,8 @@ export const LeftToolRail: React.FC<Props> = ({ chartCtrl }) => {
   return (
     <aside
       id="leftToolRail"
-      className="hidden sm:flex w-[44px] shrink-0 flex-col items-center py-2 gap-1.5 bg-[#0a101d] border-r border-sky-400/[0.12] z-20"
+      className="chart-tool-rail"
+      aria-label="Chart tools"
     >
       <button
         id="railCandlesBtn"
@@ -112,6 +113,14 @@ export const LeftToolRail: React.FC<Props> = ({ chartCtrl }) => {
         <Crosshair className="w-4 h-4" />
       </button>
       <button
+        id="railQuantBtn"
+        className={`rail-btn ${s.drawerOpen && s.studioTab === "quant" ? "active" : ""}`}
+        title="Open Institutional Quant Desk & Macro Equations"
+        onClick={() => s.setDrawer(true, "quant")}
+      >
+        <Activity className="w-4 h-4 text-cyan-300" />
+      </button>
+      <button
         id="railClearHighlightsBtn"
         className="rail-btn"
         title="Clear All Pinned / Hit Highlights"
@@ -124,7 +133,7 @@ export const LeftToolRail: React.FC<Props> = ({ chartCtrl }) => {
         <button
           id="railAutoBtn"
           className="rail-btn"
-          title="Auto-Fit Price & Time Scale (A)"
+          title="Auto-fit price and time scale"
           onClick={() => chartCtrl.current?.resetAllScales(true)}
         >
           <Maximize className="w-4 h-4" />

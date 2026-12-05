@@ -38,7 +38,8 @@ RADAR_PACKS: Dict[str, Tuple[str, ...]] = {
     "commodities": ("XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER", "PAXG"),
     "indices": ("SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ"),
     "equities": ("NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "PLTR", "MSTR", "COIN", "HOOD"),
-    "all": ("BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "NATGAS", "COPPER", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "AAPL", "MSTR", "COIN"),
+    "forex": ("EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD", "EURGBP", "EURJPY", "GBPJPY"),
+    "all": ("BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "NATGAS", "COPPER", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "EURUSD", "USDJPY", "GBPUSD"),
 }
 
 HORIZON_SPECS: Tuple[Tuple[str, int, float], ...] = (
@@ -658,6 +659,7 @@ def fetch_live_sweep_timing(
     chart_payload: Optional[Dict[str, Any]] = None,
     btc_candles_shared: Optional[List[Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
     candles, oi_map, src_meta = load_hybrid_klines_and_oi(sym, "15m", "3d")
     live_px = None
     try:
@@ -668,11 +670,13 @@ def fetch_live_sweep_timing(
     except Exception:
         pass
     btc_candles = btc_candles_shared
-    if btc_candles is None and sym not in ("BTC", "BTCUSDT"):
+    if btc_candles is None and (not is_fx_symbol(sym)) and sym not in ("BTC", "BTCUSDT"):
         try:
             btc_candles, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d")
         except Exception:
             btc_candles = None
+    elif is_fx_symbol(sym):
+        btc_candles = None
     out = compute_causal_sweep_timing(
         sym=sym,
         candles=candles,

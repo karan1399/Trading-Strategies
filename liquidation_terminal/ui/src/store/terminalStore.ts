@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import {
+  BosRadarPayload,
+  DeepTradeEvent,
   DomSnapshot,
   FpBarEntry,
   FpClusterMode,
@@ -10,8 +12,11 @@ import {
   HitLevelRecord,
   HitToast,
   IcebergOrderEvent,
+  isFxSym,
   LadderPreview,
   LiqTapeEvent,
+  normalizeSym,
+  QuantTelemetryPayload,
   SweepRadarPack,
   SweepRadarPayload,
   SweepTimingPayload,
@@ -19,8 +24,29 @@ import {
 } from "../types/terminal";
 import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
 import { playBigLiqChime } from "../services/audioAlerts";
+import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
+import type { TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
-export type VenueFilter = "all" | "binance" | "okx" | "bybit" | "gate";
+const DISMISSED_SPIKE_KEY = "liquidationSpikeDismissed.v1";
+
+export function readDismissedTradeSpikes(): Set<string> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DISMISSED_SPIKE_KEY) || "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function rememberDismissedTradeSpike(id: string): void {
+  try {
+    const existing = [...readDismissedTradeSpikes()].filter((x) => x !== id);
+    existing.unshift(id);
+    localStorage.setItem(DISMISSED_SPIKE_KEY, JSON.stringify(existing.slice(0, 250)));
+  } catch {}
+}
+
+export type VenueFilter = "all" | "binance" | "okx" | "bybit" | "gate" | "kraken" | "hyperliquid";
 
 export interface LadderViewRow {
   price: number;
@@ -52,6 +78,7 @@ export interface TerminalState {
   lens: "both" | "walls" | "heat" | "bands";
   sensitivity: "low" | "med" | "high";
   heatPalette: "deepcharts" | "neon" | "classic";
+  chartLabels: "compact" | "detailed";
   chartType: "candles" | "footprint" | "fp_liq";
   fpClusterMode: FpClusterMode;
   fpTickMult: FpTickMult;
@@ -73,14 +100,24 @@ export interface TerminalState {
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep";
+  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade";
+  tradeSpikeSignals: TradeSpikeSignal[];
+  tradeSpikeWatches: LiquidationSpike[];
+  tradeSpikeCoverage: TradeSpikeCoverage;
+  tradeSpikeAlerts: { signal: TradeSpikeSignal; seenAt: number }[];
+  dismissTradeSpikeAlert: (id: string) => void;
+  tradeSpikeSound: boolean;
+  selectedTradeSpikeId: string | null;
+  selectedTradeWatch: LiquidationSpike | null;
+  setTradeSpikeSound: (on: boolean) => void;
   drawerOpen: boolean;
   drawerTall: boolean;
-  studioTab: "signals" | "walls" | "conf" | "icebergs" | "live";
+  studioTab: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live";
   commandOpen: boolean;
 
-  wsStatus: "CONNECTING" | "WS LIVE" | "STALE" | "RECONNECTING" | "REST ONLY";
+  wsStatus: "CONNECTING" | "WS LIVE" | "MT5+FX LIVE" | "STALE" | "RECONNECTING" | "REST ONLY";
   syncing: boolean;
+  chartError: string | null;
   leftEdgePrompt: boolean;
 
   data: any;
@@ -102,9 +139,13 @@ export interface TerminalState {
   liveStats: any;
   domSnapshot: DomSnapshot | null;
   gexData: GexPayload | null;
+  quantData: QuantTelemetryPayload | null;
+  quantLoading: boolean;
   sweepTiming: SweepTimingPayload | null;
   sweepRadar: SweepRadarPayload | null;
   sweepRadarLoading: boolean;
+  bosRadar: BosRadarPayload | null;
+  bosAlertsOn: boolean;
   sweepTimerMode: "median" | "danger";
   sweepAlertsOn: boolean;
   sweepAlertLeadMin: 15 | 30 | 60;
@@ -139,6 +180,11 @@ export interface TerminalState {
   wallSearch: string;
   liveTradeModeFilter: "ALL" | "LIVE" | "DRY";
 
+  // Unified Global Threshold & Link Filter
+  globalMinUsd: number;
+  linkThresholds: boolean;
+  setUnifiedThreshold: (usd: number, sourceKey?: "global" | "liq" | "ice" | "whale" | "deep") => void;
+
   // Liquidations slice
   liqTapeRows: LiqTapeEvent[];
   liqTapeScope: "all" | "sym";
@@ -148,6 +194,12 @@ export interface TerminalState {
   soundAlertsOn: boolean;
   bigLiqBanner: { text: string; isLong: boolean } | null;
   forcePrints: string[];
+
+  // Deep institutional aggressive prints slice
+  deepTrades: DeepTradeEvent[];
+  deepTradesMinUsd: number;
+  deepTradesSeeded: boolean;
+  bigDeepBanner: { text: string; isBuy: boolean } | null;
 
   // Icebergs slice
   iceEvents: IcebergOrderEvent[];
@@ -176,13 +228,14 @@ export interface TerminalState {
   setLens: (lens: "both" | "walls" | "heat" | "bands") => void;
   setSens: (sens: "low" | "med" | "high") => void;
   setHeatPalette: (p: "deepcharts" | "neon" | "classic") => void;
+  setChartLabels: (labels: TerminalState["chartLabels"]) => void;
   setChartType: (ct: "candles" | "footprint" | "fp_liq") => void;
   setFpClusterMode: (m: FpClusterMode) => void;
   setFpTickMult: (mult: FpTickMult) => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
   toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
-  setSideTab: (tab: "liq" | "ice" | "dom" | "whales" | "sweep") => void;
-  setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "live") => void;
+  setSideTab: (tab: TerminalState["sideTab"]) => void;
+  setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live") => void;
   setDrawerTall: (tall: boolean) => void;
   setCommandOpen: (open: boolean) => void;
   setFilterState: (patch: Partial<TerminalState>) => void;
@@ -195,11 +248,14 @@ export interface TerminalState {
   evaluateLevelHits: (hi: number, lo: number, close: number, hitTs: number) => void;
 
   addLiqTapeEvents: (items: LiqTapeEvent[], isRealtimeWs?: boolean, forcePrintText?: string | null) => void;
+  addDeepTradeEvents: (items: DeepTradeEvent[], allowAlert?: boolean) => void;
   addIcebergEvents: (items: IcebergOrderEvent[], allowAlert?: boolean) => void;
   showLadderPreview: (lad: LadderPreview, title: string, modeLbl: string, finNote: string | null) => void;
 }
 
 const _liqSeen = new Set<string>();
+const _iceAlerted = new Set<string>();
+const _deepAlerted = new Set<string>();
 
 function lsGet(k: string, def: string): string {
   try {
@@ -207,6 +263,12 @@ function lsGet(k: string, def: string): string {
   } catch {
     return def;
   }
+}
+
+function lsSet(k: string, v: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(k, v);
+  } catch {}
 }
 
 export const useTerminalStore = create<TerminalState>((set, get) => ({
@@ -218,6 +280,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   lens: "walls",
   sensitivity: "med",
   heatPalette: "deepcharts",
+  chartLabels: lsGet("chartLabels", "compact") === "detailed" ? "detailed" : "compact",
   chartType: "candles",
   fpClusterMode: "bid_ask",
   fpTickMult: 0,
@@ -240,6 +303,21 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   zenMode: false,
 
   sideTab: "liq",
+  tradeSpikeSignals: [],
+  tradeSpikeWatches: [],
+  tradeSpikeCoverage: { total: 0, ready: 0, pending: 0, delayed: 0, unavailable: 0 },
+  tradeSpikeAlerts: [],
+  dismissTradeSpikeAlert: (id) => {
+    rememberDismissedTradeSpike(id);
+    set((s) => ({ tradeSpikeAlerts: s.tradeSpikeAlerts.filter((alert) => alert.signal.id !== id) }));
+  },
+  tradeSpikeSound: lsGet("tradeSpikeSound", "0") === "1",
+  selectedTradeSpikeId: null,
+  selectedTradeWatch: null,
+  setTradeSpikeSound: (on) => {
+    lsSet("tradeSpikeSound", on ? "1" : "0");
+    set({ tradeSpikeSound: on });
+  },
   drawerOpen: false,
   drawerTall: false,
   studioTab: "signals",
@@ -247,6 +325,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   wsStatus: "CONNECTING",
   syncing: false,
+  chartError: null,
   leftEdgePrompt: false,
 
   data: null,
@@ -257,9 +336,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   liveStats: null,
   domSnapshot: null,
   gexData: null,
+  quantData: null,
+  quantLoading: false,
   sweepTiming: null,
   sweepRadar: null,
   sweepRadarLoading: false,
+  bosRadar: null,
+  bosAlertsOn: lsGet("bosAlertsOn", "1") !== "0",
   sweepTimerMode: (lsGet("sweepTimerMode", "median") === "danger" ? "danger" : "median"),
   sweepAlertsOn: lsGet("sweepAlertsOn", "1") !== "0",
   sweepAlertLeadMin: (Number(lsGet("sweepAlertLeadMin", "30")) === 15 ? 15 : Number(lsGet("sweepAlertLeadMin", "30")) === 60 ? 60 : 30),
@@ -287,12 +370,46 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   replayBarIdx: -1,
   customHudText: null,
 
-  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv"],
+  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb"],
   sigFilter: "all",
   sigSearch: "",
   wallFilter: "all",
   wallSearch: "",
   liveTradeModeFilter: "ALL",
+
+  globalMinUsd: Number(lsGet("globalMinUsd", lsGet("bigLiqThreshUsd", "50000"))),
+  linkThresholds: lsGet("linkThresholds", "1") !== "0",
+  setUnifiedThreshold: (usd, sourceKey = "global") => {
+    const clean = Math.max(0, Number(usd) || 0);
+    set((s) => {
+      const link = sourceKey === "global" || s.linkThresholds;
+      const nextBigLiq = link || sourceKey === "liq" ? Math.max(0, clean) : s.bigLiqThreshUsd;
+      const nextIce = link || sourceKey === "ice" ? Math.max(5000, clean) : s.iceThreshUsd;
+      const nextWhales = link || sourceKey === "whale" ? Math.max(1000, clean) : s.whalesMinUsd;
+      const nextDeep = link || sourceKey === "deep" ? Math.max(5000, clean) : s.deepTradesMinUsd;
+      if (link) lsSet("globalMinUsd", String(clean));
+      lsSet("bigLiqThreshUsd", String(nextBigLiq));
+      lsSet("iceThreshUsd", String(nextIce));
+      lsSet("whalesMinUsd", String(nextWhales));
+      lsSet("deepTradesMinUsd", String(nextDeep));
+      // Purge any stale banner/prints/rows below the newly raised threshold immediately!
+      const prunedLiqs = nextBigLiq > 0 ? s.liqTapeRows.filter((r) => r.usd >= nextBigLiq) : s.liqTapeRows;
+      const prunedDeep = nextDeep > 0 ? s.deepTrades.filter((r) => r.usd >= nextDeep) : s.deepTrades;
+      return {
+        globalMinUsd: link ? clean : s.globalMinUsd,
+        bigLiqThreshUsd: nextBigLiq,
+        iceThreshUsd: nextIce,
+        whalesMinUsd: nextWhales,
+        deepTradesMinUsd: nextDeep,
+        liqTapeRows: prunedLiqs,
+        deepTrades: prunedDeep,
+        bigLiqBanner: null,
+        forcePrints: [],
+        bigIceBanner: null,
+        bigDeepBanner: null,
+      };
+    });
+  },
 
   liqTapeRows: [],
   liqTapeScope: "all",
@@ -302,6 +419,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   soundAlertsOn: lsGet("soundAlertsOn", "1") !== "0",
   bigLiqBanner: null,
   forcePrints: [],
+
+  deepTrades: [],
+  deepTradesMinUsd: Number(lsGet("deepTradesMinUsd", lsGet("bigLiqThreshUsd", "50000"))),
+  deepTradesSeeded: false,
+  bigDeepBanner: null,
 
   iceEvents: [],
   iceVenue: "all",
@@ -320,8 +442,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   customWhaleRaw: lsGet("customWhaleRaw", ""),
 
   setSym: (sym) => {
-    const clean = sym.trim().toUpperCase().replace(/USDT$/, "");
-    if (!clean) return;
+    const clean = normalizeSym(sym);
+    if (!clean || clean === get().sym) return;
+    _iceAlerted.clear();
+    _deepAlerted.clear();
     set({
       sym: clean,
       highlightedLevels: [],
@@ -331,23 +455,39 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       selectedSigIdx: -1,
       replayBarIdx: -1,
       customHudText: null,
+      selectedTradeSpikeId: null,
+      selectedTradeWatch: null,
+      chartError: null,
       data: null,
       conf: null,
       fpData: null,
       sigData: null,
       domSnapshot: null,
       gexData: null,
+      quantData: null,
+      quantLoading: false,
       sweepTiming: null,
       hitToasts: [],
       livePrice: null,
       lastCandleOpen: null,
+      liveStats: null,
+      lastFundingRatePct: null,
+      nextFundingMs: 0,
       iceEvents: [],
       iceSeeded: false,
+      deepTrades: [],
+      deepTradesSeeded: false,
+      bigDeepBanner: null,
       whalesData: null,
       liveDelta: 0,
       liveMinDelta: 0,
       liveMaxDelta: 0,
-      ladderView: { modeLbl: "LIVE BAR", subtitle: `${clean} loading ladder...`, finNote: null, rows: [] },
+      ladderView: {
+        modeLbl: "LIVE BAR",
+        subtitle: isFxSym(clean) ? `${clean} loading MT5+CME+Kraken ladder...` : `${clean} loading ladder...`,
+        finNote: null,
+        rows: [],
+      },
     });
   },
   setTf: (tf) => set({ tf, replayBarIdx: -1, fpData: null, liveDelta: 0, liveMinDelta: 0, liveMaxDelta: 0 }),
@@ -357,6 +497,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setLens: (lens) => set({ lens }),
   setSens: (sensitivity) => set({ sensitivity }),
   setHeatPalette: (heatPalette) => set({ heatPalette }),
+  setChartLabels: (chartLabels) => {
+    lsSet("chartLabels", chartLabels);
+    set({ chartLabels });
+  },
   setChartType: (chartType) => set((s) => ({
     chartType,
     subMode: chartType === "fp_liq" && s.subMode === "off" ? "all" : s.subMode,
@@ -393,11 +537,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         (w) => w.side === side && Math.abs(w.price - price) / Math.max(price, 1e-9) <= 0.006
       );
     }
+    const pfx = isFxSym(s.sym) ? "" : "$";
     return {
       selectedConfKey: key,
       highlightedLevels: [{ key, price, side, label, usd, tfs }],
       selectedWallIdx: mIdx,
-      customHudText: `PINNED LEVEL: ${label} @ $${fmtPx(price)} · Liq ${fmtUsd(usd)}`,
+      customHudText: `PINNED LEVEL: ${label} @ ${pfx}${fmtPx(price, s.data?.priceStep, s.data?.priceDecimals)} · Liq ${fmtUsd(usd)}`,
     };
   }),
 
@@ -417,9 +562,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       usd: ev.totalUsd,
       tfs: [ev.kind],
     };
+    const pfx = isFxSym(s.sym) ? "" : "$";
     return {
       highlightedLevels: [...s.highlightedLevels.filter((x) => !x.key.startsWith("ice:")), hl],
-      customHudText: `PINNED ICEBERG: ${ev.side.toUpperCase()} @ $${fmtPx(ev.price)} · ${fmtUsd(ev.totalUsd)} (${ev.fills}x · ${ev.venue.toUpperCase()})`,
+      customHudText: `PINNED ICEBERG: ${ev.side.toUpperCase()} @ ${pfx}${fmtPx(ev.price, s.data?.priceStep, s.data?.priceDecimals)} · ${fmtUsd(ev.totalUsd)} (${ev.fills}x · ${ev.venue.toUpperCase()})`,
     };
   }),
 
@@ -474,8 +620,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     const utcStr = new Date((hitTs || Math.floor(Date.now() / 1000)) * 1000).toISOString().slice(11, 16);
     const updates: Record<string, HitLevelRecord> = {};
     const newToasts: HitToast[] = [];
+    const minZoneUsd = s.linkThresholds ? s.globalMinUsd : 0;
     for (const cand of candidates) {
       if (!Number.isFinite(cand.price) || cand.price <= 0) continue;
+      if (minZoneUsd > 0 && cand.usd < minZoneUsd) continue;
       const tol = Math.max(cand.price * 0.0012, step * 1.1);
       if (cand.price >= lo - tol && cand.price <= hi + tol) {
         const k = makeLevelKey(s.sym, cand.side, cand.price);
@@ -485,9 +633,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             key: k, sym: s.sym, price: cand.price, side: cand.side,
             hitTs, hitUtc: utcStr, distPct, tfs: cand.tfs, usd: cand.usd, label: cand.label,
           };
+          const pfx = isFxSym(s.sym) ? "" : "$";
           newToasts.push({
             id: `${k}:${Date.now()}`,
-            title: `LEVEL HIT · ${cand.label} $${fmtPx(cand.price)}`,
+            title: `LEVEL HIT · ${cand.label} ${pfx}${fmtPx(cand.price, step || undefined, s.data?.priceDecimals)}`,
             subtitle: `${fmtUsd(cand.usd)} liquidity zone touched @ ${utcStr} UTC`,
             side: cand.side,
           });
@@ -505,10 +654,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   addLiqTapeEvents: (items, isRealtimeWs = false, forcePrintText = null) => {
     const s = get();
     const canAlert = isRealtimeWs || s.liqTapeSeeded;
+    const minUsd = Math.max(0, Number(s.bigLiqThreshUsd || 0));
     const added: LiqTapeEvent[] = [];
     let latestBig: LiqTapeEvent | null = null;
     for (const ev of items) {
       if (!ev || ev.usd <= 0 || ev.price <= 0) continue;
+      if (minUsd > 0 && ev.usd < minUsd) continue;
       const venueNorm = String(ev.venue || "cg").toLowerCase();
       const evNorm: LiqTapeEvent = { ...ev, venue: venueNorm };
       const key = `${evNorm.t}:${evNorm.sym}:${venueNorm}:${evNorm.side}:${Math.round(evNorm.usd)}`;
@@ -523,17 +674,21 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       added.push(evNorm);
       const scopeMatch = s.liqTapeScope === "all" || evNorm.sym === s.sym;
       const venueMatch = s.liqTapeVenue === "all" || venueNorm === s.liqTapeVenue;
-      if (canAlert && scopeMatch && venueMatch && evNorm.usd >= s.bigLiqThreshUsd) {
+      if (canAlert && scopeMatch && venueMatch && evNorm.usd >= minUsd) {
         if (!latestBig || evNorm.usd > latestBig.usd) latestBig = evNorm;
       }
     }
-    if (!added.length && !forcePrintText) return;
+    const validForcePrint = forcePrintText && added.some((e) => e.usd >= minUsd) ? forcePrintText : null;
+    if (!added.length && !validForcePrint) return;
     set((cur) => {
       const nextRows = added.length
-        ? [...added, ...cur.liqTapeRows].sort((a, b) => b.t - a.t || b.usd - a.usd).slice(0, 300)
+        ? [...added, ...cur.liqTapeRows]
+            .filter((r) => minUsd <= 0 || r.usd >= minUsd)
+            .sort((a, b) => b.t - a.t || b.usd - a.usd)
+            .slice(0, 300)
         : cur.liqTapeRows;
-      const nextPrints = forcePrintText
-        ? [forcePrintText, ...cur.forcePrints].slice(0, 3)
+      const nextPrints = validForcePrint
+        ? [validForcePrint, ...cur.forcePrints].slice(0, 3)
         : cur.forcePrints;
       const nextBanner = latestBig
         ? {
@@ -552,6 +707,32 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     }
   },
 
+  addDeepTradeEvents: (items, allowAlert = false) => {
+    const s = get();
+    const minUsd = Math.max(0, Number(s.deepTradesMinUsd || 0));
+    const filtered = (items || []).filter((e) => e && e.sym === s.sym && e.usd >= minUsd);
+    let latestBig: DeepTradeEvent | null = null;
+    for (const ev of filtered) {
+      if (allowAlert && !_deepAlerted.has(ev.id) && ev.usd >= minUsd) {
+        _deepAlerted.add(ev.id);
+        if (_deepAlerted.size > 800) _deepAlerted.clear();
+        if (!latestBig || ev.usd > latestBig.usd) latestBig = ev;
+      }
+    }
+    set((cur) => ({
+      deepTrades: filtered.slice(0, 120),
+      bigDeepBanner: latestBig
+        ? {
+            text: `DEEP ${latestBig.tag} ${latestBig.side.toUpperCase()}: ${latestBig.sym} ${fmtUsd(latestBig.usd)} @ ${fmtPx(latestBig.price)} [${latestBig.venue.toUpperCase()}]`,
+            isBuy: latestBig.side === "buy",
+          }
+        : cur.bigDeepBanner,
+    }));
+    if (latestBig && s.soundAlertsOn) {
+      playBigLiqChime(latestBig.side === "buy" ? "short" : "long", latestBig.usd, s.soundAlertsOn, false);
+    }
+  },
+
   addIcebergEvents: (items, allowAlert = false) => {
     const s = get();
     const map = new Map<string, IcebergOrderEvent>();
@@ -559,11 +740,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       if (existing.sym === s.sym) map.set(existing.id, existing);
     }
 
+    const alertFloor = Math.max(1000, Number(s.iceThreshUsd || 5000));
     let latestBig: IcebergOrderEvent | null = null;
     for (const ev of items) {
       if (!ev || ev.sym !== s.sym || ev.totalUsd <= 0 || ev.price <= 0) continue;
       // Clean deduplication: merge WS and REST episodes that match same (venue, sym, side, bucketPrice) within 25s
       let matchedId = ev.id;
+      let targetEv: IcebergOrderEvent = ev;
       for (const [eid, prev] of map.entries()) {
         const sameKey = prev.venue === ev.venue && prev.sym === ev.sym && prev.side === ev.side && Math.abs(prev.bucketPrice - ev.bucketPrice) <= Math.max(prev.price * 0.00025, 1e-6);
         if (sameKey && (eid === ev.id || Math.abs(prev.lastTs - ev.lastTs) <= 25000)) {
@@ -582,22 +765,26 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
           };
           if (eid !== matchedId) map.delete(eid);
           map.set(matchedId, merged);
+          targetEv = merged;
           matchedId = "";
           break;
         }
       }
       if (matchedId) {
         map.set(ev.id, ev);
-        const alertFloor = Math.max(s.iceThreshUsd * 2, 35000);
-        if (allowAlert && ev.status === "ACTIVE" && ev.totalUsd >= alertFloor) {
-          if (!latestBig || ev.totalUsd > latestBig.totalUsd) latestBig = ev;
-        }
+      }
+      // Fire alert strictly when episode is >= chosen iceThreshUsd (whether new OR refilled past threshold!)
+      if (allowAlert && targetEv.status === "ACTIVE" && targetEv.totalUsd >= alertFloor && !_iceAlerted.has(targetEv.id)) {
+        _iceAlerted.add(targetEv.id);
+        if (_iceAlerted.size > 600) _iceAlerted.clear();
+        if (!latestBig || targetEv.totalUsd > latestBig.totalUsd) latestBig = targetEv;
       }
     }
 
     const nowMs = Date.now();
     const rows = Array.from(map.values())
       .map((e) => ({ ...e, status: nowMs - e.lastTs <= 65000 ? "ACTIVE" : "FILLED" }))
+      .filter((e) => e.totalUsd >= alertFloor)
       .sort((a, b) => (a.status === b.status ? b.lastTs - a.lastTs || b.totalUsd - a.totalUsd : a.status === "ACTIVE" ? -1 : 1))
       .slice(0, 180);
 

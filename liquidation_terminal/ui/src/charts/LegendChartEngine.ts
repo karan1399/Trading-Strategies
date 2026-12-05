@@ -1,5 +1,5 @@
 import { useTerminalStore } from "../store/terminalStore";
-import { FpBarEntry, FpSignal, WallRow } from "../types/terminal";
+import { FpBarEntry, FpSignal, isFxSym, WallRow } from "../types/terminal";
 import {
   binPriceHalfUp,
   calcEmaSeries,
@@ -15,6 +15,7 @@ import {
   roundThrUi,
 } from "../utils/formatters";
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
+import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
 
 declare const LightweightCharts: any;
 
@@ -125,14 +126,19 @@ export function mountLegendCharts(
   onHoverWall: (w: HoverWallState) => void,
   onCrosshairHud: (h: HoverHudPayload | null) => void,
 ): ChartController {
-  const dcLayout = { background: { color: "#060913" }, textColor: "#9db0d1", attributionLogo: false };
-  const dcGrid = { vertLines: { color: "rgba(56, 189, 248, 0.04)" }, horzLines: { color: "rgba(56, 189, 248, 0.04)" } };
-  const borderCol = "rgba(56, 189, 248, 0.14)";
+  const dcLayout = { background: { color: "#0b0e17" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
+  const gridCol = "#1b2030";
+  const dcGrid = { vertLines: { color: gridCol }, horzLines: { color: gridCol } };
+  const borderCol = "#252a3b";
 
   const mainChart = LightweightCharts.createChart(mainEl, {
     layout: { ...dcLayout, fontSize: 11 },
     grid: dcGrid,
-    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+    crosshair: {
+      mode: LightweightCharts.CrosshairMode.Normal,
+      vertLine: { color: "#666184", labelBackgroundColor: "#40365d" },
+      horzLine: { color: "#666184", labelBackgroundColor: "#40365d" },
+    },
     timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
     rightPriceScale: {
       visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol,
@@ -177,6 +183,12 @@ export function mountLegendCharts(
   });
   const vwapLowerSeries = mainChart.addLineSeries({
     color: "rgba(34, 211, 238, 0.42)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+  });
+  const vwapUpper2Series = mainChart.addLineSeries({
+    color: "rgba(255, 59, 107, 0.56)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+  });
+  const vwapLower2Series = mainChart.addLineSeries({
+    color: "rgba(34, 197, 94, 0.68)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
   });
 
   const sweptLongSeries = subChart.addHistogramSeries({ color: "#00e5a8", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
@@ -262,6 +274,7 @@ export function mountLegendCharts(
                 // 2. Liquidation Walls
                 const profW = s.showProfile ? Math.min(96, W * 0.11) : 0;
                 const wallMaxX = s.showProfile ? W - profW - 60 : W - 12;
+                const detailed = s.chartLabels === "detailed";
                 const labelYs: number[] = [];
                 if (showWalls && d.walls?.length) {
                   const candles = d.candles;
@@ -288,19 +301,20 @@ export function mountLegendCharts(
                     x1 = Math.min(wallMaxX, Math.max(x0 + 4, x1));
 
                     const aliveAtReplay = s.replayBarIdx >= 0 && w.c0 <= s.replayBarIdx && (w.hit_bar === null || w.hit_bar >= s.replayBarIdx);
-                    const h = s.chartType === "fp_liq" ? 2.5 : isSel ? 5.5 : w.norm >= 0.72 ? 4.0 : w.norm >= 0.50 ? 2.6 : 1.8;
+                    const h = isSel ? 3.5 : detailed ? (w.norm >= 0.72 ? 3.0 : 1.8) : (w.norm >= 0.72 ? 2.0 : 1.0);
                     const col = w.norm >= 0.70
                       ? "rgba(251, 191, 36, 0.95)"
                       : w.norm >= 0.42
                       ? "rgba(255, 59, 107, 0.90)"
                       : "rgba(168, 85, 247, 0.85)";
-                    ctx.globalAlpha = s.chartType === "fp_liq" ? 0.5 : s.replayBarIdx >= 0 && !aliveAtReplay && !isSel ? 0.28 : w.status === "SWEPT" && !isSel ? 0.80 : 1.0;
+                    ctx.globalAlpha = isSel ? 1.0 : s.replayBarIdx >= 0 && !aliveAtReplay ? 0.18 :
+                      !detailed || s.chartType === "fp_liq" ? 0.49 : w.status === "SWEPT" ? 0.70 : 0.90;
                     ctx.fillStyle = col;
                     ctx.beginPath();
                     ctx.roundRect(x0, yc - h / 2, x1 - x0, h, Math.min(3.5, h / 2));
                     ctx.fill();
 
-                    if (w.status === "SWEPT" && x1 > 4 && x1 < wallMaxX - 2 && s.chartType === "candles") {
+                    if (detailed && w.status === "SWEPT" && x1 > 4 && x1 < wallMaxX - 2 && s.chartType === "candles") {
                       if (w.reaction === "SWEEP_REVERSAL") {
                         ctx.fillStyle = "#00e5a8";
                         ctx.beginPath();
@@ -318,7 +332,7 @@ export function mountLegendCharts(
                     if (isSel) { ctx.globalAlpha = 1.0; ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.6; ctx.stroke(); }
 
                     const inView = x1 >= 18 && x0 <= wallMaxX - 18;
-                    if (inView && (isSel || (s.chartType === "candles" && (w.is_major || aliveAtReplay || w.norm >= sensMin)))) {
+                    if (inView && (isSel || (detailed && s.chartType === "candles" && (w.is_major || aliveAtReplay)))) {
                       const overlap = labelYs.some((py) => Math.abs(py - yc) < 18);
                       if (!overlap || isSel) {
                         labelYs.push(yc);
@@ -932,7 +946,7 @@ export function mountLegendCharts(
                     ctx.font = "700 10px ui-monospace, Menlo, Consolas, monospace";
                     ctx.textAlign = "right"; ctx.textBaseline = "middle";
                     const usedY: number[] = [];
-                    for (const b of [...visibleBins].sort((a, b) => b.val - a.val).slice(0, 8)) {
+                    for (const b of detailed ? [...visibleBins].sort((a, b) => b.val - a.val).slice(0, 8) : []) {
                       const cy = b.top + b.h / 2;
                       if (cy < 28 || cy > overlayMaxY - 12 || usedY.some((py) => Math.abs(py - cy) < 16)) continue;
                       usedY.push(cy);
@@ -956,6 +970,7 @@ export function mountLegendCharts(
                     if (yk === null || yk < 6 || yk > overlayMaxY - 6) return;
                     ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = color; ctx.lineWidth = 1.0;
                     ctx.beginPath(); ctx.moveTo(0, yk); ctx.lineTo(wallMaxX, yk); ctx.stroke(); ctx.setLineDash([]);
+                    if (!detailed) { ctx.restore(); return; }
                     const tag = `${lblPrefix} · ${fmtUsd(usd)}`;
                     ctx.font = "600 10px Inter, ui-monospace, monospace";
                     const tw = ctx.measureText(tag).width;
@@ -991,8 +1006,8 @@ export function mountLegendCharts(
                     ctx.setLineDash(t.isHit ? [3, 3] : [6, 4]);
                     ctx.strokeStyle = t.isHit ? "rgba(251, 191, 36, 0.42)" : beamCol;
                     ctx.lineWidth = t.isPinned ? 1.5 : 1.0;
-                    ctx.beginPath(); ctx.moveTo(0, yk); ctx.lineTo(wallMaxX, yk); ctx.stroke(); ctx.setLineDash([]);
-                    if (!t.isPinned) continue;
+                    ctx.beginPath(); ctx.moveTo(detailed || t.isPinned ? 0 : Math.max(0, wallMaxX - 70), yk); ctx.lineTo(wallMaxX, yk); ctx.stroke(); ctx.setLineDash([]);
+                    if (!t.isPinned || !detailed) continue;
                     const tag = `PIN · ${t.label}`;
                     const tw = ctx.measureText(tag).width;
                     const tx = Math.max(12, wallMaxX - tw - 20);
@@ -1275,10 +1290,12 @@ export function mountLegendCharts(
                       const firstTag = z.first_sweep_win_prob != null && z.first_sweep_win_prob >= 0.55
                         ? ` · ${Math.round(z.first_sweep_win_prob * 100)}% 1ST`
                         : "";
+                      if (!detailed) continue;
                       const compact = wallMaxX < 520;
+                      const pxPfx = isFxSym(useTerminalStore.getState().sym) ? "" : "$";
                       const lbl = compact
-                        ? `⏱ ${isShort ? "S-SWEEP" : "L-SWEEP"} $${fmtPx(z.wall_price)} · ${cdTxt}`
-                        : `⏱ ${isShort ? "SHORT" : "LONG"} SWEEP $${fmtPx(z.wall_price)} · ${cdTxt} · P4h ${p4Pct}%${firstTag}`;
+                        ? `⏱ ${isShort ? "S-SWEEP" : "L-SWEEP"} ${pxPfx}${fmtPx(z.wall_price)} · ${cdTxt}`
+                        : `⏱ ${isShort ? "SHORT" : "LONG"} SWEEP ${pxPfx}${fmtPx(z.wall_price)} · ${cdTxt} · P4h ${p4Pct}%${firstTag}`;
 
                       const tw = ctx.measureText(lbl).width;
                       const boxW = tw + 14;
@@ -1314,6 +1331,68 @@ export function mountLegendCharts(
                       ctx.textAlign = "left";
                       ctx.fillText(lbl, tx + 7, pillY + 0.5);
                     }
+                    ctx.restore();
+                  }
+                }
+                const plan = displayedBosPlan(s);
+                if (plan && (!isFxSym(s.sym) || plan.liqSource === "fx_stop_pool_estimate")) {
+                  const startX = tsApi.timeToCoordinate(plan.ts);
+                  if (startX != null && startX < wallMaxX) {
+                    const guideEnd = Math.min(wallMaxX, Math.max(0, startX) + Math.max(85, Math.min(240, W * .30)));
+                    const levels = [
+                      [plan.retestEntry, "#b6a7ff", [5, 4]],
+                      [plan.sl, "#ff829f", [3, 5]],
+                      [plan.tp2r, "#55ddb4", [3, 5]],
+                    ] as const;
+                    ctx.save();
+                    ctx.globalAlpha = .80;
+                    for (const [price, color, dash] of levels) {
+                      if (price == null) continue;
+                      const y = p2y(price);
+                      if (y == null || y < 0 || y > overlayMaxY) continue;
+                      ctx.strokeStyle = color;
+                      ctx.lineWidth = 1.25;
+                      ctx.setLineDash([...dash]);
+                      ctx.beginPath();
+                      ctx.moveTo(Math.max(0, startX), y);
+                      ctx.lineTo(guideEnd, y);
+                      ctx.stroke();
+                    }
+                    ctx.restore();
+                  }
+                }
+                const trade = s.selectedTradeSpikeId && s.tf === "15m" && s.tradeSpikeSignals.find((row) =>
+                  row.id === s.selectedTradeSpikeId && row.sym === s.sym &&
+                  (s.replayBarIdx < 0 || row.confirmBarAt <= d.candles[s.replayBarIdx]?.time));
+                if (trade) {
+                  const spikeX = tsApi.timeToCoordinate(trade.spikeAt);
+                  const confirmX = tsApi.timeToCoordinate(trade.confirmBarAt);
+                  const breakY = p2y(trade.side === "short" ? trade.spikeLow : trade.spikeHigh);
+                  if (spikeX != null && confirmX != null && breakY != null) {
+                    ctx.save();
+                    ctx.strokeStyle = trade.side === "long" ? "#55ddb4" : "#ff829f";
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([5, 4]);
+                    ctx.beginPath();
+                    ctx.moveTo(Math.max(0, spikeX), breakY);
+                    ctx.lineTo(Math.min(wallMaxX, confirmX + 36), breakY);
+                    ctx.stroke();
+                    ctx.restore();
+                  }
+                }
+                const watch = s.selectedTradeWatch && s.tf === "15m" && s.selectedTradeWatch.sym === s.sym ? s.selectedTradeWatch : null;
+                if (watch) {
+                  const spikeX = tsApi.timeToCoordinate(watch.spikeAt);
+                  const breakY = p2y(watch.side === "long" ? watch.spikeHigh : watch.spikeLow);
+                  if (spikeX != null && breakY != null) {
+                    ctx.save();
+                    ctx.strokeStyle = "#fbbf24";
+                    ctx.lineWidth = 1.4;
+                    ctx.setLineDash([4, 4]);
+                    ctx.beginPath();
+                    ctx.moveTo(Math.max(0, spikeX), breakY);
+                    ctx.lineTo(wallMaxX, breakY);
+                    ctx.stroke();
                     ctx.restore();
                   }
                 }
@@ -1373,9 +1452,10 @@ export function mountLegendCharts(
     let minLo = Infinity, maxHi = -Infinity;
     for (const c of d.candles) { if (c.low < minLo) minLo = c.low; if (c.high > maxHi) maxHi = c.high; }
     const inBand = (px: number) => Number.isFinite(px) && px >= minLo * 0.78 && px <= maxHi * 1.22;
-    const addLine = (px: number, color: string, style: number, title: string) => {
+    const detailed = s.chartLabels === "detailed";
+    const addLine = (px: number, color: string, style: number, title: string, axisLabelVisible = true) => {
       if (!inBand(px)) return;
-      enginePriceLines.push(candleSeries.createPriceLine({ price: px, color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title }));
+      enginePriceLines.push(candleSeries.createPriceLine({ price: px, color, lineWidth: 1, lineStyle: style, axisLabelVisible, title }));
     };
 
     if (le?.ok) {
@@ -1408,11 +1488,25 @@ export function mountLegendCharts(
       seenKeys.add(hl.key);
       const isHit = Boolean(s.hitLevels[hl.key]);
       const col = isHit ? "#fbbf24" : hl.side === "short" ? "#00e5a8" : "#22d3ee";
-      enginePriceLines.push(candleSeries.createPriceLine({ price: hl.price, color: col, lineWidth: 2, lineStyle: isHit ? 0 : 2, axisLabelVisible: true, title: `${isHit ? "HIT" : "PIN"} ${hl.label}` }));
+      enginePriceLines.push(candleSeries.createPriceLine({ price: hl.price, color: col, lineWidth: 1, lineStyle: isHit ? 0 : 2, axisLabelVisible: true, title: detailed ? `${isHit ? "HIT" : "PIN"} ${hl.label}` : isHit ? "Hit" : "Pin" }));
     }
     for (const [k, hit] of Object.entries(s.hitLevels)) {
-      if (seenKeys.has(k) || hit.sym !== s.sym) continue;
+      if (!detailed || seenKeys.has(k) || hit.sym !== s.sym) continue;
       enginePriceLines.push(candleSeries.createPriceLine({ price: hit.price, color: "#fbbf24", lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `HIT ${hit.label}` }));
+    }
+
+    // Watches are provisional and have distinct guides in the detailed view.
+    if (s.showSignals && s.enabledSigTypes.includes("lqb") && s.sigData && s.replayBarIdx < 0 && detailed) {
+      const watches = Array.isArray(s.sigData.activeBosWatches) ? s.sigData.activeBosWatches : [];
+      for (const w of watches.filter((watch: any) => !isFxSym(s.sym) || watch.liqSource === "fx_stop_pool_estimate").slice(0, 2)) {
+        const wPx = Number(w.watchLevel);
+        const invPx = Number(w.invalidationLevel);
+        const dirTag = w.side === "buy" ? "BOS> " : "BOS< ";
+        const statusTag = w.formingBreaksWatch ? "INTRABAR " : "WATCH ";
+        const tfTag = w.tf ? `${String(w.tf).toUpperCase()} ` : "";
+        addLine(wPx, w.side === "buy" ? "#fbbf24" : "#fb7185", 2, `${statusTag}[${w.grade}] ${tfTag}${dirTag}`);
+        if (invPx > 0) addLine(invPx, "rgba(148,163,184,0.65)", 3, "LIQ INV");
+      }
     }
 
     // Live Options GEX Levels (Flip, P1 Call Wall, N1/Abs GEX, N2, 1D +-Move, Max Pain)
@@ -1423,10 +1517,10 @@ export function mountLegendCharts(
         enginePriceLines.push(candleSeries.createPriceLine({
           price: gl.price,
           color: gl.color || "#38bdf8",
-          lineWidth: gl.key === "FLIP" || gl.key === "N1" || gl.key === "P1" ? 2 : 1,
+          lineWidth: detailed && (gl.key === "FLIP" || gl.key === "N1" || gl.key === "P1") ? 2 : 1,
           lineStyle: lStyle,
-          axisLabelVisible: true,
-          title: gl.label,
+          axisLabelVisible: detailed || gl.key === "FLIP",
+          title: detailed ? gl.label : gl.key === "FLIP" ? "GEX flip" : "",
         }));
       }
     }
@@ -1440,15 +1534,32 @@ export function mountLegendCharts(
     const vis = mainChart.timeScale().getVisibleLogicalRange();
     const visCount = vis ? vis.to - vis.from : 60;
     const enabled = new Set(s.enabledSigTypes);
-    if (s.showSignals && s.sigData?.signals && visCount > 135) {
+    const detailed = s.chartLabels === "detailed";
+    const chartBarSec = (d.barMinutes || 15) * 60;
+    const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
+    if (s.showSignals && s.sigData?.signals) {
       for (const sig of s.sigData.signals as FpSignal[]) {
-        if (!enabled.has(sig.t)) continue;
+        const knownAt = sig.t === "lqb" ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
+        if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
+        if (sig.t !== "lqb" && visCount <= 135) continue;
         const isBuy = sig.side === "buy";
+        const isLqb = sig.t === "lqb";
+        const col = isLqb
+          ? (isBuy ? "#00e5a8" : "#ff3b6b")
+          : !detailed ? undefined : sig.t === "fin"
+            ? (isBuy ? "#22d3ee" : "#a855f7")
+            : "#38bdf8";
+        const tfTag = sig.signalTf === "1h" ? "1H" : sig.signalTf === "15m" ? "15M" : "";
+        const txt = isLqb
+          ? detailed ? `${tfTag} BOS ${sig.grade || ""}`.trim() : sig.grade === "A+" ? "A+" : undefined
+          : sig.t === "fin"
+            ? (isBuy ? "0xB" : "0xT")
+            : sig.short;
         markers.push({
           time: sig.ts, position: isBuy ? "belowBar" : "aboveBar",
-          color: sig.t === "fin" ? (isBuy ? "#22d3ee" : "#a855f7") : "#38bdf8",
+          color: col,
           shape: sig.t === "fin" ? "circle" : isBuy ? "arrowUp" : "arrowDown",
-          text: sig.t === "fin" ? (isBuy ? "0xB" : "0xT") : sig.short,
+          text: txt,
         });
       }
     }
@@ -1460,14 +1571,34 @@ export function mountLegendCharts(
       for (const ms of s.liveEngine.closed_signals) {
         if (ms.sym !== symKey || ms.ml_pass === false) continue;
         const rawT = Number(ms.bar_ts || ms.ts || 0);
-        if (rawT < minT || rawT > maxT + tfSecChart) continue;
+        if (rawT < minT || rawT > maxT + tfSecChart || rawT > cutoff) continue;
         let snapT = cTimes[cTimes.length - 1];
         for (let k = cTimes.length - 1; k >= 0; k--) { if (cTimes[k] <= rawT) { snapT = cTimes[k]; break; } }
         const isLong = String(ms.side || "").toLowerCase() === "long";
         markers.push({
           time: snapT, position: isLong ? "belowBar" : "aboveBar",
           color: isLong ? "#00e5a8" : "#fbbf24", shape: isLong ? "arrowUp" : "arrowDown",
-          text: `${ms.setup_type ? String(ms.setup_type).slice(0, 4) : "ML"} ${ms.tf || "4H"} ${isLong ? "L" : "S"}`,
+          text: detailed ? `${ms.setup_type ? String(ms.setup_type).slice(0, 4) : "ML"} ${ms.tf || "4H"} ${isLong ? "L" : "S"}` : undefined,
+        });
+      }
+    }
+    if (s.showSignals && s.tf === "15m") {
+      for (const signal of s.tradeSpikeSignals) {
+        if (signal.sym !== s.sym || signal.confirmedAt > cutoff || !tsToIdx.has(signal.confirmBarAt)) continue;
+        const long = signal.side === "long";
+        markers.push({
+          time: signal.confirmBarAt, position: long ? "belowBar" : "aboveBar",
+          color: long ? "#55ddb4" : "#ff829f", shape: long ? "arrowUp" : "arrowDown",
+          text: detailed || signal.id === s.selectedTradeSpikeId ? "Liq break" : undefined,
+        });
+      }
+      const watch = s.selectedTradeWatch;
+      if (watch && watch.sym === s.sym && tsToIdx.has(watch.spikeAt)) {
+        const long = watch.side === "long";
+        markers.push({
+          time: watch.spikeAt, position: long ? "aboveBar" : "belowBar",
+          color: "#fbbf24", shape: "circle",
+          text: `Watch ${long ? ">" : "<"} ${fmtPx(long ? watch.spikeHigh : watch.spikeLow, d.priceStep, d.priceDecimals)}`,
         });
       }
     }
@@ -1499,6 +1630,8 @@ export function mountLegendCharts(
     vwapSeries.applyOptions({ visible: s.showVwap });
     vwapUpperSeries.applyOptions({ visible: s.showVwap });
     vwapLowerSeries.applyOptions({ visible: s.showVwap });
+    vwapUpper2Series.applyOptions({ visible: s.showVwap });
+    vwapLower2Series.applyOptions({ visible: s.showVwap });
     if (s.data) applySubPaneData(s.data);
   }
 
@@ -1522,8 +1655,24 @@ export function mountLegendCharts(
       const bullCol = isNeon ? "#00FF66" : "#00e5a8";
       const bearCol = isNeon ? "#8B3DFF" : "#ff3b6b";
       const lp = Number(d.lastPrice || 0);
-      const pfPrec = lp >= 1000 ? 1 : lp >= 20 ? 2 : lp >= 1 ? 4 : lp >= 0.1 ? 5 : lp >= 0.01 ? 6 : lp >= 0.0001 ? 7 : 8;
-      const pfMinMove = lp >= 1000 ? 0.1 : lp >= 20 ? 0.01 : Number((10 ** -pfPrec).toFixed(pfPrec));
+      const explicitDec = Number(d.priceDecimals);
+      const pfPrec =
+        Number.isFinite(explicitDec) && explicitDec >= 0
+          ? explicitDec
+          : lp >= 1000
+          ? 1
+          : lp >= 20
+          ? 2
+          : lp >= 1
+          ? 4
+          : lp >= 0.1
+          ? 5
+          : lp >= 0.01
+          ? 6
+          : lp >= 0.0001
+          ? 7
+          : 8;
+      const pfMinMove = Number((10 ** -pfPrec).toFixed(pfPrec));
       candleSeries.applyOptions({
         visible: true,
         upColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
@@ -1541,18 +1690,17 @@ export function mountLegendCharts(
       vwapSeries.setData(vw.vwap);
       vwapUpperSeries.setData(vw.upper1);
       vwapLowerSeries.setData(vw.lower1);
+      vwapUpper2Series.setData(vw.upper2);
+      vwapLower2Series.setData(vw.lower2);
       useTerminalStore.setState({
         lastEma89: e89.length ? e89[e89.length - 1].value : null,
         lastEma233: e233.length ? e233[e233.length - 1].value : null,
       });
       applyVisibilityFlags();
       if (fit) {
-        if (s.chartType !== "candles" && d.candles.length > 20) {
-          mainChart.timeScale().setVisibleLogicalRange({ from: Math.max(0, d.candles.length - 14), to: d.candles.length + 2 });
-          resetAllScales(false);
-        } else {
-          resetAllScales(true);
-        }
+        const visibleBars = s.chartType === "candles" ? Math.max(36, Math.floor(mainEl.clientWidth / 7)) : 14;
+        mainChart.timeScale().setVisibleLogicalRange({ from: Math.max(0, d.candles.length - visibleBars), to: d.candles.length + 4 });
+        resetAllScales(false);
       } else if (prevRange) {
         mainChart.timeScale().setVisibleLogicalRange(prevRange);
       }
@@ -1579,6 +1727,8 @@ export function mountLegendCharts(
       vwapSeries.setData([]);
       vwapUpperSeries.setData([]);
       vwapLowerSeries.setData([]);
+      vwapUpper2Series.setData([]);
+      vwapLower2Series.setData([]);
       candleSeries.setMarkers([]);
       while (enginePriceLines.length) {
         try { candleSeries.removePriceLine(enginePriceLines.pop()); } catch {}
@@ -1615,9 +1765,10 @@ export function mountLegendCharts(
 
     if (st.heatPalette !== prev.heatPalette) {
       const isNeon = st.heatPalette === "neon";
-      const bgCol = isNeon ? "#000000" : "#060913";
-      const grCol = isNeon ? "rgba(81, 47, 235, 0.08)" : "rgba(56, 189, 248, 0.04)";
-      const bdCol = isNeon ? "rgba(81, 47, 235, 0.24)" : "rgba(56, 189, 248, 0.14)";
+      const isClassic = st.heatPalette === "classic";
+      const bgCol = isNeon ? "#000000" : isClassic ? "#060913" : dcLayout.background.color;
+      const grCol = isNeon ? "rgba(81, 47, 235, 0.08)" : gridCol;
+      const bdCol = isNeon ? "rgba(81, 47, 235, 0.24)" : borderCol;
       const themeOpt = {
         layout: { background: { color: bgCol }, textColor: isNeon ? "#cbd5e1" : "#9db0d1" },
         grid: { vertLines: { color: grCol }, horzLines: { color: grCol } },
@@ -1627,12 +1778,7 @@ export function mountLegendCharts(
       mainChart.applyOptions(themeOpt);
       subChart.applyOptions(themeOpt);
       wtChart.applyOptions(themeOpt);
-      candleSeries.applyOptions({
-        upColor: isNeon ? "#00FF66" : "#00e5a8",
-        downColor: isNeon ? "#8B3DFF" : "#ff3b6b",
-        wickUpColor: isNeon ? "#00FF66" : "#00e5a8",
-        wickDownColor: isNeon ? "#8B3DFF" : "#ff3b6b",
-      });
+      applyVisibilityFlags();
     }
 
     if (
@@ -1645,6 +1791,7 @@ export function mountLegendCharts(
       st.lens !== prev.lens ||
       st.sensitivity !== prev.sensitivity ||
       st.heatPalette !== prev.heatPalette ||
+      st.chartLabels !== prev.chartLabels ||
       st.showProfile !== prev.showProfile ||
       st.showKeyLevels !== prev.showKeyLevels ||
       st.showSignals !== prev.showSignals ||
@@ -1660,6 +1807,11 @@ export function mountLegendCharts(
       st.showGex !== prev.showGex ||
       st.gexData !== prev.gexData ||
       st.enabledSigTypes !== prev.enabledSigTypes ||
+      st.sigData !== prev.sigData ||
+      st.selectedSigIdx !== prev.selectedSigIdx ||
+      st.tradeSpikeSignals !== prev.tradeSpikeSignals ||
+      st.selectedTradeSpikeId !== prev.selectedTradeSpikeId ||
+      st.selectedTradeWatch !== prev.selectedTradeWatch ||
       st.highlightedLevels !== prev.highlightedLevels ||
       st.selectedWallIdx !== prev.selectedWallIdx ||
       st.replayBarIdx !== prev.replayBarIdx
@@ -1801,7 +1953,7 @@ export function mountLegendCharts(
         useTerminalStore.setState({
           ladderView: {
             modeLbl: "SNAPSHOT",
-            subtitle: `${dtStr} UTC · POC $${fmtPx(m.poc)} · Δ ${m.delta >= 0 ? "+" : ""}${m.delta.toFixed(1)}`,
+            subtitle: `${dtStr} UTC · POC ${isFxSym(useTerminalStore.getState().sym) ? "" : "$"}${fmtPx(m.poc)} · Δ ${m.delta >= 0 ? "+" : ""}${m.delta.toFixed(1)}`,
             finNote: aucParts.length ? aucParts.join(" · ") : null,
             pocPrice: m.poc,
             vah: m.vah,

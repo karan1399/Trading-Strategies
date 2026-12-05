@@ -4,7 +4,7 @@ import { ChartController } from "../charts/LegendChartEngine";
 import { playSweepRadarChime } from "../services/audioAlerts";
 import { loadSweepRadar, loadSweepTiming } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { ASSET_META, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
+import { ASSET_META, isFxSym, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import {
   computeLiveZoneCountdownSec,
   fmtPx,
@@ -111,11 +111,12 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
 
   const handlePinZone = (z: SweepZonePrediction) => {
     const key = makeLevelKey(s.sym, z.side, z.wall_price);
+    const pfx = isFxSym(s.sym) ? "" : "$";
     s.pinLevel(
       key,
       z.wall_price,
       z.side,
-      `${z.side.toUpperCase()} SWEEP ZONE ($${fmtPx(z.zone_low)}–$${fmtPx(z.zone_high)})`,
+      `${z.side.toUpperCase()} SWEEP ZONE (${pfx}${fmtPx(z.zone_low, s.data?.priceStep, s.data?.priceDecimals)}–${pfx}${fmtPx(z.zone_high, s.data?.priceStep, s.data?.priceDecimals)})`,
       z.zone_usd,
       [s.tf.toUpperCase()],
     );
@@ -254,9 +255,9 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
               />
             </div>
             <div className="flex items-center justify-between text-[9px] font-mono text-[#9db0d1]">
-              <span>Top ${fmtPx(race.short_wall_price)}</span>
+              <span>Top {isFxSym(s.sym) ? "" : "$"}{fmtPx(race.short_wall_price, s.data?.priceStep, s.data?.priceDecimals)}</span>
               <span>Clock {st?.utc_session_clock_multiplier?.toFixed(2) || "1.00"}x</span>
-              <span>Bot ${fmtPx(race.long_wall_price)}</span>
+              <span>Bot {isFxSym(s.sym) ? "" : "$"}{fmtPx(race.long_wall_price, s.data?.priceStep, s.data?.priceDecimals)}</span>
             </div>
           </div>
         )}
@@ -356,7 +357,7 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
                   <div className="flex items-center justify-between text-[9.5px] font-mono text-[#cbd5e1] tab-num">
                     <span className="inline-flex items-center gap-1">
                       <Crosshair className="w-2.5 h-2.5 text-sky-300" />
-                      <span>${fmtPx(z.zone_low)}–${fmtPx(z.zone_high)}</span>
+                      <span>{isFxSym(s.sym) ? "" : "$"}{fmtPx(z.zone_low, s.data?.priceStep, s.data?.priceDecimals)}–{isFxSym(s.sym) ? "" : "$"}{fmtPx(z.zone_high, s.data?.priceStep, s.data?.priceDecimals)}</span>
                     </span>
                     <span className="text-[#9db0d1]">
                       {isShort ? "+" : "-"}{z.dist_pct.toFixed(2)}% ({z.barrier_sigma.toFixed(1)}σ)
@@ -461,14 +462,20 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
                           ? "bg-amber-500/[0.08] border-amber-400/35 hover:bg-amber-500/15"
                           : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.06]"
                     }`}
-                    title={`Switch to ${item.sym} — ${hz.side.toUpperCase()} sweep zone $${fmtPx(hz.zone_low)}–$${fmtPx(hz.zone_high)}`}
+                    title={`Switch to ${item.sym} — ${hz.side.toUpperCase()} sweep zone ${isFxSym(item.sym) ? "" : "$"}${fmtPx(hz.zone_low)}–${isFxSym(item.sym) ? "" : "$"}${fmtPx(hz.zone_high)}`}
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="font-extrabold text-[11px] text-[#eef4ff]">{item.sym}</span>
                         {ASSET_META[item.sym] && ASSET_META[item.sym].assetClass !== "crypto" && (
                           <span className="px-1 py-[0.5px] rounded text-[8px] font-mono bg-sky-500/15 text-sky-300 border border-sky-400/25 uppercase">
-                            {ASSET_META[item.sym].assetClass === "commodity" ? "COMM" : ASSET_META[item.sym].assetClass === "index" ? "ETF" : "EQ"}
+                            {ASSET_META[item.sym].assetClass === "forex"
+                              ? "FX"
+                              : ASSET_META[item.sym].assetClass === "commodity"
+                              ? "COMM"
+                              : ASSET_META[item.sym].assetClass === "index"
+                              ? "ETF"
+                              : "EQ"}
                           </span>
                         )}
                         <span className={`px-1 py-[0.5px] rounded text-[8.5px] font-bold ${
@@ -477,7 +484,7 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
                           {isShort ? "SHORT ↑" : "LONG ↓"}
                         </span>
                         <span className="font-mono text-[9.5px] text-[#9db0d1] tab-num truncate">
-                          ${fmtPx(hz.wall_price)} ({isShort ? "+" : "-"}{hz.dist_pct.toFixed(2)}%)
+                          {isFxSym(item.sym) ? "" : "$"}{fmtPx(hz.wall_price)} ({isShort ? "+" : "-"}{hz.dist_pct.toFixed(2)}%)
                         </span>
                       </div>
                       <div className="font-mono text-[8.5px] text-[#64789c] tab-num">

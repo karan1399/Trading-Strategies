@@ -121,3 +121,46 @@ export function notifyBrowserSweep(title: string, body: string) {
   } catch {}
 }
 
+let _lastBosSoundMs = 0;
+
+export function playBosSignalChime(
+  stage: "watch" | "confirm",
+  side: "buy" | "sell",
+  soundEnabled: boolean,
+  force = false,
+) {
+  if (!soundEnabled && !force) return;
+  const nowMs = Date.now();
+  if (!force && nowMs - _lastBosSoundMs < 3500) return;
+  _lastBosSoundMs = nowMs;
+  try {
+    const ctx = ensureAudioCtx();
+    if (ctx) {
+      const now = ctx.currentTime;
+      const notes =
+        stage === "confirm"
+          ? side === "buy"
+            ? [[0, 523.25, 0.12], [0.11, 659.25, 0.12], [0.22, 987.77, 0.24]]
+            : [[0, 659.25, 0.12], [0.11, 493.88, 0.12], [0.22, 329.63, 0.24]]
+          : side === "buy"
+            ? [[0, 440.0, 0.11], [0.14, 587.33, 0.16]]
+            : [[0, 523.25, 0.11], [0.14, 392.0, 0.16]];
+      for (const [offset, freq, dur] of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = stage === "confirm" ? "triangle" : "sine";
+        osc.frequency.setValueAtTime(freq, now + offset);
+        gain.gain.setValueAtTime(0.0001, now + offset);
+        gain.gain.exponentialRampToValueAtTime(stage === "confirm" ? 0.2 : 0.13, now + offset + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + offset);
+        osc.stop(now + offset + dur + 0.02);
+      }
+      return;
+    }
+  } catch {}
+  playSweepRadarChime(stage === "confirm" ? "sweeping_now" : "warning", side === "buy" ? "long" : "short", soundEnabled, force);
+}
+

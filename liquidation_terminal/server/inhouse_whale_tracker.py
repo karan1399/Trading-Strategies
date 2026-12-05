@@ -81,6 +81,12 @@ _MAIN_COIN_MAP: Dict[str, str] = {
 _XYZ_COIN_MAP: Dict[str, str] = {
     "XAU": "xyz:GOLD",
     "GOLD": "xyz:GOLD",
+    "EUR": "xyz:EUR",
+    "EURUSD": "xyz:EUR",
+    "JPY": "xyz:JPY",
+    "USDJPY": "xyz:JPY",
+    "GBP": "xyz:GBP",
+    "GBPUSD": "xyz:GBP",
     "XAG": "xyz:SILVER",
     "SILVER": "xyz:SILVER",
     "XPT": "xyz:PLATINUM",
@@ -168,6 +174,9 @@ _REVERSE_HL_COIN: Dict[str, str] = {
     "xyz:BRENTOIL": "UKO",
     "xyz:SP500": "SPX500",
     "xyz:XYZ100": "NDX100",
+    "xyz:EUR": "EURUSD",
+    "xyz:JPY": "USDJPY",
+    "xyz:GBP": "GBPUSD",
 }
 
 _LB_LOCK = threading.Lock()

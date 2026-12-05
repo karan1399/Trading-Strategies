@@ -51,6 +51,9 @@ C:\Users\SIGMA\.gemini\config\skills\quant-research-replication\SKILL.md
 C:\Users\SIGMA\.gemini\config\skills\quant-backtest\SKILL.md
 C:\Users\SIGMA\.gemini\config\skills\quant-factor-evaluate\SKILL.md
 C:\Users\SIGMA\.gemini\config\skills\quant-factor-debug\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\claude-statistical-analysis-skill\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\quant-developers-resources\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\quant-developers-resources\README.md
 ```
 
 ### 🌐 LLMQuant Intelligence (Tier 3)

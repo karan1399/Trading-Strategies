@@ -115,16 +115,19 @@ MODEL_SPECS: Dict[int, Dict[str, Any]] = {
 
 
 _FAPI_BACKOFF_UNTIL: float = 0.0
+_FAPI_DATA_BACKOFF_UNTIL: float = 0.0
 
 
 def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
-    global _FAPI_BACKOFF_UNTIL
+    global _FAPI_BACKOFF_UNTIL, _FAPI_DATA_BACKOFF_UNTIL
     now = time.time()
+    is_fapi_data = "fapi.binance.com/futures/data/" in url
     with _HTTP_LOCK:
         hit = _HTTP_CACHE.get(url)
         if hit and (now - hit[0]) < ttl_s:
             return hit[1]
-        if "fapi.binance.com" in url and now < _FAPI_BACKOFF_UNTIL:
+        backoff_until = _FAPI_DATA_BACKOFF_UNTIL if is_fapi_data else (_FAPI_BACKOFF_UNTIL if "fapi.binance.com" in url else 0.0)
+        if backoff_until and now < backoff_until:
             if hit:
                 return hit[1]
             raise urllib.error.HTTPError(url, 429, "Circuit-breaker cooldown active", {}, None)
@@ -136,7 +139,7 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
             with _HTTP_LOCK:
-                if len(_HTTP_CACHE) > 256:
+                if len(_HTTP_CACHE) > 512:
                     oldest = min(_HTTP_CACHE.items(), key=lambda kv: kv[1][0])[0]
                     _HTTP_CACHE.pop(oldest, None)
                 _HTTP_CACHE[url] = (time.time(), data)
@@ -147,7 +150,11 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                 if "fapi.binance.com" in url:
                     ra = err.headers.get("Retry-After") if err.headers else None
                     cd = float(ra) if (ra and ra.isdigit()) else (90.0 if err.code == 418 else 30.0)
-                    _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, time.time() + min(cd, 180.0))
+                    until = time.time() + min(cd, 180.0)
+                    if is_fapi_data:
+                        _FAPI_DATA_BACKOFF_UNTIL = max(_FAPI_DATA_BACKOFF_UNTIL, until)
+                    else:
+                        _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, until)
                 with _HTTP_LOCK:
                     stale = _HTTP_CACHE.get(url)
                 if stale:
@@ -173,6 +180,9 @@ _FAPI_GEO_BLOCKED: bool = False
 
 
 def _binance_symbol(sym: str) -> str:
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol, normalize_fx_symbol
+    if is_fx_symbol(sym):
+        return normalize_fx_symbol(sym) or sym.upper().strip()
     s = sym.upper().strip()
     if s.endswith("USDT"):
         return s
@@ -326,7 +336,10 @@ def fetch_binance_oi(
 
 
 def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
-    """Fetch live 24h ticker, open interest, mark price, and funding rate in parallel (with vision+OKX fallback on 451)."""
+    """Fetch live 24h ticker, open interest, mark price, and funding rate (routes FX cleanly to MT5/HL/BIS)."""
+    from liquidation_terminal.server.inhouse_fx_engine import fetch_fx_live_stats, is_fx_symbol
+    if is_fx_symbol(symbol):
+        return fetch_fx_live_stats(symbol)
     global _FAPI_GEO_BLOCKED
     from concurrent.futures import ThreadPoolExecutor
 
@@ -460,12 +473,16 @@ def load_hybrid_klines_and_oi(
     sym: str,
     tf_k: str,
     win_k: str,
+    include_live_stats: bool = True,
 ) -> Tuple[List[Dict[str, float]], Dict[int, float], Dict[str, Any]]:
     """
     Seamlessly stitch local 5-year Binance Footprint parquets (1m klines + 5m exact OI)
-    with live Binance Futures REST API (klines + openInterestHist + live /openInterest).
+    with live Binance Futures REST API (or MT5+CME+HL live FX adapters when `is_fx_symbol`).
     Returns (candles, oi_series, source_meta).
     """
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol, load_fx_klines_and_context
+    if is_fx_symbol(sym):
+        return load_fx_klines_and_context(sym, tf_k, win_k)
     bar_min = TF_MINUTES[tf_k]
     bar_sec = bar_min * 60
     bar_ms = bar_sec * 1000
@@ -571,10 +588,12 @@ def load_hybrid_klines_and_oi(
     except Exception:
         pass
 
-    try:
-        live_stats = fetch_binance_live_stats(sym)
-    except Exception:
-        live_stats = {"lastPrice": candles[-1]["c"] if candles else 0.0}
+    live_stats: Dict[str, Any] = {"lastPrice": candles[-1]["c"] if candles else 0.0}
+    if include_live_stats:
+        try:
+            live_stats = fetch_binance_live_stats(sym)
+        except Exception:
+            pass
     if candles and live_stats.get("liveOiCoin"):
         last_ts = int(candles[-1]["ts"])
         oi_map[last_ts + bar_sec] = float(live_stats["liveOiCoin"])
@@ -1241,10 +1260,28 @@ def _cg_fetch_decrypted(url: str, ttl_s: float = 4.0) -> Any:
     return res
 
 
-def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120) -> Dict[str, Any]:
+def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0) -> Dict[str, Any]:
     """Aggregate live & recent forced liquidations across Binance, Bybit, OKX, Gate.io, and multi-venue JSONL."""
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol, normalize_fx_symbol
+
     sym_u = sym.upper().replace("USDT", "").strip() or "ALL"
     max_rows = max(10, min(300, int(limit)))
+    floor_usd = max(0.0, float(min_usd or 0.0))
+    if sym_u != "ALL" and is_fx_symbol(sym_u):
+        pair = normalize_fx_symbol(sym_u)
+        return {
+            "ok": True,
+            "sym": pair,
+            "supported": False,
+            "reason": f"Spot OTC FX ({pair}) has no centralized exchange liquidation tape",
+            "minUsd": round(floor_usd, 2),
+            "count": 0,
+            "longUsd": 0.0,
+            "shortUsd": 0.0,
+            "venues": {},
+            "events": [],
+            "generatedAt": int(time.time()),
+        }
     events: List[Dict[str, Any]] = []
     ctvals = _get_okx_swap_ctvals()
     qmap = _get_gate_quanto_multipliers()
@@ -1254,10 +1291,10 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120) -> Dict[str, Any]:
     if cg_dir.exists():
         if sym_u == "ALL":
             files = sorted(cg_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:24]
-            per_file = 12
+            per_file = 48 if floor_usd > 0 else 12
         else:
             files = [p for p in ([cg_dir / f"{sym_u}.jsonl"] + ([cg_dir / "XAUT.jsonl"] if sym_u == "XAU" else [])) if p.exists()]
-            per_file = max_rows
+            per_file = min(1200, max_rows * (4 if floor_usd > 0 else 1))
         for fp in files:
             try:
                 lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()[-per_file:]
@@ -1427,6 +1464,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120) -> Dict[str, Any]:
     seen_k = set()
     deduped: List[Dict[str, Any]] = []
     for ev in sorted(events, key=lambda x: (-x["t"], -x["usd"])):
+        if floor_usd > 0 and float(ev.get("usd") or 0.0) < floor_usd:
+            continue
         k = (ev["t"], ev["sym"], ev["venue"], ev["side"], round(ev["usd"], 1))
         if k in seen_k:
             continue
@@ -1444,6 +1483,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120) -> Dict[str, Any]:
     return {
         "ok": True,
         "sym": sym_u,
+        "supported": True,
+        "minUsd": round(floor_usd, 2),
         "count": len(deduped),
         "longUsd": long_usd,
         "shortUsd": short_usd,
@@ -1594,8 +1635,12 @@ def _fetch_multi_venue_market_data(
     need_trades: bool = True,
     need_depth: bool = True,
 ) -> Dict[str, Any]:
-    """Fetch normalized raw trades and L2 orderbooks across Binance, OKX, Bybit, and Gate.io."""
+    """Fetch normalized raw trades and L2 orderbooks across Binance/OKX/Bybit/Gate (or Kraken/HL xyz for FX)."""
     from concurrent.futures import ThreadPoolExecutor
+    from liquidation_terminal.server.inhouse_fx_engine import fetch_fx_venue_market_data, is_fx_symbol
+
+    if is_fx_symbol(sym_u):
+        return fetch_fx_venue_market_data(sym_u, need_trades=need_trades, need_depth=need_depth)
 
     ctvals = _get_okx_swap_ctvals()
     qmap = _get_gate_quanto_multipliers()
@@ -1842,12 +1887,21 @@ def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any
 
     buckets: Dict[Tuple[str, float], Dict[str, float]] = {}
     if bin_step > 0:
+        venue_col = {
+            "binance": "bnUsd", "okx": "okxUsd", "bybit": "bybUsd", "gate": "gtUsd",
+            "kraken": "krUsd", "hyperliquid": "hlUsd",
+        }
         for venue, bmap in raw_books.items():
+            v_key = venue_col.get(venue)
+            if not v_key:
+                continue
             for sk in ("buy", "sell"):
                 for px, qty, usd in bmap[sk]:
                     bpx = _bin_price_half_up(px, bin_step)
-                    row = buckets.setdefault((sk, bpx), {"bnUsd": 0.0, "okxUsd": 0.0, "bybUsd": 0.0, "gtUsd": 0.0, "totalUsd": 0.0, "totalQty": 0.0})
-                    v_key = {"binance": "bnUsd", "okx": "okxUsd", "bybit": "bybUsd", "gate": "gtUsd"}[venue]
+                    row = buckets.setdefault(
+                        (sk, bpx),
+                        {"bnUsd": 0.0, "okxUsd": 0.0, "bybUsd": 0.0, "gtUsd": 0.0, "krUsd": 0.0, "hlUsd": 0.0, "totalUsd": 0.0, "totalQty": 0.0},
+                    )
                     row[v_key] += usd
                     row["totalUsd"] += usd
                     row["totalQty"] += qty
@@ -2093,6 +2147,17 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor
 
     sym_u = sym.upper().replace("USDT", "").strip() or "BTC"
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol, normalize_fx_symbol
+    if is_fx_symbol(sym_u):
+        pair = normalize_fx_symbol(sym_u)
+        return {
+            "ok": True,
+            "available": False,
+            "sym": pair,
+            "reason": f"FX Options GEX N/A for {pair} (no free live FX option OI chain available)",
+            "levels": [],
+            "strikes": [],
+        }
     now_ms = int(time.time() * 1000)
     horizon_ms = 90 * 86_400_000
     year_ms = 365.0 * 86_400_000.0
@@ -2304,6 +2369,80 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
     }
 
 
+def build_light_bos_candles(
+    sym: str,
+    tf: str = "15m",
+    window: str = "3d",
+) -> Dict[str, Any]:
+    """Build lightweight klines + orderflow/synth liquidation bars for sub-second multi-asset BOS scanning."""
+    tf_k = tf.lower().strip()
+    win_k = window.lower().strip()
+    if tf_k not in TF_MINUTES or win_k not in WINDOW_DAYS:
+        raise ValueError(f"Unsupported tf={tf} or window={window}")
+    bar_min = TF_MINUTES[tf_k]
+    kl, oi, _ = load_hybrid_klines_and_oi(sym, tf_k, win_k, include_live_stats=False)
+    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
+    from liquidation_terminal.engine.synth_liq_wt import predict_tf_direct_liquidations
+
+    synth_wt = predict_tf_direct_liquidations(
+        kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
+    )
+    rows: List[Dict[str, Any]] = []
+    for i, c in enumerate(kl):
+        l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
+        s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
+        rows.append(
+            {
+                "time": c["ts"],
+                "open": c["o"],
+                "high": c["h"],
+                "low": c["l"],
+                "close": c["c"],
+                "qvol": round(float(c.get("qvol", 0.0)), 1),
+                "bosQvol": round(float(c.get("base_qvol", c.get("qvol", 0.0))), 1),
+                "sweptLongUsd": 0.0,
+                "sweptShortUsd": 0.0,
+                "synthLongLiqUsd": round(l_val, 1),
+                "synthShortLiqUsd": round(s_val, 1),
+                "liqSource": of_src[i],
+            }
+        )
+    return {
+        "ok": True,
+        "sym": sym.upper(),
+        "barMinutes": bar_min,
+        "generatedAt": int(time.time()),
+        "candles": rows,
+    }
+
+
+def build_spike_feed_payload(
+    sym: str,
+    trend_candles: Optional[List[Dict[str, float]]] = None,
+) -> Dict[str, Any]:
+    """Build lightweight 15m liq + 4h close feed for background multi-market spike scanning."""
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+
+    if is_fx_symbol(sym):
+        raise ValueError(f"Spot FX symbol {sym} has no exchange liquidation feed")
+    light = build_light_bos_candles(sym, tf="15m", window="7d")
+    if trend_candles is None:
+        kl4 = fetch_binance_klines(sym, "4h", 300)
+        trend_candles = [
+            {"time": int(c["ts"]), "close": float(c["c"])}
+            for c in kl4
+            if float(c.get("c") or 0.0) > 0.0
+        ]
+    return {
+        "ok": True,
+        "sym": light["sym"],
+        "barMinutes": light["barMinutes"],
+        "generatedAt": light["generatedAt"],
+        "candles": light["candles"],
+        "trendCandles": trend_candles,
+    }
+
+
 def build_chart_payload(
     sym: str,
     tf: str = "15m",
@@ -2319,9 +2458,21 @@ def build_chart_payload(
     if win_k not in WINDOW_DAYS:
         raise ValueError(f"Unsupported window={window}; choose from {list(WINDOW_DAYS)}")
 
+    from liquidation_terminal.server.inhouse_fx_engine import (
+        build_fx_liq_heatmap,
+        fetch_bis_policy_rates,
+        fetch_fx_cot_positioning,
+        get_fx_spec,
+        is_fx_symbol,
+    )
+
     bar_min = TF_MINUTES[tf_k]
+    is_fx = is_fx_symbol(sym)
     kl, oi, src_meta = load_hybrid_klines_and_oi(sym, tf_k, win_k)
-    res = build_liq_heatmap(kl, oi, bar_minutes=bar_min, model_id=model_id, mode=mode)
+    if is_fx:
+        res = build_fx_liq_heatmap(sym, kl, bar_minutes=bar_min, model_id=model_id, mode=mode)
+    else:
+        res = build_liq_heatmap(kl, oi, bar_minutes=bar_min, model_id=model_id, mode=mode)
     import sys
     from pathlib import Path
     root_dir = str(Path(__file__).resolve().parents[2])
@@ -2332,7 +2483,12 @@ def build_chart_payload(
     synth_wt = predict_tf_direct_liquidations(
         kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
     )
-    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
+    if is_fx:
+        of_l = [None] * len(kl)
+        of_s = [None] * len(kl)
+        of_src = ["fx_swept_pools"] * len(kl)
+    else:
+        of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
 
     y = res["_y"]
     mat = res["_mat"]
@@ -2380,8 +2536,12 @@ def build_chart_payload(
         if v_base <= 0.0 and mid > 0.0 and qv > 0.0:
             v_base = qv / mid
         amp = ((c["h"] - c["l"]) / max(c["l"], 1e-12)) * 100.0
-        l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
-        s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
+        if is_fx:
+            l_val = float(swept_long[i])
+            s_val = float(swept_short[i])
+        else:
+            l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
+            s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
         l_src = of_src[i]
         if l_src == "legend":
             real_bars += 1
@@ -2397,6 +2557,7 @@ def build_chart_payload(
                 "low": c["l"],
                 "close": c["c"],
                 "qvol": round(qv, 1),
+                "bosQvol": round(float(c.get("base_qvol", qv)), 1),
                 "volBase": round(v_base, 6),
                 "takerBuyQvol": round(tbv, 1),
                 "ampPct": round(amp, 2),
@@ -2425,9 +2586,36 @@ def build_chart_payload(
         top_l = max(below_kl, key=lambda x: x["usd"])
         ov["maxLongPrice"], ov["maxLongUsd"] = top_l["price"], top_l["usd"]
 
+    fx_context = None
+    fx_spec = None
+    if is_fx:
+        fx_spec = get_fx_spec(sym)
+        ls_fx = src_meta.get("liveStats", {})
+        cot_fx = fetch_fx_cot_positioning(fx_spec["pair"])
+        fx_context = {
+            "pair": fx_spec["pair"],
+            "pipSize": fx_spec["pip"],
+            "priceDecimals": fx_spec["decimals"],
+            "policyDiffPct": ls_fx.get("policyRateDiffPct"),
+            "baseRatePct": ls_fx.get("baseRatePct"),
+            "quoteRatePct": ls_fx.get("quoteRatePct"),
+            "swapLong": ls_fx.get("swapLong"),
+            "swapShort": ls_fx.get("swapShort"),
+            "spreadBps": ls_fx.get("spreadBps"),
+            "cmeFut": fx_spec.get("cme_fut"),
+            "hlCoin": fx_spec.get("hl_coin"),
+            "krakenPair": fx_spec.get("kraken_pair"),
+            "cot": cot_fx,
+        }
+
     return {
         "ok": True,
-        "sym": sym.upper(),
+        "sym": (fx_spec["pair"] if fx_spec else sym.upper()),
+        "assetClass": "forex" if is_fx else "crypto_tradfi",
+        "marketMode": res.get("marketMode", "CRYPTO_PERP_LIQ"),
+        "pipSize": fx_spec["pip"] if fx_spec else None,
+        "priceDecimals": fx_spec["decimals"] if fx_spec else None,
+        "fxContext": fx_context,
         "binanceSymbol": _binance_symbol(sym),
         "tf": tf_k,
         "barMinutes": bar_min,
@@ -2477,10 +2665,15 @@ def build_multi_tf_confluence(
     tf_views: Dict[str, Any] = {}
     active_all: List[Dict[str, Any]] = []
     last_px = 0.0
+    from liquidation_terminal.server.inhouse_fx_engine import build_fx_liq_heatmap, is_fx_symbol
+    is_fx = is_fx_symbol(sym)
     for tf_k, win_k in specs:
         bar_min = TF_MINUTES[tf_k]
-        kl, oi, _ = load_hybrid_klines_and_oi(sym, tf_k, win_k)
-        res = build_liq_heatmap(kl, oi, bar_minutes=bar_min, model_id=model_id, mode=mode)
+        kl, oi, _ = load_hybrid_klines_and_oi(sym, tf_k, win_k, include_live_stats=False)
+        if is_fx:
+            res = build_fx_liq_heatmap(sym, kl, bar_minutes=bar_min, model_id=model_id, mode=mode)
+        else:
+            res = build_liq_heatmap(kl, oi, bar_minutes=bar_min, model_id=model_id, mode=mode)
         last_px = res["lastPrice"]
         act = [w for w in res["walls"] if w["status"] == "ACTIVE"]
         for w in act:

@@ -15,15 +15,22 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
 import { playBigLiqChime } from "../services/audioAlerts";
-import { loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhales } from "../services/wsManager";
+import { loadDeepTrades, loadIcebergs, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhales } from "../services/wsManager";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
+import { isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
 import { SweepRadarPanel } from "./SweepRadarPanel";
+import { TradeSignalsPanel } from "./TradeSignalsPanel";
+import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
+  onCloseMobile: () => void;
+  onInspectTradeSignal: (signal: TradeSpikeSignal) => void;
+  onInspectTradeWatch: (watch: LiquidationSpike) => void;
 }
 
 const VENUES: { key: VenueFilter; label: string }[] = [
@@ -40,6 +47,9 @@ function venueBadgeClass(v: string): string {
     case "okx": return "text-sky-300 bg-sky-400/10 border-sky-400/25";
     case "bybit": return "text-orange-300 bg-orange-400/10 border-orange-400/25";
     case "gate": return "text-emerald-300 bg-emerald-400/10 border-emerald-400/25";
+    case "kraken": return "text-violet-300 bg-violet-400/10 border-violet-400/25";
+    case "hyperliquid": return "text-teal-300 bg-teal-400/10 border-teal-400/25";
+    case "mt5": return "text-cyan-300 bg-cyan-400/10 border-cyan-400/25";
     default: return "text-slate-300 bg-white/5 border-white/10";
   }
 }
@@ -50,6 +60,9 @@ function venueShort(v: string): string {
     case "bybit": return "BYB";
     case "gate": return "GATE";
     case "okx": return "OKX";
+    case "kraken": return "KRK";
+    case "hyperliquid": return "HL";
+    case "mt5": return "MT5";
     default: return v.toUpperCase().slice(0, 4);
   }
 }
@@ -60,22 +73,42 @@ function fmtSignedUsd(v: number | undefined | null): string {
   return `${n >= 0 ? "+" : "-"}${fmtUsd(Math.abs(n))}`;
 }
 
-export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
-  const s = useTerminalStore();
+export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch }) => {
+  const s = useTerminalStore(useShallow((state) => ({
+    pxDec: state.data?.priceDecimals, pxStep: state.data?.priceStep,
+    bigDeepBanner: state.bigDeepBanner, bigIceBanner: state.bigIceBanner, bigLiqBanner: state.bigLiqBanner, bigLiqThreshUsd: state.bigLiqThreshUsd,
+    customWhaleRaw: state.customWhaleRaw, deepTrades: state.deepTrades, deepTradesMinUsd: state.deepTradesMinUsd, domSnapshot: state.domSnapshot,
+    focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents, iceSoundOn: state.iceSoundOn,
+    iceStatusFilter: state.iceStatusFilter, iceThreshUsd: state.iceThreshUsd, iceVenue: state.iceVenue, ladderView: state.ladderView,
+    liqTapeRows: state.liqTapeRows, liqTapeScope: state.liqTapeScope, liqTapeVenue: state.liqTapeVenue, liveDelta: state.liveDelta,
+    liveFpTick: state.liveFpTick, pinLevel: state.pinLevel, setFilterState: state.setFilterState, setSideTab: state.setSideTab,
+    setSym: state.setSym, setUnifiedThreshold: state.setUnifiedThreshold, showFpDrawer: state.showFpDrawer, showWhaleOrders: state.showWhaleOrders,
+    sideTab: state.sideTab, soundAlertsOn: state.soundAlertsOn, sweepRadar: state.sweepRadar, sweepTiming: state.sweepTiming,
+    sym: state.sym, toggleFlag: state.toggleFlag, tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
+    tradeSpikeCoverage: state.tradeSpikeCoverage, tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
+    whalesData: state.whalesData, whalesFilter: state.whalesFilter,
+    whalesLoading: state.whalesLoading, whalesMinUsd: state.whalesMinUsd, whalesScope: state.whalesScope, whalesView: state.whalesView,
+  })));
+  const fxActive = isFxSym(s.sym);
+  const pxDec = s.pxDec;
+  const pxStep = s.pxStep;
   const [domDepthMode, setDomDepthMode] = useState<"usd" | "venues">("usd");
+  const [domViewMode, setDomViewMode] = useState<"dom" | "deep">("dom");
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
   const [showAddWallet, setShowAddWallet] = useState(false);
   const [walletAddrInput, setWalletAddrInput] = useState("");
   const [walletNameInput, setWalletNameInput] = useState("");
 
-  // Filtered liquidations
+  // Filtered liquidations — strictly enforce selected threshold + linkFilters floor
   const filteredLiqs = useMemo(() => {
+    const minUsd = s.bigLiqThreshUsd > 0 ? s.bigLiqThreshUsd : 0;
     return s.liqTapeRows.filter((e) => {
+      if (minUsd > 0 && e.usd < minUsd) return false;
       if (s.liqTapeScope === "sym" && e.sym !== s.sym) return false;
       if (s.liqTapeVenue !== "all" && e.venue !== s.liqTapeVenue) return false;
       return true;
     });
-  }, [s.liqTapeRows, s.liqTapeScope, s.liqTapeVenue, s.sym]);
+  }, [s.liqTapeRows, s.liqTapeScope, s.liqTapeVenue, s.sym, s.bigLiqThreshUsd]);
 
   const liqStats = useMemo(() => {
     const byVenue: Record<string, { n: number; usd: number }> = {
@@ -143,12 +176,30 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
 
   const filteredWhaleWallets = useMemo(() => {
     const rows = s.whalesData?.wallets || [];
+    const minUsd = s.whalesMinUsd > 0 ? s.whalesMinUsd : 0;
     return rows.filter((w) => {
+      if (minUsd > 0 && (w.buyOrdersUsd + w.sellOrdersUsd) < minUsd) return false;
       if (s.whalesFilter === "named" && !w.hasName) return false;
       if (s.whalesFilter === "smart" && !(w.isSmartMoney || w.allTimePnlUsd > 0)) return false;
       return true;
     });
-  }, [s.whalesData, s.whalesFilter]);
+  }, [s.whalesData, s.whalesFilter, s.whalesMinUsd]);
+
+  const filteredDeepTrades = useMemo(() => {
+    const rows = s.deepTrades || [];
+    const minUsd = s.deepTradesMinUsd > 0 ? s.deepTradesMinUsd : 0;
+    return rows.filter((e) => e.usd >= minUsd);
+  }, [s.deepTrades, s.deepTradesMinUsd]);
+
+  const deepTradeStats = useMemo(() => {
+    let buyUsd = 0;
+    let sellUsd = 0;
+    for (const e of filteredDeepTrades) {
+      if (e.side === "buy") buyUsd += e.usd;
+      else sellUsd += e.usd;
+    }
+    return { buyUsd, sellUsd };
+  }, [filteredDeepTrades]);
 
   const handleCopyWallet = (addr: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -190,14 +241,25 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
   }, [dom]);
 
   return (
-    <aside className="w-[332px] lg:w-[356px] shrink-0 flex flex-col bg-[#0a101d] border-l border-sky-400/[0.14] overflow-hidden select-none">
+    <aside className="orderflow-panel" aria-label="Order flow">
+      <div className="orderflow-heading">
+        <div><Activity size={17} aria-hidden="true" /><h2>{s.sideTab === "trade" ? "Trade Signals" : "Order flow"}</h2></div>
+        <span className="orderflow-market">
+          {s.sideTab === "trade"
+            ? s.tradeSpikeCoverage.total > 0 ? `${s.tradeSpikeCoverage.ready}/${s.tradeSpikeCoverage.total} ready` : "All markets"
+            : s.sym}
+        </span>
+        <button className="shell-button icon-button mobile-flow-button" onClick={onCloseMobile} aria-label="Back to chart">
+          <X size={16} />
+        </button>
+      </div>
       {/* Top: Footprint Bid x Ask Ladder */}
-      {s.showFpDrawer && (
-        <div className="flex flex-col border-b border-sky-400/[0.14] max-h-[248px] shrink-0">
+      {s.showFpDrawer && s.sideTab !== "trade" && (
+        <div className="footprint-ladder flex flex-col border-b border-sky-400/[0.14] shrink-0">
           <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#0f172a]/90 border-b border-sky-400/[0.10]">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-[11px] font-bold text-[#eef4ff] tracking-tight">Footprint Bid × Ask Ladder</span>
+                <span className="text-[11px] font-semibold text-[#eef4ff] tracking-tight">Bid × ask ladder</span>
                 <span className={`px-1.5 py-[1px] rounded text-[9px] font-bold ${
                   s.ladderView.modeLbl === "LIVE BAR"
                     ? "bg-[#00e5a8]/15 text-[#00e5a8] border border-[#00e5a8]/30"
@@ -207,7 +269,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                 </span>
                 {s.ladderView.vah != null && s.ladderView.val != null && (
                   <span className="text-[9px] font-mono text-sky-300/85 tab-num truncate" title="70% Value Area [VAL — VAH]">
-                    VA {fmtPx(s.ladderView.val)}–{fmtPx(s.ladderView.vah)}
+                    VA {fmtPx(s.ladderView.val, pxStep, pxDec)}–{fmtPx(s.ladderView.vah, pxStep, pxDec)}
                   </span>
                 )}
               </div>
@@ -305,9 +367,17 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
       )}
 
       {/* Side Dock 5-Tab Bar */}
-      <div className="grid grid-cols-5 gap-1 p-1.5 bg-[#0a101d] border-b border-sky-400/[0.14] shrink-0">
+      <div className="orderflow-tabs" role="group" aria-label="Order flow views">
+        <button id="sideTabTradeBtn" aria-pressed={s.sideTab === "trade"} aria-label="Trade Signals"
+          onClick={() => s.setSideTab("trade")} className="flex items-center justify-center rounded-lg text-[10px] font-semibold border">
+          <span>Signals</span>
+          {(s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount) > 0 && (
+            <span className="trade-btn-count">{s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount}</span>
+          )}
+        </button>
         <button
           id="sideTabLiqBtn"
+          aria-pressed={s.sideTab === "liq"}
           onClick={() => s.setSideTab("liq")}
           className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "liq"
@@ -316,11 +386,12 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
           }`}
         >
           <Flame className="w-3 h-3 shrink-0" />
-          <span>Liqs</span>
+          <span>Liq tape</span>
         </button>
 
         <button
           id="sideTabIceBtn"
+          aria-pressed={s.sideTab === "ice"}
           onClick={() => s.setSideTab("ice")}
           className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "ice"
@@ -329,11 +400,12 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
           }`}
         >
           <Snowflake className="w-3 h-3 shrink-0" />
-          <span>Ice</span>
+          <span>Icebergs</span>
         </button>
 
         <button
           id="sideTabDomBtn"
+          aria-pressed={s.sideTab === "dom"}
           onClick={() => s.setSideTab("dom")}
           className={`flex items-center justify-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition border ${
             s.sideTab === "dom"
@@ -347,6 +419,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
 
         <button
           id="sideTabWhalesBtn"
+          aria-pressed={s.sideTab === "whales"}
           onClick={() => {
             s.setSideTab("whales");
             if (!s.whalesData) void loadWhales();
@@ -363,6 +436,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
 
         <button
           id="sideTabSweepBtn"
+          aria-pressed={s.sideTab === "sweep"}
           onClick={() => {
             s.setSideTab("sweep");
             if (!s.sweepTiming) void loadSweepTiming();
@@ -410,15 +484,20 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                 value={s.bigLiqThreshUsd}
                 onChange={(e) => {
                   const v = Number(e.target.value);
-                  localStorage.setItem("bigLiqThreshUsd", String(v));
-                  s.setFilterState({ bigLiqThreshUsd: v });
+                  s.setUnifiedThreshold(v, "liq");
+                  void loadLiqTape();
                 }}
                 className="h-6 px-1.5 rounded-md bg-[#060913]/90 border border-sky-400/[0.18] text-[10px] font-mono text-[#eef4ff]"
+                aria-label="Liquidation minimum notional"
               >
+                <option value={0}>All sizes</option>
                 <option value={10000}>&gt;= $10K</option>
+                <option value={25000}>&gt;= $25K</option>
                 <option value={50000}>&gt;= $50K</option>
                 <option value={100000}>&gt;= $100K</option>
                 <option value={250000}>&gt;= $250K</option>
+                <option value={500000}>&gt;= $500K</option>
+                <option value={1000000}>&gt;= $1M</option>
               </select>
 
               <button
@@ -501,8 +580,12 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
 
         <div id="liveLiqList" className="flex-1 overflow-y-auto p-1.5 space-y-1 font-mono text-[10.5px]">
           {filteredLiqs.length === 0 ? (
-            <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">
-              Listening to Binance · OKX · Bybit · Gate live forceOrder streams...
+            <div className="liq-empty">
+              <Flame size={18} aria-hidden="true" />
+              <strong>No matching liquidations</strong>
+              {fxActive && s.liqTapeScope === "sym"
+                ? "Choose All markets to see exchange liquidations."
+                : s.bigLiqThreshUsd > 0 ? `Current filter: ${fmtUsd(s.bigLiqThreshUsd)} and above.` : "Waiting for trades from the selected venues."}
             </div>
           ) : (
             filteredLiqs.slice(0, 120).map((ev, idx) => {
@@ -533,7 +616,9 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-[#9db0d1]">@{fmtPx(ev.price)}</span>
+                    <span className="text-[#9db0d1]">
+                      @{fmtPx(ev.price, undefined, ev.sym === s.sym ? pxDec : undefined)}
+                    </span>
                     <span className={`font-bold ${ev.side === "long" ? "text-[#00e5a8]" : "text-[#ff5c84]"}`}>
                       {fmtUsd(ev.usd)}
                     </span>
@@ -577,8 +662,8 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                 value={s.iceThreshUsd}
                 onChange={(e) => {
                   const v = Number(e.target.value);
-                  localStorage.setItem("iceThreshUsd", String(v));
-                  s.setFilterState({ iceThreshUsd: v });
+                  s.setUnifiedThreshold(v, "ice");
+                  void loadIcebergs();
                 }}
                 className="h-6 px-1.5 rounded-md bg-[#060913]/90 border border-sky-400/[0.18] text-[10px] font-mono text-[#eef4ff]"
               >
@@ -586,6 +671,10 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                 <option value={10000}>&gt;= $10K</option>
                 <option value={25000}>&gt;= $25K</option>
                 <option value={50000}>&gt;= $50K</option>
+                <option value={100000}>&gt;= $100K</option>
+                <option value={250000}>&gt;= $250K</option>
+                <option value={500000}>&gt;= $500K</option>
+                <option value={1000000}>&gt;= $1M</option>
               </select>
 
               <button
@@ -649,8 +738,10 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
 
         <div id="liveIceList" className="flex-1 overflow-y-auto p-1.5 space-y-1.5 font-mono text-[10.5px]">
           {filteredIce.length === 0 ? (
-            <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">
-              Scanning Binance, OKX, Bybit & Gate order-book reloads and uniform sub-clips for hidden Icebergs...
+            <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
+              {fxActive
+                ? `OTC Spot FX (${s.sym}) runs on MT5/CME/Kraken quote streams — no centralized perp iceberg tape >= ${fmtUsd(s.iceThreshUsd)} detected.`
+                : `Scanning Binance, OKX, Bybit & Gate order-book reloads and uniform sub-clips >= ${fmtUsd(s.iceThreshUsd)} for hidden Icebergs...`}
             </div>
           ) : (
             filteredIce.slice(0, 80).map((ev) => {
@@ -691,7 +782,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                   </div>
 
                   <div className="flex items-baseline justify-between mt-1">
-                    <span className="text-[12px] font-bold text-[#eef4ff]">@{fmtPx(ev.price)}</span>
+                    <span className="text-[12px] font-bold text-[#eef4ff]">@{fmtPx(ev.price, pxStep, pxDec)}</span>
                     <span className={`text-[12px] font-bold ${isBuy ? "text-cyan-300" : "text-fuchsia-300"}`}>
                       {fmtUsd(ev.totalUsd)}
                     </span>
@@ -710,31 +801,56 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
         </div>
       </div>
 
-      {/* PANEL 3: VOLBOOK DEEPDOM (MULTI-EXCHANGE MERGED L2 DEPTH) */}
+      {/* PANEL 3: VOLBOOK DEEPDOM & DEEP TRADES TAPE */}
       <div id="liveDomSection" className={`${s.sideTab === "dom" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
         <div className="px-2.5 py-2 border-b border-sky-400/[0.10] bg-[#0c1424]/70 shrink-0 space-y-1.5">
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-[11px] font-bold text-[#eef4ff]">VolBook Consolidated DOM</div>
-              <div className="text-[9.5px] text-[#64789c]">Binance + OKX + Bybit + Gate L2 Depth</div>
+          <div className="flex items-center justify-between gap-1">
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold text-[#eef4ff] truncate">
+                {domViewMode === "dom" ? "VolBook Consolidated DOM" : "DeepTrades Institutional Tape"}
+              </div>
+              <div className="text-[9.5px] text-[#64789c] truncate">
+                {fxActive
+                  ? "Kraken + Hyperliquid HIP-3 + MT5 FX Depth"
+                  : "Binance + OKX + Bybit + Gate L2 Depth"}
+              </div>
             </div>
-            <div className="inline-flex rounded-md bg-[#060913]/80 p-0.5 border border-sky-400/[0.14] text-[9.5px]">
-              <button
-                onClick={() => setDomDepthMode("usd")}
-                className={`px-1.5 py-0.5 rounded font-bold ${domDepthMode === "usd" ? "bg-sky-500 text-white" : "text-[#64789c]"}`}
-              >
-                USD
-              </button>
-              <button
-                onClick={() => setDomDepthMode("venues")}
-                className={`px-1.5 py-0.5 rounded font-bold ${domDepthMode === "venues" ? "bg-sky-500 text-white" : "text-[#64789c]"}`}
-              >
-                Split
-              </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <div className="inline-flex rounded-md bg-[#060913]/80 p-0.5 border border-sky-400/[0.14] text-[9.5px]">
+                <button
+                  onClick={() => setDomViewMode("dom")}
+                  className={`px-1.5 py-0.5 rounded font-bold ${domViewMode === "dom" ? "bg-sky-500 text-white" : "text-[#64789c]"}`}
+                >
+                  DOM
+                </button>
+                <button
+                  id="deepTradesModeBtn"
+                  onClick={() => { setDomViewMode("deep"); void loadDeepTrades(); }}
+                  className={`px-1.5 py-0.5 rounded font-bold ${domViewMode === "deep" ? "bg-cyan-500 text-slate-950" : "text-[#64789c]"}`}
+                >
+                  Deep ({filteredDeepTrades.length})
+                </button>
+              </div>
+              {domViewMode === "dom" && (
+                <div className="inline-flex rounded-md bg-[#060913]/80 p-0.5 border border-sky-400/[0.14] text-[9.5px]">
+                  <button
+                    onClick={() => setDomDepthMode("usd")}
+                    className={`px-1.5 py-0.5 rounded font-bold ${domDepthMode === "usd" ? "bg-sky-500 text-white" : "text-[#64789c]"}`}
+                  >
+                    USD
+                  </button>
+                  <button
+                    onClick={() => setDomDepthMode("venues")}
+                    className={`px-1.5 py-0.5 rounded font-bold ${domDepthMode === "venues" ? "bg-sky-500 text-white" : "text-[#64789c]"}`}
+                  >
+                    Split
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
-          {dom && (
+          {domViewMode === "dom" && dom && (
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[10px] font-mono">
                 <span className="text-[#00e5a8]">Bids: {fmtUsd(dom.bidTotalUsd)}</span>
@@ -751,10 +867,85 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
               </div>
             </div>
           )}
+
+          {domViewMode === "deep" && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1 text-[10px] font-mono">
+                <select
+                  id="deepThreshSel"
+                  value={s.deepTradesMinUsd}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    s.setUnifiedThreshold(v, "deep");
+                    void loadDeepTrades();
+                  }}
+                  className="h-6 px-1.5 rounded-md bg-[#060913]/90 border border-cyan-400/30 text-[10px] font-mono text-[#eef4ff]"
+                >
+                  <option value={25000}>&gt;= $25K</option>
+                  <option value={50000}>&gt;= $50K</option>
+                  <option value={100000}>&gt;= $100K</option>
+                  <option value={250000}>&gt;= $250K</option>
+                  <option value={500000}>&gt;= $500K</option>
+                  <option value={1000000}>&gt;= $1M</option>
+                </select>
+                <span className="text-[#00e5a8]">Buy: {fmtUsd(deepTradeStats.buyUsd)}</span>
+                <span className="text-[#ff3b6b]">Sell: {fmtUsd(deepTradeStats.sellUsd)}</span>
+              </div>
+              {s.bigDeepBanner && (
+                <div
+                  id="bigDeepBanner"
+                  className={`px-2 py-1 rounded-md text-[10px] font-bold border ${
+                    s.bigDeepBanner.isBuy
+                      ? "bg-[#00e5a8]/15 text-[#00e5a8] border-[#00e5a8]/35"
+                      : "bg-[#ff3b6b]/15 text-[#ff8aa6] border-[#ff3b6b]/35"
+                  }`}
+                >
+                  {s.bigDeepBanner.text}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto p-1.5 font-mono text-[10px] space-y-0.5">
-          {!dom ? (
+          {domViewMode === "deep" ? (
+            filteredDeepTrades.length === 0 ? (
+              <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
+                {fxActive
+                  ? `FX (${s.sym}) OTC tick feed has no block print >= ${fmtUsd(s.deepTradesMinUsd)} yet.`
+                  : `Listening for institutional sweeps & block prints >= ${fmtUsd(s.deepTradesMinUsd)} across Binance · OKX · Bybit · Gate...`}
+              </div>
+            ) : (
+              filteredDeepTrades.slice(0, 120).map((ev) => {
+                const isBuy = ev.side === "buy";
+                const tStr = new Date(ev.t).toISOString().slice(11, 19);
+                return (
+                  <div
+                    key={ev.id}
+                    className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-[#0f172a]/70 border border-sky-400/[0.08]"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[#64789c] text-[9px] shrink-0">{tStr}</span>
+                      <span className={`px-1 py-[1px] rounded text-[9px] font-bold shrink-0 ${
+                        isBuy ? "bg-[#00e5a8]/15 text-[#00e5a8]" : "bg-[#ff3b6b]/15 text-[#ff5c84]"
+                      }`}>
+                        {ev.tag === "SWEEP" ? "SWEEP" : ev.tag === "ABSORBED" ? "ABS" : isBuy ? "BUY" : "SELL"}
+                      </span>
+                      <span className="text-[#9db0d1] truncate">@{fmtPx(ev.price, pxStep, pxDec)}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`font-bold ${isBuy ? "text-[#00e5a8]" : "text-[#ff5c84]"}`}>
+                        {fmtUsd(ev.usd)}
+                      </span>
+                      <span className={`px-1 py-[1px] rounded text-[8.5px] font-bold border ${venueBadgeClass(ev.venue)}`}>
+                        {venueShort(ev.venue)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )
+          ) : !dom ? (
             <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">Loading L2 consolidated DOM...</div>
           ) : (
             <>
@@ -771,11 +962,16 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                     className="absolute right-0 top-0 bottom-0 bg-[#ff3b6b]/20"
                     style={{ width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` }}
                   />
-                  <span className="relative z-10 font-bold text-[#ff8aa6]">{fmtPx(lvl.price)}</span>
+                  <span className="relative z-10 font-bold text-[#ff8aa6]">{fmtPx(lvl.price, pxStep, pxDec)}</span>
                   {domDepthMode === "usd" ? (
                     <div className="relative z-10 flex items-center gap-2">
                       <span className="text-[#eef4ff] font-bold">{fmtUsd(lvl.totalUsd)}</span>
                       <span className="text-[#64789c] w-12 text-right">{fmtUsd(lvl.cumUsd)}</span>
+                    </div>
+                  ) : fxActive ? (
+                    <div className="relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]">
+                      <span>KR {fmtUsd(lvl.krUsd || 0)}</span>
+                      <span>HL {fmtUsd(lvl.hlUsd || 0)}</span>
                     </div>
                   ) : (
                     <div className="relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]">
@@ -788,7 +984,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
               ))}
 
               <div className="my-1 px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/30 flex items-center justify-between text-[10.5px]">
-                <span className="font-bold text-[#eef4ff]">MID ${fmtPx(dom.midPrice)}</span>
+                <span className="font-bold text-[#eef4ff]">MID {fxActive ? "" : "$"}{fmtPx(dom.midPrice, pxStep, pxDec)}</span>
                 <span className="text-sky-300">Spread {dom.spreadBps.toFixed(2)} bps</span>
               </div>
 
@@ -805,11 +1001,16 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
                     className="absolute right-0 top-0 bottom-0 bg-[#00e5a8]/20"
                     style={{ width: `${Math.round((lvl.totalUsd / domMaxUsd) * 100)}%` }}
                   />
-                  <span className="relative z-10 font-bold text-[#00e5a8]">{fmtPx(lvl.price)}</span>
+                  <span className="relative z-10 font-bold text-[#00e5a8]">{fmtPx(lvl.price, pxStep, pxDec)}</span>
                   {domDepthMode === "usd" ? (
                     <div className="relative z-10 flex items-center gap-2">
                       <span className="text-[#eef4ff] font-bold">{fmtUsd(lvl.totalUsd)}</span>
                       <span className="text-[#64789c] w-12 text-right">{fmtUsd(lvl.cumUsd)}</span>
+                    </div>
+                  ) : fxActive ? (
+                    <div className="relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]">
+                      <span>KR {fmtUsd(lvl.krUsd || 0)}</span>
+                      <span>HL {fmtUsd(lvl.hlUsd || 0)}</span>
                     </div>
                   ) : (
                     <div className="relative z-10 flex items-center gap-1.5 text-[9px] text-[#9db0d1]">
@@ -909,8 +1110,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
               value={s.whalesMinUsd}
               onChange={(e) => {
                 const val = Number(e.target.value);
-                try { localStorage.setItem("whalesMinUsd", String(val)); } catch {}
-                s.setFilterState({ whalesMinUsd: val });
+                s.setUnifiedThreshold(val, "whale");
                 window.setTimeout(() => void loadWhales(), 10);
               }}
               className="h-6 px-1.5 rounded-md bg-[#060913]/90 border border-teal-400/35 text-[10px] font-mono text-[#eef4ff]"
@@ -920,6 +1120,7 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
               <option value={50000}>&gt;= $50K</option>
               <option value={100000}>&gt;= $100K</option>
               <option value={250000}>&gt;= $250K</option>
+              <option value={500000}>&gt;= $500K</option>
               <option value={1000000}>&gt;= $1M</option>
             </select>
 
@@ -1020,7 +1221,9 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
               <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
                 {s.whalesLoading
                   ? "Scanning live Hyperliquid / Hyperdash whale books..."
-                  : `No active resting whale orders >= ${fmtUsd(s.whalesMinUsd)} on ${s.whalesScope === "sym" ? (s.whalesData?.hlCoin || s.sym) : "ALL COINS"}. Try >= $10K or switch to ALL COINS.`}
+                  : fxActive && s.whalesScope === "sym" && !["EURUSD", "USDJPY", "GBPUSD"].includes(s.sym)
+                  ? `${s.sym} has no Hyperliquid HIP-3 FX perp (supported: EURUSD · USDJPY · GBPUSD). Switch to ALL COINS to inspect active whales.`
+                  : `No active resting whale orders >= ${fmtUsd(s.whalesMinUsd)} on ${s.whalesScope === "sym" ? (s.whalesData?.hlCoin || s.sym) : "ALL COINS"}. Try a lower filter or switch to ALL COINS.`}
               </div>
             ) : (
               filteredWhaleOrders.slice(0, 120).map((wo) => {
@@ -1250,19 +1453,20 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl }) => {
 
       {/* PANEL 5: MULTI-ASSET LIQUIDATION SWEEP PREDICTOR & REVERSE COUNTDOWN TIMER */}
       {s.sideTab === "sweep" && <SweepRadarPanel chartCtrl={chartCtrl} />}
+      {s.sideTab === "trade" && <TradeSignalsPanel onInspect={onInspectTradeSignal} onInspectWatch={onInspectTradeWatch} />}
 
       {/* Quick Footer Telemetry Strip */}
       <div className="px-2.5 py-1.5 border-t border-sky-400/[0.12] bg-[#060913]/85 flex items-center justify-between text-[10px] font-mono text-[#64789c] shrink-0">
         <span className="inline-flex items-center gap-1">
           <Activity className="w-3 h-3 text-[#00e5a8]" />
-          <span>4-Venue Sync</span>
+          <span>{fxActive ? "MT5 · Kraken · HL · CME" : "Multi-venue order flow"}</span>
         </span>
         {s.gexData?.available ? (
           <span className={s.gexData.regime?.startsWith("POSITIVE") ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
-            GEX {s.gexData.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL"} Flip ${fmtPx(s.gexData.gammaFlipPrice || 0)}
+            GEX {s.gexData.regime?.startsWith("POSITIVE") ? "+PIN" : "-VOL"} Flip {fxActive ? "" : "$"}{fmtPx(s.gexData.gammaFlipPrice || 0, pxStep, pxDec)}
           </span>
         ) : (
-          <span>Zero Mock Telemetry</span>
+          <span>UTC</span>
         )}
       </div>
     </aside>

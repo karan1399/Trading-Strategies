@@ -22,10 +22,11 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
-import { loadAll, loadLiveEngine, toggleExecutionSwitch } from "../services/wsManager";
+import { loadAll, loadLiveEngine, loadQuantTelemetry, toggleExecutionSwitch } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { FpSignal, IcebergOrderEvent, SignalStudyMetric, WallRow } from "../types/terminal";
+import { FpSignal, IcebergOrderEvent, isFxSym, SignalStudyMetric, WallRow } from "../types/terminal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
 interface Props {
@@ -132,7 +133,16 @@ function SortableTable<T extends object>({
 }
 
 export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
-  const s = useTerminalStore();
+  const s = useTerminalStore(useShallow((state) => ({
+    clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
+    drawerTall: state.drawerTall, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
+    iceStatusFilter: state.iceStatusFilter, iceThreshUsd: state.iceThreshUsd, iceVenue: state.iceVenue, liveEngine: state.liveEngine,
+    liveTradeModeFilter: state.liveTradeModeFilter, pinLevel: state.pinLevel, quantData: state.quantData, quantLoading: state.quantLoading,
+    selectedConfKey: state.selectedConfKey, setDrawer: state.setDrawer, setDrawerTall: state.setDrawerTall, setFilterState: state.setFilterState,
+    setSym: state.setSym, showLadderPreview: state.showLadderPreview, sigData: state.sigData, sigFilter: state.sigFilter,
+    sigSearch: state.sigSearch, studioTab: state.studioTab, sym: state.sym, tf: state.tf,
+    wallFilter: state.wallFilter, wallSearch: state.wallSearch,
+  })));
 
   const signals: FpSignal[] = useMemo(() => {
     const raw: FpSignal[] = s.sigData?.signals || [];
@@ -360,13 +370,29 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
     return rows.filter((r) => String(r.mode || "DRY").toUpperCase() === s.liveTradeModeFilter);
   }, [le.db_trades, s.liveTradeModeFilter]);
 
+  const filteredIceEvents = useMemo(() => {
+    return s.iceEvents.filter((e) => {
+      if (e.totalUsd < s.iceThreshUsd) return false;
+      if (s.iceVenue !== "all" && e.venue !== s.iceVenue) return false;
+      if (s.iceStatusFilter === "ACTIVE" && e.status !== "ACTIVE") return false;
+      return true;
+    });
+  }, [s.iceEvents, s.iceThreshUsd, s.iceVenue, s.iceStatusFilter]);
+
+  const q = s.quantData;
+  const fxActive = isFxSym(s.sym);
+  const pxDec = s.data?.priceDecimals;
+  const pxStep = s.data?.priceStep;
+
   return (
     <AnimatePresence initial={false}>
       <motion.section
+        inert={!s.drawerOpen}
+        aria-label="Analytics workspace"
         initial={false}
         animate={{ height: s.drawerOpen ? (s.drawerTall ? 430 : 272) : 0 }}
         transition={{ duration: 0.18, ease: "easeOut" }}
-        className={`relative bg-[#0a101d] border-t border-sky-400/[0.16] flex flex-col overflow-hidden shrink-0 ${
+        className={`analytics-drawer ${
           s.drawerOpen ? "" : "pointer-events-none"
         }`}
       >
@@ -377,7 +403,8 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
               ["signals", `Signals & FIN 0x (${signals.length})`],
               ["walls", `Liq Wall Ledger (${walls.length})`],
               ["conf", `Multi-TF Conf & GEX`],
-              ["icebergs", `Icebergs Audit (${s.iceEvents.length})`],
+              ["icebergs", `Icebergs Audit (${filteredIceEvents.length})`],
+              ["quant", `Quant Desk (${q?.regime?.label || "Equations"})`],
               ["live", `ML Live Engine (${(le.active_setups || []).length})`],
             ] as const).map(([id, label]) => (
               <button
@@ -416,7 +443,7 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
         <div className={`${s.studioTab === "signals" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#060913]/50 border-b border-sky-400/[0.08] shrink-0 flex-wrap">
             <div className="flex items-center gap-1">
-              {["all", "buy", "sell", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
+              {["all", "buy", "sell", "lqb", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
                 <button
                   key={f}
                   onClick={() => s.setFilterState({ sigFilter: f })}
@@ -452,6 +479,7 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
               data={signals}
               columns={signalCols}
               onRowClick={(sig) => {
+                useTerminalStore.setState({ selectedSigIdx: sig.i, ...(sig.t === "lqb" ? { customHudText: null } : {}) });
                 if (sig.ladder) {
                   s.showLadderPreview(sig.ladder, `${s.sym} @ ${sig.utc}`, "SIGNAL BAR", sig.printStr || null);
                 }
@@ -582,7 +610,7 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
                         onClick={() => (window as any).selectTierLevel?.(tf, "short", topS.price, topS.peak_usd)}
                         className="font-mono text-[#ff8aa6] cursor-pointer hover:underline truncate"
                       >
-                        S ${fmtPx(topS.price)} ({fmtUsd(topS.peak_usd)})
+                        S {fxActive ? "" : "$"}{fmtPx(topS.price, pxStep, pxDec)} ({fmtUsd(topS.peak_usd)})
                       </div>
                     )}
                     {topL && (
@@ -590,7 +618,7 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
                         onClick={() => (window as any).selectTierLevel?.(tf, "long", topL.price, topL.peak_usd)}
                         className="font-mono text-[#00e5a8] cursor-pointer hover:underline truncate"
                       >
-                        L ${fmtPx(topL.price)} ({fmtUsd(topL.peak_usd)})
+                        L {fxActive ? "" : "$"}{fmtPx(topL.price, pxStep, pxDec)} ({fmtUsd(topL.peak_usd)})
                       </div>
                     )}
                   </div>
@@ -677,13 +705,185 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
         {/* TAB 4: ICEBERGS & DEEP TRADES AUDIT */}
         <div className={`${s.studioTab === "icebergs" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
           <SortableTable
-            data={s.iceEvents}
+            data={filteredIceEvents}
             columns={iceCols}
             onRowClick={(ev) => {
               s.focusIcebergLevel(ev);
               chartCtrl.current?.redraw();
             }}
           />
+        </div>
+
+        {/* TAB 4B: INSTITUTIONAL QUANT DESK & FX MACRO EQUATIONS */}
+        <div
+          id="quantDeskPanel"
+          className={`${s.studioTab === "quant" ? "flex" : "hidden"} flex-col flex-1 min-h-0 overflow-y-auto p-3 gap-2.5`}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap font-mono text-[11px]">
+              <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-200 border border-cyan-400/35 font-bold">
+                {s.sym} · {q?.assetClass?.toUpperCase() || (fxActive ? "FOREX" : "CRYPTO/TRADFI")}
+              </span>
+              <span className={`px-2 py-0.5 rounded-md border font-bold ${
+                q?.regime?.label?.includes("MEAN_REVERT")
+                  ? "bg-emerald-500/15 text-emerald-200 border-emerald-400/35"
+                  : q?.regime?.label?.includes("TREND")
+                  ? "bg-sky-500/15 text-sky-200 border-sky-400/35"
+                  : "bg-amber-500/15 text-amber-200 border-amber-400/35"
+              }`}>
+                {q?.regime?.label || "LOADING REGIME..."}
+              </span>
+              {q && (
+                <span className="text-[#9db0d1] text-[10px]">
+                  Spot {fxActive ? "" : "$"}{fmtPx(q.spotPrice, pxStep, q.priceDecimals ?? pxDec)} · {q.computeMs}ms
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/10 text-[9.5px] text-[#9db0d1]">
+                DRY Quant Equations · No Auto-Punch
+              </span>
+            </div>
+            <button
+              id="refreshQuantBtn"
+              onClick={() => void loadQuantTelemetry()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-[10px] font-bold text-sky-200"
+            >
+              <RefreshCw className={`w-3 h-3 ${s.quantLoading ? "animate-spin" : ""}`} />
+              <span>Recompute</span>
+            </button>
+          </div>
+
+          {!q?.ok ? (
+            <div className="py-6 text-center text-[11px] text-[#64789c]">
+              Computing Garman-Klass, GJR-GARCH(1,1,1), Hurst R/S, Lo-MacKinlay VR(q), Avellaneda-Stoikov, VPIN, Kyle λ & Double-Barrier First-Passage models...
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-[10.5px] font-mono">
+                {/* Volatility Suite */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1">
+                  <div className="font-sans font-bold text-cyan-200 text-[11px]">Conditional Volatility & Tail</div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px]">
+                    <span className="text-[#64789c]">Garman-Klass</span><b className="text-right text-[#eef4ff]">{q.volatility.sigmaGkBarPct.toFixed(4)}%</b>
+                    <span className="text-[#64789c]">GJR-GARCH(1,1,1)</span><b className="text-right text-cyan-300">{q.volatility.gjrGarchBarPct.toFixed(4)}%</b>
+                    <span className="text-[#64789c]">Ann Vol ({q.volatility.tradingDaysBasis}d)</span><b className="text-right text-[#eef4ff]">{q.volatility.annVolPct.toFixed(2)}%</b>
+                    <span className="text-[#64789c]">Vol Ratio 1d/7d</span><b className="text-right text-amber-300">{q.volatility.volRatio1d7d.toFixed(2)}x</b>
+                    <span className="text-[#64789c]">ATR%ile(60)</span><b className="text-right text-[#eef4ff]">{q.volatility.atrPercentile60.toFixed(1)}%</b>
+                    <span className="text-[#64789c]">Excess Kurt / Skew</span><b className="text-right text-[#ff8aa6]">{q.volatility.excessKurtosis.toFixed(2)} / {q.volatility.skewness.toFixed(2)}</b>
+                  </div>
+                </div>
+
+                {/* Persistence & OU */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1">
+                  <div className="font-sans font-bold text-emerald-200 text-[11px]">Persistence, VR(q) & Mean-Reversion</div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px]">
+                    <span className="text-[#64789c]">Hurst Exponent H</span><b className="text-right text-[#00e5a8]">{q.regime.hurst != null ? q.regime.hurst.toFixed(3) : "N/A"}</b>
+                    <span className="text-[#64789c]">Lo-MacKinlay VR(4)</span><b className="text-right text-[#eef4ff]">{q.regime.vr4 != null ? `${q.regime.vr4.toFixed(3)} (Z ${q.regime.vr4Z?.toFixed(2) ?? "--"})` : "N/A"}</b>
+                    <span className="text-[#64789c]">Lo-MacKinlay VR(16)</span><b className="text-right text-[#eef4ff]">{q.regime.vr16 != null ? `${q.regime.vr16.toFixed(3)} (Z ${q.regime.vr16Z?.toFixed(2) ?? "--"})` : "N/A"}</b>
+                    <span className="text-[#64789c]">OU Half-Life</span><b className="text-right text-cyan-300">{q.regime.ouHalfLife?.halfLifeBars != null ? `${q.regime.ouHalfLife.halfLifeBars.toFixed(1)}b (${q.regime.ouHalfLife.halfLifeHours?.toFixed(1) ?? "--"}h)` : "Non-Stationary"}</b>
+                    <span className="text-[#64789c]">Day VWAP</span><b className="text-right text-[#eef4ff]">{fxActive ? "" : "$"}{fmtPx(q.regime.vwap, pxStep, q.priceDecimals ?? pxDec)}</b>
+                    <span className="text-[#64789c]">VWAP Z-Score</span><b className={`text-right ${Math.abs(q.regime.vwapZScore) >= 2 ? "text-amber-300" : "text-[#eef4ff]"}`}>{q.regime.vwapZScore >= 0 ? "+" : ""}{q.regime.vwapZScore.toFixed(2)}σ</b>
+                  </div>
+                </div>
+
+                {/* Microstructure & Avellaneda-Stoikov */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1">
+                  <div className="font-sans font-bold text-amber-200 text-[11px]">Market-Maker Quote & Toxicity</div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px]">
+                    <span className="text-[#64789c]">A-S Reservation Px</span><b className="text-right text-[#eef4ff]">{fxActive ? "" : "$"}{fmtPx(q.microstructure.avellanedaStoikov.reservationPrice, pxStep, q.priceDecimals ?? pxDec)}</b>
+                    <span className="text-[#64789c]">A-S Passive Bid</span><b className="text-right text-[#00e5a8]">{fxActive ? "" : "$"}{fmtPx(q.microstructure.avellanedaStoikov.optimalPassiveBid, pxStep, q.priceDecimals ?? pxDec)}</b>
+                    <span className="text-[#64789c]">A-S Passive Ask</span><b className="text-right text-[#ff8aa6]">{fxActive ? "" : "$"}{fmtPx(q.microstructure.avellanedaStoikov.optimalPassiveAsk, pxStep, q.priceDecimals ?? pxDec)}</b>
+                    <span className="text-[#64789c]">Kyle λ / $100K</span><b className="text-right text-[#eef4ff]">{q.microstructure.kyleLambdaBpsPer100k.toFixed(3)} bps</b>
+                    <span className="text-[#64789c]">Roll / Quoted Spd</span><b className="text-right text-[#eef4ff]">{q.microstructure.rollSpreadBps.toFixed(2)} / {q.microstructure.quotedSpreadBps.toFixed(2)} bps</b>
+                    <span className="text-[#64789c]">Bulk VPIN</span><b className={`text-right ${q.microstructure.vpinToxicity >= 0.7 ? "text-[#ff8aa6]" : "text-[#00e5a8]"}`}>{(q.microstructure.vpinToxicity * 100).toFixed(1)}% ({q.microstructure.vpinRegime})</b>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 text-[10.5px] font-mono">
+                {/* Double-Barrier Candidate Evaluator */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-sans font-bold text-[#eef4ff] text-[11px]">Double-Barrier First-Passage & 4-Bar Bootstrap</span>
+                    <span className="text-[9.5px] text-cyan-300">Pref: {q.candidates.preferredSide?.toUpperCase() || "--"}</span>
+                  </div>
+                  {[q.candidates.long, q.candidates.short].map((c) => {
+                    if (!c?.ok) return null;
+                    const isLong = c.side === "long";
+                    return (
+                      <div key={c.side} className={`p-1.5 rounded-lg border ${
+                        c.verdict === "PASS"
+                          ? "bg-[#00e5a8]/[0.06] border-[#00e5a8]/35"
+                          : c.verdict === "CONDITIONAL"
+                          ? "bg-amber-400/[0.06] border-amber-400/35"
+                          : "bg-white/[0.02] border-white/[0.08]"
+                      }`}>
+                        <div className="flex items-center justify-between">
+                          <span className={`font-bold ${isLong ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+                            {c.side.toUpperCase()} · Entry {fmtPx(c.entry, pxStep, q.priceDecimals ?? pxDec)} | SL {fmtPx(c.sl, pxStep, q.priceDecimals ?? pxDec)} | TP {fmtPx(c.tp, pxStep, q.priceDecimals ?? pxDec)}
+                          </span>
+                          <span className={`px-1.5 py-[1px] rounded text-[9px] font-bold ${
+                            c.verdict === "PASS" ? "bg-[#00e5a8]/20 text-[#00e5a8]" : c.verdict === "CONDITIONAL" ? "bg-amber-400/20 text-amber-200" : "bg-rose-500/20 text-rose-200"
+                          }`}>
+                            {c.verdict} · effR {c.effR.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[9.5px] text-[#9db0d1] mt-0.5">
+                          <span>P_fill(8h/24h): {(c.pFill8h * 100).toFixed(1)}% / {(c.pFill24h * 100).toFixed(1)}%</span>
+                          <span>P_win Blend/Boot: {(c.pWinBlend * 100).toFixed(1)}% / {(c.pWinBootstrap * 100).toFixed(1)}%</span>
+                          <span className={c.evR > 0 ? "text-[#00e5a8] font-bold" : "text-[#ff8aa6]"}>EV {c.evR >= 0 ? "+" : ""}{c.evR.toFixed(2)}R</span>
+                        </div>
+                        {c.failReasons?.length > 0 && (
+                          <div className="text-[9px] text-amber-300/90 mt-0.5 truncate">Flags: {c.failReasons.join(" · ")}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Macro, Carry, COT & Sizing */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1.5">
+                  <div className="font-sans font-bold text-[#eef4ff] text-[11px]">
+                    {q.fxMacro?.supported ? "FX Policy Carry, COT & Rolling Macro Betas" : "Rolling Macro Betas & Half-Kelly / CVaR Sizing"}
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px]">
+                    <span className="text-[#64789c]">Betas (DXY / 10Y / VIX)</span>
+                    <b className="text-right text-[#eef4ff]">
+                      {q.fxMacro?.betas?.betaDxy != null ? q.fxMacro.betas.betaDxy.toFixed(2) : "N/A"} /{" "}
+                      {q.fxMacro?.betas?.betaUs10y != null ? q.fxMacro.betas.betaUs10y.toFixed(2) : "N/A"} /{" "}
+                      {q.fxMacro?.betas?.betaVix != null ? q.fxMacro.betas.betaVix.toFixed(2) : "N/A"}
+                    </b>
+                    {q.fxMacro?.supported && (
+                      <>
+                        <span className="text-[#64789c]">BIS Rates (B / Q / Diff)</span>
+                        <b className="text-right text-cyan-300">
+                          {q.fxMacro.policyRateBasePct ?? "--"}% / {q.fxMacro.policyRateQuotePct ?? "--"}% ({q.fxMacro.policyDiffPct != null ? `${q.fxMacro.policyDiffPct >= 0 ? "+" : ""}${q.fxMacro.policyDiffPct.toFixed(2)}%` : "--"})
+                        </b>
+                        <span className="text-[#64789c]">Carry-to-Vol / MT5 Swaps</span>
+                        <b className="text-right text-[#eef4ff]">
+                          {q.fxMacro.carryToVol != null ? q.fxMacro.carryToVol.toFixed(2) : "N/A"} · L {q.fxMacro.mt5SwapLong ?? "--"} / S {q.fxMacro.mt5SwapShort ?? "--"}
+                        </b>
+                        <span className="text-[#64789c]">CME Basis / Tri-Arb</span>
+                        <b className="text-right text-[#eef4ff]">
+                          {q.fxMacro.cmeBasisBps != null ? `${q.fxMacro.cmeBasisBps.toFixed(2)} bps` : "N/A"} / {q.fxMacro.triArbResidualBps != null ? `${q.fxMacro.triArbResidualBps.toFixed(2)} bps` : "N/A"}
+                        </b>
+                        <span className="text-[#64789c]">CFTC COT ({q.fxMacro.cot?.asOf || "N/A"})</span>
+                        <b className="text-right text-amber-300">
+                          {q.fxMacro.cot?.levFundsZ3y != null ? `LevZ3y ${q.fxMacro.cot.levFundsZ3y.toFixed(2)}` : q.fxMacro.cot?.noncommZ3y != null ? `NCZ3y ${q.fxMacro.cot.noncommZ3y.toFixed(2)}` : "N/A"}
+                          {q.fxMacro.cot?.assetMgrZ3y != null ? ` · AM ${q.fxMacro.cot.assetMgrZ3y.toFixed(2)}` : ""}
+                        </b>
+                      </>
+                    )}
+                    <span className="text-[#64789c]">VaR95 / CVaR99 (1-bar)</span>
+                    <b className="text-right text-[#ff8aa6]">{q.sizing.var95BarPct.toFixed(3)}% / {q.sizing.cvar99BarPct.toFixed(3)}%</b>
+                    <span className="text-[#64789c]">Half-Kelly / Risk Budget</span>
+                    <b className="text-right text-[#00e5a8]">
+                      {q.sizing.halfKellyPct.toFixed(2)}% · ${q.sizing.recommendedRiskUsd.toFixed(2)} (Cap ${q.sizing.bookCapUsd.toFixed(2)})
+                    </b>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* TAB 5: ML LIVE ENGINE & SQLITE BLOTTER (id="liveEnginePanel" always mounted) */}

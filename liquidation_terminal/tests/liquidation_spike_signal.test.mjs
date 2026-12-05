@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  CONFIRMATION_BARS,
+  SPIKE_BAR_SECONDS,
+  TREND_BAR_SECONDS,
+  scanLiquidationSpikeSignals,
+} from "../ui/src/utils/liquidationSpikeSignal.ts";
+import { mergeTradeSpikeSignals, nextTradeSpikePoll } from "../ui/src/utils/tradeSpikeFeed.ts";
+
+const firstBar = TREND_BAR_SECONDS * 300;
+
+function fixture(side = "short") {
+  const short = side === "short";
+  const candles = Array.from({ length: 108 }, (_, index) => ({
+    time: firstBar + index * SPIKE_BAR_SECONDS,
+    close: 100,
+    high: 101,
+    low: 99,
+    qvol: 10_000_000,
+    synthLongLiqUsd: 100_000,
+    synthShortLiqUsd: 100_000,
+    liqSource: "synth_of",
+  }));
+  candles[96][short ? "synthShortLiqUsd" : "synthLongLiqUsd"] = 2_000_000;
+  const trend = Array.from({ length: 308 }, (_, index) => ({
+    time: index * TREND_BAR_SECONDS,
+    close: short ? 148 - .15 * index : 52 + .15 * index,
+  }));
+  return { candles, trend };
+}
+
+const scan = ({ candles, trend }, cutoff = Infinity) => scanLiquidationSpikeSignals("TEST", candles, trend, cutoff);
+
+test("requires a later closed candle, rejects wick-only breaks and uses the last closed 4h EMA", () => {
+  const sample = fixture();
+  const { candles } = sample;
+  candles[97].low = 98;
+  candles[98].close = 98.75;
+  const closedBeforeBreak = candles[98].time;
+  assert.equal(scan(sample, closedBeforeBreak).signals.length, 0);
+  assert.equal(scan(sample, closedBeforeBreak).watches[0].spikeAt, candles[96].time);
+  const result = scan(sample, candles[99].time);
+  assert.equal(result.signals.length, 1);
+  const [signal] = result.signals;
+  assert.equal(signal.spikeAt, candles[96].time);
+  assert.equal(signal.confirmBarAt, candles[98].time);
+  assert.equal(signal.confirmedAt, signal.confirmBarAt + SPIKE_BAR_SECONDS);
+  assert.ok(signal.trendCloseAt <= signal.confirmedAt);
+  assert.ok(signal.trendClose < signal.ema233);
+  assert.equal(signal.thresholdUsd, 300_000);
+  assert.equal(scan({ ...sample, candles: candles.slice(0, 99) }, candles[99].time).signals.length, 0);
+});
+
+test("mirrors the rule for a long after a long-liquidation spike", () => {
+  const sample = fixture("long");
+  sample.candles[97].close = 101.25;
+  const [signal] = scan(sample).signals;
+  assert.equal(signal.side, "long");
+  assert.equal(signal.confirmClose, 101.25);
+  assert.ok(signal.trendClose > signal.ema233);
+});
+
+test("rejects breaks with the wrong trend, after expiry, or across a missing candle", () => {
+  const opposing = fixture();
+  opposing.trend = fixture("long").trend;
+  opposing.candles[97].close = 98.75;
+  assert.equal(scan(opposing).signals.length, 0);
+
+  const expired = fixture();
+  expired.candles[96 + CONFIRMATION_BARS + 1].close = 98.75;
+  assert.equal(scan(expired).signals.length, 0);
+
+  const gap = fixture();
+  gap.candles[98].close = 98.75;
+  gap.candles.splice(97, 1);
+  assert.equal(scan(gap).signals.length, 0);
+});
+
+test("compares the same feed only and rejects a spike without established EMA history", () => {
+  const sample = fixture();
+  sample.candles[96].liqSource = "legend";
+  sample.candles[97].close = 98.75;
+  assert.equal(scan(sample).signals.length, 0);
+  sample.candles[96].liqSource = "synth_of";
+  sample.trend = sample.trend.slice(-100);
+  assert.equal(scan(sample).signals.length, 0);
+  assert.equal(scan(sample).trendReady, false);
+});
+
+test("future liquidation or trend values cannot change an earlier confirmation", () => {
+  const sample = fixture();
+  sample.candles[97].close = 98.75;
+  const cutoff = sample.candles[98].time;
+  const before = scan(sample, cutoff).signals;
+  assert.equal(before.length, 1);
+  for (const candle of sample.trend) if (candle.time + TREND_BAR_SECONDS > cutoff) candle.close = 1e6;
+  sample.candles[98].synthShortLiqUsd = 1e12;
+  assert.deepEqual(scan(sample, cutoff).signals, before);
+});
+
+test("mergeTradeSpikeSignals surfaces unseen current-bar confirmations, skips dismissed ones, and sorts newest first", () => {
+  const sampleOld = fixture("short");
+  sampleOld.candles[97].close = 98.75;
+  const oldSig = scan(sampleOld).signals[0];
+  assert.ok(oldSig);
+  const now = oldSig.confirmedAt + 120;
+  const startedAt = now + 10; // page loaded shortly after signal confirmed
+
+  const firstPass = mergeTradeSpikeSignals([], [oldSig], startedAt, now, new Set());
+  assert.equal(firstPass.log.length, 1);
+  assert.equal(firstPass.fresh.length, 1);
+
+  const dismissedPass = mergeTradeSpikeSignals([], [oldSig], startedAt, now, new Set([oldSig.id]));
+  assert.equal(dismissedPass.log.length, 1);
+  assert.equal(dismissedPass.fresh.length, 0);
+
+  const staleNow = oldSig.confirmedAt + SPIKE_BAR_SECONDS + 5;
+  const stalePass = mergeTradeSpikeSignals([], [oldSig], startedAt, staleNow, new Set());
+  assert.equal(stalePass.log.length, 1);
+  assert.equal(stalePass.fresh.length, 0);
+
+  assert.equal(nextTradeSpikePoll(1805, 4) > 1805, true);
+});

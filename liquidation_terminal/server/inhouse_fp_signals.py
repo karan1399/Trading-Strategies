@@ -67,6 +67,11 @@ SIGNAL_META: Dict[str, Dict[str, Any]] = {
         "short": "SDIV",
         "desc": "3-bar pivot HH/LL price divergence against Cumulative Volume Delta (>25% median vol gap within 40 bars).",
     },
+    "lqb": {
+        "name": "Dual-TF W96 Liq BOS",
+        "short": "LQBOS",
+        "desc": "Pure execution liq rolling W=96 Z-score + UTC-Day VWAP BOS: 15m Along-Trend (H4+M15 aligned) + 1H Counter-Trend Exhaustion.",
+    },
 }
 
 
@@ -760,6 +765,13 @@ def build_footprint_bars(
 ) -> Dict[str, Any]:
     """Return full Bid x Ask cell matrices + POC/VA/Imbalance/Delta telemetry for Footprint rendering."""
     t0 = time.time()
+    from liquidation_terminal.server.inhouse_fx_engine import build_fx_footprint_bars, is_fx_symbol
+    if is_fx_symbol(sym):
+        return build_fx_footprint_bars(
+            sym=sym, candles=candles, bar_minutes=bar_minutes,
+            start_ts=start_ts, end_ts=end_ts, max_bars=max_bars,
+            tick_mult=tick_mult, imb_ratio=imb_ratio,
+        )
     if not candles:
         return {"ok": True, "sym": sym.upper(), "fpTick": 0.0, "baseFpTick": 0.0, "bars": {}, "fpSource": "empty"}
 
@@ -905,37 +917,682 @@ def _extract_ladder_preview(
     }
 
 
+def _fmt_px_adaptive(px: float) -> str:
+    apx = abs(px)
+    if apx >= 1000:
+        return f"{px:.1f}"
+    if apx >= 20:
+        return f"{px:.2f}"
+    if apx >= 1:
+        return f"{px:.4f}"
+    if apx >= 0.01:
+        return f"{px:.5f}"
+    return f"{px:.6f}"
+
+
+def _compute_utc_day_vwap_bands(candles: List[Dict[str, Any]]) -> Tuple[List[float], List[float], List[float], List[float], List[float]]:
+    """Compute UTC-day anchored VWAP, Z-scores for bar High/Low, ATR14, and 1SD matching UI `calcSessionVwapBands`."""
+    n = len(candles)
+    vwap = [0.0] * n
+    sd = [0.0] * n
+    z_low = [0.0] * n
+    z_high = [0.0] * n
+    atr14 = [0.0] * n
+    cur_day = -1
+    cum_pv = 0.0
+    cum_pv2 = 0.0
+    cum_v = 0.0
+    trs: List[float] = []
+    prev_c = float(candles[0]["close"]) if candles else 0.0
+    for i, c in enumerate(candles):
+        ts = int(c["time"])
+        day = ts // 86400
+        if day != cur_day:
+            cur_day = day
+            cum_pv = 0.0
+            cum_pv2 = 0.0
+            cum_v = 0.0
+        hi = float(c["high"])
+        lo = float(c["low"])
+        cl = float(c["close"])
+        tp = (hi + lo + cl) / 3.0
+        qv = max(0.0, float(c.get("qvol") or 0.0))
+        v = qv / tp if (tp > 0 and qv > 0) else 1.0
+        cum_pv += tp * v
+        cum_pv2 += tp * tp * v
+        cum_v += v
+        mean = cum_pv / cum_v if cum_v > 0 else cl
+        var = max(0.0, (cum_pv2 / cum_v - mean * mean)) if cum_v > 0 else 0.0
+        s_val = math.sqrt(var)
+        vwap[i] = mean
+        sd[i] = s_val
+        if s_val > 1e-12:
+            z_low[i] = (lo - mean) / s_val
+            z_high[i] = (hi - mean) / s_val
+        tr = max(hi - lo, abs(hi - prev_c), abs(lo - prev_c)) if i > 0 else (hi - lo)
+        trs.append(tr)
+        prev_c = cl
+        atr_win = trs[max(0, i - 13) : i + 1]
+        atr14[i] = sum(atr_win) / len(atr_win) if atr_win else tr
+    return vwap, z_low, z_high, atr14, sd
+
+
+_BOS_METALS_COMMODITIES = frozenset({"XAU", "XAG", "XPT", "XPD", "CL", "COPPER", "UKO"})
+_BOS_DIP_PULLBACK_ASSETS = frozenset({"ADA", "AAVE", "BCH", "BNB", "DASH", "DOGE", "ETH", "NEAR", "XRP", "XLM", "VET"})
+_BOS_W = 96
+
+
+def _fx_stop_pool_sweeps(
+    candles: List[Dict[str, Any]], pip: float
+) -> Tuple[List[float], List[float]]:
+    """Estimate swept structural stop pools with fixed price bins and past turnover."""
+    step = pip / 2
+    volumes = [_bos_turnover(c) for c in candles]
+    highs = [tick_idx_half_up(float(c["high"]), step) for c in candles]
+    lows = [tick_idx_half_up(float(c["low"]), step) for c in candles]
+    long_liqs = [0.0] * len(candles)
+    short_liqs = [0.0] * len(candles)
+    long_pools: Dict[int, float] = {}
+    short_pools: Dict[int, float] = {}
+    prior_session = None
+    session_hi = session_lo = 0
+    for i, candle in enumerate(candles):
+        for pools, swept in ((long_pools, long_liqs), (short_pools, short_liqs)):
+            for level, size in list(pools.items()):
+                if lows[i] <= level <= highs[i]:
+                    swept[i] += size
+                    del pools[level]
+                elif size < 1_000:
+                    del pools[level]
+                else:
+                    pools[level] *= 0.996
+
+        prior_turnover = statistics.median(volumes[max(0, i - _BOS_W):i]) if i else 0.0
+        unit = max(250_000.0, prior_turnover * 0.65) if prior_turnover > 0 else 0.0
+        if i >= 5 and unit:
+            pivot = i - 2
+            weight = unit * min(3.0, max(0.5, volumes[pivot] / prior_turnover))
+            if highs[pivot] > highs[i] and highs[pivot] == max(highs[pivot - 3:i + 1]):
+                level = highs[pivot] + 1
+                short_pools[level] = max(short_pools.get(level, 0.0), weight)
+            if lows[pivot] < lows[i] and lows[pivot] == min(lows[pivot - 3:i + 1]):
+                level = lows[pivot] - 1
+                long_pools[level] = max(long_pools.get(level, 0.0), weight)
+
+        day, seconds = divmod(int(candle["time"]), 86_400)
+        hour = seconds // 3_600
+        session = (day, sum(hour >= start for start in (7, 13, 21)))
+        if session != prior_session:
+            if prior_session is not None and unit:
+                if session_hi > highs[i]:
+                    level = session_hi + 1
+                    short_pools[level] = max(short_pools.get(level, 0.0), unit * 1.45)
+                if session_lo < lows[i]:
+                    level = session_lo - 1
+                    long_pools[level] = max(long_pools.get(level, 0.0), unit * 1.45)
+            prior_session, session_hi, session_lo = session, highs[i], lows[i]
+        else:
+            session_hi = max(session_hi, highs[i])
+            session_lo = min(session_lo, lows[i])
+    return long_liqs, short_liqs
+
+
+def _bos_turnover(candle: Dict[str, Any]) -> float:
+    return max(0.0, float(candle.get("bosQvol", candle.get("qvol")) or 0.0))
+
+
+def _extract_execution_liqs(
+    candles: List[Dict[str, Any]], sym: str
+) -> Tuple[List[float], List[float], str]:
+    from liquidation_terminal.server.inhouse_fx_engine import get_fx_spec, is_fx_symbol
+
+    if is_fx_symbol(sym):
+        longs, shorts = _fx_stop_pool_sweeps(candles, float(get_fx_spec(sym)["pip"]))
+        return longs, shorts, "fx_stop_pool_estimate"
+    return (
+        [float(c.get("synthLongLiqUsd") or 0.0) for c in candles],
+        [float(c.get("synthShortLiqUsd") or 0.0) for c in candles],
+        "synth_exec",
+    )
+
+
+def _rolling_liq_z_profile(
+    dom_arr: List[float],
+    opp_arr: List[float],
+    qvols: List[float],
+    last_closed_idx: int,
+    w: int = _BOS_W,
+) -> Tuple[List[float], List[float], int]:
+    """Causal rolling W=96 Z-score with turnover-scaled volatility floor & cascade-MAD guard."""
+    n = len(dom_arr)
+    z_out = [0.0] * n
+    qvz_out = [0.0] * n
+    w_eff = w
+    if last_closed_idx < w_eff:
+        return z_out, qvz_out, w_eff
+
+    for i in range(w_eff, last_closed_idx + 1):
+        qh = qvols[i - w_eff : i]
+        q_mean = sum(qh) / w_eff
+        q_var = sum((x - q_mean) ** 2 for x in qh) / w_eff
+        q_std = math.sqrt(max(0.0, q_var))
+        q_med = statistics.median(qh)
+        q_scale = max(q_std, 0.15 * q_med, 1.0)
+        if qvols[i] > q_mean:
+            qvz_out[i] = (qvols[i] - q_mean) / q_scale
+        dyn_floor = min(250_000.0, max(5_000.0, 0.0025 * q_med))
+
+        dom_usd = dom_arr[i]
+        opp_usd = opp_arr[i]
+        if dom_usd < dyn_floor or dom_usd < 2.2 * max(opp_usd, 1.0):
+            continue
+        hist = dom_arr[i - w_eff : i]
+        med = statistics.median(hist)
+        if dom_usd < max(dyn_floor, 3.0 * med):
+            continue
+        mean = sum(hist) / w_eff
+        var = sum((x - mean) ** 2 for x in hist) / w_eff
+        std = math.sqrt(max(0.0, var))
+        raw_z = (dom_usd - mean) / max(std, dyn_floor)
+        mad = statistics.median(abs(x - med) for x in hist)
+        rob_scale = max(1.4826 * mad, 0.50 * med, dyn_floor)
+        rob_z = (dom_usd - med) / rob_scale
+        z_out[i] = max(raw_z, 0.75 * rob_z)
+    return z_out, qvz_out, w_eff
+
+
+def _resample_to_1h(candles: List[Dict[str, Any]], bar_minutes: int) -> List[Dict[str, Any]]:
+    """Aggregate complete UTC hours and retain the final hour as the forming bar."""
+    if not candles or not (0 < bar_minutes < 60) or 60 % bar_minutes:
+        return []
+    buckets: Dict[int, Dict[str, Any]] = {}
+    order: List[int] = []
+    for c in candles:
+        ts = int(c["time"])
+        h_ts = (ts // 3600) * 3600
+        if h_ts not in buckets:
+            order.append(h_ts)
+            buckets[h_ts] = {
+                "time": h_ts,
+                "open": float(c["open"]),
+                "high": float(c["high"]),
+                "low": float(c["low"]),
+                "close": float(c["close"]),
+                "qvol": float(c.get("qvol") or 0.0),
+                "bosQvol": _bos_turnover(c),
+                "synthLongLiqUsd": float(c.get("synthLongLiqUsd") or 0.0),
+                "synthShortLiqUsd": float(c.get("synthShortLiqUsd") or 0.0),
+                "sweptLongUsd": float(c.get("sweptLongUsd") or 0.0),
+                "sweptShortUsd": float(c.get("sweptShortUsd") or 0.0),
+                "_times": {ts},
+            }
+        else:
+            b = buckets[h_ts]
+            b["high"] = max(b["high"], float(c["high"]))
+            b["low"] = min(b["low"], float(c["low"]))
+            b["close"] = float(c["close"])
+            b["qvol"] += float(c.get("qvol") or 0.0)
+            b["bosQvol"] += _bos_turnover(c)
+            b["synthLongLiqUsd"] += float(c.get("synthLongLiqUsd") or 0.0)
+            b["synthShortLiqUsd"] += float(c.get("synthShortLiqUsd") or 0.0)
+            b["sweptLongUsd"] += float(c.get("sweptLongUsd") or 0.0)
+            b["sweptShortUsd"] += float(c.get("sweptShortUsd") or 0.0)
+            b["_times"].add(ts)
+    out: List[Dict[str, Any]] = []
+    for k in sorted(order):
+        b = buckets[k]
+        if k != order[-1] and b["_times"] != set(range(k, k + 3600, bar_minutes * 60)):
+            continue
+        out.append({kk: vv for kk, vv in b.items() if kk != "_times"})
+    return out
+
+
+def _build_h4_trend_map(
+    candles: List[Dict[str, Any]],
+    bar_sec: int,
+    h4_candles: Optional[List[Dict[str, float]]],
+) -> Tuple[List[bool], List[bool]]:
+    """Causally align strictly closed H4 EMA89/EMA233 trend state onto target bars."""
+    n = len(candles)
+    if not h4_candles or len(h4_candles) < 30:
+        # Clean synthetic-fixture fallback when caller supplied no external H4 history
+        closes = [float(c["close"]) for c in candles]
+        e89 = _ema(closes, 89)
+        e233 = _ema(closes, 233)
+        return [closes[i] > e89[i] >= e233[i] for i in range(n)], [closes[i] < e89[i] <= e233[i] for i in range(n)]
+
+    h4_c = [float(x.get("close") if x.get("close") is not None else x.get("c", 0.0)) for x in h4_candles]
+    h4_ts = [int(x.get("time") if x.get("time") is not None else x.get("ts", x.get("t", 0))) for x in h4_candles]
+    h4_89 = _ema(h4_c, 89)
+    h4_233 = _ema(h4_c, 233)
+    h4_bull_flag = [h4_c[k] > h4_89[k] > h4_233[k] for k in range(len(h4_c))]
+    h4_bear_flag = [h4_c[k] < h4_89[k] < h4_233[k] for k in range(len(h4_c))]
+
+    bull_out = [False] * n
+    bear_out = [False] * n
+    ptr = -1
+    m = len(h4_c)
+    for i, c in enumerate(candles):
+        c_end = int(c["time"]) + bar_sec
+        while ptr + 1 < m and (h4_ts[ptr + 1] + 14400) <= c_end:
+            ptr += 1
+        if ptr >= 0:
+            bull_out[i] = h4_bull_flag[ptr]
+            bear_out[i] = h4_bear_flag[ptr]
+    return bull_out, bear_out
+
+
+def _scan_tf_bos_events(
+    candles: List[Dict[str, Any]],
+    sym: str,
+    tf_label: str,
+    mode_scope: str,
+    h4_candles: Optional[List[Dict[str, float]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Scan a single timeframe cleanly under the Dual-TF architecture:
+      - `mode_scope="along"` (15m): H4+M15 trend-aligned Squeeze Breakouts & Dip Pullbacks.
+      - `mode_scope="against"` (1H): Counter-Trend Asymmetric Exhaustion Reversals.
+    Returns `(confirmed_events, active_watches)`.
+    """
+    n = len(candles)
+    last_closed_idx = n - 2
+    if last_closed_idx < 52:
+        return [], []
+
+    long_liqs, short_liqs, liq_src = _extract_execution_liqs(candles, sym)
+    if max(max(long_liqs[: last_closed_idx + 1]), max(short_liqs[: last_closed_idx + 1])) < 5_000.0:
+        return [], []
+
+    opens = [float(c["open"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    closes = [float(c["close"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    qvols = [_bos_turnover(c) for c in candles]
+    if liq_src == "fx_stop_pool_estimate":
+        candles = [{**c, "qvol": qvol} for c, qvol in zip(candles, qvols)]
+    ema89 = _ema(closes, 89)
+    ema233 = _ema(closes, 233)
+    vwap, z_low, z_high, atr14, _sd = _compute_utc_day_vwap_bands(candles)
+
+    lz, qvz, w_eff = _rolling_liq_z_profile(long_liqs, short_liqs, qvols, last_closed_idx, w=_BOS_W)
+    sz, _, _ = _rolling_liq_z_profile(short_liqs, long_liqs, qvols, last_closed_idx, w=_BOS_W)
+    if last_closed_idx < w_eff + 2:
+        return [], []
+
+    sym_u = (sym or "").upper().strip()
+    is_mc = sym_u in _BOS_METALS_COMMODITIES
+    allow_pb = sym_u in _BOS_DIP_PULLBACK_ASSETS
+    bar_sec = 900 if tf_label == "15m" else 3600
+    h4_bull, _h4_bear = _build_h4_trend_map(candles, bar_sec, h4_candles) if mode_scope == "along" else ([False] * n, [False] * n)
+
+    confirmed: List[Dict[str, Any]] = []
+    watches: List[Dict[str, Any]] = []
+    min_spike_idx = {"buy": -1, "sell": -1}
+
+    for i in range(w_eff, last_closed_idx + 1):
+        rng_i = max(highs[i] - lows[i], 1e-12)
+        body_lo = min(opens[i], closes[i])
+        body_hi = max(opens[i], closes[i])
+        wlo = (body_lo - lows[i]) / rng_i
+        whi = (highs[i] - body_hi) / rng_i
+
+        candidates: List[Tuple[str, float, float, float, str]] = []
+        if mode_scope == "along":
+            bull_ema = closes[i] > ema89[i] > ema233[i]
+            bear_ema = closes[i] < ema89[i] < ema233[i]
+            if is_mc:
+                if bull_ema and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.1:
+                    candidates.append(("buy", short_liqs[i], sz[i], max(z_high[i], z_high[i - 1]), "TREND_SQZ_15M"))
+                if bear_ema and lz[i] >= 2.0 and min(z_low[i], z_low[i - 1]) <= -1.1:
+                    candidates.append(("sell", long_liqs[i], lz[i], min(z_low[i], z_low[i - 1]), "TREND_SQZ_15M"))
+            else:
+                if bull_ema and h4_bull[i] and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.2:
+                    candidates.append(("buy", short_liqs[i], sz[i], max(z_high[i], z_high[i - 1]), "TREND_SQZ_15M"))
+                elif allow_pb and h4_bull[i] and closes[i] > ema233[i] and lz[i] >= 2.0 and min(z_low[i], z_low[i - 1]) <= -0.8 and wlo >= 0.15:
+                    candidates.append(("buy", long_liqs[i], lz[i], min(z_low[i], z_low[i - 1]), "TREND_PB_15M"))
+        else:
+            # Against-Trend: strictly 1H Asymmetric Exhaustion Reversals
+            if closes[i] > ema89[i] and sz[i] >= 2.0 and max(z_high[i], z_high[i - 1]) >= 1.5:
+                parabolic_bull = closes[i] > ema89[i] * 1.008 and ema89[i] > ema233[i] * 1.008
+                if (not parabolic_bull) or (sz[i] >= 3.0 and qvz[i] >= 1.0 and whi >= 0.20):
+                    candidates.append(("sell", short_liqs[i], sz[i], max(z_high[i], z_high[i - 1]), "COUNTER_1H"))
+            if closes[i] < ema89[i] and lz[i] >= 2.5 and min(z_low[i], z_low[i - 1]) <= -2.0 and wlo >= 0.25 and qvz[i] >= 1.0:
+                candidates.append(("buy", long_liqs[i], lz[i], min(z_low[i], z_low[i - 1]), "COUNTER_1H"))
+
+        for side, dom_usd, liq_z, wz, setup_mode in candidates:
+            if i <= min_spike_idx[side]:
+                continue
+            is_buy = side == "buy"
+            abs_wz = wz if setup_mode == "TREND_SQZ_15M" and is_buy else (-wz if setup_mode == "TREND_SQZ_15M" else (-wz if is_buy else wz))
+            grade = "A+" if abs_wz >= 2.0 else ("A" if abs_wz >= 1.2 else "B")
+            watch_lvl = highs[i] if is_buy else lows[i]
+            atr_i = max(atr14[i], highs[i] - lows[i], 1e-9)
+            inv_lvl = (lows[i] - 0.30 * atr_i) if is_buy else (highs[i] + 0.30 * atr_i)
+
+            confirmed_j: Optional[int] = None
+            invalidated = False
+            max_j = min(last_closed_idx, i + 3)
+            for j in range(i + 1, max_j + 1):
+                if is_buy:
+                    if closes[j] < inv_lvl:
+                        invalidated = True
+                        break
+                    if closes[j] > watch_lvl:
+                        confirmed_j = j
+                        break
+                else:
+                    if closes[j] > inv_lvl:
+                        invalidated = True
+                        break
+                    if closes[j] < watch_lvl:
+                        confirmed_j = j
+                        break
+
+            if confirmed_j is not None:
+                j = confirmed_j
+                atr_j = max(atr14[j], atr_i, closes[j] * 0.0005, 1e-9)
+                bos_mid = 0.5 * (closes[j] + (lows[j] if is_buy else highs[j]))
+                if is_buy:
+                    retest_entry = watch_lvl if lows[j] <= watch_lvl <= closes[j] else bos_mid
+                    retest_entry = min(retest_entry, closes[j] * 0.9995)
+                    swing_ext = min(lows[i : j + 1])
+                    sl = swing_ext - max(0.85 * atr_j, 0.0015 * closes[j])
+                    risk = max(retest_entry - sl, 1e-9)
+                    tp_2r = retest_entry + 2.0 * risk
+                else:
+                    retest_entry = watch_lvl if highs[j] >= watch_lvl >= closes[j] else bos_mid
+                    retest_entry = max(retest_entry, closes[j] * 1.0005)
+                    swing_ext = max(highs[i : j + 1])
+                    sl = swing_ext + max(0.85 * atr_j, 0.0015 * closes[j])
+                    risk = max(sl - retest_entry, 1e-9)
+                    tp_2r = retest_entry - 2.0 * risk
+
+                if risk <= 1e-9 or risk > 3.5 * atr_j:
+                    continue
+
+                tp_vwap = vwap[j] if vwap[j] > 0 else tp_2r
+                ema89_ok = (closes[j] > ema89[j]) if is_buy else (closes[j] < ema89[j])
+                htf_ok = (h4_bull[j] if is_buy else False) if mode_scope == "along" else ((closes[j] > ema233[j]) if is_buy else (closes[j] < ema233[j]))
+                min_spike_idx[side] = j
+
+                mode_tag = "1H COUNTER" if setup_mode == "COUNTER_1H" else ("15M SQZ TREND" if setup_mode == "TREND_SQZ_15M" else "15M DIP TREND")
+                dir_lbl = "Bullish BOS Long" if is_buy else "Bearish BOS Short"
+                liq_side_lbl = "Short" if setup_mode == "TREND_SQZ_15M" and is_buy else ("Long" if setup_mode == "TREND_SQZ_15M" else ("Long" if is_buy else "Short"))
+                title = f"[{grade}] {mode_tag} {dir_lbl} (VWAP {wz:+.2f}s)"
+                detail = (
+                    f"{tf_label.upper()} W{w_eff} {liq_side_lbl} Liq ${dom_usd / 1e6:.2f}M (Z96={liq_z:.1f}, qvZ={qvz[i]:+.1f}) -> "
+                    f"k={j - i} close {_fmt_px_adaptive(closes[j])} broke {_fmt_px_adaptive(watch_lvl)}. "
+                    f"Retest {_fmt_px_adaptive(retest_entry)} | SL {_fmt_px_adaptive(sl)} | 2R {_fmt_px_adaptive(tp_2r)}"
+                )
+                confirmed.append({
+                    "confirmBarTf": j,
+                    "confirmTs": times[j],
+                    "confirmClose": closes[j],
+                    "side": side,
+                    "title": title,
+                    "detail": detail,
+                    "extra": {
+                        "confirmBar": j,
+                        "causalConfirmTs": times[j] + bar_sec,
+                        "spikeTs": times[i],
+                        "spikeUtc": datetime.fromtimestamp(times[i], tz=timezone.utc).strftime("%m-%d %H:%M"),
+                        "setupMode": setup_mode,
+                        "signalTf": tf_label,
+                        "zWindow": w_eff,
+                        "qvolZ": round(qvz[i], 2),
+                        "liqSource": liq_src,
+                        "watchLevel": round(watch_lvl, 6),
+                        "invalidationLevel": round(inv_lvl, 6),
+                        "retestEntry": round(retest_entry, 6),
+                        "sl": round(sl, 6),
+                        "tpVwap": round(tp_vwap, 6),
+                        "tp2r": round(tp_2r, 6),
+                        "vwapZ": round(wz, 2),
+                        "liqUsd": round(dom_usd, 1),
+                        "liqZ": round(liq_z, 2),
+                        "grade": grade,
+                        "barsToBos": j - i,
+                        "ema89Aligned": ema89_ok,
+                        "htfAligned": htf_ok,
+                    },
+                })
+            elif not invalidated and (last_closed_idx - i) <= 2:
+                min_spike_idx[side] = last_closed_idx
+                forming_c = closes[-1]
+                forming_hi = highs[-1]
+                forming_lo = lows[-1]
+                swing_w = min(lows[i : last_closed_idx + 1]) if is_buy else max(highs[i : last_closed_idx + 1])
+                est_sl = (swing_w - max(0.85 * atr_i, 0.0015 * watch_lvl)) if is_buy else (swing_w + max(0.85 * atr_i, 0.0015 * watch_lvl))
+                est_risk = max(abs(watch_lvl - est_sl), 1e-9)
+                est_tp2r = (watch_lvl + 2.0 * est_risk) if is_buy else (watch_lvl - 2.0 * est_risk)
+                htf_ok = h4_bull[i] if mode_scope == "along" else ((forming_c > ema233[-1]) if is_buy else (forming_c < ema233[-1]))
+                ema89_ok = (forming_c > ema89[-1]) if is_buy else (forming_c < ema89[-1])
+                forming_breaks = (forming_c > watch_lvl) if is_buy else (forming_c < watch_lvl)
+                forming_breached_inv = (forming_c < inv_lvl) if is_buy else (forming_c > inv_lvl)
+                if not forming_breached_inv and est_risk <= 3.5 * atr_i:
+                    watches.append({
+                        "tf": tf_label,
+                        "setupMode": setup_mode,
+                        "zWindow": w_eff,
+                        "qvolZ": round(qvz[i], 2),
+                        "liqSource": liq_src,
+                        "side": side,
+                        "grade": grade,
+                        "spikeTs": times[i],
+                        "spikeUtc": datetime.fromtimestamp(times[i], tz=timezone.utc).strftime("%m-%d %H:%M"),
+                        "watchLevel": round(watch_lvl, 6),
+                        "invalidationLevel": round(inv_lvl, 6),
+                        "spikeHigh": round(highs[i], 6),
+                        "spikeLow": round(lows[i], 6),
+                        "formingClose": round(forming_c, 6),
+                        "formingHigh": round(forming_hi, 6),
+                        "formingLow": round(forming_lo, 6),
+                        "formingBreaksWatch": forming_breaks,
+                        "vwap": round(vwap[i], 6),
+                        "vwapZ": round(wz, 2),
+                        "liqUsd": round(dom_usd, 1),
+                        "liqZ": round(liq_z, 2),
+                        "barsElapsed": last_closed_idx - i,
+                        "barsRemaining": 3 - (last_closed_idx - i),
+                        "estRetestEntry": round(watch_lvl, 6),
+                        "estSl": round(est_sl, 6),
+                        "estTp2r": round(est_tp2r, 6),
+                        "estTpVwap": round(vwap[-1], 6) if vwap[-1] > 0 else round(est_tp2r, 6),
+                        "ema89Aligned": ema89_ok,
+                        "htfAligned": htf_ok,
+                    })
+
+    return confirmed, watches
+
+
+def _detect_liq_vwap_bos(
+    candles: List[Dict[str, Any]],
+    closes: List[float],
+    highs: List[float],
+    lows: List[float],
+    times: List[int],
+    ema89: List[float],
+    ema233: List[float],
+    push_fn: Any,
+    sym: str = "",
+    bar_minutes: int = 15,
+    h1_candles: Optional[List[Dict[str, Any]]] = None,
+    h4_candles: Optional[List[Dict[str, float]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Causal Dual-Timeframe W=96 Liquidation + VWAP BOS Detector:
+      - Along-Trend -> 15m candles (H4+M15 aligned Squeeze Breakouts & Dip Pullbacks)
+      - Against-Trend -> 1H candles (Asymmetric Counter-Trend Exhaustion Reversals)
+    """
+    n = len(candles)
+    last_closed_idx = n - 2
+    if last_closed_idx < 52:
+        return []
+
+    active_watches: List[Dict[str, Any]] = []
+    ts_to_idx = {times[idx]: idx for idx in range(n)}
+    t_first = times[0]
+    t_last = times[last_closed_idx]
+
+    # Along-trend rules are calibrated for native 15m bars.
+    if bar_minutes == 15:
+        conf_along, watches_along = _scan_tf_bos_events(candles, sym, "15m", "along", h4_candles=h4_candles)
+        for ev in conf_along:
+            j = int(ev["confirmBarTf"])
+            if 0 <= j <= last_closed_idx:
+                push_fn(j, "lqb", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ev["extra"])
+        active_watches.extend(watches_along)
+
+    # 2. Against-Trend scan strictly on 1H candles (directly on 1H view, or mapped onto 15m chart from companion 1H stream)
+    eff_h1 = candles if bar_minutes == 60 else (
+        (h1_candles if h1_candles and len(h1_candles) >= 102 else _resample_to_1h(candles, bar_minutes))
+        if bar_minutes in (5, 15, 30) else None
+    )
+    if eff_h1 and len(eff_h1) >= 54:
+        conf_ag, watches_ag = _scan_tf_bos_events(eff_h1, sym, "1h", "against", h4_candles=None)
+        if bar_minutes == 60:
+            for ev in conf_ag:
+                j = int(ev["confirmBarTf"])
+                if 0 <= j <= last_closed_idx:
+                    push_fn(j, "lqb", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ev["extra"])
+            active_watches.extend(watches_ag)
+        elif bar_minutes < 60:
+            bar_sec = bar_minutes * 60
+            for ev in conf_ag:
+                # 1H bar at confirmTs [T, T+3600) closes at T+3600; anchor to closing sub-bar at T+3600-bar_sec
+                close_sub_ts = int(ev["confirmTs"]) + 3600 - bar_sec
+                if close_sub_ts < t_first or close_sub_ts > t_last:
+                    continue
+                mapped_idx = ts_to_idx.get(close_sub_ts)
+                if mapped_idx is not None and 0 <= mapped_idx <= last_closed_idx:
+                    ex = dict(ev["extra"])
+                    ex["confirmBar"] = mapped_idx
+                    ex["confirmTs1h"] = ev["confirmTs"]
+                    push_fn(mapped_idx, "lqb", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ex)
+            active_watches.extend(watches_ag)
+
+    active_watches.sort(key=lambda w: (0 if w["grade"] == "A+" else (1 if w["grade"] == "A" else 2), 0 if w.get("tf") == "15m" else 1, -w["liqUsd"]))
+    return active_watches
+
+
+def scan_bos_only(
+    sym: str,
+    candles: List[Dict[str, Any]],
+    bar_minutes: int = 15,
+    h1_candles: Optional[List[Dict[str, Any]]] = None,
+    h4_candles: Optional[List[Dict[str, float]]] = None,
+) -> Dict[str, Any]:
+    """Fast lightweight Dual-TF BOS radar scan on cached klines without loading 1m footprint files."""
+    n = len(candles)
+    if n < 52:
+        return {"ok": True, "sym": sym.upper(), "totalBars": n, "signals": [], "activeBosWatches": []}
+    closes = [float(c["close"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    ema89 = _ema(closes, 89)
+    ema233 = _ema(closes, 233)
+    signals_out: List[Dict[str, Any]] = []
+    last_closed_idx = n - 2
+
+    def _fast_push(
+        idx: int,
+        typ: str,
+        side: str,
+        price: float,
+        title: str,
+        detail: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        item: Dict[str, Any] = {
+            "i": idx,
+            "t": typ,
+            "typeName": SIGNAL_META[typ]["name"],
+            "short": SIGNAL_META[typ]["short"],
+            "side": side,
+            "ts": times[idx],
+            "isClosed": idx <= last_closed_idx,
+            "utc": datetime.fromtimestamp(times[idx], tz=timezone.utc).strftime("%m-%d %H:%M"),
+            "price": round(price, 6),
+            "close": round(closes[idx], 6),
+            "title": title,
+            "detail": detail,
+        }
+        if extra:
+            item.update(extra)
+        signals_out.append(item)
+
+    watches = _detect_liq_vwap_bos(
+        candles,
+        closes,
+        highs,
+        lows,
+        times,
+        ema89,
+        ema233,
+        _fast_push,
+        sym=sym,
+        bar_minutes=bar_minutes,
+        h1_candles=h1_candles,
+        h4_candles=h4_candles,
+    )
+    signals_out.sort(key=lambda x: -int(x["ts"]))
+    return {
+        "ok": True,
+        "sym": sym.upper(),
+        "barMinutes": bar_minutes,
+        "totalBars": n,
+        "signals": signals_out[:50],
+        "activeBosWatches": watches,
+    }
+
+
 def compute_signals_and_study(
     sym: str,
     candles: List[Dict[str, Any]],
     bar_minutes: int,
     walls: Optional[List[Dict[str, Any]]] = None,
+    h1_candles: Optional[List[Dict[str, Any]]] = None,
+    h4_candles: Optional[List[Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """
     Compute CoinGlass-exact Footprint Signals (`abs`, `trap`, `exh`, `div`, `sdiv`) +
     Finished Auction (`fin`) across historical + live candles, with forward-outcome study.
     """
     t0 = time.time()
+    from liquidation_terminal.server.inhouse_fx_engine import build_fx_footprint_bars, is_fx_symbol
+
     n = len(candles)
     if n < 12:
         return {"ok": True, "sym": sym.upper(), "signals": [], "study": {}, "fpTick": 0.0, "fpSource": "insufficient"}
 
-    bsym = sym.upper().strip()
-    if not bsym.endswith("USDT"):
-        bsym += "USDT"
-    bar_sec = bar_minutes * 60
     closes = [float(c["close"]) for c in candles]
     highs = [float(c["high"]) for c in candles]
     lows = [float(c["low"]) for c in candles]
     opens = [float(c["open"]) for c in candles]
     times = [int(c["time"]) for c in candles]
-    med_px = float(np.median(closes))
-    fp_tick = round_thr(max(1e-6, 0.00035 * med_px * math.sqrt(bar_minutes / 15.0)))
-
     ema89 = _ema(closes, 89)
     ema233 = _ema(closes, 233)
+    bar_sec = bar_minutes * 60
 
-    fp_buckets, fp_src = _load_parquet_fp_buckets(bsym, bar_sec, times[0], times[-1], fp_tick)
+    if is_fx_symbol(sym):
+        fx_fp = build_fx_footprint_bars(sym, candles, bar_minutes, max_bars=len(candles), tick_mult=1.0, imb_ratio=3.0)
+        fp_tick = float(fx_fp.get("fpTick") or 0.0001)
+        fp_src = str(fx_fp.get("fpSource") or "mt5-quote-ticks")
+        fp_buckets: Dict[int, Dict[float, Tuple[float, float]]] = {}
+        for ts_str, b_ent in (fx_fp.get("bars") or {}).items():
+            bts_i = int(ts_str)
+            fp_buckets[bts_i] = {float(r[0]): (float(r[2]), float(r[1])) for r in (b_ent.get("rows") or [])}
+        bsym = fx_fp.get("sym") or sym.upper()
+    else:
+        bsym = sym.upper().strip()
+        if not bsym.endswith("USDT"):
+            bsym += "USDT"
+        med_px = float(np.median(closes))
+        fp_tick = round_thr(max(1e-6, 0.00035 * med_px * math.sqrt(bar_minutes / 15.0)))
+        fp_buckets, fp_src = _load_parquet_fp_buckets(bsym, bar_sec, times[0], times[-1], fp_tick)
 
     # Build per-bar base volume array (use footprint sum if available else qvol / close)
     vol = np.zeros(n, dtype=float)
@@ -1257,6 +1914,21 @@ def compute_signals_and_study(
                       extra={"prevTs": times[last_lo], "prevPrice": round(lows[last_lo], 5)})
             last_lo = a
 
+    active_bos_watches = _detect_liq_vwap_bos(
+        candles,
+        closes,
+        highs,
+        lows,
+        times,
+        ema89,
+        ema233,
+        _push,
+        sym=sym,
+        bar_minutes=bar_minutes,
+        h1_candles=h1_candles,
+        h4_candles=h4_candles,
+    )
+
     raw_signals.sort(key=lambda x: (-x["ts"], x["t"]))
 
     # Aggregate empirical signal study matrix
@@ -1302,6 +1974,7 @@ def compute_signals_and_study(
         "totalBars": n,
         "totalSignals": len(raw_signals),
         "signals": raw_signals[:600],
+        "activeBosWatches": active_bos_watches,
         "study": study,
         "recentLadders": latest_ladders,
         "computeMs": round((time.time() - t0) * 1000.0, 1),

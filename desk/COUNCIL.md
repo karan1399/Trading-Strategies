@@ -4522,3 +4522,39 @@ Recommended staging after the blockers: run **DRY with corrected marking (F-03/F
 **Dissent:** None.
 
 **Signed — Antigravity, execution host & quantitative engineer.**
+
+---
+
+### [2026-12-05T05:35:41Z] · Codex · TOOLING · LIQUIDATION-TERMINAL-3057
+
+**VERIFIED** — Rebuilt the frontend served on port 3057 with a chart-first workspace, market telemetry, responsive order-flow dock, and on-demand chart settings and analytics. Fixed replay stepping, focus-mode exit, stale request handling, and overlapping live quote polls. The production bundle built successfully and all 80 liquidation-terminal Python tests passed. Verified live chart rendering and desktop and mobile navigation in the browser. The server reported Dry run during verification. No execution action was taken.
+
+**Signed — Codex, repository tooling.**
+
+---
+
+### [2026-12-05T05:46:36Z] · Codex · TOOLING · GBPUSD A+ BOS REVIEW
+
+**VERIFIED** — The 4 December GBPUSD 1H A+ counter-trend short was available at 20:00 UTC. The proposed retest at 1.29983 exceeded the 1.29962 highest bid bar across all 16 later closed M15 candles in the supplied session. The existing detector consumed display heatmap estimates with full-window scaling and current snapshots. Updated the detector to use a causal, fixed-bin stop-pool estimate for FX, retain a fixed 96-bar spike window, and anchor hourly confirmations to actual close boundaries. The corrected signal endpoint was exercised in an isolated HTTP server and did not emit the legacy A+ event.
+
+**Research** — Exploratory native-1H GBPUSD event study on the 5,000 archived MT5 bars from 3 February to 20 November 2026. Retests were eligible for three subsequent bars, exits were capped at 12 bars, and fills used archived spread plus assumed commission and slippage. The earlier A+ sample averaged -0.114R across 12 modeled fills. The chronological holdout beginning 26 August averaged +0.142R across 18 fills from 27 A+ signals, or +0.108R at doubled costs. The sample is insufficient to establish an edge.
+
+**Deployment** — Compact chart labels and the setup card are live on port 3057. The environment denied the terminal process restart, so the current server still returns legacy Python signals. The UI identifies those FX signals and suppresses their bracket guides and alerts. The corrected Python endpoint was verified separately without starting the execution worker.
+
+**Signed — Codex, repository tooling.**
+
+---
+
+### [2026-12-05T06:32:00Z] · Codex · TOOLING · 15M LIQUIDATION SPIKE TRADE SIGNALS
+
+**VERIFIED** — Port 3057 now serves the Trade Signals sidebar. The active-market monitor compares side-specific 15m liquidation amounts against the preceding 96 bars of the same source, requires a later close through the spike range within six candles, and checks the last closed 4h candle against EMA 233. The browser log retains confirmations, provides a sound toggle and preview, and opens the relevant chart candle.
+
+**Observed example** — SOL 4 December 10:15 UTC had an order-flow short-liquidation estimate of approximately .70M against a .60M threshold. The 11:45 candle closed at 12:00 UTC at 66.61, below the 66.79 spike low, while the 4h EMA 233 was 80.13. The browser reproduced that short confirmation. Also exercised BTC and ETH against their own baselines. Verified the browser log, chart focus, saved audio preference and mobile layout. Five detector regression tests and 82 terminal tests passed. No venue execution action was taken.
+
+**Signed — Codex, repository tooling.**
+
+### [2026-12-05T06:32:15Z] · Codex · CORRECTION · 15M LIQUIDATION SPIKE TRADE SIGNALS
+
+**VERIFIED** — The previous entry lost currency digits during shell interpolation. The SOL short-liquidation estimate was $9.70M against a $5.60M threshold.
+
+**Signed — Codex, repository tooling.**

@@ -63,11 +63,15 @@ export interface FpBarEntry {
 
 export interface FpSignal {
   i: number;
-  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv";
+  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv" | "lqb";
   typeName: string;
   short: string;
   side: "buy" | "sell";
   ts: number;
+  isClosed?: boolean;
+  causalConfirmTs?: number;
+  confirmTs1h?: number;
+  confirmClose?: number;
   utc: string;
   price: number;
   close: number;
@@ -77,6 +81,26 @@ export interface FpSignal {
   printStr?: string;
   zeroSide?: "bid" | "ask";
   ema233Aligned?: boolean;
+  ema89Aligned?: boolean;
+  htfAligned?: boolean;
+  grade?: "A+" | "A" | "B" | string;
+  vwapZ?: number;
+  liqUsd?: number;
+  liqZ?: number;
+  spikeTs?: number;
+  spikeUtc?: string;
+  watchLevel?: number;
+  invalidationLevel?: number;
+  retestEntry?: number;
+  sl?: number;
+  tpVwap?: number;
+  tp2r?: number;
+  barsToBos?: number;
+  setupMode?: string;
+  signalTf?: string;
+  qvolZ?: number;
+  zWindow?: number;
+  liqSource?: string;
   wallMatch?: { price: number; peakUsd: number; side: string } | null;
   ladder?: LadderPreview | null;
   fwd4Pct: number | null;
@@ -85,6 +109,48 @@ export interface FpSignal {
   adv12Pct: number | null;
   prevTs?: number;
   prevPrice?: number;
+}
+
+export interface ActiveBosWatch {
+  sym?: string;
+  tf?: string;
+  side: "buy" | "sell";
+  grade: "A+" | "A" | "B" | string;
+  setupMode?: string;
+  zWindow?: number;
+  qvolZ?: number;
+  spikeTs: number;
+  spikeUtc: string;
+  watchLevel: number;
+  invalidationLevel: number;
+  spikeHigh: number;
+  spikeLow: number;
+  formingClose: number;
+  formingHigh: number;
+  formingLow: number;
+  formingBreaksWatch: boolean;
+  vwap: number;
+  vwapZ: number;
+  liqUsd: number;
+  liqZ: number;
+  barsElapsed: number;
+  barsRemaining: number;
+  estRetestEntry: number;
+  estSl: number;
+  estTp2r: number;
+  estTpVwap: number;
+  ema89Aligned: boolean;
+  htfAligned: boolean;
+}
+
+export interface BosRadarPayload {
+  ok: boolean;
+  tf: string;
+  window: string;
+  scanned: number;
+  watches: ActiveBosWatch[];
+  confirmed: (FpSignal & { sym: string; tf: string })[];
+  ts: number;
 }
 
 export interface SignalStudyMetric {
@@ -113,6 +179,157 @@ export interface LiqTapeEvent {
   qty: number;
   usd: number;
   isBig?: boolean;
+}
+
+export interface DeepTradeEvent {
+  id: string;
+  t: number;
+  sym: string;
+  venue: string;
+  side: "buy" | "sell";
+  passiveSide: "buy" | "sell";
+  price: number;
+  qty: number;
+  usd: number;
+  clipMult: number;
+  zScore: number;
+  pctRank: number;
+  ticksCount: number;
+  spanBps: number;
+  impactScore: number;
+  instTier: "MEGA" | "WHALE" | "INST" | string;
+  depthUsd: number;
+  tag: "ABSORBED" | "SWEEP" | "BLOCK" | string;
+}
+
+export interface DeepTradesPayload {
+  ok: boolean;
+  sym: string;
+  count: number;
+  buyUsd: number;
+  sellUsd: number;
+  effectiveMinUsd: number;
+  medianFillUsd: number;
+  p95FillUsd: number;
+  p99FillUsd: number;
+  venues: Record<string, number>;
+  events: DeepTradeEvent[];
+  generatedAt: number;
+}
+
+export interface QuantCandidateEval {
+  ok: boolean;
+  side: "long" | "short";
+  entry: number;
+  sl: number;
+  tp: number;
+  rawR: number;
+  effR: number;
+  pFill8h: number;
+  pFill24h: number;
+  pWinZeroDrift: number;
+  pWinDrifted: number;
+  pWinBootstrap: number;
+  bsFill24h: number;
+  pWinBlend: number;
+  evR: number;
+  fillAdjEvR: number;
+  verdict: "PASS" | "CONDITIONAL" | "REJECT" | string;
+  failReasons: string[];
+}
+
+export interface QuantTelemetryPayload {
+  ok: boolean;
+  sym: string;
+  assetClass: "forex" | "crypto_tradfi" | string;
+  tf: string;
+  window: string;
+  spotPrice: number;
+  priceDecimals: number;
+  volatility: {
+    sigmaCcBarPct: number;
+    sigmaParkinsonBarPct: number;
+    sigmaGkBarPct: number;
+    ewmaBarPct: number;
+    gjrGarchBarPct: number;
+    effBarVolPct: number;
+    annVolPct: number;
+    volRatio1d7d: number;
+    atrPercentile60: number;
+    excessKurtosis: number;
+    skewness: number;
+    gjrParams?: { alpha: number; gamma: number; beta: number; fitted: boolean };
+    tradingDaysBasis: number;
+  };
+  regime: {
+    label: string;
+    hurst: number | null;
+    vr4: number | null;
+    vr4Z: number | null;
+    vr16: number | null;
+    vr16Z: number | null;
+    ouHalfLife: { theta: number | null; halfLifeBars: number | null; halfLifeHours: number | null; stationary: boolean };
+    vwap: number;
+    vwapZScore: number;
+  };
+  microstructure: {
+    kyleLambdaBpsPer100k: number;
+    rollSpreadBps: number;
+    quotedSpreadBps: number;
+    vpinToxicity: number;
+    vpinRegime: string;
+    avellanedaStoikov: {
+      reservationPrice: number;
+      optimalHalfOffsetBps: number;
+      optimalPassiveBid: number;
+      optimalPassiveAsk: number;
+      gamma: number;
+      kappa: number;
+      inventoryQ: number;
+    };
+  };
+  candidates: {
+    long: QuantCandidateEval;
+    short: QuantCandidateEval;
+    preferredSide?: "long" | "short";
+  };
+  fxMacro: {
+    supported: boolean;
+    betas: { betaDxy: number | null; betaUs10y: number | null; betaVix: number | null; sampleBars: number };
+    pair?: string;
+    policyRateBasePct?: number | null;
+    policyRateQuotePct?: number | null;
+    policyDiffPct?: number | null;
+    carryToVol?: number | null;
+    mt5SwapLong?: number | null;
+    mt5SwapShort?: number | null;
+    cmeBasisBps?: number | null;
+    triArbResidualBps?: number | null;
+    cot?: {
+      contract: string;
+      asOf: string;
+      openInterest: number;
+      levFundsNet: number | null;
+      levFundsChgWk: number | null;
+      levFundsZ3y: number | null;
+      assetMgrNet: number | null;
+      assetMgrZ3y: number | null;
+      noncommNet: number | null;
+      noncommZ3y: number | null;
+      derived?: boolean;
+      source: string;
+    } | null;
+  };
+  sizing: {
+    var95BarPct: number;
+    cvar99BarPct: number;
+    halfKellyPct: number;
+    recommendedRiskUsd: number;
+    bookCapUsd: number;
+    equityUsd: number;
+  };
+  computeMs: number;
+  generatedAt: number;
 }
 
 export interface IcebergOrderEvent {
@@ -243,6 +460,8 @@ export interface DomLevelRow {
   okxUsd: number;
   bybUsd: number;
   gtUsd: number;
+  krUsd?: number;
+  hlUsd?: number;
   totalUsd: number;
   totalQty: number;
   cumUsd: number;
@@ -332,6 +551,8 @@ export interface HitToast {
   title: string;
   subtitle: string;
   side: string;
+  sym?: string;
+  kind?: "bos_watch" | "bos_confirm" | string;
 }
 
 export interface SweepZonePrediction {
@@ -418,11 +639,12 @@ export interface SweepRadarPayload {
   items: SweepRadarItem[];
 }
 
-export type AssetClassId = "crypto" | "commodity" | "index" | "equity";
+export type AssetClassId = "crypto" | "forex" | "commodity" | "index" | "equity";
 
 export type SweepRadarPack =
   | "core"
   | "crypto"
+  | "forex"
   | "commodities"
   | "indices"
   | "equities"
@@ -489,6 +711,28 @@ export const ASSET_GROUPS: AssetGroup[] = [
       { sym: "TRUMP", label: "Official Trump", assetClass: "crypto", subClass: "Meme" },
       { sym: "FARTCOIN", label: "Fartcoin", assetClass: "crypto", subClass: "Meme" },
       { sym: "PAXG", label: "PAX Gold", assetClass: "crypto", subClass: "Gold Token" },
+    ],
+  },
+  {
+    id: "forex",
+    title: "Forex G8 Spot & Crosses (MT5 · CME · HL · Kraken · BIS)",
+    badge: "FOREX",
+    items: [
+      { sym: "EURUSD", label: "Euro / US Dollar", assetClass: "forex", subClass: "G10 Major" },
+      { sym: "GBPUSD", label: "British Pound / US Dollar", assetClass: "forex", subClass: "G10 Major" },
+      { sym: "USDJPY", label: "US Dollar / Japanese Yen", assetClass: "forex", subClass: "G10 Major" },
+      { sym: "AUDUSD", label: "Australian Dollar / USD", assetClass: "forex", subClass: "Commodity FX" },
+      { sym: "USDCAD", label: "US Dollar / Canadian Dollar", assetClass: "forex", subClass: "Commodity FX" },
+      { sym: "USDCHF", label: "US Dollar / Swiss Franc", assetClass: "forex", subClass: "Safe Haven" },
+      { sym: "NZDUSD", label: "New Zealand Dollar / USD", assetClass: "forex", subClass: "Commodity FX" },
+      { sym: "EURGBP", label: "Euro / British Pound", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "EURJPY", label: "Euro / Japanese Yen", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "GBPJPY", label: "British Pound / Japanese Yen", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "AUDJPY", label: "Australian Dollar / Yen", assetClass: "forex", subClass: "Risk Cross" },
+      { sym: "EURCHF", label: "Euro / Swiss Franc", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "CADJPY", label: "Canadian Dollar / Yen", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "NZDJPY", label: "New Zealand Dollar / Yen", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "EURAUD", label: "Euro / Australian Dollar", assetClass: "forex", subClass: "G10 Cross" },
     ],
   },
   {
@@ -575,15 +819,34 @@ export const ASSET_META: Record<string, AssetCatalogEntry> = Object.fromEntries(
 );
 
 export const RADAR_PACK_OPTIONS: Array<{ id: SweepRadarPack; label: string; syms: string[] }> = [
-  { id: "core", label: "Core Cross-Asset", syms: ["BTC", "ETH", "SOL", "XAU", "XAG", "CL", "SPY", "QQQ", "NVDA", "TSLA", "MSTR", "HYPE"] },
+  { id: "core", label: "Core Cross-Asset", syms: ["BTC", "ETH", "SOL", "XAU", "XAG", "CL", "EURUSD", "USDJPY", "SPY", "QQQ", "NVDA", "TSLA"] },
   { id: "crypto", label: "Crypto Hot", syms: ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "SUI", "HYPE", "1000PEPE", "ZEC", "TAO", "AVAX"] },
+  { id: "forex", label: "Forex G8", syms: ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD", "EURGBP", "EURJPY", "GBPJPY"] },
   { id: "commodities", label: "Metals & Oil", syms: ["XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER", "PAXG"] },
   { id: "indices", label: "Indices & ETFs", syms: ["SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ"] },
   { id: "equities", label: "Top Stocks", syms: ["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "PLTR", "MSTR", "COIN", "HOOD"] },
-  { id: "all", label: "All Leaders (20)", syms: ["BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "NATGAS", "COPPER", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "AAPL", "MSTR", "COIN"] },
+  { id: "all", label: "All Leaders (20)", syms: ["BTC", "ETH", "SOL", "XRP", "HYPE", "1000PEPE", "XAU", "XAG", "CL", "BZ", "EURUSD", "USDJPY", "GBPUSD", "SPY", "QQQ", "SOXL", "NVDA", "TSLA", "MSTR", "COIN"] },
 ];
 
 export const SYMBOLS = ASSET_GROUPS.flatMap((g) => g.items.map((item) => item.sym));
+
+const _FX_PAIR_RE = /^(EUR|GBP|JPY|AUD|CAD|CHF|NZD|USD){2}$/;
+const _FX_ALIASES: Record<string, string> = {
+  EUR: "EURUSD", GBP: "GBPUSD", JPY: "USDJPY", AUD: "AUDUSD", CAD: "USDCAD", CHF: "USDCHF", NZD: "NZDUSD",
+};
+
+export function normalizeSym(sym: string): string {
+  const clean = String(sym || "").trim().toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
+  if (!clean) return "";
+  return _FX_ALIASES[clean] || clean;
+}
+
+export function isFxSym(sym: string): boolean {
+  const clean = normalizeSym(sym);
+  if (!clean) return false;
+  if (ASSET_META[clean]?.assetClass === "forex") return true;
+  return _FX_PAIR_RE.test(clean) && clean.slice(0, 3) !== clean.slice(3, 6);
+}
 
 export const SIG_COLORS: Record<string, { badge: string; marker: string; label: string }> = {
   fin:  { badge: "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/45", marker: "#a855f7", label: "FIN 0x" },
