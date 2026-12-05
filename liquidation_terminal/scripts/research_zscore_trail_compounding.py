@@ -16,9 +16,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from historical_data.paths import BINANCE_DIR, klines_path
+
 DB_DIR = REPO_ROOT / "data" / "orderflow_liq_db"
-BINANCE_FP_DIR = REPO_ROOT / "historical_data" / "binance_footprint"
-LIVE_CACHE_DIR = REPO_ROOT / "historical_data" / "binance_footprint" / "cache"
+BINANCE_FP_DIR = BINANCE_DIR
+LIVE_CACHE_DIR = REPO_ROOT / "engine" / "data" / "live_cache"
 REPORT_PATH = REPO_ROOT / "liquidation_terminal" / "reports" / "zscore_trail_compounding_summary.json"
 CHART_PATH = REPO_ROOT / "liquidation_terminal" / "reports" / "zscore_trail_compounding.png"
 
@@ -48,7 +50,7 @@ def _load_1m_arrays(sym: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     pair = f"{sym.upper()}USDT"
     paths = [
         p for p in (
-            BINANCE_FP_DIR / f"{pair}_klines_1m.parquet",
+            klines_path(pair, "1M", BINANCE_FP_DIR),
             LIVE_CACHE_DIR / f"{pair}_1m_live.parquet",
         ) if p.exists()
     ]

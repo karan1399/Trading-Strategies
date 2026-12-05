@@ -19,6 +19,7 @@ export interface PriceCandle {
 }
 
 export interface LiquidationCandle extends PriceCandle {
+  open?: number;
   high: number;
   low: number;
   qvol: number;

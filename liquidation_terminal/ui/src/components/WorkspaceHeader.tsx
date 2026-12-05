@@ -181,20 +181,20 @@ export function MarketOverview({ hoverHud }: { hoverHud: HoverHudPayload | null 
         </div>
       </div>
       <div id="kpiRibbon" className="market-metrics">
-        <Metric label="24h volume" value={showUsd(s.liveStats?.vol24hUsd)} detail={s.domSnapshot ? `Spread ${s.domSnapshot.spreadBps} bps` : undefined} />
-        <Metric label="Open interest" value={showUsd(s.liveStats?.liveOiUsd)} detail={s.domSnapshot ? `Book skew ${s.domSnapshot.imbalancePct}%` : undefined} />
-        <Metric label="Long liquidation est." value={showUsd(overview?.longs)} tone="tone-down" detail={stats ? `${stats.by_side?.long?.active ?? 0} active levels` : undefined} />
-        <Metric label="Short liquidation est." value={showUsd(overview?.shorts)} tone="tone-up" detail={stats ? `${stats.by_side?.short?.active ?? 0} active levels` : undefined} />
+        <Metric label="24h Vol" value={showUsd(s.liveStats?.vol24hUsd)} detail={s.domSnapshot ? `Spr ${s.domSnapshot.spreadBps}bps` : undefined} />
+        <Metric label="Open Int" value={showUsd(s.liveStats?.liveOiUsd)} detail={s.domSnapshot ? `Skew ${s.domSnapshot.imbalancePct}%` : undefined} />
+        <Metric label="Long Liq Est" value={showUsd(overview?.longs)} tone="tone-down" detail={stats ? `${stats.by_side?.long?.active ?? 0} lvls` : undefined} />
+        <Metric label="Short Liq Est" value={showUsd(overview?.shorts)} tone="tone-up" detail={stats ? `${stats.by_side?.short?.active ?? 0} lvls` : undefined} />
         <Metric
-          label="Liquidation Z-Score"
+          label="Liq Z-Score"
           value={liqZ == null ? "—" : `${liqZ.z >= 0 ? "+" : ""}${liqZ.z.toFixed(2)}σ`}
           tone={liqZ != null && Math.abs(liqZ.z) >= 2 ? (liqZ.z >= 0 ? "tone-down" : "tone-up") : liqZ != null && Math.abs(liqZ.z) >= 1 ? "tone-warm" : "muted"}
-          detail={liqZ == null ? undefined : `${liqZ.hovered ? "Hovered" : "Latest"} · ${liqZ.window} prior · ${fmtUsd(liqZ.cur)}`}
+          detail={liqZ == null ? undefined : `${liqZ.hovered ? "Hover" : "Last"} · ${fmtUsd(liqZ.cur)}`}
         />
-        <Metric label={fx ? "FX policy carry" : "Funding rate"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
-          detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)} σ carry / vol`) : fundingClock ? `Reset ${fundingClock}` : undefined} />
-        <Metric label="Live delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
-          tone={s.liveDelta < 0 ? "tone-down" : "tone-up"} detail={<span id="headerCandleCountdown">Bar closes in {formatCandleCountdown(s.tf, now)}</span>} />
+        <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
+          detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)}σ carry`) : fundingClock ? `In ${fundingClock}` : undefined} />
+        <Metric label="Live Delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
+          tone={s.liveDelta < 0 ? "tone-down" : "tone-up"} detail={<span id="headerCandleCountdown">Close {formatCandleCountdown(s.tf, now)}</span>} />
       </div>
     </section>
   );

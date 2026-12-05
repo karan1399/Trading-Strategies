@@ -72,6 +72,11 @@ SIGNAL_META: Dict[str, Dict[str, Any]] = {
         "short": "LQBOS",
         "desc": "Pure execution liq rolling W=96 Z-score + UTC-Day VWAP BOS: 15m Along-Trend (H4+M15 aligned) + 1H Counter-Trend Exhaustion.",
     },
+    "krj": {
+        "name": "VWAP/EMA Kiss & Reject",
+        "short": "KRJ",
+        "desc": "4H EMA89<EMA233 pullback kiss of falling Daily VWAP / 1H-4H EMAs with RSI[48..68], Vol>=1.5x & BE@+1R + 2.5x ATR Chandelier trail.",
+    },
 }
 
 
@@ -501,7 +506,10 @@ def _load_parquet_fp_buckets_ex(
     onto `(bar_ts -> row_px -> (buy_ask_qty, sell_bid_qty))` in strict base-asset units,
     plus intrabar min/max delta excursions and exact live forming-bar WebSocket seam metadata.
     """
-    pq_path = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_agg_footprint.parquet")
+    from pathlib import Path
+    from historical_data.paths import agg_tail_path
+
+    pq_path = str(agg_tail_path(bsym, Path(HIST_FOOTPRINT_DIR)))
     out: Dict[int, Dict[float, Tuple[float, float]]] = {}
     intra_minmax: Dict[int, Tuple[float, float]] = {}
     src = "kline-only"
@@ -1456,6 +1464,317 @@ def _bos_expected_r(entry: float, stop: float, target: float, prob: float) -> fl
     return float(round(prob * tp_r - (1.0 - prob), 3))
 
 
+def _wilder_rsi(closes: List[float], period: int = 14) -> List[float]:
+    """Causal Wilder RSI(period) returning 50.0 during warmup."""
+    n = len(closes)
+    out = [50.0] * n
+    if n <= period:
+        return out
+    alpha = 1.0 / float(period)
+    avg_up = 0.0
+    avg_dn = 0.0
+    for i in range(1, n):
+        diff = closes[i] - closes[i - 1]
+        up = diff if diff > 0.0 else 0.0
+        dn = -diff if diff < 0.0 else 0.0
+        if i == 1:
+            avg_up, avg_dn = up, dn
+        else:
+            avg_up = alpha * up + (1.0 - alpha) * avg_up
+            avg_dn = alpha * dn + (1.0 - alpha) * avg_dn
+        if i >= period:
+            if avg_dn <= 1e-12:
+                out[i] = 100.0 if avg_up > 1e-12 else 50.0
+            else:
+                rs = avg_up / avg_dn
+                out[i] = 100.0 - (100.0 / (1.0 + rs))
+    return out
+
+
+def _align_htf_emas(
+    candles: List[Dict[str, Any]],
+    bar_sec: int,
+    htf_candles: Optional[List[Dict[str, Any]]],
+    htf_sec: int,
+    min_bars_e233: int = 120,
+) -> Tuple[List[Optional[float]], List[Optional[float]]]:
+    """Causally align strictly closed HTF EMA89/EMA233 onto target bars (zero lookahead)."""
+    n = len(candles)
+    e89_out: List[Optional[float]] = [None] * n
+    e233_out: List[Optional[float]] = [None] * n
+    if not htf_candles or len(htf_candles) < 30:
+        return e89_out, e233_out
+
+    hc = [float(x.get("close") if x.get("close") is not None else x.get("c", 0.0)) for x in htf_candles]
+    hts = [int(x.get("time") if x.get("time") is not None else x.get("ts", x.get("t", 0))) for x in htf_candles]
+    he89 = _ema(hc, 89)
+    he233 = _ema(hc, 233)
+    m = len(hc)
+    ptr = -1
+    for i, c in enumerate(candles):
+        c_end = int(c["time"]) + bar_sec
+        while ptr + 1 < m and (hts[ptr + 1] + htf_sec) <= c_end:
+            ptr += 1
+        if ptr >= 45:
+            e89_out[i] = he89[ptr]
+        if ptr >= min(min_bars_e233, max(45, m - 1)) and m >= 90:
+            e233_out[i] = he233[ptr]
+    return e89_out, e233_out
+
+
+def _scan_kiss_reject_tf(
+    candles: List[Dict[str, Any]],
+    sym: str,
+    tf_label: str,
+    h1_candles: Optional[List[Dict[str, Any]]] = None,
+    h4_candles: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Scan strictly closed bars + live forming bar for Recipe 2/2B VWAP/EMA Kiss & Reject shorts."""
+    n = len(candles)
+    last_closed = n - 2
+    if last_closed < 30:
+        return [], []
+
+    bar_sec = 3600 if tf_label == "1h" else 900
+    opens = [float(c["open"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    closes = [float(c["close"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    vols = [max(_bos_turnover(c), float(c.get("volume") or c.get("tick_volume") or 0.0), 1.0) for c in candles]
+
+    # Rolling ATR(14), RSI(14), VolSMA(20), and UTC Daily VWAP
+    vwap, _, _, atr14, _ = _compute_utc_day_vwap_bands(candles)
+    rsi14 = _wilder_rsi(closes, 14)
+    vol_ma20 = [0.0] * n
+    for i in range(20, n):
+        vol_ma20[i] = sum(vols[i - 20 : i]) / 20.0
+
+    # Rejection lines + causal HTF EMAs
+    ema89_self = _ema(closes, 89)
+    ema233_self = _ema(closes, 233)
+    h4_e89, h4_e233 = _align_htf_emas(candles, bar_sec, h4_candles, 14400, min_bars_e233=180)
+    if tf_label == "1h":
+        h1_e89: List[Optional[float]] = list(ema89_self)
+        h1_e233: List[Optional[float]] = list(ema233_self) if n >= 180 else [None] * n
+        lmap: Dict[str, List[Optional[float]]] = {
+            "VWAP_DAY": [v if v > 0 else None for v in vwap],
+            "1H_E89": h1_e89,
+            "1H_E233": h1_e233,
+            "4H_E89": h4_e89,
+            "4H_E233": h4_e233,
+        }
+        dwell_w, dwell_min, slope_lb = 10, 8, 10
+        start_idx = 40
+    else:
+        h1_e89, h1_e233 = _align_htf_emas(candles, bar_sec, h1_candles, 3600, min_bars_e233=180)
+        lmap = {
+            "VWAP_DAY": [v if v > 0 else None for v in vwap],
+            "15M_E89": list(ema89_self),
+            "15M_E233": list(ema233_self) if n >= 200 else [None] * n,
+            "1H_E89": h1_e89,
+            "1H_E233": h1_e233,
+            "4H_E89": h4_e89,
+            "4H_E233": h4_e233,
+        }
+        dwell_w, dwell_min, slope_lb = 12, 9, 12
+        start_idx = 60
+
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+
+    sym_u = (sym or "").upper().strip()
+    is_fx_mc = (sym_u in _BOS_METALS_COMMODITIES) or is_fx_symbol(sym_u)
+    events: List[Dict[str, Any]] = []
+    cooldown_until = -1
+
+    for i in range(max(start_idx, dwell_w + slope_lb + 2), last_closed + 1):
+        if i <= cooldown_until:
+            continue
+        atr_i = atr14[i]
+        if atr_i <= 0 or closes[i] <= 0:
+            continue
+        # Master 4H bear gate: Close < 4H EMA233 AND 4H EMA89 < 4H EMA233
+        e4_89, e4_233 = h4_e89[i], h4_e233[i]
+        if e4_89 is None or e4_233 is None or not (closes[i] < e4_233 and e4_89 < e4_233):
+            continue
+
+        rsi_pk = max(rsi14[i], rsi14[i - 1])
+        if not (48.0 <= rsi_pk <= 68.0):
+            continue
+        vr_i = vols[i] / max(vol_ma20[i], 1.0) if vol_ma20[i] > 0 else 0.0
+        vr_prev = vols[i - 1] / max(vol_ma20[i - 1], 1.0) if vol_ma20[i - 1] > 0 else 0.0
+        vr_pk = max(vr_i, vr_prev)
+        if vr_pk < 1.5:
+            continue
+        if not (closes[i] < opens[i] or closes[i] < closes[i - 1]):
+            continue
+
+        rng_i = max(highs[i] - lows[i], 1e-12)
+        rng_prev = max(highs[i - 1] - lows[i - 1], 1e-12)
+        clv_i = (2.0 * closes[i] - highs[i] - lows[i]) / rng_i
+        uw_i = (highs[i] - max(opens[i], closes[i])) / rng_i
+        uw_prev = (highs[i - 1] - max(opens[i - 1], closes[i - 1])) / rng_prev
+
+        hits: List[str] = []
+        slope_ok = False
+        for lname, arr in lmap.items():
+            lv = arr[i]
+            lv_prev = arr[i - slope_lb]
+            if lv is None or lv_prev is None or not (lv > 0):
+                continue
+            # Dwell below line before bar i (or bar i-1 for 2-bar sweep)
+            cnt_d1 = sum(1 for k in range(i - dwell_w, i) if arr[k] is not None and closes[k] < arr[k])
+            cnt_d2 = sum(1 for k in range(i - dwell_w - 1, i - 1) if arr[k] is not None and closes[k] < arr[k])
+            k1 = (highs[i] >= lv - 0.25 * atr_i) and (highs[i] <= lv + 1.0 * atr_i) and (closes[i] < lv) and (cnt_d1 >= dwell_min)
+            k2 = (highs[i - 1] >= lv) and (uw_prev >= 0.35) and (closes[i] < opens[i]) and (closes[i] < lv) and (cnt_d2 >= dwell_min)
+            if k1 or k2:
+                hits.append(lname)
+                if lv < lv_prev:
+                    slope_ok = True
+
+        if not hits or not slope_ok:
+            continue
+
+        shelf = max(float(lmap[k][i]) for k in hits if lmap[k][i] is not None)
+        is_2b = (highs[i - 1] >= shelf) and (uw_prev >= 0.40) and (closes[i] < opens[i]) and (closes[i] < closes[i - 1])
+        is_1b_pin = (highs[i] >= shelf) and (uw_i >= 0.40) and (closes[i] < shelf)
+        is_clv15 = (highs[i] <= shelf + 0.75 * atr_i) and (clv_i < 0.15)
+        if not (is_clv15 or is_2b or is_1b_pin):
+            continue
+
+        is_r2 = bool(is_2b or is_1b_pin)
+        # On 15m crypto without multi-line Recipe 2 sweep, defer to higher-Sharpe 1H setup
+        if tf_label == "15m" and (not is_fx_mc) and (len(hits) < 2 or not is_r2):
+            continue
+
+        sweep_hi = max(highs[i], highs[i - 1]) if is_2b else highs[i]
+        entry = closes[i]
+        sl = max(sweep_hi, shelf) + 0.50 * atr_i
+        risk = sl - entry
+        if risk <= 1e-9 or (entry * 0.0010 / risk) > 0.25:
+            continue
+
+        tp_2r = entry - 2.0 * risk
+        be_lvl = entry - 1.0 * risk
+        k_conf = len(hits)
+        setup_mode = "KISS_1H" if tf_label == "1h" else "KISS_15M"
+        grade = "A+" if (k_conf >= 2 or (tf_label == "1h" and is_r2)) else "A"
+        prob = round(min(0.62, 0.43 + (0.04 if tf_label == "1h" else 0.02) + (0.04 if k_conf >= 2 else 0.0) + (0.03 if is_r2 else 0.0) + min(0.03, max(0.0, (vr_pk - 1.5) * 0.02))), 3)
+        exp_r = round(prob * 2.15 - (1.0 - prob), 3)
+        lines_str = "+".join(hits[:3])
+        r_tag = "R2 Sweep" if is_r2 else "R2B Reject"
+        title = f"[{grade}] {tf_label.upper()} {r_tag} @ {lines_str}"
+        detail = (
+            f"4H Bear Gate OK · {r_tag} ({lines_str}) · RSI14={rsi_pk:.1f} · Vol={vr_pk:.2f}x · "
+            f"Entry {_fmt_px_adaptive(entry)} | SL {_fmt_px_adaptive(sl)} | BE@1R {_fmt_px_adaptive(be_lvl)} | Trail 2.5x ATR Chand"
+        )
+        events.append({
+            "confirmBarTf": i,
+            "confirmTs": times[i],
+            "confirmClose": closes[i],
+            "side": "sell",
+            "title": title,
+            "detail": detail,
+            "extra": {
+                "confirmBar": i,
+                "causalConfirmTs": times[i] + bar_sec,
+                "setupMode": setup_mode,
+                "signalTf": tf_label,
+                "grade": grade,
+                "probability": prob,
+                "expectedR": exp_r,
+                "retestEntry": round(entry, 6),
+                "sl": round(sl, 6),
+                "beLevel": round(be_lvl, 6),
+                "tp2r": round(tp_2r, 6),
+                "tpVwap": round(vwap[i], 6) if vwap[i] > 0 else round(tp_2r, 6),
+                "trailRule": "BE@+1R · 2.5x ATR Chand",
+                "linesHit": hits,
+                "rsi14": round(rsi_pk, 1),
+                "volRatio": round(vr_pk, 2),
+                "ema89Aligned": True,
+                "htfAligned": True,
+            },
+        })
+        cooldown_until = i + (4 if tf_label == "1h" else 8)
+
+    watches: List[Dict[str, Any]] = []
+    wi = n - 1
+    if wi > cooldown_until and wi >= max(start_idx, dwell_w + slope_lb + 2):
+        atr_w = atr14[wi - 1] if atr14[wi - 1] > 0 else atr14[wi]
+        e4_89w, e4_233w = h4_e89[wi], h4_e233[wi]
+        if atr_w > 0 and e4_89w is not None and e4_233w is not None and closes[wi] < e4_233w and e4_89w < e4_233w:
+            rsi_pk = max(rsi14[wi], rsi14[wi - 1])
+            vr_w = vols[wi] / max(vol_ma20[wi], 1.0) if vol_ma20[wi] > 0 else 0.0
+            vr_p = vols[wi - 1] / max(vol_ma20[wi - 1], 1.0) if vol_ma20[wi - 1] > 0 else 0.0
+            vr_pk = max(vr_w, vr_p)
+            if 48.0 <= rsi_pk <= 68.0 and vr_pk >= 1.25:
+                uw_p = (highs[wi - 1] - max(opens[wi - 1], closes[wi - 1])) / max(highs[wi - 1] - lows[wi - 1], 1e-12)
+                uw_w = (highs[wi] - max(opens[wi], closes[wi])) / max(highs[wi] - lows[wi], 1e-12)
+                w_hits: List[str] = []
+                w_slope = False
+                for lname, arr in lmap.items():
+                    lv, lvp = arr[wi], arr[wi - slope_lb]
+                    if lv is None or lvp is None or not (lv > 0):
+                        continue
+                    d1 = sum(1 for k in range(wi - dwell_w, wi) if arr[k] is not None and closes[k] < arr[k])
+                    kissing = (highs[wi] >= lv - 0.25 * atr_w and highs[wi] <= lv + 1.1 * atr_w) or (highs[wi - 1] >= lv and uw_p >= 0.35)
+                    if kissing and closes[wi] < lv + 0.15 * atr_w and d1 >= dwell_min:
+                        w_hits.append(lname)
+                        if lv < lvp:
+                            w_slope = True
+                if w_hits and w_slope and (is_fx_mc or tf_label == "1h" or len(w_hits) >= 2):
+                    shelf_w = max(float(lmap[k][wi]) for k in w_hits if lmap[k][wi] is not None)
+                    sweep_w = max(highs[wi], highs[wi - 1] if uw_p >= 0.35 else 0.0)
+                    est_entry = closes[wi]
+                    est_sl = max(sweep_w, shelf_w) + 0.50 * atr_w
+                    est_risk = est_sl - est_entry
+                    if est_risk > 1e-9 and (est_entry * 0.0010 / est_risk) <= 0.25 and (uw_w >= 0.25 or uw_p >= 0.35 or closes[wi] < opens[wi]):
+                        k_conf = len(w_hits)
+                        w_grade = "A+" if (k_conf >= 2 or tf_label == "1h") else "A"
+                        w_prob = round(min(0.60, 0.43 + (0.04 if tf_label == "1h" else 0.02) + (0.04 if k_conf >= 2 else 0.0)), 3)
+                        w_exp_r = round(w_prob * 2.15 - (1.0 - w_prob), 3)
+                        mins_left = max(1, int(math.ceil((times[wi] + bar_sec - int(time.time())) / 60.0)))
+                        watches.append({
+                            "t": "krj",
+                            "tf": tf_label,
+                            "setupMode": "KISS_1H" if tf_label == "1h" else "KISS_15M",
+                            "side": "sell",
+                            "grade": w_grade,
+                            "probability": w_prob,
+                            "expectedR": w_exp_r,
+                            "spikeTs": times[wi],
+                            "spikeUtc": datetime.fromtimestamp(times[wi], tz=timezone.utc).strftime("%m-%d %H:%M"),
+                            "watchLevel": round(shelf_w, 6),
+                            "invalidationLevel": round(est_sl, 6),
+                            "spikeHigh": round(sweep_w, 6),
+                            "spikeLow": round(lows[wi], 6),
+                            "formingClose": round(est_entry, 6),
+                            "formingHigh": round(highs[wi], 6),
+                            "formingLow": round(lows[wi], 6),
+                            "formingBreaksWatch": bool(closes[wi] < shelf_w and (closes[wi] < opens[wi] or closes[wi] < closes[wi - 1])),
+                            "vwap": round(vwap[wi], 6) if vwap[wi] > 0 else round(shelf_w, 6),
+                            "vwapZ": 0.0,
+                            "liqUsd": 0.0,
+                            "liqZ": 0.0,
+                            "barsElapsed": 0,
+                            "barsRemaining": mins_left,
+                            "estRetestEntry": round(est_entry, 6),
+                            "estSl": round(est_sl, 6),
+                            "estTp2r": round(est_entry - 2.0 * est_risk, 6),
+                            "estTpVwap": round(vwap[wi], 6) if vwap[wi] > 0 else round(est_entry - 2.0 * est_risk, 6),
+                            "beLevel": round(est_entry - est_risk, 6),
+                            "trailRule": "BE@+1R · 2.5x ATR Chand",
+                            "linesHit": w_hits,
+                            "rsi14": round(rsi_pk, 1),
+                            "volRatio": round(vr_pk, 2),
+                            "ema89Aligned": True,
+                            "htfAligned": True,
+                        })
+
+    return events, watches
+
+
 def _detect_liq_vwap_bos(
     candles: List[Dict[str, Any]],
     closes: List[float],
@@ -1523,6 +1842,39 @@ def _detect_liq_vwap_bos(
             active_watches.extend(watches_ag)
 
     active_watches.sort(key=lambda w: (0 if w["grade"] == "A+" else (1 if w["grade"] == "A" else 2), 0 if w.get("tf") == "15m" else 1, -w["liqUsd"]))
+
+    # 3. Recipe 2/2B VWAP/EMA Kiss & Reject (`krj`): validated on 1H (Binance 6Y) and 15M (FX/Metals & k>=2)
+    if bar_minutes == 60:
+        k_ev, k_w = _scan_kiss_reject_tf(candles, sym, "1h", h4_candles=h4_candles)
+        for ev in k_ev:
+            j = int(ev["confirmBarTf"])
+            if 0 <= j <= last_closed_idx:
+                push_fn(j, "krj", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ev["extra"])
+        active_watches.extend(k_w)
+    elif bar_minutes in (5, 15, 30):
+        if bar_minutes == 15:
+            k15_ev, k15_w = _scan_kiss_reject_tf(candles, sym, "15m", h1_candles=eff_h1, h4_candles=h4_candles)
+            for ev in k15_ev:
+                j = int(ev["confirmBarTf"])
+                if 0 <= j <= last_closed_idx:
+                    push_fn(j, "krj", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ev["extra"])
+            active_watches.extend(k15_w)
+        if eff_h1 and len(eff_h1) >= 48:
+            bar_sec = bar_minutes * 60
+            kh_ev, kh_w = _scan_kiss_reject_tf(eff_h1, sym, "1h", h4_candles=h4_candles)
+            for ev in kh_ev:
+                close_sub_ts = int(ev["confirmTs"]) + 3600 - bar_sec
+                if close_sub_ts < t_first or close_sub_ts > t_last:
+                    continue
+                mapped_idx = ts_to_idx.get(close_sub_ts)
+                if mapped_idx is not None and 0 <= mapped_idx <= last_closed_idx:
+                    ex = dict(ev["extra"])
+                    ex["confirmBar"] = mapped_idx
+                    ex["confirmTs1h"] = ev["confirmTs"]
+                    push_fn(mapped_idx, "krj", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ex)
+            active_watches.extend(kh_w)
+
+    active_watches.sort(key=lambda w: (0 if w["grade"] == "A+" else (1 if w["grade"] == "A" else 2), 0 if w.get("t") == "krj" else 1, -float(w.get("liqUsd") or 0)))
     return active_watches
 
 

@@ -82,6 +82,7 @@ const PILL_META: Record<string, { buyBg: string; sellBg: string; buyTxt: string;
   exh:  { buyBg: "rgba(56, 189, 248, 0.92)", sellBg: "rgba(244, 63, 94, 0.92)",  buyTxt: "Exh",  sellTxt: "Exh" },
   div:  { buyBg: "rgba(59, 130, 246, 0.92)", sellBg: "rgba(232, 121, 249, 0.92)", buyTxt: "Div",  sellTxt: "Div" },
   sdiv: { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(255, 59, 107, 0.95)",  buyTxt: "Bull SDiv", sellTxt: "Bear SDiv" },
+  krj:  { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(245, 158, 11, 0.95)",  buyTxt: "KRJ",       sellTxt: "KRJ" },
 };
 
 export interface HoverWallState {
@@ -1624,22 +1625,27 @@ export function mountLegendCharts(
     const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
     if (s.showSignals && s.sigData?.signals) {
       for (const sig of s.sigData.signals as FpSignal[]) {
-        const knownAt = sig.t === "lqb" ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
+        const isPlanSig = sig.t === "lqb" || sig.t === "krj";
+        const knownAt = isPlanSig ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
         if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
-        if (sig.t !== "lqb" && visCount <= 135) continue;
+        if (!isPlanSig && visCount <= 135) continue;
         const isBuy = sig.side === "buy";
         const isLqb = sig.t === "lqb";
         const col = isLqb
           ? (isBuy ? "#00e5a8" : "#ff3b6b")
-          : !detailed ? undefined : sig.t === "fin"
-            ? (isBuy ? "#22d3ee" : "#a855f7")
-            : "#38bdf8";
+          : sig.t === "krj"
+            ? "#f59e0b"
+            : !detailed ? undefined : sig.t === "fin"
+              ? (isBuy ? "#22d3ee" : "#a855f7")
+              : "#38bdf8";
         const tfTag = sig.signalTf === "1h" ? "1H" : sig.signalTf === "15m" ? "15M" : "";
         const txt = isLqb
           ? detailed ? `${tfTag} BOS ${sig.grade || ""}`.trim() : sig.grade === "A+" ? "A+" : undefined
-          : sig.t === "fin"
-            ? (isBuy ? "0xB" : "0xT")
-            : sig.short;
+          : sig.t === "krj"
+            ? detailed ? `${tfTag} KRJ ${sig.grade || ""}`.trim() : "KRJ"
+            : sig.t === "fin"
+              ? (isBuy ? "0xB" : "0xT")
+              : sig.short;
         markers.push({
           time: sig.ts, position: isBuy ? "belowBar" : "aboveBar",
           color: col,
@@ -2005,8 +2011,9 @@ export function mountLegendCharts(
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
         subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}`;
-        hoverIdx = d.candles.findIndex((c: any) => c.time === time);
-        liqZ = computeLiqZScore(d.candles, hoverIdx);
+        const foundIdx = d.candles.findIndex((c: any) => c.time === time);
+        hoverIdx = foundIdx;
+        liqZ = foundIdx >= 0 ? computeLiqZScore(d.candles, foundIdx) : null;
       }
     }
     onCrosshairHud({ ohlcHtml, subLiqText, fpSummary, hoverIdx, liqZ });

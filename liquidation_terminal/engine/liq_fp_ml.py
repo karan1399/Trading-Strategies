@@ -24,6 +24,13 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
 from . import LGB_PREDICT_LOCK
+from historical_data.paths import (
+    BINANCE_DIR,
+    funding_path,
+    klines_path,
+    metrics_full_path,
+    orderflow_tf_path,
+)
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
 ROOT = PKG_ROOT.parent
@@ -31,7 +38,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 DEFAULT_MODEL_PATH = PKG_ROOT / "models" / "liq_fp_ensemble_v1.pkl"
 DEFAULT_MODEL_PATH_V3 = PKG_ROOT / "models" / "liq_fp_ensemble_v3.pkl"
-DATA_DIR = ROOT / "historical_data" / "binance_footprint"
+DATA_DIR = BINANCE_DIR
 
 TS_IS_START = 1640995200   # 2022-01-01 00:00 UTC
 TS_VAL_START = 1719792000  # 2024-07-01 00:00 UTC
@@ -474,9 +481,9 @@ def score_setup(
 
 def _load_parquet_sym_tf(sym: str, tf_sec: int, data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
     con = duckdb.connect()
-    p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-    pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-    pf = str(data_dir / f"{sym}_funding_8h.parquet")
+    p1 = str(klines_path(sym, "1M", data_dir))
+    pm = str(metrics_full_path(sym, data_dir))
+    pf = str(funding_path(sym, data_dir))
     df_1m = con.execute(
         f"SELECT bar_1m AS ts, open, high, low, close, volume, taker_buy_vol FROM '{p1}' ORDER BY bar_1m"
     ).fetchdf()
@@ -1482,12 +1489,12 @@ def _load_v3_sym_tf(
 ) -> pd.DataFrame:
     """Load TF bars via CoinGlass cache (4H/2H) or fast DuckDB arg_max 1m aggregation (1H/15m)."""
     con = duckdb.connect()
-    p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-    pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-    pf = str(data_dir / f"{sym}_funding_8h.parquet")
+    p1 = str(klines_path(sym, "1M", data_dir))
+    pm = str(metrics_full_path(sym, data_dir))
+    pf = str(funding_path(sym, data_dir))
 
-    cache_name = {14400: f"{sym}_4h.parquet", 7200: f"{sym}_2h.parquet"}.get(tf_sec)
-    cache_path = (data_dir / "cache" / cache_name) if cache_name else None
+    tf_tag = {300: "5M", 900: "15M", 3600: "1H", 7200: "2H", 14400: "4H"}.get(tf_sec)
+    cache_path = orderflow_tf_path(sym, tf_tag, data_dir) if tf_tag else None
 
     if cache_path is not None and cache_path.exists():
         df_tf = pd.read_parquet(cache_path).sort_values("ts").reset_index(drop=True)
@@ -1763,9 +1770,9 @@ def train_and_save_ensemble_v3(
     for sym, tfs in ASSET_TFS_V3.items():
         sp_bps = float(CORE_UNIVERSE[sym]["default_sp_bps"])
         sp_frac = sp_bps / 10000.0
-        p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-        pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-        pf = str(data_dir / f"{sym}_funding_8h.parquet")
+        p1 = str(klines_path(sym, "1M", data_dir))
+        pm = str(metrics_full_path(sym, data_dir))
+        pf = str(funding_path(sym, data_dir))
         df_m_sym = con_sym.execute(f"SELECT ts AS mts, oi_coin, oi_usd, top_ls, global_ls, taker_ls FROM '{pm}' ORDER BY ts").fetchdf()
         df_fr_sym = con_sym.execute(f"SELECT ts AS fts, funding_rate FROM '{pf}' ORDER BY ts").fetchdf()
         df1m = con_sym.execute(f"SELECT bar_1m AS ts, high, low, close FROM '{p1}' ORDER BY bar_1m").fetchdf()

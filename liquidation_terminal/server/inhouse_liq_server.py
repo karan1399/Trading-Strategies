@@ -129,7 +129,9 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 watches.append({**w, "sym": rs, "tf": w.get("tf") or tf})
             total_b = int(sig_p.get("totalBars") or 0)
             for sg in sig_p.get("signals") or []:
-                if sg.get("t") == "lqb" and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= 4:
+                s_type = sg.get("t")
+                max_age = 8 if (s_type == "krj" and sg.get("signalTf") == "1h") else 4
+                if s_type in ("lqb", "krj") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
                     confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
         except Exception:
             continue

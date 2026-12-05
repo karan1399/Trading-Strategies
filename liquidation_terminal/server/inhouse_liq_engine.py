@@ -441,8 +441,11 @@ def _resolve_window_bounds(win_k: str, bar_min: int, bsym: str) -> Tuple[int, in
         start_ms = int(ytd0.timestamp() * 1000)
         bars = max(48, int(round((end_ms - start_ms) / bar_ms)) + 1)
     elif win_k == "all":
-        pq_m = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_metrics_5m_full.parquet")
-        pq_k = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_klines_1m.parquet")
+        from pathlib import Path
+        from historical_data.paths import klines_path, metrics_full_path
+
+        pq_m = str(metrics_full_path(bsym, Path(HIST_FOOTPRINT_DIR)))
+        pq_k = str(klines_path(bsym, "1M", Path(HIST_FOOTPRINT_DIR)))
         earliest_sec = int(now_dt.timestamp()) - 365 * 86400
         try:
             import duckdb
@@ -491,8 +494,11 @@ def load_hybrid_klines_and_oi(
     start_sec = start_ms // 1000
     end_sec = end_ms // 1000
 
-    pq_k = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_klines_1m.parquet")
-    pq_m = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_metrics_5m_full.parquet")
+    from pathlib import Path
+    from historical_data.paths import klines_path, metrics_full_path
+
+    pq_k = str(klines_path(bsym, "1M", Path(HIST_FOOTPRINT_DIR)))
+    pq_m = str(metrics_full_path(bsym, Path(HIST_FOOTPRINT_DIR)))
 
     by_ts: Dict[int, Dict[str, float]] = {}
     oi_map: Dict[int, float] = {}

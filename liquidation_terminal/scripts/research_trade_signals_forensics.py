@@ -41,8 +41,10 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from historical_data.paths import BINANCE_DIR
+
 ROOT = Path(__file__).resolve().parents[2]
-CACHE_DIR = ROOT / "historical_data" / "binance_footprint" / "cache"
+CACHE_DIR = BINANCE_DIR / "4H"
 REPORTS_DIR = ROOT / "liquidation_terminal" / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -78,7 +80,8 @@ def load_universe() -> pd.DataFrame:
         print(f"[load] universe from cache {CACHE_FEAT.name}")
         return big
     frames: List[pd.DataFrame] = []
-    for path in sorted(CACHE_DIR.glob("*_4h.parquet")):
+    files = sorted(CACHE_DIR.glob("*.parquet")) or sorted((BINANCE_DIR / "cache").glob("*_4h.parquet"))
+    for path in files:
         sym = path.stem.replace("_4h", "")
         df = pd.read_parquet(path)
         df = df.rename(columns=str.lower)

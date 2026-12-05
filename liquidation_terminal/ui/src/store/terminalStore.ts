@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  ActiveBosWatch,
   BosRadarPayload,
   DeepTradeEvent,
   DomSnapshot,
@@ -157,6 +158,8 @@ export interface TerminalState {
   tradeSpikeWatches: LiquidationSpike[];
   tradeSpikeCoverage: TradeSpikeCoverage;
   tradeSpikeAlerts: { signal: TradeSpikeSignal; seenAt: number }[];
+  liveKissWatches: (ActiveBosWatch & { sym: string })[];
+  liveKissSignals: (FpSignal & { sym: string })[];
   dismissTradeSpikeAlert: (id: string) => void;
   tradeSpikeSound: boolean;
   selectedTradeSpikeId: string | null;
@@ -361,6 +364,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   tradeSpikeWatches: [],
   tradeSpikeCoverage: { total: 0, ready: 0, pending: 0, delayed: 0, unavailable: 0 },
   tradeSpikeAlerts: [],
+  liveKissWatches: [],
+  liveKissSignals: [],
   dismissTradeSpikeAlert: (id) => {
     rememberDismissedTradeSpike(id);
     set((s) => ({ tradeSpikeAlerts: s.tradeSpikeAlerts.filter((alert) => alert.signal.id !== id) }));
@@ -424,7 +429,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   replayBarIdx: -1,
   customHudText: null,
 
-  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb"],
+  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb", "krj"],
   sigFilter: "all",
   sigSearch: "",
   wallFilter: "all",

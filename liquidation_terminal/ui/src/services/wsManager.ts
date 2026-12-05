@@ -1091,27 +1091,33 @@ export function evaluateBosSignalAlerts() {
     const tb = Number(sd.totalBars || 0);
     const fx = isFxSym(s.sym);
     for (const w of sd.activeBosWatches || []) {
-      if (fx && w.liqSource !== "fx_stop_pool_estimate") continue;
-      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
+      const isKiss = w.t === "krj";
+      if (!isKiss && fx && w.liqSource !== "fx_stop_pool_estimate") continue;
+      if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) continue;
       if (w.grade !== "A+" && w.grade !== "A") continue;
-      const k = `bosw:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
+      const k = `${w.t || "bos"}w:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
+      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
       const vwLbl = w.setupMode === "TREND_SQZ_15M" ? (w.side === "buy" ? "+SD SQZ" : "-SD FLUSH") : (w.side === "buy" ? "-2SD VWAP" : "+2SD VWAP");
-      const stateLbl = w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS";
+      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS");
       const title = `👁 [${w.grade}·${modeLbl}] ${s.sym} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel, s.data?.priceStep, s.data?.priceDecimals)})`;
-      const sub = `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
+      const sub = isKiss
+        ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
+        : `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
       pushToast(k, "watch", w.side, title, sub, s.sym);
     }
     for (const sig of (sd.signals || []) as FpSignal[]) {
-      if (sig.t !== "lqb" || !sig.isClosed) continue;
-      if (fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
-      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
+      const isKiss = sig.t === "krj";
+      if ((sig.t !== "lqb" && !isKiss) || !sig.isClosed) continue;
+      if (!isKiss && fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
+      if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) continue;
       const barsAgo = tb - 2 - Number(sig.i || 0);
       if (barsAgo > 2) continue;
-      const k = `bosc:${s.sym}:${sig.signalTf || s.tf}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} BOS ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
+      const k = `${sig.t}c:${s.sym}:${sig.signalTf || s.tf}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
+      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
+      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} ${isKiss ? "Reject" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
+      const sub = isKiss
+        ? `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@1R · 2.5x ATR"}`
+        : `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
       pushToast(k, "confirm", sig.side, title, sub, s.sym);
     }
   }
@@ -1121,25 +1127,54 @@ export function evaluateBosSignalAlerts() {
   if (br?.ok) {
     for (const sig of br.confirmed || []) {
       const sy = sig.sym || s.sym;
-      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
+      const isKiss = sig.t === "krj";
+      if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) continue;
       if (sig.grade !== "A+" && sig.grade !== "A") continue;
-      const k = `bosc:${sy}:${sig.tf || sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-      const title = `[${sig.grade}] ${sy} ${modeLbl} BOS ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
+      const k = `${sig.t || "lqb"}c:${sy}:${sig.tf || sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
+      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
+      const title = `[${sig.grade}] ${sy} ${modeLbl} ${isKiss ? "Reject" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
+      const sub = isKiss
+        ? `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@1R · 2.5x ATR"}`
+        : `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
       pushToast(k, "confirm", sig.side, title, sub, sy);
     }
     for (const w of br.watches || []) {
       const sy = w.sym || s.sym;
-      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
-      if (w.grade !== "A+") continue;
-      const k = `bosw:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-      const stateLbl = w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS";
+      const isKiss = w.t === "krj";
+      if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) continue;
+      if (w.grade !== "A+" && (!isKiss || w.grade !== "A")) continue;
+      const k = `${w.t || "bos"}w:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
+      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
+      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS");
       const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
-      const sub = `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
+      const sub = isKiss
+        ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
+        : `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
       pushToast(k, "watch", w.side, title, sub, sy);
     }
+  }
+
+  // 3. Evaluate 97-market live Kiss & Reject stream (all assets)
+  for (const w of s.liveKissWatches || []) {
+    const sy = w.sym || s.sym;
+    if (w.grade !== "A+" && w.grade !== "A") continue;
+    const k = `krjw:${sy}:${w.tf || "1h"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
+    const modeLbl = w.setupMode === "KISS_15M" ? "15M KISS" : "1H KISS";
+    const stateLbl = w.formingBreaksWatch ? "REJECTING" : "KISSING";
+    const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
+    const sub = `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`;
+    pushToast(k, "watch", w.side, title, sub, sy);
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const sig of s.liveKissSignals || []) {
+    const sy = sig.sym || s.sym;
+    const confTs = Number(sig.causalConfirmTs || sig.ts || 0);
+    if (nowSec - confTs > 5400) continue;
+    const k = `krjc:${sy}:${sig.signalTf || "1h"}:${confTs}:${sig.side}`;
+    const modeLbl = sig.setupMode === "KISS_15M" ? "15M KISS" : "1H KISS";
+    const title = `[${sig.grade || "A"}] ${sy} ${modeLbl} Reject ${sig.side === "buy" ? "long" : "short"}`;
+    const sub = `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`;
+    pushToast(k, "confirm", sig.side, title, sub, sy);
   }
 }
 

@@ -162,13 +162,15 @@ export const App: React.FC = () => {
   }, [closeOrderFlow, focusTradeWatch]);
   const inspectBosWatch = useCallback((watch: ActiveBosWatch) => {
     const state = useTerminalStore.getState();
-    const bosTf = watch.tf || "15m";
+    const isKiss = watch.t === "krj";
+    const bosTf = watch.tf || (watch.setupMode === "KISS_1H" ? "1h" : "15m");
     const bosSym = watch.sym || state.sym;
     if (state.sym !== bosSym) state.setSym(bosSym);
     if (state.tf !== bosTf) state.setTf(bosTf);
     const sideLbl = watch.side === "buy" ? "LONG" : "SHORT";
-    const modeLbl = watch.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-    const hud = `BOS WATCH: ${bosSym} ${sideLbl} · ${modeLbl} · ${watch.grade} · Close ${watch.side === "buy" ? ">" : "<"} ${fmtPx(watch.watchLevel)} · ${watch.barsRemaining} bars left`;
+    const modeLbl = watch.setupMode === "COUNTER_1H" ? "1H COUNTER" : watch.setupMode === "KISS_1H" ? "1H KISS" : watch.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
+    const leftLbl = isKiss ? `${watch.barsRemaining}m left` : `${watch.barsRemaining} bars left`;
+    const hud = `${isKiss ? "KISS WATCH" : "BOS WATCH"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${watch.grade} · Close ${watch.side === "buy" ? ">" : "<"} ${fmtPx(watch.watchLevel)} · ${leftLbl}`;
     useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
     const after = useTerminalStore.getState();
     const candles = after.data?.candles || [];
@@ -189,8 +191,9 @@ export const App: React.FC = () => {
     const daysOld = (Date.now() / 1000 - (sig.causalConfirmTs || sig.ts)) / 86_400;
     const needWin = daysOld < 6 ? "7d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
     const sideLbl = sig.side === "buy" ? "LONG" : "SHORT";
-    const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : "15M TREND";
-    const hud = `BOS CONFIRM: ${bosSym} ${sideLbl} · ${modeLbl} · ${sig.grade || "B"} · Retest ${fmtPx(sig.retestEntry)} · 2R ${fmtPx(sig.tp2r)}`;
+    const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : "15M TREND";
+    const planTag = sig.t === "krj" ? `Trail ${sig.trailRule || "BE@1R · 2.5xATR"}` : `2R ${fmtPx(sig.tp2r)}`;
+    const hud = `${sig.t === "krj" ? "KISS REJECT" : "BOS CONFIRM"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${sig.grade || "B"} · Entry ${fmtPx(sig.retestEntry)} · ${planTag}`;
     useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
     const after = useTerminalStore.getState();
     const candles = after.data?.candles || [];
@@ -647,18 +650,19 @@ export const App: React.FC = () => {
             <details className="bos-plan" key={`${s.sym}:${bosPlan.ts}:${bosPlan.side}`}>
               <summary aria-label="Break of structure setup details">
                 <span className={`bos-grade ${legacyFxPlan ? "tone-warm" : bosPlan.side === "buy" ? "tone-up" : "tone-down"}`}>{bosPlan.grade} {bosPlan.side === "buy" ? "Long" : "Short"}</span>
-                <strong>{(bosPlan.signalTf || s.tf).toUpperCase()} BOS</strong>
-                {legacyFxPlan && <span className="tone-warm">Legacy FX estimate</span>}
-                <span className="bos-level">Retest <b>{planPx(bosPlan.retestEntry)}</b></span>
+                <strong>{(bosPlan.signalTf || s.tf).toUpperCase()} {bosPlan.t === "krj" ? "KISS" : "BOS"}</strong>
+                {legacyFxPlan && bosPlan.t !== "krj" && <span className="tone-warm">Legacy FX estimate</span>}
+                <span className="bos-level">{bosPlan.t === "krj" ? "Entry" : "Retest"} <b>{planPx(bosPlan.retestEntry)}</b></span>
                 <span className="bos-level">Stop <b className="tone-down">{planPx(bosPlan.sl)}</b></span>
-                <span className="bos-level">2R <b className="tone-up">{planPx(bosPlan.tp2r)}</b></span>
+                <span className="bos-level">{bosPlan.t === "krj" ? "Trail" : "2R"} <b className="tone-up">{bosPlan.t === "krj" ? (bosPlan.trailRule || "BE@1R · 2.5xATR") : planPx(bosPlan.tp2r)}</b></span>
                 <span className="bos-open-label">Details</span>
               </summary>
               <div className="bos-plan-details">
-                <span>{bosPlan.setupMode === "COUNTER_1H" ? "Counter-trend reversal" : bosPlan.setupMode === "TREND_PB_15M" ? "Trend pullback" : "Trend squeeze"}</span>
+                <span>{bosPlan.setupMode === "COUNTER_1H" ? "Counter-trend reversal" : bosPlan.setupMode === "KISS_1H" || bosPlan.setupMode === "KISS_15M" ? `VWAP/EMA Kiss & Reject (${(bosPlan.linesHit || []).join("+") || "EMA"})` : bosPlan.setupMode === "TREND_PB_15M" ? "Trend pullback" : "Trend squeeze"}</span>
+                {bosPlan.t === "krj" && bosPlan.rsi14 != null && <span>RSI(14) <b>{bosPlan.rsi14.toFixed(1)}</b> · Vol <b>{bosPlan.volRatio ?? "--"}x</b></span>}
                 {bosPlan.vwapZ != null && <span>VWAP stretch <b>{bosPlan.vwapZ.toFixed(2)}σ</b></span>}
                 {bosPlan.liqZ != null && <span>Liquidity score <b>{bosPlan.liqZ.toFixed(2)}</b></span>}
-                <span>{legacyFxPlan ? "Historical heatmap input" : isFxSym(s.sym) ? "FX stop-pool estimate" : "Liquidation estimate"}</span>
+                <span>{bosPlan.t === "krj" ? "BE @ 1R -> 2.5x ATR Chandelier" : legacyFxPlan ? "Historical heatmap input" : isFxSym(s.sym) ? "FX stop-pool estimate" : "Liquidation estimate"}</span>
                 <span>Confirmed {new Date(bosConfirmedAt(bosPlan, (s.data?.barMinutes || 15) * 60) * 1000).toISOString().slice(11, 16)} UTC</span>
                 <span>Retest fill unverified</span>
               </div>
@@ -739,7 +743,7 @@ export const App: React.FC = () => {
             {/* Level Hit & Live Trade Signal Popups */}
             <div
               id="hitToastContainer"
-              className="absolute right-24 top-3 z-30 flex flex-col gap-1.5 max-w-[325px]"
+              className="absolute right-16 top-2 z-30 flex flex-col gap-1.5 max-w-[276px]"
             >
               {s.tradeSpikeAlerts.map(({ signal }) => (
                 <div

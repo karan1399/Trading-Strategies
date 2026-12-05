@@ -17,7 +17,9 @@ function loadCfg(): RiskConfig {
 }
 
 export const RiskPanel = React.memo(function RiskPanel() {
-  const { sigData, bosRadar, data } = useTerminalStore(useShallow((s) => ({ sigData: s.sigData, bosRadar: s.bosRadar, data: s.data })));
+  const { sym, sigData, liveKissSignals, liveKissWatches, data } = useTerminalStore(useShallow((s) => ({
+    sym: s.sym, sigData: s.sigData, liveKissSignals: s.liveKissSignals, liveKissWatches: s.liveKissWatches, data: s.data,
+  })));
   const [cfg, setCfg] = useState<RiskConfig>(loadCfg);
   const [realizedPnl, setRealizedPnl] = useState(0);
   const [peakEquity, setPeakEquity] = useState(cfg.equity);
@@ -30,18 +32,29 @@ export const RiskPanel = React.memo(function RiskPanel() {
 
   // auto-fill from the strongest BOS signal for the current symbol
   const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {
-    const watches = (sigData?.activeBosWatches || []).filter((w) => w.grade === "A+" || w.grade === "A") as ActiveBosWatch[];
+    const symWatches = liveKissWatches.filter((w) => w.sym === sym);
+    const watches = [...((sigData?.activeBosWatches || []) as ActiveBosWatch[]), ...symWatches].filter((w) => w.grade === "A+" || w.grade === "A");
     if (watches.length) {
       const w = watches[0];
       return { kind: "watch", side: w.side, entry: w.watchLevel, stop: w.estSl, target: w.estTp2r, prob: w.probability };
     }
-    const confirmed = (sigData?.signals || []).filter((s) => s.t === "lqb" && s.isClosed && (s.grade === "A+" || s.grade === "A")) as FpSignal[];
+    const symKiss = liveKissSignals.filter((s) => s.sym === sym);
+    const confirmed = [...((sigData?.signals || []) as FpSignal[]), ...symKiss].filter(
+      (s) => (s.t === "lqb" || s.t === "krj") && s.isClosed && (s.grade === "A+" || s.grade === "A") && Number(s.retestEntry || 0) > 0 && Number(s.sl || 0) > 0,
+    );
     if (confirmed.length) {
       const s = confirmed[0];
-      return { kind: "confirm", side: s.side, entry: s.retestEntry, stop: s.sl, target: s.tp2r, prob: s.probability };
+      return {
+        kind: "confirm",
+        side: s.side,
+        entry: Number(s.retestEntry || 0),
+        stop: Number(s.sl || 0),
+        target: Number(s.tp2r || 0),
+        prob: s.probability,
+      };
     }
     return null;
-  }, [sigData]);
+  }, [sym, sigData, liveKissWatches, liveKissSignals]);
 
   const dir = candidate?.side === "sell" ? -1 : 1;
   const manualEntry = manual.entry !== "" ? Number(manual.entry) : candidate?.entry ?? 0;

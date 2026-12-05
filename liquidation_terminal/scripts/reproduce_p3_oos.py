@@ -169,10 +169,12 @@ def run_reproduction(data_dir: Path = BINANCE_FP_DIR, report_dir: Path = REPORT_
     rows: list[dict[str, Any]] = []
 
     for sym in SYMS:
+        from historical_data.paths import funding_path, klines_path, metrics_full_path
+
         sp_frac = float(CORE_UNIVERSE[sym]["default_sp_bps"]) / 10000.0
-        p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-        pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-        pf = str(data_dir / f"{sym}_funding_8h.parquet")
+        p1 = str(klines_path(sym, "1M", data_dir))
+        pm = str(metrics_full_path(sym, data_dir))
+        pf = str(funding_path(sym, data_dir))
         df_m = con.execute(f"SELECT ts AS mts, oi_coin, oi_usd, top_ls, global_ls, taker_ls FROM '{pm}' ORDER BY ts").fetchdf()
         df_fr = con.execute(f"SELECT ts AS fts, funding_rate FROM '{pf}' ORDER BY ts").fetchdf()
         df1m = con.execute(f"SELECT bar_1m AS ts, high, low, close FROM '{p1}' ORDER BY bar_1m").fetchdf()
