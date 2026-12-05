@@ -72,6 +72,11 @@ SIGNAL_META: Dict[str, Dict[str, Any]] = {
         "short": "LQBOS",
         "desc": "Pure execution liq rolling W=96 Z-score + UTC-Day VWAP BOS: 15m Along-Trend (H4+M15 aligned) + 1H Counter-Trend Exhaustion.",
     },
+    "lqr": {
+        "name": "Liq Spike Reclaim",
+        "short": "LQR",
+        "desc": "15m liquidation spike (per-side Z>2) -> watch the candle -> CHOCH + break of its high (long-liq) / low (short-liq) -> reclaim entry, gated on 4H EMA233.",
+    },
 }
 
 
@@ -981,6 +986,12 @@ _BOS_METALS_COMMODITIES = frozenset({"XAU", "XAG", "XPT", "XPD", "CL", "COPPER",
 _BOS_DIP_PULLBACK_ASSETS = frozenset({"ADA", "AAVE", "BCH", "BNB", "DASH", "DOGE", "ETH", "NEAR", "XRP", "XLM", "VET"})
 _BOS_W = 96
 
+# Liquidation-spike reclaim (15m): a POSITIVE per-side liquidation Z above this on
+# a closed 15m candle opens a reclaim watch on that candle.
+_SPIKE_Z_THRESH = 2.0
+# Max bars a reclaim watch stays live before it is dropped as stale (48 * 15m = 12h).
+_LQR_MAX_BARS = 48
+
 
 def _fx_stop_pool_sweeps(
     candles: List[Dict[str, Any]], pip: float
@@ -1099,6 +1110,318 @@ def _rolling_liq_z_profile(
         rob_z = (dom_usd - med) / rob_scale
         z_out[i] = max(raw_z, 0.75 * rob_z)
     return z_out, qvz_out, w_eff
+
+
+def _bos_probability(
+    grade: str,
+    liq_z: float,
+    vwap_z: float,
+    qvol_z: float,
+    ema89_ok: bool,
+    htf_ok: bool,
+    setup_mode: str,
+) -> float:
+    """Ensemble probability [0,1] that a BOS setup resolves in favor.
+
+    Weighted blend of validated quality dimensions: grade (0.35), |liqZ| (0.25),
+    |vwapZ| (0.20), |qvolZ| (0.10), alignment (0.10).
+    """
+    grade_w = {"A+": 1.0, "A": 0.72, "B": 0.45}.get(grade, 0.45)
+    liq_w = float(np.clip(abs(liq_z) / 4.0, 0.0, 1.0))
+    vwap_w = float(np.clip(abs(vwap_z) / 3.0, 0.0, 1.0))
+    qvol_w = float(np.clip(abs(qvol_z) / 2.5, 0.0, 1.0))
+    align_w = 0.5 * (float(ema89_ok) + float(htf_ok))
+    score = 0.35 * grade_w + 0.25 * liq_w + 0.20 * vwap_w + 0.10 * qvol_w + 0.10 * align_w
+    if setup_mode == "COUNTER_1H":
+        score = min(1.0, score * 1.06)
+    return float(round(score, 3))
+
+
+def _bos_expected_r(entry: float, stop: float, target: float, prob: float) -> float:
+    """Expected R multiple: win_prob * TP_R - loss_prob * 1.0."""
+    risk = abs(entry - stop)
+    if risk <= 1e-9:
+        return 0.0
+    tp_r = abs(target - entry) / risk
+    return float(round(prob * tp_r - (1.0 - prob), 3))
+
+
+def _align_htf_emas(
+    candles: List[Dict[str, Any]],
+    bar_sec: int,
+    htf_candles: Optional[List[Dict[str, Any]]],
+    htf_sec: int,
+    min_bars_e233: int = 120,
+) -> Tuple[List[Optional[float]], List[Optional[float]]]:
+    """Causally align strictly closed HTF EMA89/EMA233 onto target bars (zero lookahead)."""
+    n = len(candles)
+    e89_out: List[Optional[float]] = [None] * n
+    e233_out: List[Optional[float]] = [None] * n
+    if not htf_candles or len(htf_candles) < 30:
+        return e89_out, e233_out
+
+    hc = [float(x.get("close") if x.get("close") is not None else x.get("c", 0.0)) for x in htf_candles]
+    hts = [int(x.get("time") if x.get("time") is not None else x.get("ts", x.get("t", 0))) for x in htf_candles]
+    he89 = _ema(hc, 89)
+    he233 = _ema(hc, 233)
+    m = len(hc)
+    ptr = -1
+    for i, c in enumerate(candles):
+        c_end = int(c["time"]) + bar_sec
+        while ptr + 1 < m and (hts[ptr + 1] + htf_sec) <= c_end:
+            ptr += 1
+        if ptr >= 45:
+            e89_out[i] = he89[ptr]
+        if ptr >= min(min_bars_e233, max(45, m - 1)) and m >= 90:
+            e233_out[i] = he233[ptr]
+    return e89_out, e233_out
+
+
+def _rolling_liq_z_signed(
+    arr: List[float],
+    last_closed_idx: int,
+    w: int = _BOS_W,
+) -> List[float]:
+    """Causal signed W=96 Z-score for a liquidation series (long or short).
+
+    Unlike the spike detector (_rolling_liq_z_profile), this is SIGNED and
+    populated for every bar: a NEGATIVE z means liquidation on this side is
+    suppressed (below the rolling mean). Positive z = spike.
+    """
+    n = len(arr)
+    z_out = [0.0] * n
+    if last_closed_idx < w:
+        return z_out
+    for i in range(w, last_closed_idx + 1):
+        hist = arr[i - w : i]
+        mean = sum(hist) / w
+        var = sum((x - mean) ** 2 for x in hist) / w
+        std = math.sqrt(max(0.0, var))
+        if std <= 1e-9:
+            z_out[i] = 0.0
+        else:
+            z_out[i] = (arr[i] - mean) / std
+    return z_out
+
+
+def _scan_liq_spike_reclaim(
+    candles: List[Dict[str, Any]],
+    sym: str,
+    h4_candles: Optional[List[Dict[str, float]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Liquidation-spike reclaim watch + entry on 15m candles.
+
+    Rules (per spec):
+      * A closed 15m candle whose LONG or SHORT liquidation signed Z-score
+        (96-bar window) is > 2.0 is a liquidation spike -> open a watch on it.
+      * LONG-liquidation spike  -> watch for CHOCH (higher low) + break of the
+        spike candle's HIGH  -> LONG entry.
+      * SHORT-liquidation spike -> watch for CHOCH (lower high) + break of the
+        spike candle's LOW   -> SHORT entry.
+      * HTF gate: 4H EMA233. LONG only when price is above 4H EMA233;
+        SHORT only when price is below 4H EMA233.
+
+    CHOCH = change of character: the liquidation move fails to extend and rolls
+    over — a higher low after a long-liquidation flush (flush held), or a lower
+    high after a short-liquidation squeeze (squeeze held). The break of the
+    spike candle's high/low then confirms the reclaim.
+
+    Returns (confirmed_events, active_watches).
+    """
+    n = len(candles)
+    last_closed_idx = n - 2
+    if last_closed_idx < _BOS_W + 2:
+        return [], []
+
+    long_liqs, short_liqs, liq_src = _extract_execution_liqs(candles, sym)
+    if max(max(long_liqs[: last_closed_idx + 1]), max(short_liqs[: last_closed_idx + 1])) < 5_000.0:
+        return [], []
+
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    closes = [float(c["close"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    bar_sec = 900
+    ema89 = _ema(closes, 89)
+    ema233 = _ema(closes, 233)
+
+    long_z_signed = _rolling_liq_z_signed(long_liqs, last_closed_idx, w=_BOS_W)
+    short_z_signed = _rolling_liq_z_signed(short_liqs, last_closed_idx, w=_BOS_W)
+    _, _, _, atr14, _ = _compute_utc_day_vwap_bands(candles)
+    h4_e89, h4_e233 = _align_htf_emas(candles, bar_sec, h4_candles, 14400, min_bars_e233=180)
+
+    def _htf_above(i: int) -> bool:
+        e = h4_e233[i]
+        return closes[i] > e if (e is not None and e > 0) else closes[i] > ema233[i]
+
+    def _htf_below(i: int) -> bool:
+        e = h4_e233[i]
+        return closes[i] < e if (e is not None and e > 0) else closes[i] < ema233[i]
+
+    confirmed: List[Dict[str, Any]] = []
+    watches: List[Dict[str, Any]] = []
+
+    # Latest spike bar per reclaim side: long-liq spike -> long reclaim; short-liq spike -> short reclaim.
+    latest_spike: Dict[str, int] = {}
+    for k in range(_BOS_W, last_closed_idx + 1):
+        if long_z_signed[k] > _SPIKE_Z_THRESH:
+            latest_spike["long"] = k
+        if short_z_signed[k] > _SPIKE_Z_THRESH:
+            latest_spike["short"] = k
+
+    for side_key, k in latest_spike.items():
+        is_long_reclaim = side_key == "long"  # long-liq spike -> long entry (break of high)
+        spike_high = highs[k]
+        spike_low = lows[k]
+        liq_z = long_z_signed[k] if is_long_reclaim else short_z_signed[k]
+        liq_usd = long_liqs[k] if is_long_reclaim else short_liqs[k]
+        break_level = spike_high if is_long_reclaim else spike_low
+        inv_level = spike_low if is_long_reclaim else spike_high
+        ema_ok_at = lambda i: (closes[i] > ema89[i]) if is_long_reclaim else (closes[i] < ema89[i])
+
+        resolved = False
+        invalidated = False
+        atr_k = max(float(atr14[k]), float(highs[k] - lows[k]), 1e-9)
+        inv_tol = 1.5 * atr_k
+        choch_formed = False
+        for j in range(k + 1, last_closed_idx + 1):
+            # invalidation: decisive flush/squeeze extension >1.5 ATR past spike extreme
+            if (closes[j] < spike_low - inv_tol) if is_long_reclaim else (closes[j] > spike_high + inv_tol):
+                invalidated = True
+                break
+            # CHOCH: change of character — higher low (long) / lower high (short) vs prior bar
+            if not choch_formed:
+                choch_formed = (lows[j] > lows[j - 1]) if is_long_reclaim else (highs[j] < highs[j - 1])
+            seg_lo = min(lows[k + 1 : j + 1])
+            seg_hi = max(highs[k + 1 : j + 1])
+            broke = (highs[j] >= spike_high) if is_long_reclaim else (lows[j] <= spike_low)
+            htf_ok = _htf_above(j) if is_long_reclaim else _htf_below(j)
+            if broke and choch_formed and htf_ok:
+                atr_j = max(atr14[j], highs[j] - lows[j], 1e-9)
+                if is_long_reclaim:
+                    swing_ext = seg_lo  # CHOCH higher-low: reclaim invalidated below this
+                    retest_entry = spike_high if (lows[j] <= spike_high <= closes[j]) else 0.5 * (closes[j] + spike_high)
+                    retest_entry = min(retest_entry, closes[j] * 0.9995)
+                    sl = swing_ext - max(0.85 * atr_j, 0.0015 * closes[j])
+                    risk = max(retest_entry - sl, 1e-9)
+                    tp_2r = retest_entry + 2.0 * risk
+                else:
+                    swing_ext = seg_hi  # CHOCH lower-high: reclaim invalidated above this
+                    retest_entry = spike_low if (highs[j] >= spike_low >= closes[j]) else 0.5 * (closes[j] + spike_low)
+                    retest_entry = max(retest_entry, closes[j] * 1.0005)
+                    sl = swing_ext + max(0.85 * atr_j, 0.0015 * closes[j])
+                    risk = max(sl - retest_entry, 1e-9)
+                    tp_2r = retest_entry - 2.0 * risk
+                if risk > 0 and risk <= 3.5 * atr_j:
+                    grade = "A+" if liq_z >= 3.0 else ("A" if liq_z >= 2.5 else "B")
+                    prob = _bos_probability(grade, liq_z, 0.0, 0.0, ema_ok_at(j), htf_ok, "LQR_RECLAIM_15M")
+                    resolved = True
+                    dir_lbl = "Bullish Reclaim Long" if is_long_reclaim else "Bearish Reclaim Short"
+                    liq_side_lbl = "Long" if is_long_reclaim else "Short"
+                    title = f"[{grade}] 15M LQR {dir_lbl} (Liq Z={liq_z:.1f})"
+                    detail = (
+                        f"15m {liq_side_lbl}-Liq ${liq_usd / 1e6:.2f}M (Z96={liq_z:.1f}) @ "
+                        f"{datetime.fromtimestamp(times[k], tz=timezone.utc).strftime('%m-%d %H:%M')} -> "
+                        f"CHOCH + break {'high' if is_long_reclaim else 'low'} "
+                        f"{_fmt_px_adaptive(break_level)} @ "
+                        f"{datetime.fromtimestamp(times[j], tz=timezone.utc).strftime('%m-%d %H:%M')}. "
+                        f"Retest {_fmt_px_adaptive(retest_entry)} | SL {_fmt_px_adaptive(sl)} | 2R {_fmt_px_adaptive(tp_2r)}"
+                    )
+                    confirmed.append({
+                        "confirmBarTf": j,
+                        "confirmTs": times[j],
+                        "confirmClose": closes[j],
+                        "side": "buy" if is_long_reclaim else "sell",
+                        "title": title,
+                        "detail": detail,
+                        "extra": {
+                            "confirmBar": j,
+                            "causalConfirmTs": times[j] + bar_sec,
+                            "spikeTs": times[k],
+                            "spikeUtc": datetime.fromtimestamp(times[k], tz=timezone.utc).strftime("%m-%d %H:%M"),
+                            "setupMode": "LQR_RECLAIM_15M",
+                            "signalTf": "15m",
+                            "zWindow": _BOS_W,
+                            "liqSource": liq_src,
+                            "watchLevel": round(break_level, 6),
+                            "invalidationLevel": round(inv_level, 6),
+                            "spikeHigh": round(spike_high, 6),
+                            "spikeLow": round(spike_low, 6),
+                            "retestEntry": round(retest_entry, 6),
+                            "sl": round(sl, 6),
+                            "tp2r": round(tp_2r, 6),
+                            "liqUsd": round(liq_usd, 1),
+                            "liqZ": round(liq_z, 2),
+                            "longLiqZNeg": round(min(0.0, long_z_signed[k]), 2),
+                            "shortLiqZNeg": round(min(0.0, short_z_signed[k]), 2),
+                            "grade": grade,
+                            "barsToBos": j - k,
+                            "ema89Aligned": ema_ok_at(j),
+                            "htfAligned": htf_ok,
+                            "htfEma233": round(float(h4_e233[j] if (h4_e233[j] is not None and h4_e233[j] > 0) else ema233[j]), 6),
+                            "chochState": "formed",
+                            "probability": prob,
+                            "expectedR": _bos_expected_r(retest_entry, sl, tp_2r, prob),
+                        },
+                    })
+                    break
+
+        if resolved or invalidated or (last_closed_idx - k) > _LQR_MAX_BARS:
+            continue
+
+        # Still-live watch at the latest closed bar.
+        seg_lo = min(lows[k + 1 : last_closed_idx + 1])
+        seg_hi = max(highs[k + 1 : last_closed_idx + 1])
+        choch_now = (seg_lo >= spike_low) if is_long_reclaim else (seg_hi <= spike_high)
+        broke_now = (highs[-1] >= spike_high) if is_long_reclaim else (lows[-1] <= spike_low)
+        htf_now = _htf_above(last_closed_idx) if is_long_reclaim else _htf_below(last_closed_idx)
+        atr_i = max(atr14[k], highs[k] - lows[k], 1e-9)
+        if is_long_reclaim:
+            swing_w = seg_lo  # CHOCH higher-low
+            est_sl = swing_w - max(0.85 * atr_i, 0.0015 * break_level)
+            est_tp2r = break_level + 2.0 * max(abs(break_level - est_sl), 1e-9)
+        else:
+            swing_w = seg_hi  # CHOCH lower-high
+            est_sl = swing_w + max(0.85 * atr_i, 0.0015 * break_level)
+            est_tp2r = break_level - 2.0 * max(abs(break_level - est_sl), 1e-9)
+        grade = "A+" if liq_z >= 3.0 else ("A" if liq_z >= 2.5 else "B")
+        prob = _bos_probability(grade, liq_z, 0.0, 0.0, ema_ok_at(-1), htf_now, "LQR_RECLAIM_15M")
+        watches.append({
+            "tf": "15m",
+            "t": "lqr",
+            "setupMode": "LQR_RECLAIM_15M",
+            "zWindow": _BOS_W,
+            "liqSource": liq_src,
+            "side": "buy" if is_long_reclaim else "sell",
+            "grade": grade,
+            "spikeTs": times[k],
+            "spikeUtc": datetime.fromtimestamp(times[k], tz=timezone.utc).strftime("%m-%d %H:%M"),
+            "watchLevel": round(break_level, 6),
+            "invalidationLevel": round(inv_level, 6),
+            "spikeHigh": round(spike_high, 6),
+            "spikeLow": round(spike_low, 6),
+            "formingClose": round(closes[-1], 6),
+            "formingHigh": round(highs[-1], 6),
+            "formingLow": round(lows[-1], 6),
+            "formingBreaksWatch": broke_now,
+            "chochState": "formed" if choch_now else "pending",
+            "liqUsd": round(liq_usd, 1),
+            "liqZ": round(liq_z, 2),
+            "longLiqZNeg": round(min(0.0, long_z_signed[k]), 2),
+            "shortLiqZNeg": round(min(0.0, short_z_signed[k]), 2),
+            "barsElapsed": last_closed_idx - k,
+            "barsRemaining": max(0, _LQR_MAX_BARS - (last_closed_idx - k)),
+            "estRetestEntry": round(break_level, 6),
+            "estSl": round(est_sl, 6),
+            "estTp2r": round(est_tp2r, 6),
+            "ema89Aligned": ema_ok_at(-1),
+            "htfAligned": htf_now,
+            "htfEma233": round(float(h4_e233[-1] if (h4_e233[-1] is not None and h4_e233[-1] > 0) else ema233[-1]), 6),
+            "probability": prob,
+            "expectedR": _bos_expected_r(break_level, est_sl, est_tp2r, prob),
+        })
+
+    return confirmed, watches
 
 
 def _resample_to_1h(candles: List[Dict[str, Any]], bar_minutes: int) -> List[Dict[str, Any]]:
@@ -1444,6 +1767,17 @@ def _detect_liq_vwap_bos(
             if 0 <= j <= last_closed_idx:
                 push_fn(j, "lqb", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ev["extra"])
         active_watches.extend(watches_along)
+
+    # Liquidation-spike reclaim (15m): positive per-side liq Z>2 on a closed
+    # candle -> watch that candle -> CHOCH + break of its high/low -> entry,
+    # gated on 4H EMA233. Runs on native 15m bars alongside the along-trend scan.
+    if bar_minutes == 15:
+        conf_lqr, watches_lqr = _scan_liq_spike_reclaim(candles, sym, h4_candles=h4_candles)
+        for ev in conf_lqr:
+            j = int(ev["confirmBarTf"])
+            if 0 <= j <= last_closed_idx:
+                push_fn(j, "lqr", ev["side"], ev["confirmClose"], ev["title"], ev["detail"], extra=ev["extra"])
+        active_watches.extend(watches_lqr)
 
     # 2. Against-Trend scan strictly on 1H candles (directly on 1H view, or mapped onto 15m chart from companion 1H stream)
     eff_h1 = candles if bar_minutes == 60 else (
