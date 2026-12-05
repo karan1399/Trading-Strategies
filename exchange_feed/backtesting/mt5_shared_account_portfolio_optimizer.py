@@ -31,8 +31,9 @@ import pandas as pd
 
 from exchange_feed.backtesting.multi_asset_optimizer import SPLIT_2024_TS, compute_hac_stats
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
+from historical_data.paths import portfolio_dir
 
-MT5_DIR = DATA_DIR / "mt5_portfolio"
+MT5_DIR = portfolio_dir("mt5_portfolio", DATA_DIR)
 CFG_DIR = MT5_DIR / "configs"
 TRADES_DIR = MT5_DIR / "trades"
 MASTER_JSON = MT5_DIR / "mt5_master_portfolio.json"

@@ -15,8 +15,9 @@ import pyarrow.parquet as pq
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR, dump_binance_footprint
 from exchange_feed.data_pipeline.history_dumper import compute_adaptive_tick_bucket, run_history_dump
 from exchange_feed.data_pipeline.vision_backfill import run_backfill
+from historical_data.paths import mt5_cross_check_path, spec_path
 
-MT5_SPECS_PATH = DATA_DIR / "mt5_contract_specs.json"
+MT5_SPECS_PATH = spec_path("mt5_contract_specs.json", DATA_DIR)
 
 # Empirically vetted Option-A intersection (MT5 #5126976 x Binance USD-M Futures)
 # Sorted by Binance 24h liquidity; excludes high-spread / huge-min-lot unviable contracts.
@@ -93,16 +94,16 @@ def snapshot_mt5_contract_specs(data_dir: Path = DATA_DIR, export_metals_h4: boo
                     df_m = df_m.rename(columns={"time": "ts", "open": "o", "high": "h", "low": "l", "close": "c", "tick_volume": "v"})
                     df_m = df_m[["ts", "o", "h", "l", "c", "v"]].sort_values("ts").reset_index(drop=True)
                     data_dir.mkdir(parents=True, exist_ok=True)
-                    pq.write_table(pa.Table.from_pandas(df_m, preserve_index=False), data_dir / f"{bn}_mt5_h4.parquet", compression="snappy")
+                    pq.write_table(pa.Table.from_pandas(df_m, preserve_index=False), mt5_cross_check_path(bn, data_dir, for_write=True), compression="snappy")
         data_dir.mkdir(parents=True, exist_ok=True)
-        (data_dir / "mt5_contract_specs.json").write_text(json.dumps(specs, indent=2), encoding="utf-8")
+        spec_path("mt5_contract_specs.json", data_dir, for_write=True).write_text(json.dumps(specs, indent=2), encoding="utf-8")
     finally:
         mt5.shutdown()
     return specs
 
 
 def load_mt5_contract_specs(data_dir: Path = DATA_DIR) -> dict[str, dict[str, Any]]:
-    path = data_dir / "mt5_contract_specs.json"
+    path = spec_path("mt5_contract_specs.json", data_dir)
     if path.is_file():
         try:
             return json.loads(path.read_text(encoding="utf-8"))

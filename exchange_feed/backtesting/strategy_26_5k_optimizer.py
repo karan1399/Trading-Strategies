@@ -67,6 +67,12 @@ from exchange_feed.backtesting.portfolio_engine import _load_funding_arrays, loa
 from exchange_feed.backtesting.prop_execution import ExecutionTape, replay_lot_risk
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.data_pipeline.dump_mutual_5k import MUTUAL_SPECS_PATH, snapshot_all_mutual_specs
+from historical_data.paths import (
+    agg_tail_path,
+    metrics_full_path,
+    orderflow_tf_path,
+    portfolio_dir,
+)
 from strategies.core.fp_features import build_fp_context
 from strategies.core.indicators import adx_arr, ema_arr, er_arr, rolling_std_arr, sma_arr, wilder_atr
 from strategies.delta_divergence import DeltaDivergenceStrategy
@@ -78,7 +84,7 @@ from strategies.s08_vol_target_overlay.overlay import vol_of_conviction_risk_usd
 from strategies.vwap_of_reclaim import VwapOrderFlowReclaimStrategy
 from strategies.zero_auction_reversal import ZeroAuctionReversalStrategy
 
-PROP_DIR = DATA_DIR / "prop_26_5k"
+PROP_DIR = portfolio_dir("prop_26_5k", DATA_DIR)
 CFG_DIR = PROP_DIR / "configs"
 TRADES_DIR = PROP_DIR / "trades"
 ACC_DIR = PROP_DIR / "accounts"
@@ -154,7 +160,7 @@ def _optimize_asset_all26(
             and evaluation_end_ts == OUTER_HOLDOUT_TS):
         return json.loads(cfg_p.read_text(encoding="utf-8"))
 
-    agg_p = DATA_DIR / f"{sym}_agg_footprint.parquet"
+    agg_p = agg_tail_path(sym, DATA_DIR)
     if not agg_p.is_file():
         return None
 
@@ -446,7 +452,7 @@ def _optimize_asset_all26(
         if execution is None:
             m_df = ensure_full_metrics(sym, start_d=oi_start_d)
         else:
-            local_oi = DATA_DIR / f"{sym}_metrics_5m_full.parquet"
+            local_oi = metrics_full_path(sym, DATA_DIR)
             m_df = pd.read_parquet(local_oi) if local_oi.is_file() else pd.DataFrame()
             if "available_at" not in m_df:
                 m_df = pd.DataFrame()
@@ -1018,7 +1024,7 @@ def main() -> None:
                 not sp.get("mt5_available") or float(sp.get("sp_bps", 999.0)) > args.max_spread_bp
             ):
                 continue
-            if not ((DATA_DIR / f"{sym}_agg_footprint.parquet").is_file() and (DATA_DIR / "cache" / f"{sym}_4h.parquet").is_file()):
+            if not (agg_tail_path(sym, DATA_DIR).is_file() and orderflow_tf_path(sym, "4H", DATA_DIR).is_file()):
                 print(f"[skip] {sym} still downloading / missing cache", flush=True)
                 continue
             _optimize_asset_all26(sym, sp, chart_map, force=args.force_assets,

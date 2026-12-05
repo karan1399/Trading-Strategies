@@ -24,6 +24,7 @@ from desk.quant_audits.prop_26_5k_replay import (
 from exchange_feed.backtesting import strategy_26_5k_optimizer as optimizer
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import _entry_order
 from exchange_feed.backtesting.portfolio_engine import _load_funding_arrays
+from historical_data.paths import BINANCE_DIR, m1_ohlc_path, metrics_full_path, orderflow_tf_path, portfolio_dir, spec_path
 
 
 SEED = 47026
@@ -38,14 +39,14 @@ def read(path):
 
 
 def load_bars(symbol, *_args, **_kwargs):
-    gz = [pd.read_parquet(DATA / "cache" / f"{symbol}_{tf}.parquet") for tf in ("2h", "4h")]
-    minute = pd.read_parquet(DATA / "cache" / f"{symbol}_m1.parquet",
+    gz = [pd.read_parquet(orderflow_tf_path(symbol, tf, DATA)) for tf in ("2H", "4H")]
+    minute = pd.read_parquet(m1_ohlc_path(symbol, DATA),
                              columns=["bar_1m", "o", "h", "l", "c"])
     return (*gz, *(minute[k].to_numpy() for k in ("bar_1m", "o", "h", "l", "c")))
 
 
 def offline_oi(symbol, **_kwargs):
-    path = DATA / f"{symbol}_metrics_5m_full.parquet"
+    path = metrics_full_path(symbol, DATA)
     return pd.read_parquet(path) if path.exists() else pd.DataFrame()
 
 
@@ -318,7 +319,7 @@ def main():
         config = read(path)
         if "optimal_parameters" in config:
             configs.setdefault(config["symbol"], {})[config["strategy"]] = config
-    specs = read(DATA / "mt5_mutual_specs.json")
+    specs = read(spec_path("mt5_mutual_specs.json", DATA))
     all_results, all_tape, marks, hashes = {}, [], {}, {}
     # The reviewed commit's Charts discovery scans legacy loose files only.
     plugins = (BollingerZscoreStrategy, EmaPullbackStrategy, VwapRejectionStrategy,
@@ -327,8 +328,10 @@ def main():
     for symbol, universe in sorted(configs.items()):
         all_results[symbol], tape, marks[symbol] = audit_asset(symbol, universe, specs[symbol], chart_map)
         all_tape.extend(tape)
-        for f in [*(DATA / "cache" / f"{symbol}_{tf}.parquet" for tf in ("2h", "4h", "m1")),
-                  DATA / f"{symbol}_metrics_5m_full.parquet", PROP / "trades" / f"{symbol}.parquet"]:
+        for f in [orderflow_tf_path(symbol, "2H", DATA),
+                  orderflow_tf_path(symbol, "4H", DATA),
+                  m1_ohlc_path(symbol, DATA),
+                  metrics_full_path(symbol, DATA), PROP / "trades" / f"{symbol}.parquet"]:
             if f.is_file():
                 with f.open("rb") as source:
                     hashes[f.as_posix()] = file_digest(source, "sha256").hexdigest()

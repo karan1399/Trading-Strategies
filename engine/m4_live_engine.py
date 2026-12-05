@@ -68,6 +68,7 @@ from exchange_feed.backtesting.portfolio_engine import (
     load_asset_tfs_cached,
 )
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR, compute_adaptive_tick_bucket
+from historical_data.paths import agg_tail_path
 from exchange_feed.data_pipeline.vision_backfill import aggregate_day_zip
 from exchange_feed.engines.coinglass_parity import compute_cg_signals
 import scripts.delta_pa_trend_optimizer as dpa
@@ -416,7 +417,7 @@ def build_crypto_live_tfs(sym: str, fp_dir: Path = LIVE_FP_DIR) -> tuple[pd.Data
     sym = sym.upper()
     g2_hist, g4_hist, *_ = load_asset_tfs_cached(sym, DATA_DIR, adaptive_tick=True)
 
-    agg_p = DATA_DIR / f"{sym}_agg_footprint.parquet"
+    agg_p = agg_tail_path(sym, DATA_DIR)
     # Fast metadata read of agg_footprint max ts
     agg_ts_col = pq.read_table(agg_p, columns=["bar_1m"]).to_pandas()["bar_1m"]
     base_max = int(agg_ts_col.max())
@@ -906,7 +907,7 @@ class M4LiveEngine:
         self.pairs = [p for p in self.cfg["pairs"] if p.get("enabled", True)]
         self.pair_by_magic = {int(p["magic"]): p for p in self.pairs}
         ws_syms = sorted({str(p["source_symbol"]).upper() for p in self.pairs if p.get("feed_type") == "binance_footprint"})
-        if self.cfg.get("ml_gate", {}).get("enabled", False) and "BTCUSDT" not in ws_syms and (DATA_DIR / "BTCUSDT_agg_footprint.parquet").is_file():
+        if self.cfg.get("ml_gate", {}).get("enabled", False) and "BTCUSDT" not in ws_syms and agg_tail_path("BTCUSDT", DATA_DIR).is_file():
             ws_syms = sorted(set(ws_syms) | {"BTCUSDT"})
         self.ws_collector = BinanceAggTradeCollector(
             ws_syms or ["BTCUSDT", "ETHUSDT"], LIVE_FP_DIR, int(self.cfg["governor"].get("sync_margin_sec", 3))
@@ -940,7 +941,7 @@ class M4LiveEngine:
         # 1. Crypto / Binance footprint assets (dynamically mapped to pair mt5_symbol)
         fp_pairs = [p for p in self.pairs if p["feed_type"] == "binance_footprint"]
         crypto_syms = sorted({str(p["source_symbol"]).upper() for p in fp_pairs})
-        if self.cfg.get("ml_gate", {}).get("enabled", False) and (DATA_DIR / "BTCUSDT_agg_footprint.parquet").is_file() and "BTCUSDT" not in crypto_syms:
+        if self.cfg.get("ml_gate", {}).get("enabled", False) and agg_tail_path("BTCUSDT", DATA_DIR).is_file() and "BTCUSDT" not in crypto_syms:
             crypto_syms_load = sorted(set(crypto_syms) | {"BTCUSDT"})
         else:
             crypto_syms_load = crypto_syms
@@ -1234,6 +1235,8 @@ class M4LiveEngine:
                         bpath = (ROOT / bpath_raw) if (bpath_raw and not os.path.isabs(str(bpath_raw))) else (
                             Path(bpath_raw) if bpath_raw else FINAL_BUNDLE_PATH
                         )
+                        if not bpath.is_file() and FINAL_BUNDLE_PATH.is_file():
+                            bpath = FINAL_BUNDLE_PATH
                         vec = build_live_ml_feature_vector(
                             tf_df, bar_idx=-1, side=float(side), sleeve=str(pair["sid"]),
                             tf_k=tf_k, sp_bps=sp_bps_live, is_metal=is_met,

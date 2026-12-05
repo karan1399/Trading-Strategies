@@ -18,10 +18,10 @@ import pandas as pd
 from exchange_feed.backtesting.mt5_shared_account_portfolio_optimizer import (
     simulate_shared_account,
 )
+from historical_data.paths import BINANCE_DIR, m1_ohlc_path, portfolio_dir, spec_path
 
-
-DATA = Path("exchange_feed/data")
-PROP = DATA / "prop_26_5k"
+DATA = BINANCE_DIR
+PROP = portfolio_dir("prop_26_5k", DATA)
 DAY = 86_400
 SPLIT = int(pd.Timestamp("2024-01-01", tz="UTC").timestamp())
 START = int(pd.Timestamp("2021-01-01", tz="UTC").timestamp())
@@ -219,14 +219,14 @@ def stack(fills_by_account, start, end):
 
 def main():
     cfgs = {p.stem: read_json(p) for p in sorted((PROP / "configs").glob("*.json"))}
-    lot_spec_path = DATA / "mt5_mutual_specs.json"
+    lot_spec_path = spec_path("mt5_mutual_specs.json", DATA)
     lot_specs = read_json(lot_spec_path)
     marks, ledger, hashes, cache_hashes, checks = {}, {}, {}, {}, {}
     for symbol in cfgs:
         path = PROP / "trades" / f"{symbol}.parquet"
         trades = pd.read_parquet(path)
         hashes[symbol] = digest(path)
-        minute_path = DATA / "cache" / f"{symbol}_m1.parquet"
+        minute_path = m1_ohlc_path(symbol, DATA)
         minute = pd.read_parquet(minute_path, columns=["bar_1m", "o", "c"])
         cache_hashes[f"{symbol}_1m"] = digest(minute_path)
         minute = minute.set_index("bar_1m")

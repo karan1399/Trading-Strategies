@@ -61,14 +61,30 @@ from strategies.s17_kl_triple_rsi.strategy import signal_at as s17_signal_at
 from strategies.s18_kl_flush_reclaim.strategy import exit_signal_at as s18_exit_at
 from strategies.s18_kl_flush_reclaim.strategy import signal_at as s18_signal_at
 from strategies.s19_cs_carry_momentum.strategy import compute_target_weights as s19_target_weights
+from historical_data.paths import (
+    BINANCE_DIR,
+    funding_path,
+    klines_path,
+    metrics_full_path,
+    orderflow_tf_path,
+)
 
 DEFAULT_CONFIG_PATH = ROOT / "engine" / "config_holy_grail.json"
 DEFAULT_STATE_PATH = ROOT / "engine" / "data" / "holy_grail_state.json"
 DEFAULT_JOURNAL_PATH = ROOT / "engine" / "data" / "holy_grail_journal.csv"
 
-CACHE_4H_DIR = ROOT / "historical_data" / "binance_footprint" / "cache"
-FP_DATA_DIR = ROOT / "historical_data" / "binance_footprint"
+CACHE_4H_DIR = BINANCE_DIR / "4H"
+FP_DATA_DIR = BINANCE_DIR
 DEFAULT_LIVE_CACHE_DIR = ROOT / "engine" / "data" / "live_cache"
+
+
+def _resolve_hg_4h(sym: str) -> Path:
+    """Resolve 4H footprint path respecting test monkeypatches on CACHE_4H_DIR / FP_DATA_DIR."""
+    sym_u = sym.upper()
+    for p in (CACHE_4H_DIR / f"{sym_u}.parquet", CACHE_4H_DIR / f"{sym_u}_4h.parquet"):
+        if p.exists():
+            return p
+    return orderflow_tf_path(sym_u, "4H", FP_DATA_DIR)
 
 ET_TZ = ZoneInfo("America/New_York")
 FAPI_BASE = "https://fapi.binance.com"
@@ -293,7 +309,7 @@ def _enrich_oi_funding_from_disk_and_rest(
     d["end_ts"] = d["end_ts"].astype(np.int64)
 
     oi_parts = []
-    disk_oi_p = FP_DATA_DIR / f"{sym}_metrics_5m_full.parquet"
+    disk_oi_p = metrics_full_path(sym, FP_DATA_DIR)
     if disk_oi_p.is_file():
         try:
             d_oi = pd.read_parquet(disk_oi_p, columns=["ts", "oi_usd"]).dropna()
@@ -318,7 +334,7 @@ def _enrich_oi_funding_from_disk_and_rest(
         d["oi_chg_6b"] = 0.0
 
     f_parts = []
-    disk_f_p = FP_DATA_DIR / f"{sym}_funding_8h.parquet"
+    disk_f_p = funding_path(sym, FP_DATA_DIR)
     if disk_f_p.is_file():
         try:
             d_f = pd.read_parquet(disk_f_p).dropna()
@@ -366,7 +382,7 @@ def sync_live_symbol_feeds(
 
     # 1. Load & update 4H bars + real OI + Funding history
     live_4h_p = live_dir / f"{sym}_4h_live.parquet"
-    hist_4h_p = CACHE_4H_DIR / f"{sym}_4h.parquet"
+    hist_4h_p = _resolve_hg_4h(sym)
     raw_hist_4h = _safe_read_parquet(hist_4h_p)
     hist_fp_df = raw_hist_4h.sort_values("ts").tail(900).reset_index(drop=True) if not raw_hist_4h.empty else pd.DataFrame()
     hist_fp_max_ts = int(hist_fp_df["ts"].max()) if not hist_fp_df.empty else -1
@@ -419,7 +435,7 @@ def sync_live_symbol_feeds(
 
     # 2. Load & increment 1m bars (~28 days tail for exact Volume-Clock 20d adaptive warmup)
     live_1m_p = live_dir / f"{sym}_1m_live.parquet"
-    hist_1m_p = FP_DATA_DIR / f"{sym}_klines_1m.parquet"
+    hist_1m_p = klines_path(sym, "1M", FP_DATA_DIR)
     k1 = _safe_read_parquet(live_1m_p, unlink_corrupt=True)
     if k1.empty:
         raw_h1 = _safe_read_parquet(hist_1m_p)
@@ -917,7 +933,7 @@ def sync_binance_daily_closed(
     base = _safe_read_parquet(live_1d_p, unlink_corrupt=True)
 
     if base.empty:
-        hist_4h_p = CACHE_4H_DIR / f"{sym}_4h.parquet"
+        hist_4h_p = _resolve_hg_4h(sym)
         if hist_4h_p.is_file():
             h4 = pd.read_parquet(hist_4h_p).sort_values("ts")
             if not h4.empty:
@@ -1513,7 +1529,7 @@ class HolyGrailEngine(sc.SovereignCoreEngine):
             df4 = fmap.get(sym)
             if df4 is None or df4.empty:
                 live_p = self.live_cache_dir / f"{sym}_4h_live.parquet"
-                hist_p = CACHE_4H_DIR / f"{sym}_4h.parquet"
+                hist_p = _resolve_hg_4h(sym)
                 df4 = _safe_read_parquet(live_p, unlink_corrupt=True)
                 hist_tail = _safe_read_parquet(hist_p).tail(260) if df4.empty or len(df4) < 120 else pd.DataFrame()
                 if df4.empty:

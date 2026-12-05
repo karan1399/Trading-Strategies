@@ -49,6 +49,7 @@ from exchange_feed.backtesting.oi_vwap_sweep_research import attach_causal_oi_vw
 from exchange_feed.backtesting.portfolio_engine import _load_funding_arrays, load_asset_tfs_cached
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR
 from exchange_feed.data_pipeline.dump_26_prop_universe import SPECS_26_PATH, UNIVERSE_26
+from historical_data.paths import portfolio_dir, report_path
 from strategies.core.fp_features import build_fp_context
 from strategies.core.indicators import adx_arr, ema_arr, rolling_std_arr, sma_arr, wilder_atr
 from strategies.delta_divergence import DeltaDivergenceStrategy
@@ -59,7 +60,7 @@ from strategies.of_initiative_breakout import OrderFlowInitiativeBreakoutStrateg
 from strategies.vwap_of_reclaim import VwapOrderFlowReclaimStrategy
 from strategies.zero_auction_reversal import ZeroAuctionReversalStrategy
 
-REPORT_JSON = DATA_DIR / "prop26_multi_asset_report.json"
+REPORT_JSON = report_path("prop26_multi_asset_report.json", DATA_DIR)
 ARTIFACT_PNG = Path(
     r"C:\Users\SIGMA\.gemini\antigravity\brain\4ed94c81-b1da-4868-8a7c-aec85386790d\prop26_multi_asset_dashboard.png"
 )
@@ -680,7 +681,7 @@ def _render_dashboard(results: list[dict[str, Any]]) -> None:
     plt.close(fig)
 
 
-ASSETS_DIR = DATA_DIR / "prop26_assets"
+ASSETS_DIR = portfolio_dir("prop26_assets", DATA_DIR)
 
 
 def run_all_26_prop(symbols_filter: set[str] | None = None, merge_only: bool = False) -> dict[str, Any]:

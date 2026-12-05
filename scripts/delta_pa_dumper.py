@@ -20,8 +20,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from historical_data.paths import DELTA_DIR, delta_catalog_path, delta_ohlc_path
+
 BASE_URL = "https://api.india.delta.exchange"
-OUT_DIR = Path(r"C:\Users\SIGMA\Documents\Trading-Strategies\historical_data\delta_exchange")
+OUT_DIR = DELTA_DIR
 HEADERS = {"User-Agent": "QuantResearch/1.0"}
 
 TF_SEC = {"1h": 3600, "4h": 14400, "1d": 86400}
@@ -137,9 +139,7 @@ def dump_one_symbol(prod: dict[str, Any], resolutions: tuple[str, ...] = ("4h", 
     counts: dict[str, int] = {}
     span_info: dict[str, str] = {}
     for res in resolutions:
-        sub_dir = OUT_DIR / f"ohlc_{res}"
-        sub_dir.mkdir(parents=True, exist_ok=True)
-        out_p = sub_dir / f"{sym}.parquet"
+        out_p = delta_ohlc_path(sym, res, OUT_DIR, for_write=True)
         df = fetch_paginated_candles(sym, res, floor_s, now_s)
         if not df.empty:
             pq.write_table(pa.Table.from_pandas(df, preserve_index=False), out_p, compression="zstd")
@@ -182,8 +182,10 @@ def run_dump(workers: int = 10, limit: int = 0) -> list[dict[str, Any]]:
                 print(f"[delta-dump] Progress {done}/{len(futs)} (4H valid={ok_4h})", flush=True)
 
     results.sort(key=lambda x: x["turnover_usd"], reverse=True)
-    (OUT_DIR / "delta_products_catalog.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-    pd.DataFrame(results).to_csv(OUT_DIR / "catalog_summary.csv", index=False)
+    delta_catalog_path("delta_products_catalog.json", OUT_DIR, for_write=True).write_text(
+        json.dumps(results, indent=2), encoding="utf-8"
+    )
+    pd.DataFrame(results).to_csv(delta_catalog_path("catalog_summary.csv", OUT_DIR, for_write=True), index=False)
     print(f"[delta-dump] COMPLETE: {len(results)} futures cataloged; 4H non-empty={sum(1 for r in results if r['bars_4h']>0)}; 1H non-empty={sum(1 for r in results if r['bars_1h']>0)}", flush=True)
     return results
 

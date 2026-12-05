@@ -22,20 +22,22 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from exchange_feed.data_pipeline.binance_dumper import DATA_DIR, compute_adaptive_tick_bucket
+from historical_data.paths import agg_tail_path, backfill_status_path
 
-STATUS_PATH = DATA_DIR / "backfill_status.json"
+STATUS_PATH = backfill_status_path("backfill_status.json", DATA_DIR)
 VISION_BASE = "https://data.binance.vision/data/futures/um/daily/aggTrades"
 
 
 def _write_status(status: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    STATUS_PATH.write_text(json.dumps(status, indent=2), encoding="utf-8")
+    p = backfill_status_path("backfill_status.json", DATA_DIR, for_write=True)
+    p.write_text(json.dumps(status, indent=2), encoding="utf-8")
 
 
 def read_backfill_status() -> dict:
-    if STATUS_PATH.is_file():
+    p = backfill_status_path("backfill_status.json", DATA_DIR)
+    if p.is_file():
         try:
-            return json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+            return json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {"days_done": 0, "days_target": 365, "running": False, "last_day": None}
@@ -119,12 +121,13 @@ def aggregate_day_zip(symbol: str, date_str: str, tick_bucket: float | None = No
 def run_backfill(symbol: str = "BTCUSDT", days: int = 365, tick_bucket: float | None = None) -> None:
     """Continuously backfill up to `days` days newest-first into <symbol>_agg_footprint.parquet."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = DATA_DIR / f"{symbol}_agg_footprint.parquet"
+    out_path = agg_tail_path(symbol, DATA_DIR, for_write=True)
+    read_src = agg_tail_path(symbol, DATA_DIR)
 
     today_utc = datetime.now(timezone.utc).date()
     existing_days: set[str] = set()
-    if out_path.is_file():
-        t0 = pq.read_table(out_path, columns=["bar_1m"]).to_pandas()
+    if read_src.is_file():
+        t0 = pq.read_table(read_src, columns=["bar_1m"]).to_pandas()
         if not t0.empty:
             existing_days = set(pd.to_datetime(t0["bar_1m"], unit="s", utc=True).dt.strftime("%Y-%m-%d").unique())
 

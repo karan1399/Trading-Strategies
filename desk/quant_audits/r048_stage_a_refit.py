@@ -13,6 +13,7 @@ import pandas as pd
 
 from desk.quant_audits.r047_review import load_bars, offline_oi
 from exchange_feed.backtesting import strategy_26_5k_optimizer as optimizer
+from historical_data.paths import m1_ohlc_path, metrics_full_path, orderflow_tf_path
 
 
 def refit_one(inputs):
@@ -24,8 +25,12 @@ def refit_one(inputs):
     with redirect_stdout(sys.stderr):
         after = optimizer._optimize_asset_all26(symbol, spec, optimizer.discover_chart_strategies(),
                                                 force=True, output_dir=directory)
-    sources = [*(optimizer.DATA_DIR / "cache" / f"{symbol}_{tf}.parquet" for tf in ("2h", "4h", "m1")),
-               optimizer.DATA_DIR / f"{symbol}_metrics_5m_full.parquet"]
+    sources = [
+        orderflow_tf_path(symbol, "2H", optimizer.DATA_DIR),
+        orderflow_tf_path(symbol, "4H", optimizer.DATA_DIR),
+        m1_ohlc_path(symbol, optimizer.DATA_DIR),
+        metrics_full_path(symbol, optimizer.DATA_DIR),
+    ]
     hashes = {}
     for source in sources:
         if source.exists():

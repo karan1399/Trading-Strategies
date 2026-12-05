@@ -19,6 +19,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from historical_data.paths import agg_tail_path
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 FAPI_AGG_URL = "https://fapi.binance.com/fapi/v1/aggTrades"
 
@@ -137,9 +139,10 @@ def dump_binance_footprint(
     max_requests: int = 120,
     tick_bucket: float | None = None,
 ) -> Path:
-    """Dump Binance aggTrades footprint parquet to exchange_feed/data/."""
+    """Dump Binance aggTrades footprint parquet to canonical daily_tail store."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = DATA_DIR / f"{symbol}_agg_footprint.parquet"
+    out_path = agg_tail_path(symbol, DATA_DIR, for_write=True)
+    legacy_path = agg_tail_path(symbol, DATA_DIR, for_write=False)
     df = fetch_agg_trades(
         symbol=symbol,
         hours=hours,
@@ -150,8 +153,9 @@ def dump_binance_footprint(
         raise RuntimeError(f"No aggTrades returned from Binance for {symbol}")
 
     # Merge with existing parquet if present so history accumulates cleanly
-    if out_path.is_file():
-        old = pq.read_table(out_path).to_pandas()
+    read_src = out_path if out_path.is_file() else (legacy_path if legacy_path.is_file() else None)
+    if read_src is not None:
+        old = pq.read_table(read_src).to_pandas()
         if not old.empty:
             df = (
                 pd.concat([old, df], ignore_index=True)
