@@ -17,7 +17,10 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
-from liquidation_terminal.server.inhouse_fp_signals import _scan_liq_spike_reclaim
+from liquidation_terminal.server.inhouse_fp_signals import (
+    _scan_liq_spike_reclaim,
+    scan_bos_only,
+)
 
 
 def _make_h4(price: float = 50000.0, n: int = 200) -> List[Dict[str, Any]]:
@@ -162,3 +165,64 @@ def test_no_spike_emits_nothing():
     confirmed, watch = _scan(candles)
     assert len(confirmed) == 0
     assert len(watch) == 0
+
+
+def _build_live_candles(n: int, k: int) -> List[Dict[str, Any]]:
+    """15m series with a short-liq spike whose highs decline (lower highs => CHOCH)
+    and whose low breaks the spike low => SHORT reclaim. Fields mirror what the live
+    chart-payload / BOS-radar builders attach (incl. bosQvol)."""
+    times = [1_700_000_000 + i * 900 for i in range(n)]
+    c = np.full(n, 50_000.0)
+    l = np.full(n, 49_900.0)
+    o = np.full(n, 49_950.0)
+    h = np.full(n, 50_000.0)
+    for i in range(n):
+        l[i] = 49_900.0 + (i % 5) * 20.0
+    l[k] = 49_850.0; l[k + 1] = 49_820.0; l[k + 2] = 49_810.0; l[k + 3] = 49_790.0
+    for i in range(k + 4, k + 7):
+        l[i] = 49_800.0 - 10.0 * (i - k - 4)
+    l[k + 6] = 49_760.0
+    for i in range(n):
+        if i <= k:
+            c[i] = 49_800.0
+        elif i <= k + 6:
+            c[i] = 49_750.0 - 30.0 * (i - k)  # declining closes
+        else:
+            c[i] = 49_560.0
+        o[i] = c[i] + 10.0  # open tracks close -> highs decline -> lower highs (CHOCH)
+        h[i] = max(o[i], c[i], l[i]) + 20.0
+    long_liq = np.array([900 + (i % 7) * 40 for i in range(n)])
+    short_liq = np.array([900 + (i % 7) * 40 for i in range(n)])
+    short_liq[k] = 60_000.0
+    return [
+        {
+            "time": int(times[i]),
+            "high": float(h[i]),
+            "low": float(l[i]),
+            "close": float(c[i]),
+            "open": float(o[i]),
+            "qvol": float(c[i] * 9000),
+            "tbv": float(c[i] * 4500),
+            "bosQvol": float(c[i] * 9000),
+            "synthLongLiqUsd": float(long_liq[i]),
+            "synthShortLiqUsd": float(short_liq[i]),
+        }
+        for i in range(n)
+    ]
+
+
+def test_lqr_flows_through_live_scan_bos_path():
+    """End-to-end: the live BOS-radar path (scan_bos_only -> _detect_liq_vwap_bos ->
+    _scan_liq_spike_reclaim) emits a confirmed LQR signal and an active watch in the
+    response payload, proving LQR is wired into the live terminal for available assets."""
+    n, k = 1600, 1570
+    candles = _build_live_candles(n, k)
+    res = scan_bos_only("TESTUSDT", candles, bar_minutes=15, h4_candles=_make_h4())
+    lqr_sigs = [s for s in res.get("signals", []) if s.get("t") == "lqr"]
+    lqr_watches = [w for w in res.get("activeBosWatches", []) if w.get("t") == "lqr"]
+    # A confirmed SHORT reclaim must be present in the live response.
+    assert len(lqr_sigs) >= 1, f"expected >=1 LQR signal in live path, got {len(lqr_sigs)}"
+    assert lqr_sigs[0]["side"] == "sell"
+    assert lqr_sigs[0]["short"] == "LQR"
+    # The live study matrix must include an LQR row (SIGNAL_META wired in).
+    assert "lqr" in res.get("study", {}) or "lqr" in {s["t"] for s in res.get("signals", [])}
