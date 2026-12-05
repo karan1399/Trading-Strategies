@@ -459,7 +459,7 @@ export const App: React.FC = () => {
 
   return (
     <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`}>
-      {!s.zenMode && <><WorkspaceHeader /><MarketOverview /></>}
+      {!s.zenMode && <><WorkspaceHeader /><MarketOverview hoverHud={hoverHud} /></>}
       <div className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}>
         <main className="chart-panel" aria-label="Market chart workspace">
           <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} onShowTradeSignals={showTradeSignals} />
@@ -472,6 +472,14 @@ export const App: React.FC = () => {
                 <span className="truncate text-[#eef4ff]" dangerouslySetInnerHTML={{ __html: hoverHud.ohlcHtml }} />
               ) : (
                 <span className="truncate text-[#9db0d1]">{s.customHudText || defaultHudSummary}</span>
+              )}
+              {hoverHud?.liqZ != null && (
+                <span
+                  className={`hud-chip ${Math.abs(hoverHud.liqZ.z) >= 2 ? (hoverHud.liqZ.z >= 0 ? "text-[#ff3b6b] border-[#ff3b6b]/30" : "text-[#00e5a8] border-[#00e5a8]/30") : Math.abs(hoverHud.liqZ.z) >= 1 ? "text-amber-200 border-amber-400/35" : "text-[#9db0d1] border-[#9db0d1]/30"}`}
+                  title={`Liquidation Z-Score: ${hoverHud.liqZ.z >= 0 ? "+" : ""}${hoverHud.liqZ.z.toFixed(2)}σ over ${hoverHud.liqZ.window} prior bars · ${fmtUsd(hoverHud.liqZ.cur)} total liquidation`}
+                >
+                  LiqZ {hoverHud.liqZ.z >= 0 ? "+" : ""}{hoverHud.liqZ.z.toFixed(2)}σ
+                </span>
               )}
               {hoverHud?.fpSummary && (
                 <div className="hidden md:inline-flex items-center gap-1 flex-wrap">

@@ -16,6 +16,7 @@ import {
 } from "../utils/formatters";
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
+import { computeLiqZScore, computeLiqZSeries, LiqZResult } from "../utils/liqZScore";
 
 declare const LightweightCharts: any;
 
@@ -107,6 +108,10 @@ export interface HoverHudPayload {
   ohlcHtml?: string;
   subLiqText?: string;
   fpSummary?: HoverFpSummary | null;
+  /** Index of the hovered candle within data.candles, or null when not hovering. */
+  hoverIdx?: number | null;
+  /** Liquidation Z-Score of the hovered candle (96-bar rolling window). */
+  liqZ?: LiqZResult | null;
 }
 
 export interface ChartController {
@@ -190,6 +195,25 @@ export function mountLegendCharts(
   const vwapLower2Series = mainChart.addLineSeries({
     color: "rgba(34, 197, 94, 0.68)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
   });
+
+  // Liquidation Z-Score histogram overlay on the main chart (bottom strip).
+  // Overlay price scale keeps it out of the price axis; color-coded by sign.
+  const liqZSeries = mainChart.addHistogramSeries({
+    priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+    priceScaleId: "liqZ",
+    lastValueVisible: false,
+    priceLineVisible: false,
+    priceLineStyle: 2,
+  });
+  mainChart.priceScale("liqZ").applyOptions({
+    visible: true, autoScale: false, minimumWidth: 84, borderColor: borderCol,
+    scaleMargins: { top: 0.86, bottom: 0.02 },
+    maximumPrice: 6, minimumPrice: -6,
+  });
+  // ±2σ reference lines on the Z-score strip
+  liqZSeries.createPriceLine({ price: 2, color: "rgba(255,59,107,0.35)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "+2σ" });
+  liqZSeries.createPriceLine({ price: -2, color: "rgba(0,229,168,0.35)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "-2σ" });
+  liqZSeries.createPriceLine({ price: 0, color: "rgba(148,163,184,0.28)", lineWidth: 1, lineStyle: 1, axisLabelVisible: false, title: "0" });
 
   const sweptLongSeries = subChart.addHistogramSeries({ color: "#00e5a8", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
   const sweptShortSeries = subChart.addHistogramSeries({ color: "#fb923c", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
@@ -1632,6 +1656,8 @@ export function mountLegendCharts(
     vwapLowerSeries.applyOptions({ visible: s.showVwap });
     vwapUpper2Series.applyOptions({ visible: s.showVwap });
     vwapLower2Series.applyOptions({ visible: s.showVwap });
+    liqZSeries.applyOptions({ visible: s.showLiqZ });
+    mainChart.priceScale("liqZ").applyOptions({ visible: s.showLiqZ });
     if (s.data) applySubPaneData(s.data);
   }
 
@@ -1692,6 +1718,13 @@ export function mountLegendCharts(
       vwapLowerSeries.setData(vw.lower1);
       vwapUpper2Series.setData(vw.upper2);
       vwapLower2Series.setData(vw.lower2);
+      // Liquidation Z-Score overlay strip (96-bar rolling window)
+      const zSeries = computeLiqZSeries(d.candles, 96);
+      liqZSeries.setData(zSeries.map((z) => ({
+        time: z.time,
+        value: z.z,
+        color: z.z >= 2 ? "rgba(255,59,107,0.85)" : z.z <= -2 ? "rgba(0,229,168,0.85)" : z.z >= 1 ? "rgba(251,146,60,0.7)" : z.z <= -1 ? "rgba(34,197,94,0.7)" : "rgba(148,163,184,0.4)",
+      })));
       useTerminalStore.setState({
         lastEma89: e89.length ? e89[e89.length - 1].value : null,
         lastEma233: e233.length ? e233[e233.length - 1].value : null,
@@ -1873,6 +1906,8 @@ export function mountLegendCharts(
     let ohlcHtml: string | undefined;
     let subLiqText: string | undefined;
     let fpSummary: HoverFpSummary | null = null;
+    let hoverIdx: number | null = null;
+    let liqZ: LiqZResult | null = null;
     if (time) {
       const bar = param.seriesData?.get(candleSeries) || d.candles.find((c: any) => c.time === time);
       const fpB = s.fpData?.bars?.[String(time)];
@@ -1915,9 +1950,11 @@ export function mountLegendCharts(
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
         subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}`;
+        hoverIdx = d.candles.findIndex((c: any) => c.time === time);
+        liqZ = computeLiqZScore(d.candles, hoverIdx);
       }
     }
-    onCrosshairHud({ ohlcHtml, subLiqText, fpSummary });
+    onCrosshairHud({ ohlcHtml, subLiqText, fpSummary, hoverIdx, liqZ });
   });
 
   mainChart.subscribeClick((param: any) => {
