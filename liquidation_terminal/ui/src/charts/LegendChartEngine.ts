@@ -196,24 +196,10 @@ export function mountLegendCharts(
     color: "rgba(34, 197, 94, 0.68)", lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
   });
 
-  // Liquidation Z-Score histogram overlay on the main chart (bottom strip).
-  // Overlay price scale keeps it out of the price axis; color-coded by sign.
-  const liqZSeries = mainChart.addHistogramSeries({
-    priceFormat: { type: "price", precision: 2, minMove: 0.01 },
-    priceScaleId: "liqZ",
-    lastValueVisible: false,
-    priceLineVisible: false,
-    priceLineStyle: 2,
-  });
-  mainChart.priceScale("liqZ").applyOptions({
-    visible: true, autoScale: false, minimumWidth: 84, borderColor: borderCol,
-    scaleMargins: { top: 0.86, bottom: 0.02 },
-    maximumPrice: 6, minimumPrice: -6,
-  });
-  // ±2σ reference lines on the Z-score strip
-  liqZSeries.createPriceLine({ price: 2, color: "rgba(255,59,107,0.35)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "+2σ" });
-  liqZSeries.createPriceLine({ price: -2, color: "rgba(0,229,168,0.35)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "-2σ" });
-  liqZSeries.createPriceLine({ price: 0, color: "rgba(148,163,184,0.28)", lineWidth: 1, lineStyle: 1, axisLabelVisible: false, title: "0" });
+  // Liquidation Z-Score strip is rendered as a Canvas2D overlay at the bottom of
+  // the main chart (see LiqZStripPrimitive). It must NOT be a real price
+  // scale: a custom priceScaleId creates an overlay price scale whose axis and
+  // minimumWidth displace the main price axis and time-scale right offset.
 
   const sweptLongSeries = subChart.addHistogramSeries({ color: "#00e5a8", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
   const sweptShortSeries = subChart.addHistogramSeries({ color: "#fb923c", priceFormat: { type: "volume" }, priceScaleId: "liq", lastValueVisible: false, priceLineVisible: false });
@@ -229,6 +215,8 @@ export function mountLegendCharts(
 
   let colHeatMap = new Map<number, [number, number][]>();
   let tsToIdx = new Map<number, number>();
+  /** Liquidation Z-Score series (time + z) rendered as the bottom Canvas2D overlay strip. */
+  let liqZData: { time: number; z: number }[] = [];
   const enginePriceLines: any[] = [];
   let syncingRange = false;
   let fpPanTimer = 0;
@@ -1429,7 +1417,80 @@ export function mountLegendCharts(
     }
   }
 
+  // Liquidation Z-Score strip — pure Canvas2D overlay drawn above the candles
+  // in the bottom band. Deliberately NOT a price scale: a custom priceScaleId
+  // would create an overlay price scale whose axis and minimumWidth displace
+  // the main price axis and the time-scale right offset (gaps / missing axis).
+  class LiqZStripPrimitive {
+    _chart: any = null;
+    attached({ chart }: any) { this._chart = chart; }
+    paneViews() {
+      const self = this;
+      return [{
+        zOrder() { return "top"; },
+        renderer() {
+          return {
+            draw(target: any) {
+              const s = useTerminalStore.getState();
+              if (!s.showLiqZ || !liqZData.length || !self._chart) return;
+              target.useMediaCoordinateSpace((scope: any) => {
+                const ctx: CanvasRenderingContext2D = scope.context;
+                const W: number = scope.mediaSize.width;
+                const H: number = scope.mediaSize.height;
+                const tsApi = self._chart.timeScale();
+                const stripH = Math.max(12, Math.min(22, Math.round(H * 0.13)));
+                const stripTop = H - stripH;
+                const zeroY = stripTop + stripH * 0.5;
+                const pxPerZ = (stripH * 0.5 - 3) / 4;
+                ctx.save();
+                ctx.fillStyle = "rgba(11, 14, 23, 0.78)";
+                ctx.fillRect(0, stripTop, W, stripH);
+                // ±2σ reference lines + zero baseline
+                for (const rz of [-2, 0, 2]) {
+                  const ry = zeroY - rz * pxPerZ;
+                  ctx.strokeStyle =
+                    rz === 0 ? "rgba(148,163,184,0.32)" : rz > 0 ? "rgba(255,59,107,0.45)" : "rgba(0,229,168,0.45)";
+                  ctx.lineWidth = 1;
+                  ctx.setLineDash(rz === 0 ? [] : [3, 3]);
+                  ctx.beginPath();
+                  ctx.moveTo(0, ry);
+                  ctx.lineTo(W, ry);
+                  ctx.stroke();
+                  ctx.setLineDash([]);
+                }
+                // histogram bars (sign-colored by |z|)
+                const visZ = tsApi.getVisibleLogicalRange();
+                const zBarW = Math.max(2, tsApi.width() / Math.max(6, visZ ? visZ.to - visZ.from : 140));
+                for (const z of liqZData) {
+                  const x = tsApi.timeToCoordinate(z.time);
+                  if (x === null || x < -zBarW || x > W + zBarW) continue;
+                  const h = Math.min(Math.abs(z.z) * pxPerZ, stripH * 0.5 - 3);
+                  if (h <= 0) continue;
+                  ctx.fillStyle =
+                    z.z >= 2 ? "rgba(255,59,107,0.85)"
+                      : z.z <= -2 ? "rgba(0,229,168,0.85)"
+                        : z.z >= 1 ? "rgba(251,146,60,0.7)"
+                          : z.z <= -1 ? "rgba(34,197,94,0.7)"
+                            : "rgba(148,163,184,0.45)";
+                  const top = z.z >= 0 ? zeroY - h : zeroY;
+                  ctx.fillRect(x - zBarW * 0.35, top, Math.max(1.5, zBarW * 0.7), h);
+                }
+                // strip label
+                ctx.fillStyle = "rgba(148,163,184,0.75)";
+                ctx.font = "600 9.5px \"JetBrains Mono\", ui-monospace, monospace";
+                ctx.textBaseline = "bottom";
+                ctx.fillText("LiqZ ±2σ", Math.max(4, W - 62), stripTop - 2);
+                ctx.restore();
+              });
+            },
+          };
+        },
+      }];
+    }
+  }
+
   candleSeries.attachPrimitive(new DeepChartsOverlayPrimitive());
+  candleSeries.attachPrimitive(new LiqZStripPrimitive());
 
   function resetAllScales(fitTime = false) {
     mainChart.priceScale("right").applyOptions({ autoScale: true, mode: 0 });
@@ -1656,8 +1717,6 @@ export function mountLegendCharts(
     vwapLowerSeries.applyOptions({ visible: s.showVwap });
     vwapUpper2Series.applyOptions({ visible: s.showVwap });
     vwapLower2Series.applyOptions({ visible: s.showVwap });
-    liqZSeries.applyOptions({ visible: s.showLiqZ });
-    mainChart.priceScale("liqZ").applyOptions({ visible: s.showLiqZ });
     if (s.data) applySubPaneData(s.data);
   }
 
@@ -1720,11 +1779,7 @@ export function mountLegendCharts(
       vwapLower2Series.setData(vw.lower2);
       // Liquidation Z-Score overlay strip (96-bar rolling window)
       const zSeries = computeLiqZSeries(d.candles, 96);
-      liqZSeries.setData(zSeries.map((z) => ({
-        time: z.time,
-        value: z.z,
-        color: z.z >= 2 ? "rgba(255,59,107,0.85)" : z.z <= -2 ? "rgba(0,229,168,0.85)" : z.z >= 1 ? "rgba(251,146,60,0.7)" : z.z <= -1 ? "rgba(34,197,94,0.7)" : "rgba(148,163,184,0.4)",
-      })));
+      liqZData = zSeries.map((z) => ({ time: z.time, z: z.z }));
       useTerminalStore.setState({
         lastEma89: e89.length ? e89[e89.length - 1].value : null,
         lastEma233: e233.length ? e233[e233.length - 1].value : null,
