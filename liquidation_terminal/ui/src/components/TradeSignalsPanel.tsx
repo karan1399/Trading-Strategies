@@ -14,7 +14,7 @@ function formatUtc(seconds: number) {
   return `${utcTime.format(seconds * 1000)} UTC`;
 }
 
-export function TradeSignalsPanel({
+export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   onInspect,
   onInspectWatch,
 }: {
@@ -164,4 +164,4 @@ export function TradeSignalsPanel({
       </div>
     </section>
   );
-}
+});

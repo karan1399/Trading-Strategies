@@ -132,7 +132,8 @@ function SortableTable<T extends object>({
   );
 }
 
-export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
+export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(props: Props) {
+  const { chartCtrl } = props;
   const s = useTerminalStore(useShallow((state) => ({
     clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
     drawerTall: state.drawerTall, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
@@ -996,4 +997,4 @@ export const BottomAnalyticsDrawer: React.FC<Props> = ({ chartCtrl }) => {
       </motion.section>
     </AnimatePresence>
   );
-};
+});

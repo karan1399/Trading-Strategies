@@ -20,7 +20,8 @@ interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
 }
 
-export const LeftToolRail: React.FC<Props> = ({ chartCtrl }) => {
+export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
+  const { chartCtrl } = props;
   const s = useTerminalStore();
 
   return (
@@ -141,4 +142,4 @@ export const LeftToolRail: React.FC<Props> = ({ chartCtrl }) => {
       </div>
     </aside>
   );
-};
+});

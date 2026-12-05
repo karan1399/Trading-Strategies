@@ -53,7 +53,8 @@ function regimeBadgeStyle(regime: string, remSec: number): { cls: string; label:
   }
 }
 
-export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
+export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props) {
+  const { chartCtrl } = props;
   const s = useTerminalStore();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [notifPerm, setNotifPerm] = useState<string>(() =>
@@ -511,4 +512,4 @@ export const SweepRadarPanel: React.FC<Props> = ({ chartCtrl }) => {
       </div>
     </div>
   );
-};
+});

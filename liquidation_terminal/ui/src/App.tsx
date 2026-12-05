@@ -263,7 +263,7 @@ export const App: React.FC = () => {
       const curState = useTerminalStore.getState();
       setCandleCd(formatCandleCountdown(curState.tf, nowMs));
       syncAxisCdPos();
-    }, 250);
+    }, 1000);
 
     return () => {
       window.clearInterval(flowTimer);

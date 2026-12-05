@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowDownRight, ArrowUpRight, CandlestickChart, ChevronDown, Layers,
   Maximize2, PanelRight, Radio, RefreshCw, Search, SlidersHorizontal, ZoomIn,
@@ -148,6 +148,30 @@ export function MarketOverview() {
   const stats = s.data?.behaviorStats;
   const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
+  // Liquidation Z-Score: current candle's total liquidation USD (long+short)
+  // standardized against the trailing 96-candle rolling window.
+  // z = (x_t - mean(96 prior)) / std(96 prior); |z| > 2 = extreme liquidation spike.
+  const liqZ = useMemo(() => {
+    const candles = s.data?.candles;
+    if (!candles || candles.length < 2) return null;
+    const win = 96;
+    const start = Math.max(0, candles.length - win);
+    const totals: number[] = [];
+    for (let i = start; i < candles.length; i++) {
+      const c = candles[i];
+      totals.push(Number(c?.synthLongLiqUsd || 0) + Number(c?.synthShortLiqUsd || 0));
+    }
+    const cur = totals[totals.length - 1];
+    if (cur <= 0) return { z: 0, cur, window: win };
+    const arr = totals.slice(0, -1); // trailing window EXCLUDING current candle
+    if (arr.length < 5) return { z: 0, cur, window: win };
+    const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+    const variance = arr.reduce((a, b) => a + (b - mean) ** 2, 0) / arr.length;
+    const std = Math.sqrt(variance);
+    const z = std > 1e-9 ? (cur - mean) / std : 0;
+    return { z, cur, window: win };
+  }, [s.data]);
+
   return (
     <section className="market-overview" aria-label="Market overview">
       <div className="market-identity">
@@ -168,6 +192,12 @@ export function MarketOverview() {
         <Metric label="Open interest" value={showUsd(s.liveStats?.liveOiUsd)} detail={s.domSnapshot ? `Book skew ${s.domSnapshot.imbalancePct}%` : undefined} />
         <Metric label="Long liquidation est." value={showUsd(overview?.longs)} tone="tone-down" detail={stats ? `${stats.by_side?.long?.active ?? 0} active levels` : undefined} />
         <Metric label="Short liquidation est." value={showUsd(overview?.shorts)} tone="tone-up" detail={stats ? `${stats.by_side?.short?.active ?? 0} active levels` : undefined} />
+        <Metric
+          label="Liquidation Z-Score"
+          value={liqZ == null ? "—" : `${liqZ.z >= 0 ? "+" : ""}${liqZ.z.toFixed(2)}σ`}
+          tone={liqZ != null && Math.abs(liqZ.z) >= 2 ? (liqZ.z >= 0 ? "tone-down" : "tone-up") : liqZ != null && Math.abs(liqZ.z) >= 1 ? "tone-warm" : "muted"}
+          detail={liqZ == null ? undefined : `Roll ${liqZ.window} · ${fmtUsd(liqZ.cur)}`}
+        />
         <Metric label={fx ? "FX policy carry" : "Funding rate"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
           detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)} σ carry / vol`) : fundingClock ? `Reset ${fundingClock}` : undefined} />
         <Metric label="Live delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
@@ -308,6 +338,13 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
             {settingsOpen && <ChartStatistics />}
             <div className="settings-footer">
               <button id="autoScaleBtn" className="shell-button" onClick={() => chartCtrl.current?.resetAllScales(true)}><Layers size={14} /> Fit chart</button>
+              <button id="saveLayoutBtn" className="shell-button" onClick={(event) => {
+                useTerminalStore.getState().saveLayout();
+                const btn = event.currentTarget as HTMLButtonElement;
+                const orig = btn.textContent;
+                btn.textContent = "✓ Saved";
+                window.setTimeout(() => { btn.textContent = orig; }, 1400);
+              }} title="Persist current settings layout to localStorage"><SlidersHorizontal size={14} /> Save layout</button>
               <button id="zoomFpBtn" className="shell-button" onClick={(event) => {
                 setChartType("footprint");
                 if (!s.zenMode) chart.toggleFlag("zenMode");

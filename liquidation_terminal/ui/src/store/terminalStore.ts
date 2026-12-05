@@ -29,6 +29,56 @@ import type { TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
 const DISMISSED_SPIKE_KEY = "liquidationSpikeDismissed.v1";
 
+// Persisted layout / settings snapshot — saved via the "Save layout" button in
+// Settings, restored on startup so a tuned workspace survives reloads.
+const LAYOUT_KEY = "terminalLayout.v1";
+
+export interface LayoutSnapshot {
+  sym: string;
+  tf: string;
+  win: string;
+  model: number;
+  mode: "coin" | "pair";
+  lens: "both" | "walls" | "heat" | "bands";
+  sensitivity: "low" | "med" | "high";
+  heatPalette: "deepcharts" | "neon" | "classic";
+  chartLabels: "compact" | "detailed";
+  chartType: "candles" | "footprint" | "fp_liq";
+  fpClusterMode: FpClusterMode;
+  fpTickMult: FpTickMult;
+  fpShowVa: boolean;
+  fpShowImb: boolean;
+  fpShowFooterStats: boolean;
+  subMode: "all" | "liqs" | "wt" | "oicvd" | "off";
+  showProfile: boolean;
+  showKeyLevels: boolean;
+  showSignals: boolean;
+  showIcebergs: boolean;
+  showWhaleOrders: boolean;
+  showSweepTimers: boolean;
+  showVwap: boolean;
+  showGex: boolean;
+  showEmaRibbon: boolean;
+  showFpDrawer: boolean;
+  zenMode: boolean;
+}
+
+function readLayout(): Partial<LayoutSnapshot> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}");
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+// Merge a saved layout snapshot over the defaults so a tuned workspace restores.
+const _savedLayout = typeof localStorage !== "undefined" ? readLayout() : {};
+function layoutDefault<T>(def: T, key: keyof LayoutSnapshot): T {
+  const v = _savedLayout[key] as T | undefined;
+  return v === undefined ? def : v;
+}
+
 export function readDismissedTradeSpikes(): Set<string> {
   try {
     const raw = JSON.parse(localStorage.getItem(DISMISSED_SPIKE_KEY) || "[]");
@@ -239,6 +289,7 @@ export interface TerminalState {
   setDrawerTall: (tall: boolean) => void;
   setCommandOpen: (open: boolean) => void;
   setFilterState: (patch: Partial<TerminalState>) => void;
+  saveLayout: () => void;
 
   toggleSigType: (t: string) => void;
   pinLevel: (key: string, price: number, side: string, label: string, usd: number, tfs: string[]) => void;
@@ -272,35 +323,35 @@ function lsSet(k: string, v: string): void {
 }
 
 export const useTerminalStore = create<TerminalState>((set, get) => ({
-  sym: "SOL",
-  tf: "15m",
-  win: "7d",
-  model: 1,
-  mode: "coin",
-  lens: "walls",
-  sensitivity: "med",
-  heatPalette: "deepcharts",
-  chartLabels: lsGet("chartLabels", "compact") === "detailed" ? "detailed" : "compact",
-  chartType: "candles",
-  fpClusterMode: "bid_ask",
-  fpTickMult: 0,
+  sym: layoutDefault("BTC", "sym"),
+  tf: layoutDefault("15m", "tf"),
+  win: layoutDefault("7d", "win"),
+  model: layoutDefault(1, "model"),
+  mode: layoutDefault("coin", "mode"),
+  lens: layoutDefault("walls", "lens"),
+  sensitivity: layoutDefault("med", "sensitivity"),
+  heatPalette: layoutDefault("neon", "heatPalette"),
+  chartLabels: layoutDefault("compact", "chartLabels"),
+  chartType: layoutDefault("candles", "chartType"),
+  fpClusterMode: layoutDefault("bid_ask", "fpClusterMode"),
+  fpTickMult: layoutDefault(0, "fpTickMult"),
   fpImbRatio: 3.0,
-  fpShowVa: true,
-  fpShowImb: true,
-  fpShowFooterStats: true,
-  subMode: "all",
+  fpShowVa: layoutDefault(true, "fpShowVa"),
+  fpShowImb: layoutDefault(true, "fpShowImb"),
+  fpShowFooterStats: layoutDefault(true, "fpShowFooterStats"),
+  subMode: layoutDefault("all", "subMode"),
 
-  showProfile: true,
-  showKeyLevels: true,
-  showSignals: true,
-  showIcebergs: true,
-  showWhaleOrders: true,
-  showSweepTimers: true,
-  showVwap: true,
-  showGex: true,
-  showEmaRibbon: true,
-  showFpDrawer: true,
-  zenMode: false,
+  showProfile: layoutDefault(true, "showProfile"),
+  showKeyLevels: layoutDefault(true, "showKeyLevels"),
+  showSignals: layoutDefault(true, "showSignals"),
+  showIcebergs: layoutDefault(true, "showIcebergs"),
+  showWhaleOrders: layoutDefault(true, "showWhaleOrders"),
+  showSweepTimers: layoutDefault(true, "showSweepTimers"),
+  showVwap: layoutDefault(true, "showVwap"),
+  showGex: layoutDefault(true, "showGex"),
+  showEmaRibbon: layoutDefault(true, "showEmaRibbon"),
+  showFpDrawer: layoutDefault(true, "showFpDrawer"),
+  zenMode: layoutDefault(false, "zenMode"),
 
   sideTab: "liq",
   tradeSpikeSignals: [],
@@ -520,6 +571,23 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setDrawerTall: (drawerTall) => set({ drawerTall }),
   setCommandOpen: (commandOpen) => set({ commandOpen }),
   setFilterState: (patch) => set(patch),
+  saveLayout: () => {
+    const s = get();
+    const snap: LayoutSnapshot = {
+      sym: s.sym, tf: s.tf, win: s.win, model: s.model, mode: s.mode,
+      lens: s.lens, sensitivity: s.sensitivity, heatPalette: s.heatPalette,
+      chartLabels: s.chartLabels, chartType: s.chartType, fpClusterMode: s.fpClusterMode,
+      fpTickMult: s.fpTickMult, fpShowVa: s.fpShowVa, fpShowImb: s.fpShowImb,
+      fpShowFooterStats: s.fpShowFooterStats, subMode: s.subMode,
+      showProfile: s.showProfile, showKeyLevels: s.showKeyLevels, showSignals: s.showSignals,
+      showIcebergs: s.showIcebergs, showWhaleOrders: s.showWhaleOrders, showSweepTimers: s.showSweepTimers,
+      showVwap: s.showVwap, showGex: s.showGex, showEmaRibbon: s.showEmaRibbon,
+      showFpDrawer: s.showFpDrawer, zenMode: s.zenMode,
+    };
+    try {
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));
+    } catch {}
+  },
 
   toggleSigType: (t) => set((s) => {
     const has = s.enabledSigTypes.includes(t);
@@ -812,3 +880,34 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set({ ladderView: { modeLbl, subtitle, finNote, rows: combined } });
   },
 }));
+
+// Auto-persist the layout snapshot whenever any layout-relevant state changes,
+// so a tuned workspace survives reloads even without an explicit save.
+const _LAYOUT_KEYS: (keyof LayoutSnapshot)[] = [
+  "sym", "tf", "win", "model", "mode", "lens", "sensitivity", "heatPalette",
+  "chartLabels", "chartType", "fpClusterMode", "fpTickMult", "fpShowVa", "fpShowImb",
+  "fpShowFooterStats", "subMode", "showProfile", "showKeyLevels", "showSignals",
+  "showIcebergs", "showWhaleOrders", "showSweepTimers", "showVwap", "showGex",
+  "showEmaRibbon", "showFpDrawer", "zenMode",
+];
+useTerminalStore.subscribe((state, prev) => {
+  let changed = false;
+  for (const k of _LAYOUT_KEYS) {
+    if (state[k] !== prev[k]) { changed = true; break; }
+  }
+  if (!changed) return;
+  try {
+    const snap: LayoutSnapshot = {
+      sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode,
+      lens: state.lens, sensitivity: state.sensitivity, heatPalette: state.heatPalette,
+      chartLabels: state.chartLabels, chartType: state.chartType, fpClusterMode: state.fpClusterMode,
+      fpTickMult: state.fpTickMult, fpShowVa: state.fpShowVa, fpShowImb: state.fpShowImb,
+      fpShowFooterStats: state.fpShowFooterStats, subMode: state.subMode,
+      showProfile: state.showProfile, showKeyLevels: state.showKeyLevels, showSignals: state.showSignals,
+      showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
+      showVwap: state.showVwap, showGex: state.showGex, showEmaRibbon: state.showEmaRibbon,
+      showFpDrawer: state.showFpDrawer, zenMode: state.zenMode,
+    };
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));
+  } catch {}
+});

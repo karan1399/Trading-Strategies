@@ -73,7 +73,8 @@ function fmtSignedUsd(v: number | undefined | null): string {
   return `${n >= 0 ? "+" : "-"}${fmtUsd(Math.abs(n))}`;
 }
 
-export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch }) => {
+export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: Props) {
+  const { chartCtrl, onCloseMobile, onInspectTradeSignal, onInspectTradeWatch } = props;
   const s = useTerminalStore(useShallow((state) => ({
     pxDec: state.data?.priceDecimals, pxStep: state.data?.priceStep,
     bigDeepBanner: state.bigDeepBanner, bigIceBanner: state.bigIceBanner, bigLiqBanner: state.bigLiqBanner, bigLiqThreshUsd: state.bigLiqThreshUsd,
@@ -1471,4 +1472,4 @@ export const RightOrderFlowDock: React.FC<Props> = ({ chartCtrl, onCloseMobile, 
       </div>
     </aside>
   );
-};
+});
