@@ -221,6 +221,8 @@ export interface TerminalState {
   hitLevels: Record<string, HitLevelRecord>;
   hitToasts: HitToast[];
   replayBarIdx: number;
+  /** Candle index under the chart crosshair; -1 when no candle is hovered. Drives the hover Z-score. */
+  hoverIdx: number;
   customHudText: string | null;
 
   enabledSigTypes: string[];
@@ -419,6 +421,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   hitLevels: {},
   hitToasts: [],
   replayBarIdx: -1,
+  hoverIdx: -1,
   customHudText: null,
 
   enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb"],
@@ -505,6 +508,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       selectedWallIdx: -1,
       selectedSigIdx: -1,
       replayBarIdx: -1,
+      hoverIdx: -1,
       customHudText: null,
       selectedTradeSpikeId: null,
       selectedTradeWatch: null,

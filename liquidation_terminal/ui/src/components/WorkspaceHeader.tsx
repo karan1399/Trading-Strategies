@@ -11,6 +11,7 @@ import {
 import { TerminalState, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
+import { computeLiqZScore } from "../utils/liqZScore";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
@@ -128,6 +129,7 @@ export function MarketOverview() {
     sym: state.sym, tf: state.tf, data: state.data, livePrice: state.livePrice, liveStats: state.liveStats,
     liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
     nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
+    hoverIdx: state.hoverIdx,
   })));
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -148,29 +150,18 @@ export function MarketOverview() {
   const stats = s.data?.behaviorStats;
   const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
-  // Liquidation Z-Score: current candle's total liquidation USD (long+short)
-  // standardized against the trailing 96-candle rolling window.
+  // Liquidation Z-Score: the hovered candle's total liquidation USD (long+short)
+  // standardized against the trailing 96-candle rolling window (candles STRICTLY
+  // preceding it). Falls back to the last candle when nothing is hovered.
   // z = (x_t - mean(96 prior)) / std(96 prior); |z| > 2 = extreme liquidation spike.
   const liqZ = useMemo(() => {
     const candles = s.data?.candles;
     if (!candles || candles.length < 2) return null;
-    const win = 96;
-    const start = Math.max(0, candles.length - win);
-    const totals: number[] = [];
-    for (let i = start; i < candles.length; i++) {
-      const c = candles[i];
-      totals.push(Number(c?.synthLongLiqUsd || 0) + Number(c?.synthShortLiqUsd || 0));
-    }
-    const cur = totals[totals.length - 1];
-    if (cur <= 0) return { z: 0, cur, window: win };
-    const arr = totals.slice(0, -1); // trailing window EXCLUDING current candle
-    if (arr.length < 5) return { z: 0, cur, window: win };
-    const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
-    const variance = arr.reduce((a, b) => a + (b - mean) ** 2, 0) / arr.length;
-    const std = Math.sqrt(variance);
-    const z = std > 1e-9 ? (cur - mean) / std : 0;
-    return { z, cur, window: win };
-  }, [s.data]);
+    const targetIdx = s.hoverIdx >= 0 && s.hoverIdx < candles.length ? s.hoverIdx : candles.length - 1;
+    const r = computeLiqZScore(candles, targetIdx, 96);
+    if (!r) return null;
+    return { z: r.z, cur: r.cur, window: r.window };
+  }, [s.data, s.hoverIdx]);
 
   return (
     <section className="market-overview" aria-label="Market overview">
