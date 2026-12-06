@@ -749,8 +749,11 @@ def load_orderflow_bundle(model_path: str | Path = DEFAULT_ORDERFLOW_MODEL_PATH)
     cached = _ORDERFLOW_BUNDLE_CACHE.get(key)
     if cached is not None:
         return cached
-    with p.open("rb") as fh:
-        bundle = pickle.load(fh)
+    try:
+        with p.open("rb") as fh:
+            bundle = pickle.load(fh)
+    except (ModuleNotFoundError, ImportError):
+        return None
     _patch_sklearn_compat(bundle)
     if isinstance(bundle, dict):
         _ORDERFLOW_BUNDLE_CACHE[key] = bundle

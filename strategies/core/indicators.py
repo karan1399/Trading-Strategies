@@ -214,3 +214,19 @@ def rolling_min_prev(arr: np.ndarray, period: int) -> np.ndarray:
     for i in range(period, n):
         out[i] = float(np.min(arr[i - period : i]))
     return out
+
+
+def ema_last(c: np.ndarray, i: int, period: int) -> float:
+    """Strictly causal scalar EMA(period) evaluated at index `i` using only `c[:i+1]`."""
+    if i < 0 or i >= len(c) or period <= 0 or i + 1 < period:
+        return float("nan")
+    arr = ema_arr(c[: i + 1], period)
+    return float(arr[-1])
+
+
+def adx_last(h: np.ndarray, l: np.ndarray, c: np.ndarray, i: int, period: int = 14) -> float:
+    """Strictly causal scalar ADX(period) evaluated at index `i` using only `[:i+1]`."""
+    if i < 0 or i >= len(c) or period <= 0 or i + 1 < 2 * period:
+        return float("nan")
+    arr = adx_arr(h[: i + 1], l[: i + 1], c[: i + 1], period)
+    return float(arr[-1])

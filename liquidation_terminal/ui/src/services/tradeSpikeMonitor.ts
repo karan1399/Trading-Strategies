@@ -206,6 +206,7 @@ export function monitorTradeSpikes() {
 
   const pump = () => {
     if (lifecycle.signal.aborted || inFlight >= MAX_IN_FLIGHT) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const st = useTerminalStore.getState();
     // Yield browser HTTP/1.1 sockets while primary chart + panel waves are syncing.
     if (st.syncing) return;

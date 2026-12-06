@@ -52,6 +52,11 @@ import liquidation_terminal.server.inhouse_liq_engine as _liq_engine_mod  # noqa
 from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study, scan_bos_only  # noqa: E402
 from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders  # noqa: E402
 from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry  # noqa: E402
+from liquidation_terminal.server.inhouse_strategy_sleeves import (  # noqa: E402
+    peek_strategy_sleeves_summary,
+    scan_profitable_strategy_sleeves,
+    warm_strategy_sleeves_async,
+)
 from liquidation_terminal.engine.liq_fp_live_engine import CORE_UNIVERSE, DEFAULT_STATE_PATH  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 
@@ -281,6 +286,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "pnl_summary": db_snap.get("pnl_summary", {}),
         "trading_logs": db_snap.get("trading_logs", []),
         "replay_stats": state.get("replay_stats", {}),
+        "strategy_sleeves": peek_strategy_sleeves_summary() or state.get("strategy_sleeves") or {},
     }
 
 SYM_RE = re.compile(r"^[A-Za-z0-9]{1,15}$")
@@ -546,7 +552,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                                 sym, tf, base_bar_count=len(base_candles), fetch_external_h1=True, fetch_external_h4=True,
                             )
                         )
-                    return compute_signals_and_study(
+                    sig_res = compute_signals_and_study(
                         sym,
                         base_candles,
                         chart_p["barMinutes"],
@@ -554,6 +560,26 @@ class LiqHandler(BaseHTTPRequestHandler):
                         h1_candles=h1_c,
                         h4_candles=h4_c,
                     )
+                    try:
+                        if peek_strategy_sleeves_summary() is not None:
+                            sl_res = CACHE.get_or_build(
+                                ("strategy-sleeves", sym, 36),
+                                ttl_s=45.0,
+                                builder=lambda: scan_profitable_strategy_sleeves(sym, lookback_bars_4h=36),
+                                force=refresh,
+                            )
+                            sig_res = {
+                                **sig_res,
+                                "strategySleeves": {
+                                    "portfolioMeta": sl_res.get("portfolioMeta"),
+                                    "symbolTelemetry": sl_res.get("symbolTelemetry"),
+                                    "symbolCriteriaMatrix": sl_res.get("symbolCriteriaMatrix") or [],
+                                    "symbolSignals": [x for x in (sl_res.get("confirmedSignals") or []) if x.get("sym") == sl_res.get("sym")],
+                                },
+                            }
+                    except Exception:
+                        pass
+                    return sig_res
 
                 payload = CACHE.get_or_build(("sigs", sym, tf, win, model, mode), ttl_s=ttl, builder=_build_sigs, force=refresh)
                 self._send_json(200, payload)
@@ -949,6 +975,27 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/strategy-sleeves":
+            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
+            try:
+                lb4 = int(qs.get("lookback_bars", ["36"])[0])
+                if not 4 <= lb4 <= 240:
+                    raise ValueError("lookback_bars must be between 4 and 240")
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            try:
+                payload = CACHE.get_or_build(
+                    ("strategy-sleeves", sym, lb4),
+                    ttl_s=45.0,
+                    builder=lambda: scan_profitable_strategy_sleeves(sym, lookback_bars_4h=lb4),
+                    force=refresh,
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -1008,6 +1055,10 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     execution_control_enabled = True
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        warm_strategy_sleeves_async()
 
     def finish_request(self, request, client_address) -> None:
         import socket

@@ -47,7 +47,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 }) {
   const {
     sym, signals, watches, coverage, sound, setSound, replay,
-    sigData, bosRadar, liveKissWatches, liveKissSignals, data,
+    sigData, bosRadar, strategySleeves, liveKissWatches, liveKissSignals, data,
   } = useTerminalStore(useShallow((s) => ({
     sym: s.sym,
     signals: s.tradeSpikeSignals,
@@ -58,13 +58,15 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     replay: s.replayBarIdx >= 0,
     sigData: s.sigData,
     bosRadar: s.bosRadar,
+    strategySleeves: s.strategySleeves,
     liveKissWatches: s.liveKissWatches,
     liveKissSignals: s.liveKissSignals,
     data: s.data,
   })));
 
   const [marketOnly, setMarketOnly] = useState(false);
-  const [setupTab, setSetupTab] = useState<"all" | "krj" | "bos" | "spikes">("all");
+  const [setupTab, setSetupTab] = useState<"all" | "krj" | "bos" | "spikes" | "sleeves">("all");
+  const [sleeveView, setSleeveView] = useState<"signals" | "baskets" | "gates">("signals");
   const [sideFilter, setSideFilter] = useState<"all" | "buy" | "sell">("all");
   const [showRules, setShowRules] = useState(false);
 
@@ -144,12 +146,28 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const spikeTotalCount = scopedSpikeWatches.length + scopedSpikeRows.length;
   const totalCount = krjCount + bosCount + spikeTotalCount;
 
+  const scopedSleeveSignals = (strategySleeves?.confirmedSignals || []).filter(
+    (sg) => matchScope(sg.sym) && matchSide(sg.side),
+  );
+  const scopedSleeveWatches = (strategySleeves?.armedWatches || []).filter(
+    (w) => matchScope(w.sym) && matchSide(w.side),
+  );
+  const sleeveBaskets = strategySleeves?.crossSectionalBaskets || [];
+  const sleeveMatrix = strategySleeves?.symbolCriteriaMatrix || [];
+  const sleevesCount = scopedSleeveSignals.length + scopedSleeveWatches.length;
+
+  const jumpToMarketTf = (targetSym: string, targetTf?: string) => {
+    const st = useTerminalStore.getState();
+    if (targetSym && st.sym !== targetSym) st.setSym(targetSym);
+    if (targetTf && st.tf !== targetTf) st.setTf(targetTf);
+  };
+
   const visibleSetupWatches =
-    setupTab === "spikes"
+    setupTab === "spikes" || setupTab === "sleeves"
       ? []
       : scopedWatches.filter((w) => (setupTab === "all" ? true : setupTab === "krj" ? w.t === "krj" : w.t !== "krj"));
   const visibleSetupConfirmed =
-    setupTab === "spikes"
+    setupTab === "spikes" || setupTab === "sleeves"
       ? []
       : scopedConfirmed.filter((s) => (setupTab === "all" ? true : setupTab === "krj" ? s.t === "krj" : s.t !== "krj"));
   const showSpikesSection = setupTab === "all" || setupTab === "spikes";
@@ -259,6 +277,16 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           >
             Spikes <span className="trade-tab-count">{spikeTotalCount}</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={setupTab === "sleeves"}
+            className={`trade-setup-tab ${setupTab === "sleeves" ? "is-active" : ""}`}
+            onClick={() => setSetupTab("sleeves")}
+            title="12 Walk-Forward Validated 4H/1D Institutional Sleeves"
+          >
+            Sleeves <span className="trade-tab-count">{sleevesCount}</span>
+          </button>
         </div>
 
         {replay && <p className="trade-monitor-note">Replay open — live alerts muted.</p>}
@@ -274,12 +302,15 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             <p>
               <b>BOS / LQR / OFB:</b> 15m &amp; 1H Liquidation Squeeze/Reclaim + 1H 48-Bar Donchian Orderflow Breakout (≥1.35x vol, |CLV| ≥ 0.45, 5.5x 1H ATR Chandelier).
             </p>
+            <p>
+              <b>12 Institutional Sleeves (4H/1D):</b> Closed-candle only (`S04`, `S17`, `S19`, `S20`–`S28`) · Cold OOS PF 1.39 · 6Y Sharpe 2.44.
+            </p>
           </div>
         )}
       </div>
 
       {/* Opposite-Side Liquidation Suppression Z-Score gate card (long & short) */}
-      {(longNegZ || shortNegZ) && (
+      {setupTab !== "sleeves" && (longNegZ || shortNegZ) && (
         <div className="negate-z-card" aria-label="Negative liquidation Z-score gate">
           <div className="negate-z-head">
             <span><Gauge size={12} aria-hidden="true" /> Opposite-Side Liq Z Gate</span>
@@ -326,6 +357,200 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
       {/* SINGLE UNIFIED SCROLLABLE VIEWPORT */}
       <div className="trade-scroll-viewport" role="region" aria-label="Scrollable signals and watches">
+        {setupTab === "sleeves" && (
+          <div className="flex flex-col gap-1.5 px-1.5 py-1">
+            <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#0c1424] border border-[#1d2b44] text-[10px] text-[#9db0d1]">
+              <span className="font-semibold text-[#dbe7ff]">12 Sleeves · OOS PF 1.39 · Sharpe 2.44</span>
+              <div className="inline-flex items-center gap-1">
+                {([
+                  ["signals", `Signals (${scopedSleeveSignals.length})`],
+                  ["baskets", `Baskets (${sleeveBaskets.length})`],
+                  ["gates", `${sym} (${sleeveMatrix.length})`],
+                ] as const).map(([id, lbl]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSleeveView(id)}
+                    className={`sig-mini-pill ${sleeveView === id ? "is-on" : ""}`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {sleeveView === "signals" && (
+              <>
+                {scopedSleeveWatches.slice(0, 6).map((w) => (
+                  <button
+                    key={`slw:${w.strategyId}:${w.sym}:${w.barTs}`}
+                    type="button"
+                    className="trade-bos-card is-watch is-bos"
+                    onClick={() => jumpToMarketTf(w.sym, w.tf)}
+                  >
+                    <div className="sig-row-top">
+                      <div className="sig-sym-cluster">
+                        <span className="sig-sym">{w.sym}</span>
+                        <span className={`sig-dir-tag ${w.side === "buy" ? "is-up" : "is-down"}`}>
+                          {w.side === "buy" ? "ARMED LONG" : "ARMED SHORT"}
+                        </span>
+                        <span className="sig-mode-tag">{w.shortCode} · {w.tf.toUpperCase()}</span>
+                      </div>
+                      <span className="sig-grade-badge">{w.passedGates}/{w.totalGates}</span>
+                    </div>
+                    <div className="sig-swap-foot">
+                      <div className="sig-foot-rest">
+                        <span>{w.strategyName} · Need: {w.missingGate}</span>
+                      </div>
+                    </div>
+                  </button>
+                ))}
+
+                {scopedSleeveSignals.map((sg) => (
+                  <button
+                    key={sg.id}
+                    type="button"
+                    className="trade-bos-card is-bos"
+                    onClick={() => jumpToMarketTf(sg.sym, sg.tf)}
+                  >
+                    <div className="sig-row-top">
+                      <div className="sig-sym-cluster">
+                        <span className="sig-sym">{sg.sym}</span>
+                        <span className={`sig-dir-tag ${sg.side === "buy" ? "is-up" : "is-down"}`}>
+                          {sg.side === "buy" ? "LONG" : "SHORT"}
+                        </span>
+                        <span className="sig-mode-tag">{sg.shortCode} · {sg.tf.toUpperCase()}</span>
+                      </div>
+                      <div className="sig-meta-right">
+                        <span className={`sig-grade-badge ${sg.grade === "A+" ? "is-aplus" : ""}`}>
+                          PF {sg.oosPf.toFixed(2)}
+                        </span>
+                        <span className="sig-time-txt">{sg.barsAgo === 0 ? "Latest close" : `${sg.barsAgo}b ago`}</span>
+                      </div>
+                    </div>
+
+                    <div className="sig-plan-strip">
+                      <div className="sig-kv">
+                        <span className="sig-k">Entry</span>
+                        <span className="sig-v">{fmtPx(sg.entryPrice)}</span>
+                      </div>
+                      <div className="sig-kv">
+                        <span className="sig-k">SL</span>
+                        <span className="sig-v tone-down">{fmtPx(sg.sl)}</span>
+                      </div>
+                      <div className="sig-kv">
+                        <span className="sig-k">TP1</span>
+                        <span className="sig-v tone-up">{fmtPx(sg.tp1)}</span>
+                      </div>
+                      <div className="sig-kv sig-kv-right">
+                        <span className="sig-k">2R</span>
+                        <span className="sig-v tone-up">{fmtPx(sg.tp2r)}</span>
+                      </div>
+                    </div>
+
+                    <div className="sig-swap-foot">
+                      <div className="sig-foot-rest">
+                        <span>{sg.strategyName} · {sg.exitRule}</span>
+                      </div>
+                      <div className="sig-foot-hover">
+                        <span>{sg.confirmUtc}</span>
+                        <span className="sig-hover-cta">View {sg.sym} {sg.tf.toUpperCase()} →</span>
+                      </div>
+                    </div>
+                  </button>
+                ))}
+
+                {scopedSleeveSignals.length === 0 && scopedSleeveWatches.length === 0 && (
+                  <div className="trade-log-empty">
+                    <Layers size={18} aria-hidden="true" />
+                    <strong>{strategySleeves ? "No closed-bar sleeve signals match filter" : "Loading 12-sleeve scanner…"}</strong>
+                    <span>Switch to All markets or check S19/S28 Baskets &amp; {sym} Gates above.</span>
+                  </div>
+                )}
+              </>
+            )}
+
+            {sleeveView === "baskets" && (
+              <div className="flex flex-col gap-2">
+                {sleeveBaskets.map((b) => (
+                  <div key={b.strategyId} className="rounded bg-[#0b1322] border border-[#1d2b44] p-2 text-[10.5px]">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="font-bold text-[#eef4ff]">{b.shortCode} · {b.name}</span>
+                      <span className="font-mono text-[#9db0d1]">{b.cadence} · PF {b.oosPf.toFixed(2)}</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[9.5px] font-semibold text-[#00e5a8]">LONG (+50%)</span>
+                        {b.longLegs.map((lg) => (
+                          <button
+                            key={lg.sym}
+                            type="button"
+                            onClick={() => jumpToMarketTf(lg.sym, b.tf)}
+                            className="flex items-center justify-between px-1.5 py-0.5 rounded bg-[#00e5a8]/10 hover:bg-[#00e5a8]/20 text-left font-mono"
+                            title={lg.driver}
+                          >
+                            <span className="font-semibold text-[#eef4ff]">{lg.sym}</span>
+                            <span className="text-[#00e5a8]">+{lg.weightPct.toFixed(1)}%</span>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-[9.5px] font-semibold text-[#ff3b6b]">SHORT (-50%)</span>
+                        {b.shortLegs.map((lg) => (
+                          <button
+                            key={lg.sym}
+                            type="button"
+                            onClick={() => jumpToMarketTf(lg.sym, b.tf)}
+                            className="flex items-center justify-between px-1.5 py-0.5 rounded bg-[#ff3b6b]/10 hover:bg-[#ff3b6b]/20 text-left font-mono"
+                            title={lg.driver}
+                          >
+                            <span className="font-semibold text-[#eef4ff]">{lg.sym}</span>
+                            <span className="text-[#ff3b6b]">{lg.weightPct.toFixed(1)}%</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {sleeveView === "gates" && (
+              <div className="flex flex-col gap-1">
+                {sleeveMatrix.map((row) => {
+                  const active = row.status === "SIGNAL_ACTIVE" || row.status === "BASKET_LONG" || row.status === "BASKET_SHORT";
+                  const armed = row.status === "ARMED";
+                  return (
+                    <div
+                      key={row.strategyId}
+                      className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#0b1322] border border-[#1d2b44] text-[10.5px]"
+                      title={row.criteriaChecks.map((ck) => `${ck.passed ? "✓" : "✗"} ${ck.label}: ${ck.actual}`).join(" | ")}
+                    >
+                      <div className="min-w-0 truncate">
+                        <span className="font-mono font-bold text-[#eef4ff] mr-1.5">{row.shortCode}</span>
+                        <span className="text-[#9db0d1]">{row.strategyName}</span>
+                      </div>
+                      <div className="inline-flex items-center gap-1.5 shrink-0 font-mono text-[9.5px]">
+                        <span className="text-[#7f93b8]">{row.tf.toUpperCase()}</span>
+                        <span className={active ? "text-[#00e5a8] font-bold" : armed ? "text-amber-300 font-semibold" : "text-[#7f93b8]"}>
+                          {row.passedGates}/{row.totalGates} · {row.status.replace("_", " ")}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+                {sleeveMatrix.length === 0 && (
+                  <div className="trade-log-empty">
+                    <Layers size={18} aria-hidden="true" />
+                    <strong>No 4H/1D perpetual history for {sym}</strong>
+                    <span>Select a core Binance perpetual (BTC, ETH, SOL, DOGE, XRP…) to inspect live sleeve gates.</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {visibleSetupWatches.length > 0 && (
           <>
             <div className="trade-sec-divider is-watch">
@@ -619,7 +844,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           </>
         )}
 
-        {visibleSetupWatches.length === 0 && visibleSetupConfirmed.length === 0 && (!showSpikesSection || (scopedSpikeWatches.length === 0 && scopedSpikeRows.length === 0)) && (
+        {setupTab !== "sleeves" && visibleSetupWatches.length === 0 && visibleSetupConfirmed.length === 0 && (!showSpikesSection || (scopedSpikeWatches.length === 0 && scopedSpikeRows.length === 0)) && (
           <div className="trade-log-empty">
             {setupTab === "krj" ? <Layers size={20} aria-hidden="true" /> : <Activity size={20} aria-hidden="true" />}
             <strong>{coverage.pending > 0 && coverage.ready === 0 ? "Scanning market catalog" : "No signals match filter"}</strong>

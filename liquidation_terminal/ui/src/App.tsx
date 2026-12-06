@@ -27,6 +27,7 @@ import {
   loadLiqTape,
   loadLiveEngine,
   loadQuantTelemetry,
+  loadStrategySleeves,
   loadSweepRadar,
   loadSweepTiming,
   loadWhales,
@@ -276,16 +277,18 @@ export const App: React.FC = () => {
     const ctrl = chartCtrlRef.current;
     const lp = useTerminalStore.getState().livePrice;
     if (!ctrl || lp == null) {
-      setAxisCdY(null);
+      setAxisCdY((prev) => (prev === null ? prev : null));
       return;
     }
     const y = ctrl.getPriceY(lp);
     const maxH = mainElRef.current?.clientHeight || 400;
     if (y === null || y < 12 || y > maxH - 28) {
-      setAxisCdY(null);
+      setAxisCdY((prev) => (prev === null ? prev : null));
     } else {
-      setAxisCdY(y);
-      setAxisW(ctrl.getPriceScaleWidth());
+      const yr = Math.round(y);
+      const pw = ctrl.getPriceScaleWidth();
+      setAxisCdY((prev) => (prev === yr ? prev : yr));
+      setAxisW((prev) => (prev === pw ? prev : pw));
     }
   };
 
@@ -301,8 +304,10 @@ export const App: React.FC = () => {
     );
     chartCtrlRef.current = ctrl;
 
+    const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
     let lastLiveStatsAt = 0;
     const flowTimer = window.setInterval(() => {
+      if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (cur.syncing) return;
       loadLiqTape();
@@ -313,15 +318,17 @@ export const App: React.FC = () => {
       }
     }, 3000);
     const whalesTimer = window.setInterval(() => {
+      if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (cur.syncing) return;
       if (cur.sideTab === "whales" || cur.showWhaleOrders) loadWhales();
     }, 15000);
     const quantTimer = window.setInterval(() => {
-      if (useTerminalStore.getState().syncing) return;
+      if (isHidden() || useTerminalStore.getState().syncing) return;
       void loadQuantTelemetry();
     }, 20000);
     const statsTimer = window.setInterval(() => {
+      if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (cur.syncing) return;
       const minGapMs = cur.wsStatus === "WS LIVE" && !isFxSym(cur.sym) ? 2500 : 1000;
@@ -331,34 +338,41 @@ export const App: React.FC = () => {
       void refreshLiveStats();
     }, 1000);
     const chartBgTimer = window.setInterval(() => {
+      if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (!cur.syncing && cur.replayBarIdx < 0) loadChart(false, true);
     }, 15000);
     const engineTimer = window.setInterval(() => {
-      if (!useTerminalStore.getState().syncing) void loadLiveEngine();
+      if (!isHidden() && !useTerminalStore.getState().syncing) void loadLiveEngine();
     }, 12000);
     const sweepTimer = window.setInterval(() => {
+      if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (!cur.syncing && cur.replayBarIdx < 0) void loadSweepTiming();
     }, 12000);
     const radarTimer = window.setInterval(() => {
-      if (useTerminalStore.getState().syncing) return;
+      if (isHidden() || useTerminalStore.getState().syncing) return;
       void loadSweepRadar();
       void loadBosRadar();
     }, 30000);
-    const sweepSecTick = window.setInterval(() => {
+    const sleevesTimer = window.setInterval(() => {
+      if (isHidden() || useTerminalStore.getState().syncing) return;
+      void loadStrategySleeves();
+    }, 45000);
+    const uiTickTimer = window.setInterval(() => {
+      if (isHidden()) return;
+      const nowMs = Date.now();
       const cur = useTerminalStore.getState();
-      setNowTickMs(Date.now());
-      evaluateSweepZoneAlerts();
+      const nextCd = formatCandleCountdown(cur.tf, nowMs);
+      setCandleCd((prev) => (prev === nextCd ? prev : nextCd));
+      syncAxisCdPos();
+      evaluateSweepZoneAlerts(nowMs);
+      if (cur.sweepTiming?.ok || cur.sweepRadar?.items?.length) {
+        setNowTickMs(nowMs);
+      }
       if (cur.showSweepTimers && cur.sweepTiming?.ok && cur.replayBarIdx < 0) {
         ctrl.redraw();
       }
-    }, 1000);
-    const clockTimer = window.setInterval(() => {
-      const nowMs = Date.now();
-      const curState = useTerminalStore.getState();
-      setCandleCd(formatCandleCountdown(curState.tf, nowMs));
-      syncAxisCdPos();
     }, 1000);
 
     return () => {
@@ -370,8 +384,8 @@ export const App: React.FC = () => {
       window.clearInterval(engineTimer);
       window.clearInterval(sweepTimer);
       window.clearInterval(radarTimer);
-      window.clearInterval(sweepSecTick);
-      window.clearInterval(clockTimer);
+      window.clearInterval(sleevesTimer);
+      window.clearInterval(uiTickTimer);
       disconnectAllWs();
       ctrl.destroy();
       chartCtrlRef.current = null;

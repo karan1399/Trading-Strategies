@@ -2114,6 +2114,20 @@ class LiqFpLiveEngine:
             if is_pure_mode
             else "ALL_V3"
         )
+        sleeve_snap: dict[str, Any] = {}
+        try:
+            from liquidation_terminal.server.inhouse_strategy_sleeves import scan_profitable_strategy_sleeves
+            sl_eval = scan_profitable_strategy_sleeves("BTC", lookback_bars_4h=24, lookback_bars_1d=10)
+            sleeve_snap = {
+                "portfolioMeta": sl_eval.get("portfolioMeta"),
+                "confirmedCount": len(sl_eval.get("confirmedSignals") or []),
+                "armedCount": len(sl_eval.get("armedWatches") or []),
+                "confirmedSignals": (sl_eval.get("confirmedSignals") or [])[:12],
+                "crossSectionalBaskets": sl_eval.get("crossSectionalBaskets") or [],
+            }
+        except Exception:
+            sleeve_snap = {}
+
         self.state.update({
             "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
             "mode": "DRY" if is_dry else "LIVE",
@@ -2124,6 +2138,7 @@ class LiqFpLiveEngine:
             "asset_tfs": {k: [t[0] for t in tf_map.get(k, [("4H", 14400)])] for k in self.universe},
             "active_setups": setups,
             "closed_signals": sorted(closed_sigs, key=lambda x: int(x.get("bar_ts", 0)))[-120:],
+            "strategy_sleeves": sleeve_snap,
             "recent_actions": actions,
             "trail_edits": trail_edits,
             "pruned_stale": pruned,

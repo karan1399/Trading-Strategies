@@ -16,8 +16,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import duckdb
-import lightgbm as lgb
+try:
+    import duckdb
+except Exception:  # pragma: no cover - optional offline query dep
+    duckdb = None  # type: ignore[assignment]
+
+try:
+    import lightgbm as lgb
+except Exception:  # pragma: no cover - optional fallback when lightgbm absent
+    lgb = None  # type: ignore[assignment]
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -433,8 +440,11 @@ def load_ensemble(model_path: Path = DEFAULT_MODEL_PATH) -> dict[str, Any] | Non
     p = Path(model_path)
     if not p.exists():
         return None
-    with open(p, "rb") as fh:
-        bundle = pickle.load(fh)
+    try:
+        with open(p, "rb") as fh:
+            bundle = pickle.load(fh)
+    except (ModuleNotFoundError, ImportError):
+        return None
     _patch_sklearn_estimator_compat(bundle)
     _MODEL_CACHE[key] = bundle
     return bundle

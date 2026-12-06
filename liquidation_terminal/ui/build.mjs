@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -75,6 +76,27 @@ fs.writeFileSync(stagedCss, lcRes.code);
 fs.renameSync(stagedJs, path.join(distDir, "app.js"));
 fs.renameSync(stagedCss, path.join(distDir, "app.css"));
 fs.rmSync(tmpDir, { recursive: true, force: true });
+
+function computeUiSrcHash(baseDir) {
+  const relFiles = ["index.html", "input.css"];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) relFiles.push(path.relative(baseDir, full).split(path.sep).join("/"));
+    }
+  };
+  walk(path.join(baseDir, "src"));
+  relFiles.sort();
+  const h = crypto.createHash("sha256");
+  for (const rel of relFiles) {
+    const body = fs.readFileSync(path.join(baseDir, rel), "utf8").replace(/\r\n/g, "\n");
+    h.update(`${rel}\0${body}\0`, "utf8");
+  }
+  return h.digest("hex");
+}
+
+fs.writeFileSync(path.join(distDir, "src_hash.txt"), `${computeUiSrcHash(uiDir)}\n`, "utf8");
 const jsBytes = fs.statSync(path.join(distDir, "app.js")).size;
 console.log(`[build] CSS compiled -> dist/app.css (${lcRes.code.length} bytes)`);
 console.log(`[build] TSX+Webpack compiled and minified -> dist/app.js (${jsBytes} bytes)`);

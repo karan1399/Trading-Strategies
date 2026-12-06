@@ -16,9 +16,11 @@ Safety & Persistence Guarantees:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -52,10 +54,39 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _compute_ui_src_hash(ui_dir: Path) -> str:
+    rel_files = ["index.html", "input.css"]
+    src_dir = ui_dir / "src"
+    if src_dir.is_dir():
+        for p in src_dir.rglob("*"):
+            if p.is_file():
+                rel_files.append(p.relative_to(ui_dir).as_posix())
+    rel_files.sort()
+    h = hashlib.sha256()
+    for rel in rel_files:
+        fp = ui_dir / rel
+        if not fp.is_file():
+            continue
+        body = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        h.update(f"{rel}\0{body}\0".encode("utf-8"))
+    return h.hexdigest()
+
+
 def ensure_ui_built() -> None:
     ui_dir = PKG_ROOT / "ui"
     dist_js = ui_dir / "dist" / "app.js"
     dist_css = ui_dir / "dist" / "app.css"
+    hash_file = ui_dir / "dist" / "src_hash.txt"
+    has_prebuilt = dist_js.exists() and dist_css.exists() and dist_js.stat().st_size > 0 and dist_css.stat().st_size > 0
+
+    cur_hash = _compute_ui_src_hash(ui_dir)
+    if has_prebuilt and hash_file.is_file():
+        try:
+            if hash_file.read_text(encoding="utf-8").strip() == cur_hash:
+                return
+        except OSError:
+            pass
+
     watch_paths = list((ui_dir / "src").rglob("*")) + [
         ui_dir / "input.css",
         ui_dir / "index.html",
@@ -65,14 +96,19 @@ def ensure_ui_built() -> None:
         default=0.0,
     )
     needs_build = (
-        (not dist_js.exists())
-        or (not dist_css.exists())
-        or dist_js.stat().st_mtime < newest_src
-        or dist_css.stat().st_mtime < newest_src
+        (not has_prebuilt)
+        or (not hash_file.is_file() and (dist_js.stat().st_mtime + 2.0 < newest_src or dist_css.stat().st_mtime + 2.0 < newest_src))
+        or (hash_file.is_file())
     )
-    if needs_build:
-        print("[Launcher] Building Legend UI bundle...", flush=True)
-        subprocess.run(["node", str(ui_dir / "build.mjs")], cwd=str(ROOT), check=True)
+    if not needs_build:
+        return
+    if shutil.which("node") is None or not (ROOT / "node_modules").is_dir():
+        if has_prebuilt:
+            print("[Launcher] Using prebuilt Legend UI bundle (Node/node_modules not installed locally).", flush=True)
+            return
+        raise RuntimeError("Legend UI bundle missing and Node.js/node_modules unavailable to build it.")
+    print("[Launcher] Building Legend UI bundle...", flush=True)
+    subprocess.run(["node", str(ui_dir / "build.mjs")], cwd=str(ROOT), check=True)
 
 
 def run_engine_loop(eng: LiqFpLiveEngine, poll_sec: int, stop_ev: threading.Event) -> None:

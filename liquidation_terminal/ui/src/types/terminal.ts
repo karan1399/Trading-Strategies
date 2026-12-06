@@ -879,3 +879,123 @@ export const SIG_COLORS: Record<string, { badge: string; marker: string; label: 
   div:  { badge: "bg-blue-500/20 text-blue-300 ring-1 ring-blue-400/45",       marker: "#60a5fa", label: "DIV" },
   sdiv: { badge: "bg-fuchsia-500/20 text-fuchsia-300 ring-1 ring-fuchsia-400/45", marker: "#e879f9", label: "SDIV" },
 };
+
+export interface StrategyCriteriaCheck {
+  label: string;
+  passed: boolean;
+  actual: string;
+  threshold: string;
+}
+
+export interface StrategySleeveSignal {
+  id: string;
+  strategyId: string;
+  shortCode: string;
+  strategyName: string;
+  family: string;
+  sym: string;
+  tf: "4h" | "1d" | string;
+  side: "buy" | "sell";
+  grade: "A+" | "A";
+  score: number;
+  oosPf: number;
+  oosWr: number;
+  barTs: number;
+  confirmTs: number;
+  confirmUtc: string;
+  barsAgo: number;
+  entryPrice: number;
+  sl: number;
+  tp1: number;
+  tp2r: number;
+  trailAtr: number;
+  exitRule: string;
+  criteriaSummary: string;
+  criteriaChecks: StrategyCriteriaCheck[];
+}
+
+export interface StrategyBasketLeg {
+  sym: string;
+  weightPct: number;
+  score: number;
+  price: number;
+  driver: string;
+}
+
+export interface StrategyCrossSectionalBasket {
+  strategyId: string;
+  shortCode: string;
+  name: string;
+  tf: string;
+  cadence: string;
+  oosPf: number;
+  netExposurePct: number;
+  grossExposurePct: number;
+  asOfTs: number;
+  asOfUtc: string;
+  longLegs: StrategyBasketLeg[];
+  shortLegs: StrategyBasketLeg[];
+}
+
+export interface StrategySymbolMatrixRow {
+  strategyId: string;
+  shortCode: string;
+  strategyName: string;
+  tf: string;
+  oosPf: number;
+  oosWr: number;
+  status: "SIGNAL_ACTIVE" | "ARMED" | "GATED" | "BASKET_LONG" | "BASKET_SHORT" | "NEUTRAL_RANK" | string;
+  side: "buy" | "sell" | "neutral";
+  passedGates: number;
+  totalGates: number;
+  exitRule: string;
+  criteriaChecks: StrategyCriteriaCheck[];
+}
+
+export interface StrategySleevesPayload {
+  ok: boolean;
+  sym: string;
+  universeCount: number;
+  sleeveCount: number;
+  portfolioMeta: {
+    name: string;
+    oosPf: number;
+    oosCagrPct: number;
+    full6yCagrPct: number;
+    full6yMaxDdPct: number;
+    full6ySharpe: number;
+    mcProbLossPct: number;
+  };
+  symbolTelemetry?: {
+    sym: string;
+    available: boolean;
+    lastClosed4hTs?: number;
+    close?: number;
+    breadth4h?: number;
+    fundingMaBp?: number;
+    smartLsZ?: number;
+    vwap48Z?: number;
+    cvdZ?: number;
+    vpinRank?: number;
+  };
+  symbolCriteriaMatrix: StrategySymbolMatrixRow[];
+  confirmedSignals: StrategySleeveSignal[];
+  armedWatches: Array<{
+    strategyId: string;
+    shortCode: string;
+    strategyName: string;
+    sym: string;
+    tf: string;
+    side: "buy" | "sell";
+    passedGates: number;
+    totalGates: number;
+    oosPf: number;
+    price: number;
+    barTs: number;
+    criteriaSummary: string;
+    missingGate: string;
+  }>;
+  crossSectionalBaskets: StrategyCrossSectionalBasket[];
+  computedAtMs: number;
+}
+
