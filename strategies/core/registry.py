@@ -25,6 +25,16 @@ STRATEGY_CATALOG: Dict[str, Dict[str, Any]] = {
     "s17_kl_triple_rsi":          {"module": "strategies.s17_kl_triple_rsi.strategy",          "magic": 42022, "tf": "D1",  "kind": "signal",           "role": "Kaminsky-Lo Safe Triple-RSI Mean Reversion"},
     "s18_kl_flush_reclaim":       {"module": "strategies.s18_kl_flush_reclaim.strategy",       "magic": 42023, "tf": "H4",  "kind": "signal",           "role": "Kaminsky-Lo Safe 4H OI Flush Reclaim"},
     "s19_cs_carry_momentum":      {"module": "strategies.s19_cs_carry_momentum.strategy",      "magic": 42024, "tf": "H4",  "kind": "cs_portfolio",     "role": "Market-Neutral Cross-Sectional Funding Carry + Momentum"},
+    # GitHub + Binance 6Y Walk-Forward Validated Derivatives & Footprint Sleeves (s20..s28)
+    "s20_crowded_funding_fade":   {"module": "strategies.s20_crowded_funding_fade.strategy",   "magic": 42025, "tf": "H4",  "kind": "signal",           "role": "Binance Crowded-Long Positive-Funding Bear Rally Fade"},
+    "s21_smart_money_ls_breakout":{"module": "strategies.s21_smart_money_ls_breakout.strategy","magic": 42026, "tf": "H4",  "kind": "signal",           "role": "Binance Smart-Money Top-Trader L/S Divergence Breakout"},
+    "s22_funding_carry_squeeze":  {"module": "strategies.s22_funding_carry_squeeze.strategy",  "magic": 42027, "tf": "H4",  "kind": "signal",           "role": "Negative-Funding Bull Squeeze / Positive-Funding Bear Break + CVD"},
+    "s23_turtle_soup_stophunt":   {"module": "strategies.s23_turtle_soup_stophunt.strategy",   "magic": 42028, "tf": "H4",  "kind": "signal",           "role": "Turtle-Soup 20-Bar Failed-Breakout Stop-Hunt + Footprint Trap"},
+    "s24_tdseq_cci_exhaustion":   {"module": "strategies.s24_tdseq_cci_exhaustion.strategy",   "magic": 42029, "tf": "H4",  "kind": "signal",           "role": "Freqtrade TD-Sequential 6 + CCI Exhaustion + Footprint Turn"},
+    "s25_ema_hysteresis_cvd":     {"module": "strategies.s25_ema_hysteresis_cvd.strategy",     "magic": 42030, "tf": "H4",  "kind": "signal",           "role": "EMA200 Hysteresis Band + ADX + CVD + Breadth Deadband"},
+    "s26_dualthrust_orderflow_1d":{"module": "strategies.s26_dualthrust_orderflow_1d.strategy","magic": 42031, "tf": "D1",  "kind": "signal",           "role": "Dual-Thrust 4D Range Expansion + EMA200 + Daily Orderflow"},
+    "s27_vpin_toxicity_reclaim":  {"module": "strategies.s27_vpin_toxicity_reclaim.strategy",  "magic": 42032, "tf": "H4",  "kind": "signal",           "role": "Lopez de Prado VPIN Toxicity Liquidity-Vacuum Reclaim"},
+    "s28_cs_lowvol_quality":      {"module": "strategies.s28_cs_lowvol_quality.strategy",      "magic": 42033, "tf": "D1",  "kind": "cs_portfolio",     "role": "Market-Neutral Cross-Sectional Low-Vol Secular Quality"},
     # Archived Unprofitable Strategies (Redirected to archive package)
     "s02_rsi2_meanrev":          {"module": "strategies.archive.unprofitable.s02_rsi2_meanrev.strategy",         "magic": 42009, "tf": "H1",  "kind": "signal",  "role": "[Archived] RSI(2) Trend Mean Reversion"},
     "s03_htf_ema_rejection":     {"module": "strategies.archive.unprofitable.s03_htf_ema_rejection.strategy",    "magic": 42003, "tf": "H4",  "kind": "signal",  "role": "[Archived] EMA233 Cluster Stall Rejection"},

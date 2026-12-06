@@ -18,6 +18,7 @@ import {
   LiqTapeEvent,
   normalizeSym,
   QuantTelemetryPayload,
+  StrategySleevesPayload,
   SweepRadarPack,
   SweepRadarPayload,
   SweepTimingPayload,
@@ -199,6 +200,7 @@ export interface TerminalState {
   sweepRadar: SweepRadarPayload | null;
   sweepRadarLoading: boolean;
   bosRadar: BosRadarPayload | null;
+  strategySleeves: StrategySleevesPayload | null;
   bosAlertsOn: boolean;
   sweepTimerMode: "median" | "danger";
   sweepAlertsOn: boolean;
@@ -403,6 +405,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   sweepRadar: null,
   sweepRadarLoading: false,
   bosRadar: null,
+  strategySleeves: null,
   bosAlertsOn: lsGet("bosAlertsOn", "1") !== "0",
   sweepTimerMode: (lsGet("sweepTimerMode", "median") === "danger" ? "danger" : "median"),
   sweepAlertsOn: lsGet("sweepAlertsOn", "1") !== "0",

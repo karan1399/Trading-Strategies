@@ -68,7 +68,17 @@ engine._lookup_orderflow_liq_overlay = lambda sym, tf, rows, **kw: ([None] * len
 fp._load_parquet_fp_buckets_ex = buckets
 server.fetch_binance_klines = klines
 server.fetch_binance_live_stats = live
-server.build_light_bos_candles = lambda sym, tf, win: [dict(time=c["ts"], open=c["o"], high=c["h"], low=c["l"], close=c["c"]) for c in klines(sym, tf)]
+server.build_light_bos_candles = lambda sym, tf="15m", window="3d", **kw: {
+    "ok": True,
+    "barMinutes": engine.TF_MINUTES.get(tf, 15),
+    "candles": [
+        dict(
+            time=c["ts"], open=c["o"], high=c["h"], low=c["l"], close=c["c"],
+            qvol=c.get("qvol", 0.0), bosQvol=c.get("qvol", 0.0), takerBuyQvol=c.get("taker_buy_qvol", 0.0),
+        )
+        for c in klines(sym, tf)
+    ],
+}
 server.build_live_engine_payload = lambda: {"ok": True, "mode": "TEST FIXTURE", "execution_enabled": False,
     "active_setups": [], "recent_actions": [], "positions": [], "pnl_summary": {}, "mt5_status": {"connected": False}}
 TAPE_TS = int(time.time() * 1000)

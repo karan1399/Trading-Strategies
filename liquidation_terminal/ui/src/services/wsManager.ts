@@ -1271,6 +1271,25 @@ export function evaluateBosSignalAlerts() {
   }
 }
 
+let strategySleevesAbort: AbortController | null = null;
+
+export async function loadStrategySleeves(refresh = false) {
+  const s = useTerminalStore.getState();
+  if (strategySleevesAbort) strategySleevesAbort.abort();
+  const controller = new AbortController();
+  strategySleevesAbort = controller;
+  try {
+    const url = `/api/liq/strategy-sleeves?sym=${encodeURIComponent(s.sym)}&lookback_bars=36${refresh ? "&refresh=1" : ""}`;
+    const resp = await fetchTerminal(url, { signal: controller.signal }, 25_000);
+    const j = await resp.json();
+    if (strategySleevesAbort === controller && j?.ok) {
+      useTerminalStore.setState({ strategySleeves: j });
+    }
+  } catch {} finally {
+    if (strategySleevesAbort === controller) strategySleevesAbort = null;
+  }
+}
+
 export async function loadBosRadar() {
   const s = useTerminalStore.getState();
   if (bosRadarAbort) bosRadarAbort.abort();
@@ -1423,6 +1442,7 @@ export function disconnectAllWs() {
   fpAbort?.abort(); fpAbort = null; fpFullInFlight = false;
   confAbort?.abort(); confAbort = null;
   bosRadarAbort?.abort(); bosRadarAbort = null;
+  strategySleevesAbort?.abort(); strategySleevesAbort = null;
   sweepRadarAbort?.abort(); sweepRadarAbort = null;
   sweepTimingReq?.controller.abort(); sweepTimingReq = null;
   liveStatsRequest?.controller.abort(); liveStatsRequest = null;
@@ -1465,6 +1485,7 @@ export async function loadAll(fit = false) {
     () => loadSignals(),
     () => loadFootprintBars(),
     () => loadSweepTiming(),
+    () => loadStrategySleeves(),
     () => loadConfluence(),
     () => loadQuantTelemetry(),
     () => loadIcebergs(),

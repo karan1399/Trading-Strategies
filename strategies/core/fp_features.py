@@ -81,16 +81,75 @@ def build_fp_context(df: pd.DataFrame) -> dict[str, np.ndarray]:
         r4 = np.log(s_c / s_c.shift(4))
         vr4 = (r4.rolling(40).var() / (4.0 * r1.rolling(40).var().replace(0, np.nan))).to_numpy(dtype=float)
 
+    # Causal orderflow & derivatives extensions for GitHub/Binance sleeves (s20..s27)
+    cvd20 = pd.Series(delta).rolling(20, min_periods=5).sum().fillna(0.0).to_numpy(dtype=float)
+    tp = (h + l + c) / 3.0
+    s_tp = pd.Series(tp)
+    tp_ma20 = s_tp.rolling(20).mean()
+    tp_md20 = (s_tp - tp_ma20).abs().rolling(20).mean().replace(0.0, np.nan)
+    cci20 = ((s_tp - tp_ma20) / (0.015 * tp_md20)).fillna(0.0).to_numpy(dtype=float)
+
+    td_up = np.zeros(n, dtype=float)
+    td_down = np.zeros(n, dtype=float)
+    cu = 0
+    cd = 0
+    for k in range(4, n):
+        if c[k] > c[k - 4]:
+            cu += 1
+            cd = 0
+        elif c[k] < c[k - 4]:
+            cd += 1
+            cu = 0
+        else:
+            cu = 0
+            cd = 0
+        td_up[k] = float(cu)
+        td_down[k] = float(cd)
+
+    if "fund_ma" in df:
+        fund_ma = df["fund_ma"].to_numpy(dtype=float)
+    elif "fund_bp" in df:
+        fund_ma = pd.Series(df["fund_bp"].to_numpy(dtype=float)).fillna(0.0).rolling(18, min_periods=1).mean().to_numpy(dtype=float)
+    else:
+        fund_ma = np.full(n, np.nan, dtype=float)
+
+    if "smart_ls_z" in df:
+        smart_ls_z = df["smart_ls_z"].to_numpy(dtype=float)
+    elif "top_ls" in df and "global_ls" in df:
+        tl = pd.to_numeric(df["top_ls"], errors="coerce").to_numpy(dtype=float)
+        gl = pd.to_numeric(df["global_ls"], errors="coerce").to_numpy(dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = np.where((tl > 0.0) & (gl > 0.0), np.log(tl / gl), np.nan)
+        s_rat = pd.Series(ratio)
+        rm = s_rat.rolling(90, min_periods=20).mean()
+        rs = s_rat.rolling(90, min_periods=20).std().replace(0.0, np.nan)
+        smart_ls_z = ((s_rat - rm) / rs).fillna(0.0).to_numpy(dtype=float)
+    else:
+        smart_ls_z = np.full(n, np.nan, dtype=float)
+
+    taker_ls = _arr("taker_ls", default=1.0)
+    breadth = _arr("breadth", default=0.50)
+
     out: dict[str, np.ndarray] = {
         "o": o, "h": h, "l": l, "c": c,
         "atr20": atr20,
+        "ema20": _arr("ema20", default=np.nan) if "ema20" in df else ema_arr(c, 20),
         "ema89": _arr("ema89", default=np.nan) if "ema89" in df else ema_arr(c, 89),
+        "ema200": _arr("ema200", default=np.nan) if "ema200" in df else ema_arr(c, 200),
         "ema233": _arr("ema233", default=np.nan) if "ema233" in df else ema_arr(c, 233),
         "rsi2": rsi_wilder_arr(c, 2),
         "wr14": williams_r_arr(h, l, c, 14),
         "adx14": adx_arr(h, l, c, 14),
         "d_pct": d_pct,
         "clv": clv,
+        "cvd20": cvd20,
+        "cci20": cci20,
+        "td_up": td_up,
+        "td_down": td_down,
+        "fund_ma": fund_ma,
+        "smart_ls_z": smart_ls_z,
+        "taker_ls": taker_ls,
+        "breadth": breadth,
         "buy_imb": _arr("buy_imb", "buy_imbalances", default=0.0),
         "sell_imb": _arr("sell_imb", "sell_imbalances", default=0.0),
         "zero_top": _arr("zero_top", default=False, dtype=bool),
@@ -104,7 +163,7 @@ def build_fp_context(df: pd.DataFrame) -> dict[str, np.ndarray]:
     for tk in ("abs", "div", "exh", "trap", "sdiv"):
         out[f"cg_{tk}_b"] = _arr(f"cg_{tk}_b", default=False, dtype=bool)
         out[f"cg_{tk}_s"] = _arr(f"cg_{tk}_s", default=False, dtype=bool)
-    return out
+    return {k: np.array(v, copy=True) for k, v in out.items()}
 
 
 def fp_get(extra: dict[str, Any] | None) -> dict[str, Any] | None:
