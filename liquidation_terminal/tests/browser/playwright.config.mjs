@@ -1,4 +1,14 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from '@playwright/test';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const venvPythonPosix = path.join(repoRoot, '.venv', 'bin', 'python');
+const venvPythonWin = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
+const resolvedPython =
+  process.env.TERMINAL_PYTHON ||
+  (fs.existsSync(venvPythonPosix) ? venvPythonPosix : fs.existsSync(venvPythonWin) ? venvPythonWin : 'python3');
 
 export default defineConfig({
   testDir: '.',
@@ -20,7 +30,7 @@ export default defineConfig({
     },
   },
   webServer: {
-    command: `${process.env.TERMINAL_PYTHON || 'python'} liquidation_terminal/tests/browser/fixture_server.py`,
+    command: `"${resolvedPython}" liquidation_terminal/tests/browser/fixture_server.py`,
     cwd: '../../..',
     url: 'http://127.0.0.1:3061/health',
     timeout: 60_000,

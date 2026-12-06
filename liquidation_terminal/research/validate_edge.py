@@ -69,7 +69,8 @@ def vwap2sd_signals(df: pd.DataFrame, sym: str, z_thr: float, liq_win: int,
         vv = v[i]
         if not np.isfinite(vv) or vv < 0.0 or vv > 0.33:
             continue
-        lo = max(0, i - liq_win); hi = min(n - 1, i + liq_win)
+        # Strictly causal at entry bar `e = i + 1`: never peek past `i + 1` even when `liq_win > 1`
+        lo = max(0, i - liq_win); hi = min(n - 1, i + 1)
         win_z = liq_z[lo:hi + 1]
         win_z = win_z[np.isfinite(win_z)]
         if len(win_z) == 0 or win_z.max() < z_thr:

@@ -22,6 +22,7 @@ import json
 import math
 import os
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -285,9 +286,31 @@ def _ema(arr: List[float], span: int) -> List[float]:
 
 
 _LIVE_FP_CACHE: Dict[Tuple[str, int, float], Dict[str, Any]] = {}
+_LIVE_FP_LOCK = threading.Lock()
+_LIVE_FP_KEY_LOCKS: Dict[Tuple[str, int, float], threading.Lock] = {}
 _LIVE_1M_KLINE_CACHE: Dict[str, Tuple[float, List[Tuple[int, float, float, float, float, float, float]]]] = {}
+_LIVE_1M_LOCK = threading.Lock()
 _FP_COOLDOWN_UNTIL: float = 0.0
-_FP_FAPI_GEO_BLOCKED: bool = False
+_FP_FAPI_GEO_BLOCKED_UNTIL: float = 0.0
+_FP_GEO_BLOCK_TTL_S: float = 300.0
+
+
+def _get_fp_key_lock(ck: Tuple[str, int, float]) -> threading.Lock:
+    with _LIVE_FP_LOCK:
+        lk = _LIVE_FP_KEY_LOCKS.get(ck)
+        if lk is None:
+            lk = threading.Lock()
+            _LIVE_FP_KEY_LOCKS[ck] = lk
+        return lk
+
+
+def _is_fp_fapi_geo_blocked() -> bool:
+    return time.time() < _FP_FAPI_GEO_BLOCKED_UNTIL
+
+
+def _mark_fp_fapi_geo_blocked() -> None:
+    global _FP_FAPI_GEO_BLOCKED_UNTIL
+    _FP_FAPI_GEO_BLOCKED_UNTIL = time.time() + _FP_GEO_BLOCK_TTL_S
 
 
 def _fp_vision_symbol(bsym: str) -> str:
@@ -300,9 +323,10 @@ def _fp_vision_symbol(bsym: str) -> str:
 
 def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: int = 8) -> List[Tuple[int, float, float, float, float, float, float]]:
     """Fetch bounded 1m Binance Futures klines backwards from end_ms (falling back to data-api.binance.vision on 451)."""
-    global _FP_COOLDOWN_UNTIL, _FP_FAPI_GEO_BLOCKED
+    global _FP_COOLDOWN_UNTIL
     now_s = time.time()
-    cached = _LIVE_1M_KLINE_CACHE.get(bsym)
+    with _LIVE_1M_LOCK:
+        cached = _LIVE_1M_KLINE_CACHE.get(bsym)
     if cached and (now_s - cached[0]) < 45.0:
         rows = cached[1]
         if rows and rows[0][0] * 1000 <= start_ms + 120000 and rows[-1][0] * 1000 >= end_ms - 180000:
@@ -312,7 +336,7 @@ def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: in
 
     out: List[Tuple[int, float, float, float, float, float, float]] = []
     cur_end = end_ms
-    use_vision = _FP_FAPI_GEO_BLOCKED
+    use_vision = _is_fp_fapi_geo_blocked()
     for _ in range(max_batches):
         if not use_vision:
             url = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval=1m&endTime={cur_end}&limit=1500"
@@ -325,7 +349,7 @@ def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: in
                 raw = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as herr:
             if not use_vision and herr.code in (451, 403):
-                _FP_FAPI_GEO_BLOCKED = True
+                _mark_fp_fapi_geo_blocked()
                 use_vision = True
                 continue
             if herr.code in (418, 429):
@@ -358,7 +382,8 @@ def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: in
     if out:
         dedup = {row[0]: row for row in out}
         out = [dedup[k] for k in sorted(dedup.keys())]
-        _LIVE_1M_KLINE_CACHE[bsym] = (time.time(), out)
+        with _LIVE_1M_LOCK:
+            _LIVE_1M_KLINE_CACHE[bsym] = (time.time(), out)
     return out
 
 
@@ -416,11 +441,11 @@ def _fetch_live_agg_trades(
     - When `after_agg_id` is supplied, paginates forward from `after_agg_id + 1` (incremental forming-bar catch-up).
     - Otherwise paginates backward from NOW down to `start_ms` so the live forming bar is NEVER truncated.
     """
-    global _FP_COOLDOWN_UNTIL, _FP_FAPI_GEO_BLOCKED
+    global _FP_COOLDOWN_UNTIL
     if time.time() < _FP_COOLDOWN_UNTIL:
         return []
     dedup_by_id: Dict[int, Dict[str, Any]] = {}
-    use_vision = _FP_FAPI_GEO_BLOCKED
+    use_vision = _is_fp_fapi_geo_blocked()
 
     def _agg_url(fid: Optional[int]) -> str:
         if not use_vision:
@@ -445,7 +470,7 @@ def _fetch_live_agg_trades(
                     rows = json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as herr:
                 if not use_vision and herr.code in (451, 403):
-                    _FP_FAPI_GEO_BLOCKED = True
+                    _mark_fp_fapi_geo_blocked()
                     use_vision = True
                     continue
                 if herr.code in (418, 429):
@@ -474,7 +499,7 @@ def _fetch_live_agg_trades(
                 rows = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as herr:
             if not use_vision and herr.code in (451, 403):
-                _FP_FAPI_GEO_BLOCKED = True
+                _mark_fp_fapi_geo_blocked()
                 use_vision = True
                 continue
             if herr.code in (418, 429):
@@ -522,30 +547,32 @@ def _load_parquet_fp_buckets_ex(
             import duckdb
 
             con = duckdb.connect()
-            rows = con.execute(
-                f"""
-                SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
-                       CAST(FLOOR(price_bucket / {float(fp_tick)} + 0.5) AS BIGINT) * {float(fp_tick)} AS rpx,
-                       SUM(buy_qty) AS bq,
-                       SUM(sell_qty) AS sq
-                FROM "{pq_path}"
-                WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
-                GROUP BY 1, 2
-                ORDER BY 1 ASC, 2 ASC
-                """
-            ).fetchall()
-            sub_d_rows = con.execute(
-                f"""
-                SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
-                       bar_1m,
-                       SUM(buy_qty - sell_qty) AS net_d
-                FROM "{pq_path}"
-                WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
-                GROUP BY 1, 2
-                ORDER BY 1 ASC, 2 ASC
-                """
-            ).fetchall()
-            con.close()
+            try:
+                rows = con.execute(
+                    f"""
+                    SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
+                           CAST(FLOOR(price_bucket / {float(fp_tick)} + 0.5) AS BIGINT) * {float(fp_tick)} AS rpx,
+                           SUM(buy_qty) AS bq,
+                           SUM(sell_qty) AS sq
+                    FROM "{pq_path}"
+                    WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
+                    GROUP BY 1, 2
+                    ORDER BY 1 ASC, 2 ASC
+                    """
+                ).fetchall()
+                sub_d_rows = con.execute(
+                    f"""
+                    SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
+                           bar_1m,
+                           SUM(buy_qty - sell_qty) AS net_d
+                    FROM "{pq_path}"
+                    WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
+                    GROUP BY 1, 2
+                    ORDER BY 1 ASC, 2 ASC
+                    """
+                ).fetchall()
+            finally:
+                con.close()
             for bts, rpx, bq, sq in rows:
                 bi = int(bts)
                 rp = bin_price_half_up(float(rpx), fp_tick)
@@ -597,8 +624,6 @@ def _load_parquet_fp_buckets_ex(
 
     if gap_start_sec <= now_sec and t_max >= now_sec - 14 * 86400:
         ck = (bsym, bar_sec, fp_tick)
-        cached_entry = _LIVE_FP_CACHE.get(ck)
-        now_f = time.time()
 
         def _ingest_trades_into_state(
             trades_in: List[Dict[str, Any]],
@@ -636,68 +661,73 @@ def _load_parquet_fp_buckets_ex(
                     hi_tms = tms
             return hi_aid, hi_tms
 
-        if cached_entry and (now_f - float(cached_entry.get("ts", 0.0))) < 120.0:
-            tail_map = cached_entry["tail_map"]
-            run_state = cached_entry["run_state"]
-            last_agg_id = int(cached_entry.get("last_agg_id", 0))
-            last_trade_ts_ms = int(cached_entry.get("last_trade_ts_ms", 0))
-            # Incremental forming-bar catch-up when cache is > 2.0s old (1 lightweight REST call, zero duplicate IDs)
-            if (now_f - float(cached_entry.get("ts", 0.0))) >= 2.0 and last_agg_id > 0:
-                inc_trades = _fetch_live_agg_trades(
-                    bsym,
-                    max(gap_start_sec * 1000, last_trade_ts_ms - 5000),
-                    now_ms + 2000,
-                    max_batches=4,
-                    after_agg_id=last_agg_id,
-                )
-                if inc_trades:
-                    hi_a, hi_t = _ingest_trades_into_state(inc_trades, tail_map, run_state, drop_first_partial=False)
-                    last_agg_id = max(last_agg_id, hi_a)
-                    last_trade_ts_ms = max(last_trade_ts_ms, hi_t)
-                cached_entry["ts"] = now_f
-                cached_entry["last_agg_id"] = last_agg_id
-                cached_entry["last_trade_ts_ms"] = last_trade_ts_ms
-        else:
-            trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_ms + 2000, max_batches=14)
-            if trades:
-                tail_map = {}
-                run_state = {}
-                truncated = len(trades) >= 13000 and int(trades[0]["T"]) > gap_start_sec * 1000 + 5000
-                last_agg_id, last_trade_ts_ms = _ingest_trades_into_state(
-                    trades, tail_map, run_state, drop_first_partial=truncated,
-                )
-                # Ensure the current forming bar wasn't itself truncated on ultra-active 4h/1d bars
-                first_tr_ms = int(trades[0]["T"])
-                forming_complete = first_tr_ms <= (forming_bar_ts * 1000 + 5000)
-                cached_entry = {
-                    "ts": now_f,
-                    "tail_map": tail_map,
-                    "run_state": run_state,
-                    "last_agg_id": last_agg_id,
-                    "last_trade_ts_ms": last_trade_ts_ms,
-                    "forming_complete": forming_complete,
-                }
-                _LIVE_FP_CACHE[ck] = cached_entry
-            elif cached_entry:
+        with _get_fp_key_lock(ck):
+            with _LIVE_FP_LOCK:
+                cached_entry = _LIVE_FP_CACHE.get(ck)
+            now_f = time.time()
+            if cached_entry and (now_f - float(cached_entry.get("ts", 0.0))) < 120.0:
                 tail_map = cached_entry["tail_map"]
                 run_state = cached_entry["run_state"]
                 last_agg_id = int(cached_entry.get("last_agg_id", 0))
                 last_trade_ts_ms = int(cached_entry.get("last_trade_ts_ms", 0))
+                # Incremental forming-bar catch-up when cache is > 2.0s old (1 lightweight REST call, zero duplicate IDs)
+                if (now_f - float(cached_entry.get("ts", 0.0))) >= 2.0 and last_agg_id > 0:
+                    inc_trades = _fetch_live_agg_trades(
+                        bsym,
+                        max(gap_start_sec * 1000, last_trade_ts_ms - 5000),
+                        now_ms + 2000,
+                        max_batches=4,
+                        after_agg_id=last_agg_id,
+                    )
+                    if inc_trades:
+                        hi_a, hi_t = _ingest_trades_into_state(inc_trades, tail_map, run_state, drop_first_partial=False)
+                        last_agg_id = max(last_agg_id, hi_a)
+                        last_trade_ts_ms = max(last_trade_ts_ms, hi_t)
+                    cached_entry["ts"] = now_f
+                    cached_entry["last_agg_id"] = last_agg_id
+                    cached_entry["last_trade_ts_ms"] = last_trade_ts_ms
             else:
-                tail_map = {}
-                run_state = {}
+                trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_ms + 2000, max_batches=14)
+                if trades:
+                    tail_map = {}
+                    run_state = {}
+                    truncated = len(trades) >= 13000 and int(trades[0]["T"]) > gap_start_sec * 1000 + 5000
+                    last_agg_id, last_trade_ts_ms = _ingest_trades_into_state(
+                        trades, tail_map, run_state, drop_first_partial=truncated,
+                    )
+                    # Ensure the current forming bar wasn't itself truncated on ultra-active 4h/1d bars
+                    first_tr_ms = int(trades[0]["T"])
+                    forming_complete = first_tr_ms <= (forming_bar_ts * 1000 + 5000)
+                    cached_entry = {
+                        "ts": now_f,
+                        "tail_map": tail_map,
+                        "run_state": run_state,
+                        "last_agg_id": last_agg_id,
+                        "last_trade_ts_ms": last_trade_ts_ms,
+                        "forming_complete": forming_complete,
+                    }
+                    with _LIVE_FP_LOCK:
+                        _LIVE_FP_CACHE[ck] = cached_entry
+                elif cached_entry:
+                    tail_map = cached_entry["tail_map"]
+                    run_state = cached_entry["run_state"]
+                    last_agg_id = int(cached_entry.get("last_agg_id", 0))
+                    last_trade_ts_ms = int(cached_entry.get("last_trade_ts_ms", 0))
+                else:
+                    tail_map = {}
+                    run_state = {}
 
-        forming_complete_flag = bool((cached_entry or {}).get("forming_complete", True))
-        for bts, bmap in tail_map.items():
-            if t_min <= bts <= t_max and bts > full_pq_cutoff:
-                # If a long-TF forming bar (e.g. 4h) started before our 14k aggTrades lookback, let 1m-kline + agg stitch handle or keep if complete
-                if bts == forming_bar_ts and not forming_complete_flag and bar_sec >= 1800:
-                    continue
-                agg_bars[bts] = {px: (vals[0], vals[1]) for px, vals in bmap.items()}
-                if bts in run_state:
-                    intra_minmax[bts] = (float(run_state[bts][1]), float(run_state[bts][2]))
-                if bts == forming_bar_ts:
-                    forming_exact_agg = True
+            forming_complete_flag = bool((cached_entry or {}).get("forming_complete", True))
+            for bts, bmap in tail_map.items():
+                if t_min <= bts <= t_max and bts > full_pq_cutoff:
+                    # If a long-TF forming bar (e.g. 4h) started before our 14k aggTrades lookback, let 1m-kline + agg stitch handle or keep if complete
+                    if bts == forming_bar_ts and not forming_complete_flag and bar_sec >= 1800:
+                        continue
+                    agg_bars[bts] = {px: (vals[0], vals[1]) for px, vals in bmap.items()}
+                    if bts in run_state:
+                        intra_minmax[bts] = (float(run_state[bts][1]), float(run_state[bts][2]))
+                    if bts == forming_bar_ts:
+                        forming_exact_agg = True
 
     # Fill any multi-hour/multi-day gap between max_raw_1m_ts (parquet) and live aggTrades via exact 1m Binance klines!
     used_1m_fill = False
@@ -2347,10 +2377,12 @@ def compute_signals_and_study(
         best = None
         best_usd = 0.0
         for w in walls:
-            if w["start_ts"] <= ts and (w["hit_ts"] is None or w["hit_ts"] >= ts - bar_sec):
-                if abs(w["price"] - px) / max(px, 1e-12) <= 0.0055 and w["peak_usd"] > best_usd:
+            # Strictly causal: wall must have been born strictly BEFORE bar `ts` opened
+            if w["start_ts"] < ts and (w["hit_ts"] is None or w["hit_ts"] >= ts - bar_sec):
+                w_usd = float(w.get("init_usd") or w.get("peak_usd") or 0.0)
+                if abs(w["price"] - px) / max(px, 1e-12) <= 0.0055 and w_usd > best_usd:
                     best = w
-                    best_usd = w["peak_usd"]
+                    best_usd = w_usd
         return best
 
     def _push(

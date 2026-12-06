@@ -127,27 +127,28 @@ def build_asset_tf_table(
     if tf_k not in TF_SECONDS:
         raise ValueError(f"Unsupported tf={tf_name}")
     tf_sec = TF_SECONDS[tf_k]
-    own_con = True
-    con = duckdb.connect()
+    own_con = con is None
+    con = duckdb.connect() if own_con else con
+    try:
+        max_ts_est = 1_800_000_000
+        k1_raw_p = BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet"
+        if not k1_raw_p.exists():
+            return None
+        max_ts_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_raw_p)}'").fetchall()
+        if max_ts_row and max_ts_row[0] and max_ts_row[0][0]:
+            max_ts_est = int(max_ts_row[0][0])
+        live_p = LIVE_CACHE_DIR / f"{sym_pair}_1m_live.parquet"
+        if live_p.exists():
+            l_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(live_p)}'").fetchall()
+            if l_row and l_row[0] and l_row[0][0]:
+                max_ts_est = max(max_ts_est, int(l_row[0][0]))
 
-    max_ts_est = 1_800_000_000
-    k1_raw_p = BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet"
-    if not k1_raw_p.exists():
-        con.close()
-        return None
-    max_ts_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_raw_p)}'").fetchall()
-    if max_ts_row and max_ts_row[0] and max_ts_row[0][0]:
-        max_ts_est = int(max_ts_row[0][0])
-    live_p = LIVE_CACHE_DIR / f"{sym_pair}_1m_live.parquet"
-    if live_p.exists():
-        l_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(live_p)}'").fetchall()
-        if l_row and l_row[0] and l_row[0][0]:
-            max_ts_est = max(max_ts_est, int(l_row[0][0]))
-
-    min_ts = max(0, max_ts_est - DEFAULT_LOOKBACK_DAYS[tf_k] * 86400)
-    k1_df = k1_cache[k1_cache["bar_1m"] >= min_ts].copy() if k1_cache is not None and len(k1_cache) else _load_k1_all(con, sym_pair, min_ts)
+        min_ts = max(0, max_ts_est - DEFAULT_LOOKBACK_DAYS[tf_k] * 86400)
+        k1_df = k1_cache[k1_cache["bar_1m"] >= min_ts].copy() if k1_cache is not None and len(k1_cache) else _load_k1_all(con, sym_pair, min_ts)
+    finally:
+        if own_con:
+            con.close()
     if len(k1_df) == 0:
-        con.close()
         return None
 
     # 1. Aggregate OHLCV + Taker Orderflow via isolated DuckDB query on local DataFrame
@@ -342,8 +343,6 @@ def build_asset_tf_table(
     DB_DIR.mkdir(parents=True, exist_ok=True)
     out_p = DB_DIR / f"{sym}_{tf_k}.parquet"
     df.to_parquet(out_p, index=False)
-    if own_con:
-        con.close()
     return out_p
 
 
@@ -355,45 +354,49 @@ def maintain_orderflow_liq_db(
     con = duckdb.connect()
     leg_b = load_synth_liq_bundle()
     built: list[Path] = []
-    for sym in symbols:
-        sym_u = sym.upper().replace("USDT", "").strip()
-        sym_pair = f"{sym_u}USDT"
-        min_all = 0
-        k1_p = BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet"
-        if not k1_p.exists():
-            continue
-        rmax = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_p)}'").fetchall()
-        if rmax and rmax[0] and rmax[0][0]:
-            min_all = max(0, int(rmax[0][0]) - max(DEFAULT_LOOKBACK_DAYS[t] for t in tfs) * 86400)
-        k1_full = _load_k1_all(con, sym_pair, min_all)
-        # First pass to build 4H HTF context cleanly so intraday TFs can attach causal H4 EMA233 regime
-        h4_df_cache: pd.DataFrame | None = None
-        ordered_tfs = (["h4"] + [t for t in tfs if t != "h4"]) if "h4" in tfs else list(tfs)
-        for tf_k in ordered_tfs:
-            out_p = build_asset_tf_table(sym_u, tf_k, con=con, k1_cache=k1_full, legacy_bundle=leg_b)
-            if out_p is None:
+    try:
+        for sym in symbols:
+            sym_u = sym.upper().replace("USDT", "").strip()
+            sym_pair = f"{sym_u}USDT"
+            min_all = 0
+            k1_p = BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet"
+            if not k1_p.exists():
                 continue
-            cur_df = pd.read_parquet(out_p)
-            if tf_k == "h4":
-                h4_df_cache = cur_df[["close_ts", "c", "e233", "ema89"]].rename(
-                    columns={"close_ts": "h4_cts", "c": "htf_h4_close", "e233": "htf_h4_ema233", "ema89": "htf_h4_ema89"}
-                ).sort_values("h4_cts")
-                cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
-            elif h4_df_cache is not None and TF_SECONDS[tf_k] < 14400:
-                cur_df = pd.merge_asof(cur_df.sort_values("close_ts"), h4_df_cache, left_on="close_ts", right_on="h4_cts", direction="backward").drop(columns=["h4_cts"])
-                cur_df["htf_h4_dir"] = np.where(cur_df["htf_h4_close"] > cur_df["htf_h4_ema233"], 1, np.where(cur_df["htf_h4_close"] < cur_df["htf_h4_ema233"], -1, 0))
-            else:
-                cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
-            cur_df.to_parquet(out_p, index=False)
-            built.append(out_p)
-            print(f"  DB [{sym_u} {tf_k}] rows={len(cur_df)} real_liq={int(cur_df['real_long_liq_usd'].notna().sum())}", flush=True)
+            rmax = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_p)}'").fetchall()
+            if rmax and rmax[0] and rmax[0][0]:
+                min_all = max(0, int(rmax[0][0]) - max(DEFAULT_LOOKBACK_DAYS[t] for t in tfs) * 86400)
+            k1_full = _load_k1_all(con, sym_pair, min_all)
+            # First pass to build 4H HTF context cleanly so intraday TFs can attach causal H4 EMA233 regime
+            h4_df_cache: pd.DataFrame | None = None
+            ordered_tfs = (["h4"] + [t for t in tfs if t != "h4"]) if "h4" in tfs else list(tfs)
+            for tf_k in ordered_tfs:
+                out_p = build_asset_tf_table(sym_u, tf_k, con=con, k1_cache=k1_full, legacy_bundle=leg_b)
+                if out_p is None:
+                    continue
+                cur_df = pd.read_parquet(out_p)
+                if tf_k == "h4":
+                    h4_df_cache = cur_df[["close_ts", "c", "e233", "ema89"]].rename(
+                        columns={"close_ts": "h4_cts", "c": "htf_h4_close", "e233": "htf_h4_ema233", "ema89": "htf_h4_ema89"}
+                    ).sort_values("h4_cts")
+                    cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
+                elif h4_df_cache is not None and TF_SECONDS[tf_k] < 14400:
+                    cur_df = pd.merge_asof(cur_df.sort_values("close_ts"), h4_df_cache, left_on="close_ts", right_on="h4_cts", direction="backward").drop(columns=["h4_cts"])
+                    cur_df["htf_h4_dir"] = np.where(cur_df["htf_h4_close"] > cur_df["htf_h4_ema233"], 1, np.where(cur_df["htf_h4_close"] < cur_df["htf_h4_ema233"], -1, 0))
+                else:
+                    cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
+                cur_df.to_parquet(out_p, index=False)
+                built.append(out_p)
+                print(f"  DB [{sym_u} {tf_k}] rows={len(cur_df)} real_liq={int(cur_df['real_long_liq_usd'].notna().sum())}", flush=True)
+    finally:
+        con.close()
 
-    con.close()
     # Register DuckDB persistent database view across all parquet tables cleanly
     ddb = duckdb.connect(str(DUCKDB_PATH))
-    glob_path = str(DB_DIR / "*.parquet").replace("\\", "/")
-    ddb.execute(f"CREATE OR REPLACE VIEW orderflow_liq_bars AS SELECT * FROM read_parquet('{glob_path}', union_by_name=true)")
-    ddb.close()
+    try:
+        glob_path = str(DB_DIR / "*.parquet").replace("\\", "/")
+        ddb.execute(f"CREATE OR REPLACE VIEW orderflow_liq_bars AS SELECT * FROM read_parquet('{glob_path}', union_by_name=true)")
+    finally:
+        ddb.close()
     return built
 
 

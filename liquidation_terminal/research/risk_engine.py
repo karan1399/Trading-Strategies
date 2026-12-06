@@ -14,6 +14,7 @@ machine (equity risk %, drawdown circuit-breaker, exposure caps).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -79,16 +80,34 @@ class RiskEngine:
         notional-capped. Kelly fraction is informational (fractional Kelly
         is NOT used to size — the desk caps at the hard risk limits).
         """
-        wp = win_prob if win_prob is not None else self.win_prob_default
-        wp = float(np.clip(wp, 0.0, 0.999))
+        wp_raw = float(win_prob) if win_prob is not None else float(self.win_prob_default)
+        if not math.isfinite(wp_raw):
+            return SignalRisk(direction, entry, stop, target,
+                              approved=False, reject_reason="invalid win_prob")
+        wp = float(np.clip(wp_raw, 0.0, 0.999))
+        if not (math.isfinite(self.equity) and self.equity > 0):
+            return SignalRisk(direction, entry, stop, target,
+                              approved=False, reject_reason="invalid equity")
+        if not (math.isfinite(entry) and math.isfinite(stop) and math.isfinite(target)):
+            return SignalRisk(direction, entry, stop, target,
+                              approved=False, reject_reason="non-finite entry/stop/target")
+        if direction not in (1, -1):
+            return SignalRisk(direction, entry, stop, target,
+                              approved=False, reject_reason="invalid direction")
+        if direction == 1 and not (stop < entry < target):
+            return SignalRisk(direction, entry, stop, target,
+                              approved=False, reject_reason="wrong-side stop/target for long")
+        if direction == -1 and not (target < entry < stop):
+            return SignalRisk(direction, entry, stop, target,
+                              approved=False, reject_reason="wrong-side stop/target for short")
         stop_dist = stop_dist if stop_dist is not None else abs(entry - stop)
-        if entry <= 0 or stop_dist <= 0:
+        if entry <= 0 or not math.isfinite(stop_dist) or stop_dist <= 0:
             return SignalRisk(direction, entry, stop, target,
                               approved=False, reject_reason="invalid entry/stop")
         tp_r = abs(target - entry) / stop_dist
         exp_r = wp * tp_r - (1.0 - wp) * 1.0
 
-        risk_usd = min(self.equity * self.equity_risk_ceiling, self.per_trade_risk_usd)
+        risk_usd = max(0.0, min(self.equity * self.equity_risk_ceiling, self.per_trade_risk_usd))
         # risk_usd is in dollars; risk_pct is the fraction of equity
         risk_pct = risk_usd / self.equity if self.equity > 0 else 0.0
 
@@ -107,14 +126,15 @@ class RiskEngine:
         reasons: List[str] = []
         if exp_r < self.min_expected_r:
             reasons.append(f"expected_r {exp_r:.2f}R < {self.min_expected_r:.1f}R")
-        if risk_pct > self.equity_risk_ceiling:
+        if risk_pct > self.equity_risk_ceiling + 1e-12:
             reasons.append(f"risk {risk_pct*100:.2f}% > ceiling {self.equity_risk_ceiling*100:.2f}%")
         if len(self.open_positions) >= self.max_concurrent:
             reasons.append(f"max_concurrent {self.max_concurrent} reached")
         if self.halted:
             reasons.append("circuit-breaker halted")
-        if notional > self.equity * 1.0:
-            reasons.append("notional > equity")
+        cur_notional = sum(float(p["sr"].notional) for p in self.open_positions)
+        if (cur_notional + notional) > self.equity * self.exposure_cap_pct:
+            reasons.append("notional > exposure cap")
         if reasons:
             sr.approved = False
             sr.reject_reason = "; ".join(reasons)
@@ -125,11 +145,13 @@ class RiskEngine:
     # ------------------------------------------------------------------ #
     # Portfolio state machine
     # ------------------------------------------------------------------ #
-    def open_position(self, sr: SignalRisk, exit_time: int) -> None:
+    def open_position(self, sr: SignalRisk, exit_time: int, entry_time: Optional[int] = None) -> None:
         if not sr.approved:
             raise ValueError(f"signal rejected: {sr.reject_reason}")
         self.open_positions.append({
-            "entry_time": exit_time, "exit_time": exit_time, "sr": sr,
+            "entry_time": exit_time if entry_time is None else entry_time,
+            "exit_time": exit_time,
+            "sr": sr,
         })
 
     def settle(self, now: int, pnl: float) -> None:

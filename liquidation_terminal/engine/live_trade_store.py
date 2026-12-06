@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -225,16 +226,17 @@ class LiveTradeStore:
         """Enforce Q-10 persistent breakers: 12h session TTL, -2% intraday DD, 4-loss streak (disarm-only)."""
         now_i = int(time.time() if now_ts is None else now_ts)
         utc_day = datetime.fromtimestamp(now_i, tz=timezone.utc).strftime("%Y-%m-%d")
-        eq = float(equity_usd or 0.0)
+        raw_eq = float(equity_usd) if equity_usd is not None else 0.0
+        eq = raw_eq if math.isfinite(raw_eq) and raw_eq > 0.0 else 0.0
+        anc = self.get_kv("dd_anchor", {}) or {}
         dd_pct = 0.0
-        peak_eq = eq
+        peak_eq = float(anc.get("peak_eq", 0.0) or 0.0) if anc.get("day") == utc_day else 0.0
 
         if eq > 0.0:
-            anc = self.get_kv("dd_anchor", {}) or {}
-            if anc.get("day") != utc_day or float(anc.get("peak_eq", 0.0) or 0.0) <= 0.0:
+            if anc.get("day") != utc_day or peak_eq <= 0.0:
                 peak_eq = eq
             else:
-                peak_eq = max(float(anc["peak_eq"]), eq)
+                peak_eq = max(peak_eq, eq)
             self.set_kv("dd_anchor", {"day": utc_day, "peak_eq": round(peak_eq, 2), "last_eq": round(eq, 2)})
             dd_pct = max(0.0, (peak_eq - eq) / max(peak_eq, 1e-9) * 100.0)
 
@@ -376,10 +378,11 @@ class LiveTradeStore:
         opened_bar_cts: int = 0,
     ) -> int:
         mode_u = mode.upper()
+        ord_u = str(order_type).upper()
         if mode_u == "DRY":
-            status = "DRY_OPEN"
+            status = "DRY_OPEN" if ord_u == "MARKET" else "DRY_PENDING"
         else:
-            status = "OPEN" if str(order_type).upper() == "MARKET" else "PENDING"
+            status = "OPEN" if ord_u == "MARKET" else "PENDING"
         fp_json = json.dumps(fp_signals or [], separators=(",", ":"))
         atr_v = float(closed_atr) if closed_atr is not None else round(abs(float(entry_price) - float(sl_price)) * 0.35, 8)
         with self._lock:
@@ -439,7 +442,7 @@ class LiveTradeStore:
         closed_events: list[dict[str, Any]] = []
         with self._lock:
             open_rows = self._conn.execute(
-                "SELECT * FROM trades WHERE status IN ('OPEN', 'PENDING', 'DRY_OPEN')"
+                "SELECT * FROM trades WHERE status IN ('OPEN', 'PENDING', 'DRY_OPEN', 'DRY_PENDING')"
             ).fetchall()
 
             for row in open_rows:
@@ -530,6 +533,41 @@ class LiveTradeStore:
                     tp_px = float(row["tp_price"])
                     best_px = float(row["best_px"] or entry_px)
                     max_r = float(row["max_r"] or 0.0)
+                    row_status = str(row["status"])
+
+                    if row_status == "DRY_PENDING":
+                        eval_ts = int(q.get("ts") or bar_cts or now_i)
+                        if (eval_ts - int(row["opened_ts"])) > 96 * 3600:
+                            self._conn.execute(
+                                "UPDATE trades SET status='DRY_EXPIRED', closed_ts=?, unrealized_pnl_usd=0.0, trail_phase='DRY_EXPIRED' WHERE id=?",
+                                (eval_ts, tid),
+                            )
+                            continue
+                        touched = (q_lo <= entry_px) if is_long else (q_hi >= entry_px)
+                        if not touched:
+                            continue
+                        # Passive limit touched; check conservative adverse SL on fill bar before holding DRY_OPEN
+                        hit_sl_fill = (q_lo <= cur_sl) if is_long else (q_hi >= cur_sl)
+                        if hit_sl_fill:
+                            real_r = round(((cur_sl - entry_px) * d_sign) / dist, 3)
+                            real_pnl = round(real_r * risk_usd, 2)
+                            self._conn.execute(
+                                """
+                                UPDATE trades SET status='DRY_CLOSED', closed_ts=?, exit_price=?,
+                                    realized_pnl_usd=?, realized_r=?, unrealized_pnl_usd=0.0,
+                                    trail_phase='DRY_SL', closed_atr=?, last_tf_cts=?
+                                WHERE id=?
+                                """,
+                                (eval_ts, cur_sl, real_pnl, real_r, atr, max(last_cts, bar_cts), tid),
+                            )
+                            closed_events.append({"id": tid, "mode": "DRY", "sym": sym, "tf": tf, "ticket": None, "pnl": real_pnl, "r": real_r})
+                        else:
+                            flt_r = ((px - entry_px) * d_sign) / dist
+                            self._conn.execute(
+                                "UPDATE trades SET status='DRY_OPEN', unrealized_pnl_usd=?, best_px=?, closed_atr=?, last_tf_cts=? WHERE id=?",
+                                (round(flt_r * risk_usd, 2), entry_px, atr, max(last_cts, bar_cts), tid),
+                            )
+                        continue
 
                     # F-03/F-08: When closed TF bar boundaries are supplied, advance Chandelier only at new TF closes
                     if bar_cts > 0 and bar_cts <= last_cts:
@@ -641,6 +679,7 @@ class LiveTradeStore:
             "dry_total_pnl_usd": round(sum(dry_closed_pnls) + dry_flt, 2),
             "dry_trades": sum(1 for r in all_rows if r["mode"] == "DRY"),
             "dry_open": sum(1 for r in all_rows if r["mode"] == "DRY" and r["status"] == "DRY_OPEN"),
+            "dry_pending": sum(1 for r in all_rows if r["mode"] == "DRY" and r["status"] == "DRY_PENDING"),
             "dry_wins": dw,
             "dry_losses": dl,
             "dry_wr_pct": round(dw / len(dry_closed_pnls) * 100.0, 1) if dry_closed_pnls else 0.0,

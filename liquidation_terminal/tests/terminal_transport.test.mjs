@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fetchTerminal, sameChartQuery } from "../ui/src/services/terminalApi.ts";
-import { RealtimeBook, isNewAggregateTrade } from "../ui/src/utils/realtimeBook.ts";
+import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../ui/src/utils/realtimeBook.ts";
+import { resolveLayoutDefault, sanitizeLayoutSnapshot } from "../ui/src/utils/layoutSanitizer.ts";
 
 test("chart response identity includes timeframe, range, model and mode", () => {
   const query = { sym: "BTC", tf: "15m", win: "7d", model: 1, mode: "coin" };
@@ -103,3 +104,49 @@ test('partial coverage stays degraded and unavailable coverage is not accepted a
   await fetchTerminal('/api/liq/coverage-test');
   assert.equal(getApiIssues().some(x => x.endpoint.endsWith('coverage-test')), false);
 });
+
+test("Spot WebSocket fallback scales 1000x perpetual symbols while preserving USD notional", () => {
+  for (const bsym of ["1000pepeusdt", "1000shibusdt", "1000bonkusdt", "1000flokiusdt"]) {
+    const vsym = visionWsSymbol(bsym);
+    assert.equal(vsym, bsym.slice(4));
+    assert.deepEqual(spotFallbackPriceScale(bsym, vsym, false), { pxMult: 1, qtyMult: 1 });
+    const { pxMult, qtyMult } = spotFallbackPriceScale(bsym, vsym, true);
+    assert.equal(pxMult, 1000);
+    assert.equal(qtyMult, 0.001);
+    const scaled = scaleDepthLevels([["0.0000125", "4000000"]], pxMult, qtyMult);
+    assert.equal(scaled.length, 1);
+    assert.ok(Math.abs(scaled[0][0] - 0.0125) < 1e-9);
+    assert.ok(Math.abs(scaled[0][1] - 4000) < 1e-9);
+    assert.ok(Math.abs(scaled[0][0] * scaled[0][1] - 50) < 1e-6);
+  }
+  assert.equal(visionWsSymbol("xauusdt"), "paxgusdt");
+  assert.deepEqual(spotFallbackPriceScale("xauusdt", "paxgusdt", true), { pxMult: 1, qtyMult: 1 });
+  assert.deepEqual(spotFallbackPriceScale("btcusdt", "btcusdt", true), { pxMult: 1, qtyMult: 1 });
+});
+
+test("layout persistence rejects corrupt, non-finite, and out-of-enum localStorage values", () => {
+  assert.deepEqual(sanitizeLayoutSnapshot(null), {});
+  assert.deepEqual(sanitizeLayoutSnapshot(["bad"]), {});
+  assert.deepEqual(sanitizeLayoutSnapshot("corrupt"), {});
+  const corrupt = sanitizeLayoutSnapshot({
+    sym: "btc;drop",
+    tf: "3m",
+    win: "999d",
+    model: 99,
+    chartType: 42,
+    fpTickMult: NaN,
+    showGex: "yes",
+    zenMode: true,
+  });
+  assert.equal(resolveLayoutDefault("BTC", "sym", corrupt), "BTC");
+  assert.equal(resolveLayoutDefault("15m", "tf", corrupt), "15m");
+  assert.equal(resolveLayoutDefault("7d", "win", corrupt), "7d");
+  assert.equal(resolveLayoutDefault(1, "model", corrupt), 1);
+  assert.equal(resolveLayoutDefault("candles", "chartType", corrupt), "candles");
+  assert.equal(resolveLayoutDefault(0, "fpTickMult", corrupt), 0);
+  assert.equal(resolveLayoutDefault(false, "showGex", corrupt), false);
+  assert.equal(resolveLayoutDefault(false, "zenMode", corrupt), true);
+  assert.equal(resolveLayoutDefault("BTC", "sym", { sym: "sol" }), "SOL");
+  assert.equal(resolveLayoutDefault(0, "fpTickMult", { fpTickMult: 2 }), 2);
+});
+

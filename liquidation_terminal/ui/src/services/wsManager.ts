@@ -1,5 +1,5 @@
 import { fetchTerminal, sameChartQuery } from "./terminalApi";
-import { RealtimeBook, isNewAggregateTrade } from "../utils/realtimeBook";
+import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, FpBarEntry, FpSignal, isFxSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
@@ -12,7 +12,7 @@ const OKX_CTVAL_FALLBACK: Record<string, number> = {
   TRX: 1000, HYPE: 1, ZEC: 0.1, TAO: 0.01, APT: 1, ARB: 10, OP: 1,
   TIA: 1, SEI: 10, HBAR: 100, WLD: 1, ENA: 10, PENDLE: 1, RENDER: 1,
   ONDO: 10, WIF: 10, TRUMP: 1, PAXG: 0.01,
-  "1000PEPE": 10000, "1000SHIB": 1000, "1000BONK": 100,
+  "1000PEPE": 10000, "1000SHIB": 1000, "1000BONK": 100, "1000FLOKI": 100,
 };
 
 export interface ChartSyncHooks {
@@ -387,14 +387,9 @@ export function ingestRealtimeIcebergTrade(
   _chartHooks?.onRedrawOverlay();
 }
 
-let fstreamBlocked = false;
-let bybitWsBlocked = false;
-
-function visionWsSymbol(bsymLower: string): string {
-  if (bsymLower === "xauusdt") return "paxgusdt";
-  if (bsymLower.startsWith("1000") && bsymLower.length > 8) return bsymLower.slice(4);
-  return bsymLower;
-}
+let fstreamBlockedUntil = 0;
+let bybitWsBlockedUntil = 0;
+const WS_BLOCK_TTL_MS = 300_000;
 
 export function connectMultiLiqWs() {
   const s = useTerminalStore.getState();
@@ -408,7 +403,7 @@ export function connectMultiLiqWs() {
     ...(isCryptoOrSpotVenue ? [activePair] : []),
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "INJUSDT", "SUIUSDT", "XAUUSDT",
   ]));
-  if (!bybitWsBlocked) {
+  if (Date.now() >= bybitWsBlockedUntil) {
     try {
       let opened = false;
       const bws = new WebSocket("wss://stream.bybit.com/v5/public/linear");
@@ -426,7 +421,7 @@ export function connectMultiLiqWs() {
         }, 20000);
       };
       bws.onerror = () => {
-        if (!opened) bybitWsBlocked = true;
+        if (!opened) bybitWsBlockedUntil = Date.now() + WS_BLOCK_TTL_MS;
       };
     bws.onmessage = (evt: MessageEvent) => {
       if (bybitWs !== bws) return;
@@ -549,7 +544,9 @@ export function connectWs() {
   useTerminalStore.setState({ wsStatus: "CONNECTING" });
 
   const vsym = visionWsSymbol(bsym);
-  const wsUrl = fstreamBlocked
+  const usingSpotFallback = Date.now() < fstreamBlockedUntil;
+  const { pxMult: spotPxMult, qtyMult: spotQtyMult } = spotFallbackPriceScale(bsym, vsym, usingSpotFallback);
+  const wsUrl = usingSpotFallback
     ? `wss://data-stream.binance.vision/stream?streams=${vsym}@bookTicker/${vsym}@aggTrade/${vsym}@kline_${s.tf}/${vsym}@depth20@100ms`
     : `wss://fstream.binance.com/stream?streams=${bsym}@bookTicker/${bsym}@aggTrade/${bsym}@kline_${s.tf}/${bsym}@markPrice@1s/${bsym}@forceOrder/!forceOrder@arr/${bsym}@depth20@100ms`;
   try {
@@ -560,7 +557,7 @@ export function connectWs() {
       openedOnce = true;
       if (ws !== sock) return;
       lastWsMsgMs = Date.now();
-      useTerminalStore.setState({ wsStatus: fstreamBlocked ? "SPOT FALLBACK" : "WS LIVE" });
+      useTerminalStore.setState({ wsStatus: usingSpotFallback ? "SPOT FALLBACK" : "WS LIVE" });
       wsWatchdogTimer = window.setInterval(() => {
         if (ws !== sock) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = 0; return; }
         if (sock.readyState === WebSocket.OPEN && Date.now() - lastWsMsgMs > 12000) {
@@ -582,8 +579,8 @@ export function connectWs() {
       const msg = pkt.data || pkt;
 
       if (stream.includes("@bookTicker")) {
-        const bid = parseFloat(msg.b || "0");
-        const ask = parseFloat(msg.a || "0");
+        const bid = parseFloat(msg.b || "0") * spotPxMult;
+        const ask = parseFloat(msg.a || "0") * spotPxMult;
         if (bid > 0 && ask > 0 && Date.now() - lastAggTradeMs > 350) {
           applyRealtimePriceTick((bid + ask) * 0.5, false);
         }
@@ -606,12 +603,20 @@ export function connectWs() {
         return;
       }
       if (stream.includes("@depth20")) {
-        updateRealtimeDepth("binance", msg.b || msg.bids || [], msg.a || msg.asks || [], 1.0, true);
+        const rawBids = msg.b || msg.bids || [];
+        const rawAsks = msg.a || msg.asks || [];
+        updateRealtimeDepth(
+          "binance",
+          scaleDepthLevels(rawBids, spotPxMult, spotQtyMult),
+          scaleDepthLevels(rawAsks, spotPxMult, spotQtyMult),
+          1.0,
+          true,
+        );
         return;
       }
       if (stream.includes("@aggTrade")) {
-        const px = parseFloat(msg.p || "0");
-        const qty = parseFloat(msg.q || "0");
+        const px = parseFloat(msg.p || "0") * spotPxMult;
+        const qty = parseFloat(msg.q || "0") * spotQtyMult;
         const aggId = Number(msg.a || 0);
         const isBuyerMaker = Boolean(msg.m);
         const tMs = Number(msg.T || msg.E || Date.now());
@@ -673,18 +678,18 @@ export function connectWs() {
       liveBarTs = barSec;
       formingBar = {
         time: barSec,
-        open: parseFloat(k.o),
-        high: Math.max(parseFloat(k.h), formingBar?.time === barSec ? formingBar.high : 0),
-        low: Math.min(parseFloat(k.l), formingBar?.time === barSec ? formingBar.low : Infinity),
-        close: parseFloat(k.c),
+        open: parseFloat(k.o) * spotPxMult,
+        high: Math.max(parseFloat(k.h) * spotPxMult, formingBar?.time === barSec ? formingBar.high : 0),
+        low: Math.min(parseFloat(k.l) * spotPxMult, formingBar?.time === barSec ? formingBar.low : Infinity),
+        close: parseFloat(k.c) * spotPxMult,
       };
       flushLiveCandleRaf();
       scheduleOverlayRedraw();
     };
     sock.onclose = () => {
       if (sock._intentional || ws !== sock) return;
-      if (!openedOnce && !fstreamBlocked) {
-        fstreamBlocked = true;
+      if (!openedOnce && !usingSpotFallback) {
+        fstreamBlockedUntil = Date.now() + WS_BLOCK_TTL_MS;
         wsBoundKey = "";
         setTimeout(() => { if (ws === sock) connectWs(); }, 120);
         return;
@@ -778,7 +783,7 @@ export async function loadFootprintBars(startTs?: number, endTs?: number) {
   fpAbort = controller;
   let q =
     `/api/liq/fp?sym=${encodeURIComponent(reqSym)}&tf=${reqTf}&window=${s.win}&model=${s.model}&mode=${s.mode}` +
-    `&tick_mult=${reqMult}&imb_ratio=${reqImb}`;
+    `&tick_mult=${reqMult}&imb=${reqImb}&imb_ratio=${reqImb}`;
   if (startTs !== undefined && endTs !== undefined) q += `&start=${startTs}&end=${endTs}`;
   try {
     const resp = await fetchTerminal(q, { signal: controller.signal });
@@ -1243,19 +1248,21 @@ export function evaluateBosSignalAlerts() {
 
 export async function loadBosRadar() {
   const s = useTerminalStore.getState();
-  if (isFxSym(s.sym) && s.bosRadar) return;
   if (bosRadarAbort) bosRadarAbort.abort();
-  bosRadarAbort = new AbortController();
+  const controller = new AbortController();
+  bosRadarAbort = controller;
   try {
     const syms = Array.from(new Set(["BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA", ...(isFxSym(s.sym) ? [] : [s.sym])])).slice(0, 14).join(",");
     const url = `/api/liq/bos-radar?syms=${encodeURIComponent(syms)}&tf=${encodeURIComponent(s.tf === "5m" || s.tf === "15m" || s.tf === "30m" ? s.tf : "15m")}&window=3d&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetchTerminal(url, { signal: bosRadarAbort.signal });
+    const resp = await fetchTerminal(url, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok) {
+    if (bosRadarAbort === controller && j?.ok) {
       useTerminalStore.setState({ bosRadar: j });
       evaluateBosSignalAlerts();
     }
-  } catch {}
+  } catch {} finally {
+    if (bosRadarAbort === controller) bosRadarAbort = null;
+  }
 }
 
 export function evaluateSweepZoneAlerts(nowMs: number = Date.now()) {
@@ -1349,7 +1356,8 @@ export async function loadSweepTiming() {
 export async function loadSweepRadar() {
   const s = useTerminalStore.getState();
   if (sweepRadarAbort) sweepRadarAbort.abort();
-  sweepRadarAbort = new AbortController();
+  const controller = new AbortController();
+  sweepRadarAbort = controller;
   useTerminalStore.setState({ sweepRadarLoading: true });
   try {
     const packId = s.sweepRadarPack || "core";
@@ -1357,19 +1365,48 @@ export async function loadSweepRadar() {
     const symsSet = new Set([...(packEntry?.syms || []), s.sym]);
     const symsParam = Array.from(symsSet).slice(0, 20).join(",");
     const url = `/api/liq/sweep-radar?pack=${encodeURIComponent(packId)}&syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetchTerminal(url, { signal: sweepRadarAbort.signal });
+    const resp = await fetchTerminal(url, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok) {
+    if (sweepRadarAbort === controller && j?.ok) {
       useTerminalStore.setState({ sweepRadar: j, sweepRadarLoading: false });
       evaluateSweepZoneAlerts();
-    } else {
-      useTerminalStore.setState({ sweepRadarLoading: false });
     }
-  } catch (err: any) {
-    if (err?.name !== "AbortError") {
+  } catch {
+    // Handled in finally below so even a 10s internal fetchTerminal timeout resets loading state.
+  } finally {
+    if (sweepRadarAbort === controller) {
+      sweepRadarAbort = null;
       useTerminalStore.setState({ sweepRadarLoading: false });
     }
   }
+}
+
+export function disconnectAllWs() {
+  if (ws) {
+    ws._intentional = true;
+    try { ws.close(); } catch {}
+    ws = null;
+  }
+  wsBoundKey = "";
+  if (wsWatchdogTimer) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = 0; }
+  if (wsTickTimer) { clearTimeout(wsTickTimer); wsTickTimer = 0; }
+  if (bybitWs) { try { bybitWs.close(); } catch {} bybitWs = null; }
+  if (bybitPingTimer) { clearInterval(bybitPingTimer); bybitPingTimer = 0; }
+  if (okxWs) { try { okxWs.close(); } catch {} okxWs = null; }
+  chartAbort?.abort(); chartAbort = null;
+  sigAbort?.abort(); sigAbort = null;
+  fpAbort?.abort(); fpAbort = null;
+  confAbort?.abort(); confAbort = null;
+  bosRadarAbort?.abort(); bosRadarAbort = null;
+  sweepRadarAbort?.abort(); sweepRadarAbort = null;
+  sweepTimingReq?.controller.abort(); sweepTimingReq = null;
+  liveStatsRequest?.controller.abort(); liveStatsRequest = null;
+  iceReq?.controller.abort(); iceReq = null;
+  deepReq?.controller.abort(); deepReq = null;
+  quantReq?.controller.abort(); quantReq = null;
+  domReq?.controller.abort(); domReq = null;
+  whalesReq?.controller.abort(); whalesReq = null;
+  gexReq?.controller.abort(); gexReq = null;
 }
 
 export async function loadAll(fit = false) {

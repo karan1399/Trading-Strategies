@@ -47,6 +47,7 @@ from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     fetch_live_liq_tape,
     fetch_binance_klines,
 )
+import liquidation_terminal.server.inhouse_liq_engine as _liq_engine_mod  # noqa: E402
 from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study, scan_bos_only  # noqa: E402
 from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders  # noqa: E402
 from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry  # noqa: E402
@@ -188,13 +189,34 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
     st_store = store or get_live_store()
     db_snap = st_store.get_dashboard_snapshot(log_limit=120, trade_limit=120)
     state: Dict[str, Any] = dict(db_snap.get("latest_snapshot") or {})
-    if not state and DEFAULT_STATE_PATH.exists():
-        try:
-            state = json.loads(DEFAULT_STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            state = {}
+    if not state:
+        companion_state = st_store.db_path.with_suffix(".state.json")
+        cand_path = companion_state if companion_state.exists() else (DEFAULT_STATE_PATH if DEFAULT_STATE_PATH.exists() else None)
+        if cand_path is not None:
+            try:
+                state = json.loads(cand_path.read_text(encoding="utf-8"))
+            except Exception:
+                state = {}
     mi = state.get("model_info", {}) or {}
     exec_on = bool(db_snap.get("execution_enabled", False))
+    mt5_st = state.get("mt5_status") or {}
+    try:
+        raw_eq = float(state.get("equity_usd") or 0.0)
+    except (TypeError, ValueError):
+        raw_eq = 0.0
+    raw_eq = raw_eq if math.isfinite(raw_eq) and raw_eq > 0 else 0.0
+    try:
+        sizing_eq = float(state.get("sizing_equity_usd") or raw_eq)
+    except (TypeError, ValueError):
+        sizing_eq = raw_eq
+    sizing_eq = sizing_eq if math.isfinite(sizing_eq) and sizing_eq > 0 else 0.0
+    scan_mode = str(state.get("mode") or "DRY")
+    equity_verified = bool(
+        mt5_st.get("connected")
+        and mt5_st.get("account_match") is True
+        and scan_mode != "SIMULATE_REPLAY"
+    )
+    verified_eq = raw_eq if equity_verified else 0.0
     return {
         "ok": True,
         "v3_active": bool(mi.get("version") == "liq_fp_ensemble_v3"),
@@ -203,11 +225,13 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "execution_toggled_ts": db_snap.get("execution_toggled_ts", 0),
         "breaker_state": db_snap.get("breaker_state", {}),
         "mode": "LIVE" if exec_on else "DRY",
-        "last_scan_mode": state.get("mode", "DRY"),
+        "last_scan_mode": scan_mode,
         "strategy_profile": state.get("strategy_profile", "P3_PURE (4H WT_LIQ_TREND_CONT + 1H WT_LIQ_1H_CONT)"),
-        "mt5_status": state.get("mt5_status", {}),
+        "mt5_status": mt5_st,
         "updated_at": state.get("updated_at", ""),
-        "equity_usd": state.get("equity_usd", 0.0),
+        "equity_usd": verified_eq,
+        "sizing_equity_usd": sizing_eq,
+        "equity_verified": equity_verified,
         "book_risk_usd": state.get("book_risk_usd", 0.0),
         "core_universe": CORE_UNIVERSE,
         "asset_tfs": state.get("asset_tfs", {}),
@@ -300,16 +324,17 @@ class LiqHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "image/svg+xml", svg_icon)
             return
 
-        if parsed.path == "/assets/app.css":
-            self._send_bytes(200, "text/css; charset=utf-8", (UI_DIR / "dist" / "app.css").read_bytes())
-            return
-
-        if parsed.path == "/assets/app.js":
-            self._send_bytes(200, "application/javascript; charset=utf-8", (UI_DIR / "dist" / "app.js").read_bytes())
-            return
-
-        if parsed.path == "/assets/liq_alert.mp3":
-            self._send_bytes(200, "audio/mpeg", (UI_DIR / "assets" / "liq_alert.mp3").read_bytes())
+        if parsed.path in ("/assets/app.css", "/assets/app.js", "/assets/liq_alert.mp3"):
+            asset_map = {
+                "/assets/app.css": (UI_DIR / "dist" / "app.css", "text/css; charset=utf-8"),
+                "/assets/app.js": (UI_DIR / "dist" / "app.js", "application/javascript; charset=utf-8"),
+                "/assets/liq_alert.mp3": (UI_DIR / "assets" / "liq_alert.mp3", "audio/mpeg"),
+            }
+            asset_path, ctype = asset_map[parsed.path]
+            try:
+                self._send_bytes(200, ctype, asset_path.read_bytes())
+            except OSError:
+                self._send_json(404, {"ok": False, "error": f"Static asset unavailable: {parsed.path}"})
             return
 
         if parsed.path == "/health":
@@ -412,6 +437,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             tf = qs.get("tf", ["15m"])[0].lower().strip()
             win = qs.get("window", ["7d"])[0].lower().strip()
             mode = qs.get("mode", ["coin"])[0].lower().strip()
+            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
             try:
                 model = int(qs.get("model", ["1"])[0])
             except ValueError:
@@ -425,6 +451,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     ("chart", sym, tf, win, model, mode),
                     ttl_s=ttl,
                     builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
+                    force=refresh,
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -435,6 +462,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             tf = qs.get("tf", ["15m"])[0].lower().strip()
             win = qs.get("window", ["7d"])[0].lower().strip()
             mode = qs.get("mode", ["coin"])[0].lower().strip()
+            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
             try:
                 model = int(qs.get("model", ["1"])[0])
             except ValueError:
@@ -449,6 +477,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                         ("chart", sym, tf, win, model, mode),
                         ttl_s=ttl,
                         builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
+                        force=refresh,
                     )
                     if chart_p.get("stale"):
                         raise RuntimeError("Chart data is stale; signals refresh withheld")
@@ -463,7 +492,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                         h4_candles=h4_c,
                     )
 
-                payload = CACHE.get_or_build(("sigs", sym, tf, win, model, mode), ttl_s=ttl, builder=_build_sigs)
+                payload = CACHE.get_or_build(("sigs", sym, tf, win, model, mode), ttl_s=ttl, builder=_build_sigs, force=refresh)
                 self._send_json(200, payload)
             except Exception as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
@@ -473,15 +502,17 @@ class LiqHandler(BaseHTTPRequestHandler):
             tf = qs.get("tf", ["15m"])[0].lower().strip()
             win = qs.get("window", ["7d"])[0].lower().strip()
             mode = qs.get("mode", ["coin"])[0].lower().strip()
+            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
             try:
                 model = int(qs.get("model", ["1"])[0])
                 start_ts = int(qs["start"][0]) if "start" in qs else None
                 end_ts = int(qs["end"][0]) if "end" in qs else None
                 tick_mult = float(qs.get("tick_mult", ["1.0"])[0])
-                imb_ratio = float(qs.get("imb_ratio", ["3.0"])[0])
+                imb_raw = qs.get("imb_ratio", qs.get("imb", ["3.0"]))[0]
+                imb_ratio = float(imb_raw)
             except ValueError:
                 model, start_ts, end_ts, tick_mult, imb_ratio = 0, None, None, 1.0, 3.0
-            tick_mult = max(0.25, min(25.0, tick_mult))
+            tick_mult = 1.0 if tick_mult <= 0 else max(0.25, min(25.0, tick_mult))
             imb_ratio = max(1.2, min(10.0, imb_ratio))
             if tf not in TF_MINUTES or win not in WINDOW_DAYS or model not in MODEL_SPECS or mode not in ("coin", "pair"):
                 self._send_json(400, {"ok": False, "error": "Invalid tf/window/model/mode parameter"})
@@ -489,26 +520,58 @@ class LiqHandler(BaseHTTPRequestHandler):
             ttl = 4.0
             try:
                 def _build_fp():
-                    chart_p = CACHE.get_or_build(
-                        ("chart", sym, tf, win, model, mode),
-                        ttl_s=4.0,
-                        builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
-                    )
-                    return build_footprint_bars(
+                    chart_p = None if refresh else CACHE.peek(("chart", sym, tf, win, model, mode), ttl_s=4.0)
+                    stale_src: Dict[str, Any] = {}
+                    if isinstance(chart_p, dict) and chart_p.get("candles"):
+                        fp_candles = chart_p["candles"]
+                        fp_bar_min = int(chart_p["barMinutes"])
+                        if chart_p.get("stale"):
+                            stale_src = chart_p
+                    else:
+                        kl_fp, _oi_fp, src_meta_fp = _liq_engine_mod.load_hybrid_klines_and_oi(
+                            sym, tf, win, include_live_stats=False,
+                        )
+                        fp_bar_min = TF_MINUTES[tf]
+                        fp_candles = [
+                            {
+                                "time": int(c["ts"]),
+                                "open": float(c["o"]),
+                                "high": float(c["h"]),
+                                "low": float(c["l"]),
+                                "close": float(c["c"]),
+                                "qvol": float(c.get("qvol") or 0.0),
+                                "volBase": float(c.get("vol_base") or c.get("vol") or 0.0),
+                                "takerBuyQvol": float(c.get("taker_buy_qvol") or 0.0),
+                            }
+                            for c in kl_fp
+                        ]
+                        if src_meta_fp.get("stale"):
+                            stale_src = src_meta_fp
+                    fp_out = build_footprint_bars(
                         sym,
-                        chart_p["candles"],
-                        chart_p["barMinutes"],
+                        fp_candles,
+                        fp_bar_min,
                         start_ts=start_ts,
                         end_ts=end_ts,
                         max_bars=180,
                         tick_mult=tick_mult,
                         imb_ratio=imb_ratio,
                     )
+                    if stale_src.get("stale") and isinstance(fp_out, dict):
+                        fp_out = {
+                            **fp_out,
+                            "stale": True,
+                            "staleAgeSec": stale_src.get("staleAgeSec", 0.0),
+                            "degraded": True,
+                            "reason": stale_src.get("reason"),
+                        }
+                    return fp_out
 
                 payload = CACHE.get_or_build(
                     ("fp", sym, tf, win, model, mode, start_ts, end_ts, round(tick_mult, 2), round(imb_ratio, 2)),
                     ttl_s=ttl,
                     builder=_build_fp,
+                    force=refresh,
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -646,6 +709,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             if mode not in ("coin", "pair"):
                 mode = "coin"
 
+            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
             try:
                 def _build_st():
                     cp = None
@@ -654,15 +718,26 @@ class LiqHandler(BaseHTTPRequestHandler):
                             ("chart", sym, tf, win, model, mode),
                             ttl_s=8.0,
                             builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
+                            force=refresh,
                         )
                     except Exception:
                         cp = None
-                    return fetch_live_sweep_timing(sym=sym, chart_payload=cp)
+                    st_out = fetch_live_sweep_timing(sym=sym, chart_payload=cp)
+                    if isinstance(cp, dict) and cp.get("stale") and isinstance(st_out, dict):
+                        st_out = {
+                            **st_out,
+                            "stale": True,
+                            "staleAgeSec": cp.get("staleAgeSec", 0.0),
+                            "degraded": True,
+                            "reason": cp.get("reason"),
+                        }
+                    return st_out
 
                 payload = CACHE.get_or_build(
                     ("sweep-timing", sym, tf, win, model, mode),
                     ttl_s=8.0,
                     builder=_build_st,
+                    force=refresh,
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -777,17 +852,34 @@ class LiqHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/liq/quant":
             tf = qs.get("tf", ["15m"])[0].lower().strip()
             win = qs.get("window", ["7d"])[0].lower().strip()
+            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
             if tf not in TF_MINUTES or win not in WINDOW_DAYS:
                 self._send_json(400, {"ok": False, "error": "Invalid tf or window parameter"})
                 return
             try:
                 eng_state = build_live_engine_payload()
-                eq = float(eng_state.get("equity_usd") or 0.0)
+                mt5_st = eng_state.get("mt5_status") or {}
+                eq_verified = bool(
+                    eng_state.get("equity_verified")
+                    or (mt5_st.get("connected") and mt5_st.get("account_match") is True and eng_state.get("last_scan_mode") != "SIMULATE_REPLAY")
+                )
+                eq = float(eng_state.get("equity_usd") or 0.0) if eq_verified else 0.0
                 eq = eq if math.isfinite(eq) and eq > 0 else 0.0
+                warm_chart = None if refresh else CACHE.peek(("chart", sym, tf, win, 1, "coin"), ttl_s=12.0)
+
+                def _build_q():
+                    try:
+                        return build_quant_telemetry(
+                            sym=sym, tf=tf, window=win, equity_usd=eq, preloaded_chart=warm_chart,
+                        )
+                    except TypeError:
+                        return build_quant_telemetry(sym=sym, tf=tf, window=win, equity_usd=eq)
+
                 payload = CACHE.get_or_build(
                     ("quant", sym, tf, win, eq),
                     ttl_s=12.0,
-                    builder=lambda: build_quant_telemetry(sym=sym, tf=tf, window=win, equity_usd=eq),
+                    builder=_build_q,
+                    force=refresh,
                 )
                 self._send_json(200, payload)
             except Exception as exc:

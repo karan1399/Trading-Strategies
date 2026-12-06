@@ -24,6 +24,7 @@ import {
   WhalesPayload,
 } from "../types/terminal";
 import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
+import { resolveLayoutDefault, sanitizeLayoutSnapshot } from "../utils/layoutSanitizer";
 import { playBigLiqChime } from "../services/audioAlerts";
 import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
 import type { TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
@@ -66,18 +67,16 @@ export interface LayoutSnapshot {
 
 function readLayout(): Partial<LayoutSnapshot> {
   try {
-    const raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}");
-    return raw && typeof raw === "object" ? raw : {};
+    return sanitizeLayoutSnapshot<LayoutSnapshot>(JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}"));
   } catch {
     return {};
   }
 }
 
-// Merge a saved layout snapshot over the defaults so a tuned workspace restores.
+// Merge a saved layout snapshot over the defaults so a tuned workspace restores safely.
 const _savedLayout = typeof localStorage !== "undefined" ? readLayout() : {};
 function layoutDefault<T>(def: T, key: keyof LayoutSnapshot): T {
-  const v = _savedLayout[key] as T | undefined;
-  return v === undefined ? def : v;
+  return resolveLayoutDefault<T, LayoutSnapshot>(def, key, _savedLayout);
 }
 
 export function readDismissedTradeSpikes(): Set<string> {
