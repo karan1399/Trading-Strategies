@@ -135,7 +135,7 @@ function SortableTable<T extends object>({
 export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(props: Props) {
   const { chartCtrl } = props;
   const s = useTerminalStore(useShallow((state) => ({
-    clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
+    activeTierTf: state.activeTierTf, clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
     drawerTall: state.drawerTall, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
     iceStatusFilter: state.iceStatusFilter, iceThreshUsd: state.iceThreshUsd, iceVenue: state.iceVenue, liveEngine: state.liveEngine,
     liveTradeModeFilter: state.liveTradeModeFilter, pinLevel: state.pinLevel, quantData: state.quantData, quantLoading: state.quantLoading,
@@ -600,12 +600,15 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                 const topL = info?.topLongs?.[0];
                 return (
                   <div key={tf} className="flex-1 p-2 rounded-xl bg-[#060913]/75 border border-sky-400/[0.12] text-[10px]">
-                    <div
+                    <button
+                      type="button"
+                      aria-pressed={s.activeTierTf === tf}
+                      title={`Highlight ${tf.toUpperCase()} tiers on the current chart`}
                       onClick={() => (window as any).selectTierTimeframe?.(tf)}
-                      className="font-bold text-sky-300 cursor-pointer hover:underline mb-1"
+                      className="block font-bold text-sky-300 cursor-pointer hover:underline mb-1"
                     >
                       {tf.toUpperCase()} Tiers
-                    </div>
+                    </button>
                     {topS && (
                       <div
                         onClick={() => (window as any).selectTierLevel?.(tf, "short", topS.price, topS.peak_usd)}

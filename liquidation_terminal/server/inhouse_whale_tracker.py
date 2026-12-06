@@ -24,10 +24,13 @@ import requests
 
 from requests.adapters import HTTPAdapter
 
+from liquidation_terminal.server.feed_health import summarize_feed_health
+
 PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LB_CACHE_PATH = PKG_ROOT / "data" / "hl_leaderboard_cache.json"
 
 HL_LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
+
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -524,16 +527,13 @@ def _fetch_wallet_dex_state(addr: str, dex: str, state_ttl_s: float = 7.5) -> Tu
     if dex == "xyz":
         req_orders["dex"] = "xyz"
         req_state["dex"] = "xyz"
-    try:
-        orders_raw = _http_post_info(req_orders, timeout=6.0)
-    except Exception:
-        orders_raw = []
-    try:
-        state_raw = _http_post_info(req_state, timeout=6.0)
-    except Exception:
-        state_raw = {}
-    orders = orders_raw if isinstance(orders_raw, list) else []
-    state = state_raw if isinstance(state_raw, dict) else {}
+    # If either request fails we cannot certify this wallet's orders/positions.
+    # Do not cache a partial failure as an empty, healthy wallet snapshot.
+    orders_raw = _http_post_info(req_orders, timeout=6.0)
+    state_raw = _http_post_info(req_state, timeout=6.0)
+    if not isinstance(orders_raw, list) or not isinstance(state_raw, dict) or "marginSummary" not in state_raw:
+        raise ValueError("Invalid Hyperliquid wallet response")
+    orders, state = orders_raw, state_raw
     if orders or state:
         with _STATE_CACHE_LOCK:
             _WALLET_DEX_CACHE[ck] = (now_s, orders, state)
@@ -611,10 +611,18 @@ def fetch_live_whale_orders(
         if len(query_dexes) > 1 and (w.get("isCustom") or w.get("accountValueUsd", 0.0) >= 500_000.0):
             jobs.append((w, "xyz"))
 
+    sources: Dict[str, Optional[str]] = {}
+
     def _run_job(item: Tuple[Dict[str, Any], str]) -> Tuple[Dict[str, Any], str, List[Dict[str, Any]], Dict[str, Any]]:
         w, d = item
-        ords, st = _fetch_wallet_dex_state(w["address"], d)
-        return w, d, ords, st
+        key = f"{d}:{w['address']}"
+        try:
+            ords, st = _fetch_wallet_dex_state(w["address"], d)
+            sources[key] = None
+            return w, d, ords, st
+        except Exception as exc:
+            sources[key] = str(exc)
+            return w, d, [], {}
 
     mids_map: Dict[str, float] = {}
     wallet_orders_map: Dict[str, List[Dict[str, Any]]] = {}
@@ -867,6 +875,7 @@ def fetch_live_whale_orders(
 
     return {
         "ok": True,
+        **summarize_feed_health(sources),
         "sym": sym_u,
         "hlCoin": hl_coin,
         "dex": dex,

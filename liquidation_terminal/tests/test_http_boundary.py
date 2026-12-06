@@ -127,3 +127,20 @@ def test_valid_market_data_remains_available(terminal_http, monkeypatch, path, b
     status, raw, _ = request(path=path, method="GET")
     assert status == 200
     assert json.loads(raw)[key] == 40000
+
+
+@pytest.mark.parametrize("path,builder", [
+    ("tape", "fetch_live_liq_tape"), ("icebergs", "fetch_live_icebergs"),
+    ("deep-trades", "fetch_live_deep_trades"), ("whales", "fetch_live_whale_orders"),
+])
+@pytest.mark.parametrize("available", [False, True])
+def test_upstream_coverage_at_http_boundary(terminal_http, monkeypatch, path, builder, available):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(server, builder, lambda *a, **kw: {"ok": True, "available": available,
+        "degraded": not available, "reason": "Market feed unavailable", "sourceHealth": {}, "events": []})
+    status, raw, _ = request(path=f"/api/liq/{path}?sym=BTC", method="GET")
+    payload = json.loads(raw)
+    assert status == (200 if available else 502)
+    assert payload["ok"] is available
+    assert "sourceHealth" in payload

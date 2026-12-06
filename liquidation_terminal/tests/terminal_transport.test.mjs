@@ -88,3 +88,18 @@ test("transport health records failures and stale data and clears after recovery
   assert.equal(getApiIssues().some(i => i.endpoint === '/api/liq/test'), false);
   assert.equal(notifications, 3);
 });
+
+test('partial coverage stays degraded and unavailable coverage is not accepted as zero activity', async (t) => {
+  const { getApiIssues, reportApiHealth } = await import('../ui/src/services/terminalApi.ts');
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; reportApiHealth('/api/liq/coverage-test'); });
+  const response = data => ({ ok: true, status: 200, json: async () => data });
+  globalThis.fetch = async () => response({ok: true, available: true, degraded: true, reason: 'Partial upstream coverage', sourceHealth: {}});
+  await fetchTerminal('/api/liq/coverage-test');
+  assert.match(getApiIssues().find(x => x.endpoint.endsWith('coverage-test')).message, /Partial/);
+  globalThis.fetch = async () => response({ok: true, available: false, sourceHealth: {}, reason: 'Market feed unavailable'});
+  await assert.rejects(fetchTerminal('/api/liq/coverage-test'), /unavailable/);
+  globalThis.fetch = async () => response({ok: true, available: false, supported: false, reason: 'OTC: not supported'});
+  await fetchTerminal('/api/liq/coverage-test');
+  assert.equal(getApiIssues().some(x => x.endpoint.endsWith('coverage-test')), false);
+});

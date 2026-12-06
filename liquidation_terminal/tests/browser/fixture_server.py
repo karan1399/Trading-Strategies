@@ -16,6 +16,8 @@ from liquidation_terminal.server import inhouse_liq_engine as engine
 from liquidation_terminal.server import inhouse_fp_signals as fp
 from liquidation_terminal.server import inhouse_liq_server as server
 from liquidation_terminal.server import inhouse_sweep_hazard as sweep
+from liquidation_terminal.server import inhouse_fx_engine as fx
+from liquidation_terminal.server import inhouse_quant_models as quant
 
 
 def offline(*args, **kwargs):
@@ -96,8 +98,11 @@ server.fetch_live_whale_orders = lambda **kw: {"ok": True, "orders": [{"id": "TE
 sweep.fetch_live_sweep_timing = lambda sym, **kw: {"ok": True, "symbol": sym, "computed_at_ms": int(time.time()*1000),
     "spot_price": 40000, "short_walls_above": [], "long_walls_below": [], "hottest_zone": None, "dual_wall_first_passage_race": None}
 sweep.fetch_multi_asset_sweep_radar = lambda **kw: {"ok": True, "items": [], "count": 0, "generated_at_ms": int(time.time()*1000)}
-# No brokerage ledger or ML/macro live context is available in this test server.
-server.build_quant_telemetry = offline
+# Positive quant path uses production equations and deterministic input boundaries.
+# Unknown brokerage equity remains zero; this never certifies live recommendations.
+engine.fetch_live_dom_snapshot = server.fetch_live_dom_snapshot
+fx.fetch_yahoo_series = lambda ticker, **kw: klines("TEST-MACRO", "1h")
+server.build_quant_telemetry = quant.build_quant_telemetry
 
 if __name__ == "__main__":
     httpd = server.ReusableThreadingHTTPServer(("127.0.0.1", 3061), server.LiqHandler)

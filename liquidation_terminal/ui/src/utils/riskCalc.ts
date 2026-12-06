@@ -63,22 +63,39 @@ export function sizeSignal(
   cfg: RiskConfig,
   openPositions: number,
 ): SignalRisk {
-  const wp = winProb ?? cfg.winProbDefault;
-  const wpClamped = Math.max(0, Math.min(0.999, wp));
-  const riskUsd = Math.min(cfg.equity * cfg.equityRiskCeiling, cfg.perTradeRiskUsd);
-  const riskPct = cfg.equity > 0 ? riskUsd / cfg.equity : 0;
-  const dist = stopDist ?? Math.abs(entry - stop);
-  const size = dist > 0 ? riskUsd / dist : 0;
-  const notional = size * entry;
-  const tpR = dist > 0 ? Math.abs(target - entry) / dist : 0;
-  const expectedR = wpClamped * tpR - (1 - wpClamped);
-  const kelly = tpR > 0 ? (wpClamped * tpR - (1 - wpClamped)) / tpR : 0;
-
   const reasons: string[] = [];
+  const validConfig = Object.values(cfg).every(v => typeof v === "number" && Number.isFinite(v))
+    && cfg.equity > 0 && cfg.equityRiskCeiling > 0 && cfg.perTradeRiskUsd > 0
+    && cfg.minExpectedR >= 0 && cfg.maxConcurrent > 0 && cfg.exposureCapPct > 0
+    && cfg.circuitBreakerDd > 0 && cfg.circuitBreakerDd <= 1;
+  const validPrices = [entry, stop, target].every(v => Number.isFinite(v) && v > 0);
+  const validSide = (direction === 1 && stop < entry && target > entry)
+    || (direction === -1 && stop > entry && target < entry);
+  const wp = winProb ?? cfg.winProbDefault;
+  const validProbability = Number.isFinite(wp) && wp >= 0 && wp <= 1;
+  const wpClamped = validProbability ? Math.min(0.999, wp) : 0;
+  const actualDist = Math.abs(entry - stop);
+  const validDistance = Number.isFinite(actualDist) && actualDist > 0
+    && (stopDist === undefined || Number.isFinite(stopDist) && stopDist >= actualDist);
+  const dist = validDistance ? (stopDist ?? actualDist) : 0;
+  // A user-editable local ceiling may tighten, never relax, the canonical 1% cap.
+  const riskUsd = validConfig ? Math.min(cfg.equity * Math.min(0.01, cfg.equityRiskCeiling), cfg.perTradeRiskUsd) : 0;
+  const riskPct = validConfig ? riskUsd / cfg.equity : 0;
+  const rawSize = dist > 0 && validPrices && validSide && validProbability ? riskUsd / dist : 0;
+  const size = Number.isFinite(rawSize) && Number.isFinite(rawSize * entry) ? rawSize : 0;
+  const notional = size * (Number.isFinite(entry) ? entry : 0);
+  const tpR = validPrices && dist > 0 ? Math.abs(target - entry) / dist : 0;
+  const expectedR = Number.isFinite(tpR) ? wpClamped * tpR - (1 - wpClamped) : 0;
+  const kelly = tpR > 0 && Number.isFinite(tpR) ? expectedR / tpR : 0;
+
+  if (!validConfig) reasons.push("invalid account/risk configuration");
+  if (!validPrices || !validSide || !validDistance) reasons.push("invalid entry/stop/target for direction");
+  if (!validProbability) reasons.push("win probability must be between 0 and 1");
+  if (!(riskUsd > 0) || !(size > 0)) reasons.push("no positive finite risk/size available");
+  if (!Number.isFinite(openPositions) || openPositions < 0 || !Number.isInteger(openPositions)) reasons.push("invalid open position count");
   if (expectedR < cfg.minExpectedR) reasons.push(`expected_r ${expectedR.toFixed(2)}R < ${cfg.minExpectedR.toFixed(1)}R`);
-  if (riskPct > cfg.equityRiskCeiling) reasons.push(`risk ${(riskPct * 100).toFixed(2)}% > ceiling ${(cfg.equityRiskCeiling * 100).toFixed(2)}%`);
   if (openPositions >= cfg.maxConcurrent) reasons.push(`max_concurrent ${cfg.maxConcurrent} reached`);
-  if (notional > cfg.equity) reasons.push("notional > equity");
+  if (validConfig && notional > cfg.equity * Math.min(1, cfg.exposureCapPct)) reasons.push("notional > equity/exposure cap");
 
   return {
     direction, entry, stop, target,
@@ -90,10 +107,12 @@ export function sizeSignal(
 }
 
 export function riskState(cfg: RiskConfig, realizedPnl: number, openNotional: number, peakEquity: number): RiskState {
-  const equity = cfg.equity + realizedPnl;
-  const peak = Math.max(peakEquity, equity);
+  const valid = [cfg.equity, realizedPnl, openNotional, peakEquity, cfg.circuitBreakerDd].every(Number.isFinite)
+    && cfg.equity > 0 && openNotional >= 0 && peakEquity >= 0 && cfg.circuitBreakerDd > 0 && cfg.circuitBreakerDd <= 1;
+  const equity = valid ? cfg.equity + realizedPnl : 0;
+  const peak = valid ? Math.max(peakEquity, equity) : 0;
   const dd = peak > 0 ? (peak - equity) / peak : 0;
-  const halted = dd >= cfg.circuitBreakerDd;
+  const halted = !valid || equity <= 0 || dd >= cfg.circuitBreakerDd;
   return {
     equity,
     peakEquity: peak,

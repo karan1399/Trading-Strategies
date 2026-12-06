@@ -142,3 +142,36 @@ Use `TERMINAL_PYTHON` to select a virtualenv Python if it is not activated.
 See the [follow-up feature verification matrix](reports/2026-12-06-feature-verification.md)
 for the incomplete live acceptance and remaining blockers. A green WebSocket
 badge or empty event panel is not proof that the historical-data APIs work.
+
+### Actual-server acceptance (separate, mandatory before live-readiness claims)
+
+With the terminal already running in **UI-only mode** on port 3057:
+
+```sh
+npm run terminal:test:live
+```
+
+This command **does not start the fixture server**. It checks the real chart,
+all seven timeframe payloads, footprint/rendering, required feed inputs and
+read-only controls. It performs GETs only: no execution toggle or venue order.
+The default is `http://127.0.0.1:3057`; `TERMINAL_LIVE_URL` can select the actual
+read-only deployment origin. Do not point it at a trading-enabled instance:
+that violates the verification instance's disabled-controls requirement.
+Failure traces are saved in ignored `.cache/terminal-live-results`.
+
+For an exchange-connected operator machine with the dependencies installed,
+start a separate read-only instance against a separate ledger, then run the
+command above in another terminal:
+
+```sh
+python liquidation_terminal/start_live_terminal.py --ui-only --host 127.0.0.1 --port 3057 --no-browser --db-path .cache/terminal-acceptance.db
+```
+
+The fixture and actual-server commands are not interchangeable. The current
+Arena sandbox disallows exchange API egress: **21 of the 22 actual-server
+checks failed on 2026-12-06**, including the chart; disabled execution alone
+passed. This is a blocked acceptance result, not a working-live demonstration.
+A platform/runtime with exchange connectivity is required to continue actual
+acceptance. Do not bypass certificate verification or substitute test data.
+Passing this gate is still not sufficient for live trading: it does not
+certify every venue's numerical accuracy, alert audio or any MT5/order lifecycle.

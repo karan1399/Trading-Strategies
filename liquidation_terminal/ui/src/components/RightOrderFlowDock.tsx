@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useState, useSyncExternalStore } from "react";
 import {
   Activity,
   BookOpen,
@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
+import { getApiIssues, subscribeApiHealth } from "../services/terminalApi";
 import { playBigLiqChime } from "../services/audioAlerts";
 import { loadDeepTrades, loadIcebergs, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhales } from "../services/wsManager";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
@@ -231,6 +232,11 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
     void loadWhales();
   };
 
+  const apiIssues = useSyncExternalStore(subscribeApiHealth, getApiIssues);
+  const issueFor = (endpoint: string) => apiIssues.find(issue => issue.endpoint === `/api/liq/${endpoint}`);
+  const activeEndpoint = ({ liq: "tape", ice: "icebergs", dom: domViewMode === "deep" ? "deep-trades" : "dom", whales: "whales", sweep: "sweep-timing" } as Record<string, string>)[s.sideTab];
+  const activeIssue = issueFor(activeEndpoint);
+
   const ladderRows = s.ladderView.rows.slice(0, 16);
   const ladderMaxTot = useMemo(
     () => ladderRows.reduce((m, r) => Math.max(m, r.total), 1e-9),
@@ -258,6 +264,11 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           <X size={16} />
         </button>
       </div>
+      {activeIssue && <div className="flow-api-warning" role="status">
+        <strong>Feed incomplete or unavailable</strong>
+        <span>{activeIssue.message}</span>
+        <span>Retained records may be old; empty rows do not mean zero market activity.</span>
+      </div>}
       {/* Top: Footprint Bid x Ask Ladder */}
       {s.showFpDrawer && s.sideTab !== "trade" && (
         <div className="footprint-ladder flex flex-col border-b border-sky-400/[0.14] shrink-0">
@@ -270,7 +281,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
                     ? "bg-[#00e5a8]/15 text-[#00e5a8] border border-[#00e5a8]/30"
                     : "bg-sky-400/15 text-sky-300 border border-sky-400/30"
                 }`}>
-                  {s.ladderView.modeLbl}
+                  {s.ladderView.rows.length ? s.ladderView.modeLbl : "NO DATA"}
                 </span>
                 {s.ladderView.vah != null && s.ladderView.val != null && (
                   <span className="text-[9px] font-mono text-sky-300/85 tab-num truncate" title="70% Value Area [VAL — VAH]">
@@ -605,7 +616,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           {filteredLiqs.length === 0 ? (
             <div className="liq-empty">
               <Flame size={18} aria-hidden="true" />
-              <strong>No matching liquidations</strong>
+              <strong>{issueFor("tape") ? "Liquidation coverage unavailable" : "No matching liquidations"}</strong>
               {fxActive && s.liqTapeScope === "sym"
                 ? "Choose All markets to see exchange liquidations."
                 : s.bigLiqThreshUsd > 0 ? `Current filter: ${fmtUsd(s.bigLiqThreshUsd)} and above.` : "Waiting for trades from the selected venues."}
@@ -762,7 +773,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         <div id="liveIceList" className="flex-1 overflow-y-auto p-1.5 space-y-1.5 font-mono text-[10.5px]">
           {filteredIce.length === 0 ? (
             <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
-              {fxActive
+              {issueFor("icebergs") ? "Iceberg scan unavailable — check feed diagnostics above." : fxActive
                 ? `OTC Spot FX (${s.sym}) runs on MT5/CME/Kraken quote streams — no centralized perp iceberg tape >= ${fmtUsd(s.iceThreshUsd)} detected.`
                 : `Scanning Binance, OKX, Bybit & Gate order-book reloads and uniform sub-clips >= ${fmtUsd(s.iceThreshUsd)} for hidden Icebergs...`}
             </div>
@@ -934,7 +945,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           {domViewMode === "deep" ? (
             filteredDeepTrades.length === 0 ? (
               <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
-                {fxActive
+                {issueFor("deep-trades") ? "Deep-trade coverage unavailable — check feed diagnostics above." : fxActive
                   ? `FX (${s.sym}) OTC tick feed has no block print >= ${fmtUsd(s.deepTradesMinUsd)} yet.`
                   : `Listening for institutional sweeps & block prints >= ${fmtUsd(s.deepTradesMinUsd)} across Binance · OKX · Bybit · Gate...`}
               </div>
@@ -969,7 +980,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
               })
             )
           ) : !dom ? (
-            <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">Loading L2 consolidated DOM...</div>
+            <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">{issueFor("dom") ? "DOM unavailable — check feed diagnostics above." : "Loading L2 consolidated DOM..."}</div>
           ) : (
             <>
               {dom.asks.slice(-14).map((lvl) => (
@@ -1242,7 +1253,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           {s.whalesView === "orders" ? (
             filteredWhaleOrders.length === 0 ? (
               <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
-                {s.whalesLoading
+                {issueFor("whales") ? "Whale coverage unavailable — check feed diagnostics above." : s.whalesLoading
                   ? "Scanning live Hyperliquid / Hyperdash whale books..."
                   : fxActive && s.whalesScope === "sym" && !["EURUSD", "USDJPY", "GBPUSD"].includes(s.sym)
                   ? `${s.sym} has no Hyperliquid HIP-3 FX perp (supported: EURUSD · USDJPY · GBPUSD). Switch to ALL COINS to inspect active whales.`

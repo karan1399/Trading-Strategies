@@ -29,6 +29,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from liquidation_terminal.server.cache import TTLCache
+from liquidation_terminal.server.feed_health import summarize_feed_health
 from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     MODEL_SPECS,
     TF_MINUTES,
@@ -108,6 +109,7 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
     watches: List[Dict[str, Any]] = []
     confirmed: List[Dict[str, Any]] = []
     scanned = 0
+    sources: Dict[str, Optional[str]] = {}
     radar_win = "7d" if (TF_MINUTES.get(tf, 15) < 60 and win in ("12h", "24h", "1d", "3d")) else win
     for idx, rs in enumerate(syms_list):
         try:
@@ -127,6 +129,9 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 candles_r = light.get("candles") or []
                 h1_c, h4_c = _get_htf_bos_context(rs, tf, base_bar_count=len(candles_r), fetch_external_h1=False, fetch_external_h4=False)
                 sig_p = scan_bos_only(rs, candles_r, light["barMinutes"], h1_candles=h1_c, h4_candles=h4_c)
+            if sig_p.get("ok") is not True or int(sig_p.get("totalBars") or 0) < 52:
+                raise ValueError("Insufficient candle data for BOS radar")
+            sources[rs] = None
             scanned += 1
             for w in sig_p.get("activeBosWatches") or []:
                 watches.append({**w, "sym": rs, "tf": w.get("tf") or tf})
@@ -136,7 +141,8 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 max_age = 8 if (s_type == "krj" and sg.get("signalTf") == "1h") else 4
                 if s_type in ("lqb", "lqr", "krj") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
                     confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
-        except Exception:
+        except Exception as exc:
+            sources[rs] = str(exc)
             continue
         if idx + 1 < len(syms_list):
             time.sleep(0.04)
@@ -144,6 +150,7 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
     confirmed.sort(key=lambda s_it: (-int(s_it.get("ts") or 0), 0 if s_it.get("grade") == "A+" else 1))
     return {
         "ok": True,
+        **summarize_feed_health(sources),
         "tf": tf,
         "window": win,
         "scanned": scanned,
@@ -263,6 +270,10 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
     def _send_json(self, code: int, obj: Any) -> None:
+        # Explicit source coverage is distinct from a legitimate zero-event feed.
+        if code == 200 and isinstance(obj, dict) and obj.get("available") is False and "sourceHealth" in obj:
+            code = 502
+            obj = {**obj, "ok": False, "error": obj.get("reason") or "Market feed unavailable"}
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self._send_bytes(code, "application/json; charset=utf-8", body)
 

@@ -170,6 +170,7 @@ test('order-flow views and tape filters are usable; unavailable APIs remain expl
 });
 
 test('each analytics drawer opens, including explicit quant-unavailable state', async ({ page }) => {
+  await page.route('**/api/liq/quant?**', route => route.fulfill({status: 502, contentType: 'application/json', body: JSON.stringify({ok:false, error:'TEST: quant upstream offline'})}));
   await openChart(page);
   const nav = page.getByRole('navigation', { name: 'Analytics panels' });
   for (const name of [/^Signals/, /^Walls/, /Conf & GEX/, /^Icebergs/, /^Quant/, /^ML Engine/]) {
@@ -241,4 +242,122 @@ test('seeded iceberg, DOM, deep-trade and whale records render and pin/clear cha
   await page.locator('#liveWhalesList').getByText('TEST Whale', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Clear Pin', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Clear Pin', exact: true }).click();
+});
+
+
+test('positive quant production equations reach the drawer; recompute preserves zero risk for unknown equity', async ({page, request}) => {
+  const response = await request.get('/api/liq/quant?sym=BTC&tf=15m&window=7d');
+  expect(response.ok()).toBe(true);
+  const quant = await response.json();
+  expect(quant.sizing.equityUsd).toBe(0);
+  expect(quant.sizing.recommendedRiskUsd).toBe(0);
+  await openChart(page);
+  await page.getByRole('navigation', {name:'Analytics panels'}).getByRole('button', {name:/^Quant/}).click();
+  const drawer = page.getByRole('region', {name:'Analytics workspace'});
+  await expect(drawer).toContainText(quant.regime.label);
+  await expect(drawer).toContainText('Garman-Klass');
+  await expect(drawer).toContainText('$0.00');
+  const recompute = page.waitForResponse(r => r.url().includes('/api/liq/quant?') && r.ok());
+  await drawer.getByRole('button', {name:'Recompute'}).click();
+  expect((await (await recompute).json()).sizing.recommendedRiskUsd).toBe(0);
+  await expect(drawer).not.toContainText('REGIME UNAVAILABLE');
+});
+
+test('local risk sizing handles long/short, wrong-side stops, invalid equity and persistence without claiming live authorization', async ({page}) => {
+  await openChart(page);
+  await page.locator('#sideTabRiskBtn').click();
+  const risk = page.getByRole('region', {name:'Risk & portfolio layer'});
+  await expect(risk).toContainText('NOT LIVE ACCOUNT');
+  await risk.getByLabel('Sizing direction').selectOption('long');
+  await risk.getByLabel('Entry', {exact:true}).fill('100');
+  await risk.getByLabel('Stop', {exact:true}).fill('99');
+  await risk.getByLabel('Target', {exact:true}).fill('110');
+  await risk.getByLabel('Win prob', {exact:true}).fill('0.7');
+  await expect(risk).toContainText('LOCAL CHECK PASSED');
+  await risk.getByLabel('Stop', {exact:true}).fill('101');
+  await expect(risk).toContainText('REJECTED');
+  await risk.getByLabel('Sizing direction').selectOption('short');
+  await risk.getByLabel('Target', {exact:true}).fill('90');
+  await expect(risk).toContainText('LOCAL CHECK PASSED');
+  await risk.getByLabel('Equity', {exact:true}).fill('0');
+  await expect(risk).toContainText('REJECTED');
+  await expect(risk).toContainText('LOCAL GUARD HALTED');
+  await risk.getByLabel('Equity', {exact:true}).fill('10');
+  await risk.getByLabel('Equity risk %', {exact:true}).fill('100');
+  await risk.getByLabel('$ risk / trade', {exact:true}).fill('1000');
+  await expect(risk).toContainText('$0.10 (1.00%)');
+  await page.reload();
+  await page.locator('#sideTabRiskBtn').click();
+  await expect(page.getByRole('region', {name:'Risk & portfolio layer'}).getByLabel('Equity', {exact:true})).toHaveValue('10');
+});
+
+test('flow failures and partial source coverage remain visible rather than saying no activity; healthy retry clears status', async ({page}) => {
+  await page.route('**/api/liq/icebergs?**', route => route.fulfill({status:502, contentType:'application/json', body:JSON.stringify({ok:false, available:false, error:'TEST: all iceberg sources offline', sourceHealth:{}})}));
+  await openChart(page);
+  await page.locator('#sideTabIceBtn').click();
+  await expect(page.locator('.flow-api-warning')).toContainText('all iceberg sources offline');
+  await expect(page.locator('#liveIceList')).toContainText('Iceberg scan unavailable');
+  await page.unroute('**/api/liq/icebergs?**');
+  await page.route('**/api/liq/icebergs?**', async route => {
+    const response = await route.fetch(); const payload = await response.json();
+    await route.fulfill({json:{...payload, degraded:true, reason:'Partial upstream coverage (1/4 requested sources responding)'}});
+  });
+  await page.locator('#iceThreshSel').selectOption('10000');
+  await expect(page.locator('.flow-api-warning')).toContainText('Partial upstream coverage');
+  await expect(page.locator('#liveIceList')).toContainText('RELOAD');
+  await page.unroute('**/api/liq/icebergs?**');
+  await page.locator('#iceThreshSel').selectOption('25000');
+  await expect(page.locator('.flow-api-warning')).toHaveCount(0);
+});
+
+test('wall table filters, sorting, CSV export and confluence/tier controls act on populated chart levels', async ({page}, testInfo) => {
+  await openChart(page);
+  const nav = page.getByRole('navigation', {name:'Analytics panels'});
+  await nav.getByRole('button', {name:/^Walls/}).click();
+  const drawer = page.getByRole('region', {name:'Analytics workspace'});
+  const table = drawer.locator('table:visible');
+  await expect(table.locator('tbody tr')).not.toContainText(['No matching records.']);
+  const originalCount = await table.locator('tbody tr').count();
+  expect(originalCount).toBeGreaterThan(1);
+  await drawer.getByPlaceholder('Price or reaction...').fill('TEST-NO-SUCH-PRICE');
+  await expect(table).toContainText('No matching records.');
+  await drawer.getByPlaceholder('Price or reaction...').fill('');
+  await expect(table.locator('tbody tr')).toHaveCount(originalCount);
+  await table.getByRole('columnheader', {name:'Price', exact:true}).click();
+  const prices = await table.locator('tbody tr td:nth-child(3)').allTextContents();
+  const numeric = prices.map(p => Number(p.replace(/[$,]/g,'')));
+  expect(numeric.every(Number.isFinite)).toBe(true);
+  // TanStack's numeric column defaults to descending on the first click.
+  expect(numeric).toEqual([...numeric].sort((a,b)=>b-a));
+  await table.getByRole('columnheader', {name:'Price', exact:true}).click();
+  await expect.poll(async () => (await table.locator('tbody tr td:nth-child(3)').allTextContents()).map(p => Number(p.replace(/[$,]/g,''))))
+    .toEqual([...numeric].sort((a,b)=>a-b));
+  const download = page.waitForEvent('download');
+  await drawer.getByRole('button', {name:'CSV', exact:true}).click();
+  const csv = await download;
+  expect(csv.suggestedFilename()).toBe('BTC_liq_walls.csv');
+  await csv.saveAs(testInfo.outputPath('walls.csv'));
+  const {readFile} = await import('node:fs/promises');
+  const contents = await readFile(testInfo.outputPath('walls.csv'),'utf8');
+  expect(contents.split('\n').length).toBe(originalCount+1);
+  expect(contents).toContain('side,tier,price,peak_usd');
+  await table.locator('tbody tr').first().click();
+  await expect(page.getByRole('button', {name:'Clear Pin',exact:true})).toBeVisible();
+  await page.getByRole('button', {name:'Clear Pin',exact:true}).click();
+  await nav.getByRole('button', {name:'Conf & GEX',exact:true}).click();
+  const conf = page.locator('#confPanel');
+  await expect(conf).toContainText('Multi-TF Confluence Zones');
+  await conf.locator('button').filter({hasText:/LONG|SHORT/}).first().click();
+  await expect(page.getByRole('button', {name:'Clear Pin',exact:true})).toBeVisible();
+  await conf.getByRole('button', {name:'Clear Pins',exact:true}).click();
+  await expect(page.getByRole('button', {name:'Clear Pin',exact:true})).toHaveCount(0);
+  const tierToggle = conf.getByRole('button', {name:'1H Tiers',exact:true});
+  await tierToggle.click();
+  await expect(tierToggle).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('button', {name:'Clear Pin',exact:true})).toBeVisible();
+  // Tier controls highlight companion-timeframe levels; they do not change the chart timeframe.
+  await expect(page.locator('#tfGrp').getByRole('button',{name:'15m',exact:true})).toHaveAttribute('aria-pressed','true');
+  await tierToggle.click();
+  await expect(tierToggle).toHaveAttribute('aria-pressed','false');
+  await expect(page.getByRole('button', {name:'Clear Pin',exact:true})).toHaveCount(0);
 });

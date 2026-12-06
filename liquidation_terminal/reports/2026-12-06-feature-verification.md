@@ -1,5 +1,59 @@
 # Terminal feature verification — follow-up to the failed chart screenshot
 
+## Current status — actual port 3057 gate, 2026-12-06 08:24 UTC
+
+**DELIVERY BLOCKED.** After further fixes and restarting the real read-only
+server, the new non-fixture acceptance command `npm run terminal:test:live`
+failed **21 of 22 checks**. Only the disabled-execution check passed. The
+historical chart still returns HTTP 502 with upstream TLS EOF. All seven
+chart timeframe gates and the required feed/analytics gates failed. These
+failures have not been skipped, marked expected, or replaced with test data.
+
+The required Gravitas live validator failed with event
+`0017b83672f18d812dc3a93087f0440444e97f43520bcd01def25942d757d530`.
+Fixture success cannot satisfy this separate acceptance criterion.
+
+Additional fixes made in this round:
+
+- Propagate upstream coverage for crypto/FX venue feeds, liquidation tape,
+  iceberg/DOM/deep-trade outputs, wallet snapshots and BOS/sweep radars. A valid
+  empty event list differs from unavailable upstreams. Partial coverage stays
+  degraded; all-source failures become HTTP 502, including their diagnostics.
+- Require a usable matched venue for trade/book detection; reject crossed,
+  missing-sided and non-finite books rather than merging corrupt inputs.
+- Stop silently serving expired HTTP data as fresh during exchange cooldowns.
+  Unavailable source results cannot replace the last successful cache entry.
+- Do not cache a wallet snapshot if orders or account-state retrieval failed.
+- Show feed-local warnings and retained-data caveats in the order-flow panel;
+  an empty footprint ladder no longer claims to be a live bar.
+- Fix the local risk calculator's wrong-side stop/target acceptance, invalid
+  inputs and editable >1% ceiling. Add manual long/short selection, label its
+  account as hypothetical and its result as a local check, not live approval.
+- Exercise positive production quant equations with unknown equity (zero
+  recommended risk), manual sizing/persistence, source failure/recovery,
+  wall filtering/sorting/CSV/pins and confluence/tier highlighting. Tier
+  highlighting is now a keyboard-accessible toggle with pressed state.
+
+Latest code regression results: production build PASS, **24 Node tests PASS**,
+**184 Python tests PASS**, and **15 fixture-backed browser workflows PASS**
+(final full-suite validator 314880 ms; event
+`7673cd3413bfb59326ffe4b7952f861390da117a6146680562f266aae24a14d2`).
+Initial new wall-test assumptions about first-click sort direction and tier
+controls were corrected to the actual descending-first and level-highlighting
+behavior; no live-data assertion was weakened to make the real gate green.
+
+This sandbox's permitted outbound hosts do not include the exchange APIs.
+Making the actual terminal function requires an exchange-connected runtime;
+application changes cannot authorize network access. No alternate production
+fixtures, external relay, credentials or trading action was used to evade
+that restriction. Even with connectivity restored, remaining live
+reconciliation, full source audit, alerts and operator-host MT5 acceptance
+are still mandatory. The PR remains a draft, not a delivery.
+
+The sections below preserve the earlier verification history and its bounds;
+the test totals and completed local risk/quant/table checks above supersede
+those earlier local results.
+
 **Overall acceptance: INCOMPLETE. Do not treat this as a live-trading delivery.**
 
 The earlier browser smoke checked mounted canvases, not a functioning data
