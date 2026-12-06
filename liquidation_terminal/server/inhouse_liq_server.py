@@ -28,6 +28,7 @@ UI_DIR = PKG_ROOT / "ui"
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from liquidation_terminal.server import institutional_flows
 from liquidation_terminal.server.cache import TTLCache
 from liquidation_terminal.server.feed_health import summarize_feed_health
 from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
@@ -321,6 +322,19 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "cache_entries": CACHE.count(),
                 },
             )
+            return
+
+        if parsed.path == "/api/liq/institutions":
+            self._send_json(200, institutional_flows.registry())
+            return
+
+        if parsed.path == "/api/liq/institutional-flows":
+            identifier = parse_qs(parsed.query).get("id", [""])[0]
+            try:
+                payload = institutional_flows.monitor(identifier)
+                self._send_json(200 if payload.get("ok") else 502, payload)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             return
 
         qs = parse_qs(parsed.query)

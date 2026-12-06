@@ -104,6 +104,32 @@ engine.fetch_live_dom_snapshot = server.fetch_live_dom_snapshot
 fx.fetch_yahoo_series = lambda ticker, **kw: klines("TEST-MACRO", "1h")
 server.build_quant_telemetry = quant.build_quant_telemetry
 
+# Institutional fixtures exercise the production parser and HTTP/cache paths.
+# These invented balances / txids are test inputs, never wallet research evidence.
+def institutional_json(path):
+    if path == "/blocks":
+        return [{"height": 1_000_000, "timestamp": int(time.time())}]
+    address = path.split("/")[2]
+    entry = next(e for e in server.institutional_flows.registry()["entries"] if e["address"] == address)
+    amount = 100_000_000 if entry["id"] == "blackrock-ibit-btc" else 200_000_000
+    if path.endswith("/txs"):
+        return [{"txid": "a" * 64, "fee": 1000,
+                 "vin": [{"prevout": {"value": amount + 1000, "scriptpubkey_address": "TEST-OTHER-ADDRESS"}}],
+                 "vout": [{"value": amount, "scriptpubkey_address": address}],
+                 "status": {"confirmed": True, "block_height": 999_990, "block_time": int(time.time()) - 6000}}]
+    return {"address": address, "chain_stats": {"funded_txo_sum": amount, "spent_txo_sum": 0, "tx_count": 1},
+            "mempool_stats": {"funded_txo_sum": 0, "spent_txo_sum": 0, "tx_count": 0}}
+
+
+server.institutional_flows._json = institutional_json
+original_institutional_snapshot = server.institutional_flows._snapshot
+
+def institutional_snapshot(entry):
+    return {**original_institutional_snapshot(entry), "provider": "DETERMINISTIC BROWSER TEST FIXTURE (not live chain data)"}
+
+
+server.institutional_flows._snapshot = institutional_snapshot
+
 if __name__ == "__main__":
     httpd = server.ReusableThreadingHTTPServer(("127.0.0.1", 3061), server.LiqHandler)
     httpd.execution_control_enabled = False

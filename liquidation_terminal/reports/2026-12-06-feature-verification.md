@@ -1,6 +1,45 @@
 # Terminal feature verification — follow-up to the failed chart screenshot
 
-## Current status — actual port 3057 gate, 2026-12-06 08:24 UTC
+## Latest update — institutional research, 2026-12-06 08:44 UTC
+
+**LIVE ACCEPTANCE REMAINS BLOCKED.** The expanded actual-port-3057 suite
+finished with **24 failures / 3 passes** (27 checks). All three new chain
+monitors failed with HTTP 502 / upstream TLS EOF, in addition to the 21
+previous market-data failures. Passing checks establish disabled execution,
+the evidence registry and honest institutional unavailable-state rendering,
+**not functioning live market/chain data**. No Cloudflare credential test,
+tunnel, network-policy bypass or real trading action was performed.
+
+Installed all **121 requested portable skills** (103 awesome-ai-agent-skills,
+18 LLMQuant category packages), pinned and hashed with license copies. Seven
+relevant references informed this change; other skills are installed, not
+claimed as applied/executed. No LLMQuant Data connection or blanket security
+audit is claimed. See `skills/INSTALLED.md` and the complete catalog/manifest.
+
+Added the Institutions dock tab: selected public IBIT, Binance and Bitfinex
+BTC addresses with provenance tiers/dates and partial-coverage warnings;
+official BUIDL token contract is reference-only. Transfers never imply a
+buy/sell. Tesla/SpaceX lack supported exact-address integration, Bitwise's
+public list was retired, and Tether attribution conflicts remain unresolved.
+See `liquidation_terminal/research/README.md` for sources and limitations.
+
+Latest local checks: build passed; 24 Node tests passed; **221 Python tests
+passed**, including skill integrity and chain-parser/cache/HTTP regressions.
+Full fixture browser run: **16 passed / 1 timeout** in the existing footprint
+controls workflow (60-second bound), while both new institutional scenarios
+passed. Targeted rerun of that footprint workflow and both institutional workflows:
+**3 passed (54.0s)**, with the same assertions and 60-second bound. This does
+not erase the full-run timeout. No fixture outcome substitutes for actual live success.
+
+The upstream `version-control/SKILL.md` includes literal conflict markers in
+a fenced teaching example (lines 66–70). The file matches its pinned hash;
+`git diff --check` flags that example, not an unresolved repository merge.
+No upstream skill content was altered to hide it.
+
+The user requested merging this work into main for local testing. This is a
+**source-code handoff for local verification**, not a live-ready release.
+
+## Prior status — actual port 3057 gate, 2026-12-06 08:24 UTC
 
 **DELIVERY BLOCKED.** After further fixes and restarting the real read-only
 server, the new non-fixture acceptance command `npm run terminal:test:live`

@@ -361,3 +361,49 @@ test('wall table filters, sorting, CSV export and confluence/tier controls act o
   await expect(tierToggle).toHaveAttribute('aria-pressed','false');
   await expect(page.getByRole('button', {name:'Clear Pin',exact:true})).toHaveCount(0);
 });
+
+
+test('institutional panel shows evidence, partial BTC transfers and contract distinction without trade claims', async ({page}) => {
+  await openChart(page);
+  await page.locator('#sideTabInstitutionsBtn').click();
+  const panel = page.getByRole('region', {name:'Institutional evidence and flows'});
+  await expect(panel).toContainText('Transfers ≠ buys / sells');
+  await expect(panel.getByTestId('institutional-attribution')).toHaveText('third party attributed');
+  await expect(panel.getByTestId('institutional-snapshot')).toContainText('Confirmed address balance: 1.00000000 BTC');
+  await expect(panel).toContainText('DETERMINISTIC BROWSER TEST FIXTURE');
+  await expect(panel).toContainText('Buy / sell: unknown');
+  await expect(panel).toContainText('11 confirmations');
+  await expect(panel.getByRole('link', {name:/Arkham — original/})).toHaveAttribute('href', /arkm.com\/explorer\/address\/bc1q3s2/);
+  await panel.getByLabel('Institutional address').selectOption('binance-btc-cold');
+  await expect(panel.getByTestId('institutional-snapshot')).toContainText('Confirmed address balance: 2.00000000 BTC');
+  await expect(panel.getByTestId('institutional-attribution')).toHaveText('issuer disclosed historical');
+  await panel.getByLabel('Institutional address').selectOption('bitfinex-btc-cold');
+  await expect(panel.getByRole('link', {name:/bitfinexcom\/pub — original/})).toHaveAttribute('href', /github.com\/bitfinexcom\/pub\/blob\/83d06/);
+  await expect(panel.getByTestId('institutional-snapshot')).toContainText('2.00000000 BTC');
+  let chainCalls = 0;
+  page.on('request', r => { if (r.url().includes('/api/liq/institutional-flows')) chainCalls++; });
+  await panel.getByLabel('Institutional address').selectOption('blackrock-buidl-ethereum');
+  await expect(panel).toContainText('Reference only — token contract, not a treasury wallet');
+  await expect(panel.getByTestId('institutional-snapshot')).toHaveCount(0);
+  expect(chainCalls).toBe(0);
+  await panel.getByText('Research gaps / excluded entities', {exact:true}).click();
+  await expect(panel).toContainText('Tesla / SpaceX');
+  await expect(panel).toContainText('public list');
+});
+
+test('institutional API outage never displays zero balance or previous selected wallet; refresh recovers', async ({page}) => {
+  await openChart(page);
+  await page.locator('#sideTabInstitutionsBtn').click();
+  const panel = page.getByRole('region', {name:'Institutional evidence and flows'});
+  await expect(panel.getByTestId('institutional-snapshot')).toBeVisible();
+  await page.route('**/api/liq/institutional-flows?**', route => route.fulfill({status:502, contentType:'application/json', body:JSON.stringify({ok:false, available:false, error:'TEST chain provider offline', confirmedBalanceSats:null, events:null})}));
+  await panel.getByLabel('Institutional address').selectOption('binance-btc-cold');
+  await expect(panel.getByTestId('institutional-chain-status')).toContainText('TEST chain provider offline');
+  await expect(panel.getByTestId('institutional-snapshot')).toHaveCount(0);
+  await expect(panel).toContainText('Balance: unavailable · transfers: unavailable');
+  await expect(panel).not.toContainText('1.00000000 BTC');
+  await page.unroute('**/api/liq/institutional-flows?**');
+  await panel.getByRole('button', {name:'Refresh', exact:true}).click();
+  await expect(panel.getByTestId('institutional-snapshot')).toContainText('2.00000000 BTC');
+  await expect(panel.getByTestId('institutional-chain-status')).not.toContainText('unavailable');
+});

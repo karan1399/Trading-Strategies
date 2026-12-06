@@ -144,3 +144,15 @@ def test_upstream_coverage_at_http_boundary(terminal_http, monkeypatch, path, bu
     assert status == (200 if available else 502)
     assert payload["ok"] is available
     assert "sourceHealth" in payload
+
+
+def test_institutional_registry_monitor_validation_and_unavailability(terminal_http, monkeypatch):
+    request, writes, _ = terminal_http
+    status, raw, _ = request(path="/api/liq/institutions", method="GET")
+    assert status == 200 and len(json.loads(raw)["entries"]) == 4
+    assert request(path="/api/liq/institutional-flows?id=https://evil.test", method="GET")[0] == 400
+    assert request(path="/api/liq/institutional-flows?id=blackrock-buidl-ethereum", method="GET")[0] == 400
+    monkeypatch.setattr(server.institutional_flows, "monitor", lambda _: {"ok": False, "available": False, "error": "offline", "events": None})
+    status, raw, _ = request(path="/api/liq/institutional-flows?id=blackrock-ibit-btc", method="GET")
+    assert status == 502 and json.loads(raw)["events"] is None
+    assert writes == []

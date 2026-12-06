@@ -168,10 +168,29 @@ python liquidation_terminal/start_live_terminal.py --ui-only --host 127.0.0.1 --
 ```
 
 The fixture and actual-server commands are not interchangeable. The current
-Arena sandbox disallows exchange API egress: **21 of the 22 actual-server
-checks failed on 2026-12-06**, including the chart; disabled execution alone
-passed. This is a blocked acceptance result, not a working-live demonstration.
+Arena sandbox disallows exchange API egress: **24 of 27 expanded actual-server
+checks failed on 2026-12-06**, including the chart and all three chain monitors.
+Disabled execution, registry and honest institutional unavailable-state rendering
+passed; none of those passes establishes live feed connectivity. This is a blocked acceptance result, not a working-live demonstration.
 A platform/runtime with exchange connectivity is required to continue actual
 acceptance. Do not bypass certificate verification or substitute test data.
 Passing this gate is still not sufficient for live trading: it does not
 certify every venue's numerical accuracy, alert audio or any MT5/order lifecycle.
+
+### Institutional address research (read-only)
+
+The **Institutions** order-flow tab separates source attribution from chain
+activity. Selected BlackRock/IBIT, Binance and Bitfinex BTC addresses have
+original-source links, review/disclosure dates, partial-coverage caveats and a
+read-only recent-transfer monitor. IBIT attribution is third-party only;
+Binance/Bitfinex disclosures are historical, not proof of current control.
+BlackRock's official BUIDL contract is reference-only, not a treasury wallet.
+**No transfer is labelled a buy/sell or used to authorize a trade.**
+
+See [research semantics and exclusions](research/README.md),
+[the machine-readable evidence registry](research/institutional_registry.json),
+and [all 121 newly installed portable skills](../skills/INSTALLED.md).
+LLMQuant Data is not connected. The runtime also blocks the chain API;
+initial failures return unavailable/null, not zero balances. Test fixtures
+cannot establish live wallet tracking. Run the separate real-server suite
+before claiming live functionality.

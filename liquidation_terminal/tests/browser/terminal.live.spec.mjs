@@ -83,3 +83,46 @@ test('verification instance has execution controls disabled', async ({request}) 
   expect(data.execution_control_available).toBe(false);
   expect(data.execution_enabled).not.toBe(true);
 });
+
+
+test('actual institutional registry separates third-party IBIT attribution from official BUIDL contract', async ({request}) => {
+  const registry = await realData(request, '/api/liq/institutions');
+  expect(registry.entries).toHaveLength(4);
+  expect(registry.entries.find(e => e.id === 'blackrock-ibit-btc').attribution).toBe('third-party-attributed');
+  expect(registry.entries.find(e => e.id === 'blackrock-buidl-ethereum').monitor).toBe(false);
+});
+
+for (const id of ['blackrock-ibit-btc', 'binance-btc-cold', 'bitfinex-btc-cold']) {
+  test(`actual chain monitor ${id} returns fresh independently fetched Bitcoin data`, async ({request}) => {
+    const data = await realData(request, `/api/liq/institutional-flows?id=${id}`);
+    expect(data.available).toBe(true);
+    expect(data.provider).toBe('mempool.space / Esplora');
+    expect(data.id).toBe(id);
+    expect(data.observedAt).toBeGreaterThan(Date.now() / 1000 - 120);
+    expect(Number.isSafeInteger(data.confirmedBalanceSats)).toBe(true);
+    expect(data.historyComplete).toBe(false);
+    expect(data.tradeInference).toBe('unknown');
+    expect(Array.isArray(data.events)).toBe(true);
+  });
+}
+
+test('actual institutional panel renders evidence and either dated chain data or an explicit unavailable state', async ({page}) => {
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto('/');
+  await page.locator('#sideTabInstitutionsBtn').click();
+  const panel = page.getByRole('region', {name:'Institutional evidence and flows'});
+  await expect(panel.getByTestId('institutional-attribution')).toContainText('third party attributed');
+  await expect(panel).toContainText('Transfers ≠ buys / sells');
+  await expect(panel.getByTestId('institutional-chain-status')).not.toContainText('Fetching', {timeout:30_000});
+  const state = await panel.getByTestId('institutional-chain-status').innerText();
+  if (state.includes('unavailable')) {
+    await expect(panel).toContainText('Balance: unavailable · transfers: unavailable');
+    await expect(panel.getByTestId('institutional-snapshot')).toHaveCount(0);
+  } else {
+    await expect(panel.getByTestId('institutional-snapshot')).toContainText('Observed');
+  }
+  await page.setViewportSize({width:390,height:844});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});

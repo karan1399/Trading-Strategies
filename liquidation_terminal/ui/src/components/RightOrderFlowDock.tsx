@@ -25,6 +25,7 @@ import { useTerminalStore, VenueFilter } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
 import { RiskPanel } from "./RiskPanel";
+import { InstitutionalFlowsPanel } from "./InstitutionalFlowsPanel";
 import { SweepRadarPanel } from "./SweepRadarPanel";
 import { TradeSignalsPanel } from "./TradeSignalsPanel";
 import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
@@ -270,7 +271,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         <span>Retained records may be old; empty rows do not mean zero market activity.</span>
       </div>}
       {/* Top: Footprint Bid x Ask Ladder */}
-      {s.showFpDrawer && s.sideTab !== "trade" && (
+      {s.showFpDrawer && s.sideTab !== "trade" && s.sideTab !== "institutions" && (
         <div className="footprint-ladder flex flex-col border-b border-sky-400/[0.14] shrink-0">
           <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#0f172a]/90 border-b border-sky-400/[0.10]">
             <div className="min-w-0">
@@ -382,7 +383,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         </div>
       )}
 
-      {/* Side Dock 7-Tab Single-Row Rail */}
+      {/* Side Dock views — horizontally scrollable on narrow screens */}
       <div className="orderflow-tabs" role="group" aria-label="Order flow views">
         <button
           id="sideTabTradeBtn"
@@ -454,6 +455,14 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         >
           <span>Whales</span>
         </button>
+
+        <button
+          id="sideTabInstitutionsBtn"
+          aria-pressed={s.sideTab === "institutions"}
+          onClick={() => s.setSideTab("institutions")}
+          className={`orderflow-tab-btn ${s.sideTab === "institutions" ? "bg-sky-500/20 text-sky-200 border-sky-400/45" : "text-[#9db0d1]"}`}
+          title="Evidence-backed public institutional addresses; transfers are not trades"
+        >Institutions</button>
 
         <button
           id="sideTabSweepBtn"
@@ -1484,6 +1493,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           )}
         </div>
       </div>
+
+      {s.sideTab === "institutions" && <InstitutionalFlowsPanel />}
 
       {/* PANEL 5: MULTI-ASSET LIQUIDATION SWEEP PREDICTOR & REVERSE COUNTDOWN TIMER */}
       {s.sideTab === "sweep" && <SweepRadarPanel chartCtrl={chartCtrl} />}
