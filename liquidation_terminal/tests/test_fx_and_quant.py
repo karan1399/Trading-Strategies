@@ -295,7 +295,8 @@ def test_quant_models_equations_and_double_barrier_reproducibility() -> None:
     assert bad_r["verdict"] != "PASS"
 
 
-def test_build_quant_telemetry_fx_end_to_end() -> None:
+@pytest.mark.parametrize("equity", [4882.70, 0.0, 10.0, -1.0, float("nan"), float("inf")])
+def test_build_quant_telemetry_fx_end_to_end(equity) -> None:
     """Verify full build_quant_telemetry pipeline for FX produces valid bounded risk, COT, and BIS carry."""
     candles = _make_fx_candles(140, base_px=1.0850, step=0.0005)
     mock_chart = {
@@ -316,7 +317,7 @@ def test_build_quant_telemetry_fx_end_to_end() -> None:
     ), patch("liquidation_terminal.server.inhouse_fx_engine.fetch_bis_policy_rates", return_value=mock_bis), patch(
         "liquidation_terminal.server.inhouse_fx_engine.fetch_mt5_fx_snapshot", return_value={"mid": candles[-1]["c"], "swapLong": -3.1, "swapShort": 1.4}
     ), patch("liquidation_terminal.server.inhouse_fx_engine.fetch_fx_cot_positioning", return_value=mock_cot):
-        res = qm.build_quant_telemetry("EURUSD", tf="15m", window="7d", equity_usd=4882.70, max_book_risk_usd=25.0)
+        res = qm.build_quant_telemetry("EURUSD", tf="15m", window="7d", equity_usd=equity, max_book_risk_usd=25.0)
 
     assert res["ok"] is True
     assert res["sym"] == "EURUSD"
@@ -326,7 +327,10 @@ def test_build_quant_telemetry_fx_end_to_end() -> None:
     assert res["fxMacro"]["policyDiffPct"] == pytest.approx(-1.375)
     assert res["fxMacro"]["cmeBasisBps"] is None
     assert res["fxMacro"]["cot"]["levFundsZ3y"] == pytest.approx(-0.85)
-    assert 2.50 <= res["sizing"]["recommendedRiskUsd"] <= 6.00
+    known_equity = equity if math.isfinite(equity) and equity > 0 else 0
+    assert 0 <= res["sizing"]["recommendedRiskUsd"] <= min(6.00, known_equity * .01)
+    if equity == 4882.70:
+        assert res["sizing"]["recommendedRiskUsd"] >= 2.50
     assert res["sizing"]["cvar99BarPct"] >= res["sizing"]["var95BarPct"]
 
 

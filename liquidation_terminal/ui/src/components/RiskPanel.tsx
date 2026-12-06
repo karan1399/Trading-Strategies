@@ -11,7 +11,14 @@ const LS_KEY = "lt_risk_config";
 function loadCfg(): RiskConfig {
   try {
     const raw = localStorage.getItem(LS_KEY);
-    if (raw) return { ...DEFAULT_RISK_CONFIG, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const cfg = { ...DEFAULT_RISK_CONFIG };
+      for (const key of Object.keys(cfg) as (keyof RiskConfig)[]) {
+        if (typeof parsed?.[key] === "number" && Number.isFinite(parsed[key])) cfg[key] = parsed[key];
+      }
+      return cfg;
+    }
   } catch { /* ignore */ }
   return DEFAULT_RISK_CONFIG;
 }
@@ -23,11 +30,12 @@ export const RiskPanel = React.memo(function RiskPanel() {
   const [cfg, setCfg] = useState<RiskConfig>(loadCfg);
   const [realizedPnl, setRealizedPnl] = useState(0);
   const [peakEquity, setPeakEquity] = useState(cfg.equity);
+  const [manualSide, setManualSide] = useState<"auto" | "long" | "short">("auto");
   const [manual, setManual] = useState({ entry: "", stop: "", target: "", winProb: "" });
 
   useEffect(() => {
-    localStorage.setItem(LS_KEY, JSON.stringify(cfg));
-    setPeakEquity((p) => Math.max(p, cfg.equity));
+    try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch { /* storage can be unavailable */ }
+    setPeakEquity(cfg.equity);
   }, [cfg]);
 
   // auto-fill from the strongest BOS signal for the current symbol
@@ -56,16 +64,18 @@ export const RiskPanel = React.memo(function RiskPanel() {
     return null;
   }, [sym, sigData, liveKissWatches, liveKissSignals]);
 
-  const dir = candidate?.side === "sell" ? -1 : 1;
+  const dir = manualSide === "short" ? -1 : manualSide === "long" ? 1 : candidate?.side === "sell" ? -1 : 1;
   const manualEntry = manual.entry !== "" ? Number(manual.entry) : candidate?.entry ?? 0;
   const manualStop = manual.stop !== "" ? Number(manual.stop) : candidate?.stop ?? 0;
   const manualTarget = manual.target !== "" ? Number(manual.target) : candidate?.target ?? 0;
   const manualProb = manual.winProb !== "" ? Number(manual.winProb) : candidate?.prob;
 
+  const accountState = riskState(cfg, realizedPnl, 0, peakEquity);
   const sr = useMemo<SignalRisk | null>(() => {
     if (manualEntry <= 0 || manualStop <= 0 || manualTarget <= 0) return null;
-    return sizeSignal(dir, manualEntry, manualStop, manualTarget, manualProb, undefined, cfg, 0);
-  }, [manualEntry, manualStop, manualTarget, manualProb, dir, cfg]);
+    const result = sizeSignal(dir, manualEntry, manualStop, manualTarget, manualProb, undefined, cfg, 0);
+    return accountState.halted ? { ...result, approved: false, rejectReason: "Local drawdown/account guard halted" } : result;
+  }, [manualEntry, manualStop, manualTarget, manualProb, dir, cfg, accountState.halted]);
 
   const state = riskState(cfg, realizedPnl, sr?.approved ? sr.notional : 0, peakEquity);
 
@@ -74,13 +84,13 @@ export const RiskPanel = React.memo(function RiskPanel() {
   return (
     <section className="trade-signals-panel" aria-label="Risk & portfolio layer">
       <div className="trade-monitor-banner">
-        <span className="trade-monitor-status tone-up"><ShieldCheck size={13} aria-hidden="true" /> Risk & Portfolio Layer</span>
-        <span className="trade-monitor-status tone-warm">{state.halted ? "CIRCUIT-BREAKER HALTED" : "ACTIVE"}</span>
+        <span className="trade-monitor-status tone-up"><ShieldCheck size={13} aria-hidden="true" /> Local sizing simulator</span>
+        <span className="trade-monitor-status tone-warm">{state.halted ? "LOCAL GUARD HALTED" : "MANUAL INPUTS · NOT LIVE ACCOUNT"}</span>
       </div>
 
       <div className="risk-grid">
         <div className="risk-card">
-          <span className="risk-card-label"><Wallet size={12} aria-hidden="true" /> Account</span>
+          <span className="risk-card-label"><Wallet size={12} aria-hidden="true" /> Hypothetical account</span>
           <div className="risk-card-value">${cfg.equity.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
           <div className="risk-card-sub">
             <span>Drawdown <b className={state.drawdownPct >= 0.10 ? "tone-down" : ""}>{(state.drawdownPct * 100).toFixed(2)}%</b></span>
@@ -120,7 +130,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
       })()}
 
       <details className="trade-rule" open>
-        <summary>Risk protocol (constitution)</summary>
+        <summary>Local sizing inputs (not execution authorization)</summary>
         <div className="risk-form">
           <label>Equity <input type="number" value={cfg.equity} onChange={(e) => setNum("equity", Number(e.target.value))} /></label>
           <label>Equity risk % <input type="number" step="0.1" value={cfg.equityRiskCeiling * 100} onChange={(e) => setNum("equityRiskCeiling", Number(e.target.value) / 100)} /></label>
@@ -137,7 +147,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
           <div className={`risk-sizing ${sr.approved ? "is-ok" : "is-reject"}`}>
             <div className="risk-sizing-head">
               <span className={`trade-side ${dir === 1 ? "tone-up" : "tone-down"}`}>{dir === 1 ? "LONG" : "SHORT"}</span>
-              <strong>{sr.approved ? "APPROVED" : "REJECTED"}</strong>
+              <strong>{sr.approved ? "LOCAL CHECK PASSED" : "REJECTED"}</strong>
               <span className="risk-exp-r">ExpR <b>{sr.expectedR.toFixed(2)}R</b></span>
             </div>
             <div className="risk-sizing-grid">
@@ -162,6 +172,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
           </div>
         )}
         <div className="risk-manual">
+          <label>Direction <select aria-label="Sizing direction" value={manualSide} onChange={e => setManualSide(e.target.value as "auto" | "long" | "short")}><option value="auto">Auto / signal</option><option value="long">Long</option><option value="short">Short</option></select></label>
           <label>Entry <input type="number" placeholder={candidate ? String(candidate.entry) : ""} value={manual.entry} onChange={(e) => setManual((m) => ({ ...m, entry: e.target.value }))} /></label>
           <label>Stop <input type="number" placeholder={candidate ? String(candidate.stop) : ""} value={manual.stop} onChange={(e) => setManual((m) => ({ ...m, stop: e.target.value }))} /></label>
           <label>Target <input type="number" placeholder={candidate ? String(candidate.target) : ""} value={manual.target} onChange={(e) => setManual((m) => ({ ...m, target: e.target.value }))} /></label>

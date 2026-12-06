@@ -28,7 +28,9 @@ UI_DIR = PKG_ROOT / "ui"
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from liquidation_terminal.server import institutional_flows
 from liquidation_terminal.server.cache import TTLCache
+from liquidation_terminal.server.feed_health import summarize_feed_health
 from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     MODEL_SPECS,
     TF_MINUTES,
@@ -108,6 +110,7 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
     watches: List[Dict[str, Any]] = []
     confirmed: List[Dict[str, Any]] = []
     scanned = 0
+    sources: Dict[str, Optional[str]] = {}
     radar_win = "7d" if (TF_MINUTES.get(tf, 15) < 60 and win in ("12h", "24h", "1d", "3d")) else win
     for idx, rs in enumerate(syms_list):
         try:
@@ -127,6 +130,9 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 candles_r = light.get("candles") or []
                 h1_c, h4_c = _get_htf_bos_context(rs, tf, base_bar_count=len(candles_r), fetch_external_h1=False, fetch_external_h4=False)
                 sig_p = scan_bos_only(rs, candles_r, light["barMinutes"], h1_candles=h1_c, h4_candles=h4_c)
+            if sig_p.get("ok") is not True or int(sig_p.get("totalBars") or 0) < 52:
+                raise ValueError("Insufficient candle data for BOS radar")
+            sources[rs] = None
             scanned += 1
             for w in sig_p.get("activeBosWatches") or []:
                 watches.append({**w, "sym": rs, "tf": w.get("tf") or tf})
@@ -136,7 +142,8 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 max_age = 8 if (s_type == "krj" and sg.get("signalTf") == "1h") else 4
                 if s_type in ("lqb", "lqr", "krj") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
                     confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
-        except Exception:
+        except Exception as exc:
+            sources[rs] = str(exc)
             continue
         if idx + 1 < len(syms_list):
             time.sleep(0.04)
@@ -144,6 +151,7 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
     confirmed.sort(key=lambda s_it: (-int(s_it.get("ts") or 0), 0 if s_it.get("grade") == "A+" else 1))
     return {
         "ok": True,
+        **summarize_feed_health(sources),
         "tf": tf,
         "window": win,
         "scanned": scanned,
@@ -240,6 +248,14 @@ def _valid_authority(authority: str) -> bool:
         return False
 
 
+def _require_market_price(payload: Dict[str, Any], price_key: str) -> Dict[str, Any]:
+    """A successful transport with no usable quote is not a healthy market feed."""
+    price = float(payload.get(price_key) or 0.0)
+    if not math.isfinite(price) or price <= 0:
+        raise RuntimeError(f"Market feed unavailable: no valid {price_key}; check upstream connectivity")
+    return payload
+
+
 class LiqHandler(BaseHTTPRequestHandler):
     def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
         try:
@@ -255,6 +271,10 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
     def _send_json(self, code: int, obj: Any) -> None:
+        # Explicit source coverage is distinct from a legitimate zero-event feed.
+        if code == 200 and isinstance(obj, dict) and obj.get("available") is False and "sourceHealth" in obj:
+            code = 502
+            obj = {**obj, "ok": False, "error": obj.get("reason") or "Market feed unavailable"}
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self._send_bytes(code, "application/json; charset=utf-8", body)
 
@@ -304,6 +324,19 @@ class LiqHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/api/liq/institutions":
+            self._send_json(200, institutional_flows.registry())
+            return
+
+        if parsed.path == "/api/liq/institutional-flows":
+            identifier = parse_qs(parsed.query).get("id", [""])[0]
+            try:
+                payload = institutional_flows.monitor(identifier)
+                self._send_json(200 if payload.get("ok") else 502, payload)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         qs = parse_qs(parsed.query)
         try:
             if "min_usd" in qs:
@@ -329,7 +362,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 payload = CACHE.get_or_build(
                     ("live", sym),
                     ttl_s=0.8,
-                    builder=lambda: {"ok": True, **fetch_binance_live_stats(sym)},
+                    builder=lambda: _require_market_price({"ok": True, **fetch_binance_live_stats(sym)}, "lastPrice"),
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -555,7 +588,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 payload = CACHE.get_or_build(
                     ("dom", sym, levels),
                     ttl_s=1.0,
-                    builder=lambda: fetch_live_dom_snapshot(sym=sym, levels=levels),
+                    builder=lambda: _require_market_price(fetch_live_dom_snapshot(sym=sym, levels=levels), "midPrice"),
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -750,8 +783,9 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 eng_state = build_live_engine_payload()
                 eq = float(eng_state.get("equity_usd") or 0.0)
+                eq = eq if math.isfinite(eq) and eq > 0 else 0.0
                 payload = CACHE.get_or_build(
-                    ("quant", sym, tf, win),
+                    ("quant", sym, tf, win, eq),
                     ttl_s=12.0,
                     builder=lambda: build_quant_telemetry(sym=sym, tf=tf, window=win, equity_usd=eq),
                 )

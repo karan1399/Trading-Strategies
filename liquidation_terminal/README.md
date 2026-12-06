@@ -125,3 +125,72 @@ The terminal-specific GitHub Actions workflow runs these checks independently
 of the repository's Next.js application. See
 [`reports/2026-12-06-reliability-review.md`](reports/2026-12-06-reliability-review.md)
 for verified scope, limitations, and remaining review work.
+
+### Browser workflows and current acceptance status
+
+```sh
+npx playwright install --with-deps chromium
+npm run terminal:test:browser
+```
+
+This starts a test-only server on port 3061 with deterministic market inputs.
+It checks HTTP-to-browser calculations/rendering, query changes, settings,
+replay/focus controls, populated order-flow interactions, disabled execution,
+HTML gateway errors/retry and mobile navigation. It does **not** certify live
+exchange/MT5 operation. No test inputs are enabled by the production launcher.
+Use `TERMINAL_PYTHON` to select a virtualenv Python if it is not activated.
+See the [follow-up feature verification matrix](reports/2026-12-06-feature-verification.md)
+for the incomplete live acceptance and remaining blockers. A green WebSocket
+badge or empty event panel is not proof that the historical-data APIs work.
+
+### Actual-server acceptance (separate, mandatory before live-readiness claims)
+
+With the terminal already running in **UI-only mode** on port 3057:
+
+```sh
+npm run terminal:test:live
+```
+
+This command **does not start the fixture server**. It checks the real chart,
+all seven timeframe payloads, footprint/rendering, required feed inputs and
+read-only controls. It performs GETs only: no execution toggle or venue order.
+The default is `http://127.0.0.1:3057`; `TERMINAL_LIVE_URL` can select the actual
+read-only deployment origin. Do not point it at a trading-enabled instance:
+that violates the verification instance's disabled-controls requirement.
+Failure traces are saved in ignored `.cache/terminal-live-results`.
+
+For an exchange-connected operator machine with the dependencies installed,
+start a separate read-only instance against a separate ledger, then run the
+command above in another terminal:
+
+```sh
+python liquidation_terminal/start_live_terminal.py --ui-only --host 127.0.0.1 --port 3057 --no-browser --db-path .cache/terminal-acceptance.db
+```
+
+The fixture and actual-server commands are not interchangeable. The current
+Arena sandbox disallows exchange API egress: **24 of 27 expanded actual-server
+checks failed on 2026-12-06**, including the chart and all three chain monitors.
+Disabled execution, registry and honest institutional unavailable-state rendering
+passed; none of those passes establishes live feed connectivity. This is a blocked acceptance result, not a working-live demonstration.
+A platform/runtime with exchange connectivity is required to continue actual
+acceptance. Do not bypass certificate verification or substitute test data.
+Passing this gate is still not sufficient for live trading: it does not
+certify every venue's numerical accuracy, alert audio or any MT5/order lifecycle.
+
+### Institutional address research (read-only)
+
+The **Institutions** order-flow tab separates source attribution from chain
+activity. Selected BlackRock/IBIT, Binance and Bitfinex BTC addresses have
+original-source links, review/disclosure dates, partial-coverage caveats and a
+read-only recent-transfer monitor. IBIT attribution is third-party only;
+Binance/Bitfinex disclosures are historical, not proof of current control.
+BlackRock's official BUIDL contract is reference-only, not a treasury wallet.
+**No transfer is labelled a buy/sell or used to authorize a trade.**
+
+See [research semantics and exclusions](research/README.md),
+[the machine-readable evidence registry](research/institutional_registry.json),
+and [all 121 newly installed portable skills](../skills/INSTALLED.md).
+LLMQuant Data is not connected. The runtime also blocks the chain API;
+initial failures return unavailable/null, not zero balances. Test fixtures
+cannot establish live wallet tracking. Run the separate real-server suite
+before claiming live functionality.

@@ -62,3 +62,44 @@ test("API deadline covers a stalled response body and propagates caller cancella
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
 });
+
+test("HTML proxy errors have actionable diagnostics, not raw JSON parser exceptions", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async () => new Response('<!DOCTYPE html><title>Gateway error</title>', { status: 502, headers: { 'Content-Type': 'text/html' } });
+  await assert.rejects(fetchTerminal('/api/liq/chart'), /non-JSON response \(HTTP 502\).*server or preview proxy/);
+});
+
+test("transport health records failures and stale data and clears after recovery", async (t) => {
+  const { getApiIssues, reportApiHealth, subscribeApiHealth } = await import('../ui/src/services/terminalApi.ts');
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; reportApiHealth('/api/liq/test'); });
+  let notifications = 0;
+  const unsubscribe = subscribeApiHealth(() => notifications++);
+  t.after(unsubscribe);
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'upstream offline' }), { status: 502 });
+  await assert.rejects(fetchTerminal('/api/liq/test?sym=BTC'));
+  assert.equal(getApiIssues().find(i => i.endpoint === '/api/liq/test').message, 'upstream offline');
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, stale: true }));
+  await fetchTerminal('/api/liq/test');
+  assert.match(getApiIssues().find(i => i.endpoint === '/api/liq/test').message, /Cached response/);
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }));
+  await fetchTerminal('/api/liq/test');
+  assert.equal(getApiIssues().some(i => i.endpoint === '/api/liq/test'), false);
+  assert.equal(notifications, 3);
+});
+
+test('partial coverage stays degraded and unavailable coverage is not accepted as zero activity', async (t) => {
+  const { getApiIssues, reportApiHealth } = await import('../ui/src/services/terminalApi.ts');
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; reportApiHealth('/api/liq/coverage-test'); });
+  const response = data => ({ ok: true, status: 200, json: async () => data });
+  globalThis.fetch = async () => response({ok: true, available: true, degraded: true, reason: 'Partial upstream coverage', sourceHealth: {}});
+  await fetchTerminal('/api/liq/coverage-test');
+  assert.match(getApiIssues().find(x => x.endpoint.endsWith('coverage-test')).message, /Partial/);
+  globalThis.fetch = async () => response({ok: true, available: false, sourceHealth: {}, reason: 'Market feed unavailable'});
+  await assert.rejects(fetchTerminal('/api/liq/coverage-test'), /unavailable/);
+  globalThis.fetch = async () => response({ok: true, available: false, supported: false, reason: 'OTC: not supported'});
+  await fetchTerminal('/api/liq/coverage-test');
+  assert.equal(getApiIssues().some(x => x.endpoint.endsWith('coverage-test')), false);
+});

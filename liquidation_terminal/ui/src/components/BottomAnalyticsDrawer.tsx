@@ -135,7 +135,7 @@ function SortableTable<T extends object>({
 export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(props: Props) {
   const { chartCtrl } = props;
   const s = useTerminalStore(useShallow((state) => ({
-    clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
+    activeTierTf: state.activeTierTf, clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
     drawerTall: state.drawerTall, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
     iceStatusFilter: state.iceStatusFilter, iceThreshUsd: state.iceThreshUsd, iceVenue: state.iceVenue, liveEngine: state.liveEngine,
     liveTradeModeFilter: state.liveTradeModeFilter, pinLevel: state.pinLevel, quantData: state.quantData, quantLoading: state.quantLoading,
@@ -600,12 +600,15 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                 const topL = info?.topLongs?.[0];
                 return (
                   <div key={tf} className="flex-1 p-2 rounded-xl bg-[#060913]/75 border border-sky-400/[0.12] text-[10px]">
-                    <div
+                    <button
+                      type="button"
+                      aria-pressed={s.activeTierTf === tf}
+                      title={`Highlight ${tf.toUpperCase()} tiers on the current chart`}
                       onClick={() => (window as any).selectTierTimeframe?.(tf)}
-                      className="font-bold text-sky-300 cursor-pointer hover:underline mb-1"
+                      className="block font-bold text-sky-300 cursor-pointer hover:underline mb-1"
                     >
                       {tf.toUpperCase()} Tiers
-                    </div>
+                    </button>
                     {topS && (
                       <div
                         onClick={() => (window as any).selectTierLevel?.(tf, "short", topS.price, topS.peak_usd)}
@@ -732,7 +735,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                   ? "bg-sky-500/15 text-sky-200 border-sky-400/35"
                   : "bg-amber-500/15 text-amber-200 border-amber-400/35"
               }`}>
-                {q?.regime?.label || "LOADING REGIME..."}
+                {q?.regime?.label || (s.quantLoading ? "LOADING REGIME..." : "REGIME UNAVAILABLE")}
               </span>
               {q && (
                 <span className="text-[#9db0d1] text-[10px]">
@@ -755,7 +758,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
           {!q?.ok ? (
             <div className="py-6 text-center text-[11px] text-[#64789c]">
-              Computing Garman-Klass, GJR-GARCH(1,1,1), Hurst R/S, Lo-MacKinlay VR(q), Avellaneda-Stoikov, VPIN, Kyle λ & Double-Barrier First-Passage models...
+              {s.quantLoading ? "Computing Garman-Klass, GJR-GARCH(1,1,1), Hurst R/S, Lo-MacKinlay VR(q), Avellaneda-Stoikov, VPIN, Kyle λ & Double-Barrier First-Passage models..." : "Quant data unavailable. Check the data API diagnostics and use Recompute to retry."}
             </div>
           ) : (
             <>

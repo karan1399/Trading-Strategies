@@ -39,6 +39,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from liquidation_terminal.server.feed_health import summarize_feed_health
+
 _FX_LOCK = threading.Lock()
 _FX_CACHE: Dict[str, Tuple[float, Any]] = {}
 _MT5_CALL_LOCK = threading.Lock()
@@ -698,6 +700,7 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
         "hyperliquid": {"buy": [], "sell": []},
     }
     ref_prices: List[float] = []
+    sources: Dict[str, Optional[str]] = {}
 
     def _pull_kraken_depth() -> None:
         if not kpair:
@@ -707,25 +710,26 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
             ref_mt5 = float(snap["mid"]) if (snap and snap.get("mid")) else 0.0
             d = _http_get_json(f"https://api.kraken.com/0/public/Depth?pair={kpair}&count=25", ttl_s=1.5)
             res = d.get("result") or {}
-            if not res:
-                return
+            if d.get("error") or not res:
+                raise ValueError("Invalid Kraken depth response")
             bk = next(iter(res.values()))
             bids_raw = bk.get("bids") or []
             if bids_raw and ref_mt5 > 0:
                 best_k = float(bids_raw[0][0])
                 if abs(best_k / ref_mt5 - 1.0) > 0.005:
-                    return  # Skip thin/stale Kraken pair drifting > 50 bps from live spot
+                    raise ValueError("Kraken depth differs from MT5 spot by more than 50 bps")
             is_usd_base = pair.startswith("USD")
             for bs, sk in (("bids", "buy"), ("asks", "sell")):
                 for row in bk.get(bs) or []:
                     px, raw_qty = float(row[0]), float(row[1])
-                    if px > 0 and raw_qty > 0:
+                    if math.isfinite(px) and math.isfinite(raw_qty) and px > 0 and raw_qty > 0:
                         usd = raw_qty if is_usd_base else (px * raw_qty)
                         norm_qty = (usd / px) if is_usd_base else raw_qty
                         raw_books["kraken"][sk].append((px, norm_qty, usd))
                         ref_prices.append(px)
-        except Exception:
-            pass
+            sources["kraken_depth"] = None
+        except Exception as exc:
+            sources["kraken_depth"] = str(exc)
 
     def _pull_kraken_trades() -> None:
         if not kpair:
@@ -735,25 +739,30 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
             ref_mt5 = float(snap["mid"]) if (snap and snap.get("mid")) else 0.0
             t = _http_get_json(f"https://api.kraken.com/0/public/Trades?pair={kpair}", ttl_s=2.0)
             res = t.get("result") or {}
-            if not res:
-                return
+            if t.get("error") or not res:
+                raise ValueError("Invalid Kraken trade response")
             dk = [k for k in res.keys() if k != "last"]
-            rows = res.get(dk[0], []) if dk else []
+            if not dk or not isinstance(res[dk[0]], list):
+                raise ValueError("Missing Kraken trade list")
+            rows = res[dk[0]]
             if rows and ref_mt5 > 0:
                 last_k = float(rows[-1][0])
                 if abs(last_k / ref_mt5 - 1.0) > 0.005:
-                    return
+                    raise ValueError("Kraken trades differ from MT5 spot by more than 50 bps")
             is_usd_base = pair.startswith("USD")
             for r in rows[-600:]:
                 px, raw_qty, ts_s, aggr = float(r[0]), float(r[1]), float(r[2]), str(r[3]).lower()
-                if px > 0 and raw_qty > 0 and ts_s > 0:
+                if math.isfinite(px) and math.isfinite(raw_qty) and px > 0 and raw_qty > 0 and ts_s > 0:
                     # Kraken r[3]=='b' means buyer aggressor -> passive maker side is 'sell'
                     pside = "sell" if aggr == "b" else "buy"
                     norm_qty = (raw_qty / px) if is_usd_base else raw_qty
                     venue_trades["kraken"].append({"t": int(ts_s * 1000), "price": px, "qty": norm_qty, "side": pside})
                     ref_prices.append(px)
-        except Exception:
-            pass
+            if rows and not venue_trades["kraken"]:
+                raise ValueError("No valid Kraken trade records")
+            sources["kraken_trades"] = None
+        except Exception as exc:
+            sources["kraken_trades"] = str(exc)
 
     def _pull_hl() -> None:
         if not hl_coin:
@@ -761,29 +770,37 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
         if need_depth:
             try:
                 bk = _http_get_json("https://api.hyperliquid.xyz/info", post_body={"type": "l2Book", "coin": hl_coin}, ttl_s=1.5)
-                lvls = bk.get("levels") or [[], []]
+                lvls = bk.get("levels") if isinstance(bk, dict) else None
+                if not isinstance(lvls, list) or len(lvls) != 2:
+                    raise ValueError("Invalid Hyperliquid depth response")
                 for idx, sk in ((0, "buy"), (1, "sell")):
                     for lv in lvls[idx]:
                         px, sz = float(lv.get("px") or 0.0), float(lv.get("sz") or 0.0)
-                        if px > 0 and sz > 0:
+                        if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz > 0:
                             usd = sz if hl_coin == "xyz:JPY" else (px * sz)
                             raw_books["hyperliquid"][sk].append((px, sz, usd))
                             ref_prices.append(px)
-            except Exception:
-                pass
+                sources["hyperliquid_depth"] = None
+            except Exception as exc:
+                sources["hyperliquid_depth"] = str(exc)
         if need_trades:
             try:
                 trs = _http_get_json("https://api.hyperliquid.xyz/info", post_body={"type": "recentTrades", "coin": hl_coin}, ttl_s=2.0)
+                if not isinstance(trs, list):
+                    raise ValueError("Invalid Hyperliquid trade response")
                 if isinstance(trs, list):
                     for r in trs:
                         px, sz, t_ms = float(r.get("px") or 0.0), float(r.get("sz") or 0.0), int(r.get("time") or 0)
-                        if px > 0 and sz > 0 and t_ms > 0:
+                        if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz > 0 and t_ms > 0:
                             # HL side 'B' = bid/buy aggressor -> passive maker side is 'sell'
                             pside = "sell" if str(r.get("side") or "").upper() == "B" else "buy"
                             venue_trades["hyperliquid"].append({"t": t_ms, "price": px, "qty": sz, "side": pside})
                             ref_prices.append(px)
-            except Exception:
-                pass
+                if trs and not venue_trades["hyperliquid"]:
+                    raise ValueError("No valid Hyperliquid trade records")
+                sources["hyperliquid_trades"] = None
+            except Exception as exc:
+                sources["hyperliquid_trades"] = str(exc)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = []
@@ -796,6 +813,21 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
         for f in futs:
             f.result()
 
+    usable_venues = []
+    for venue in ("kraken", "hyperliquid"):
+        depth_key, trades_key = f"{venue}_depth", f"{venue}_trades"
+        if need_depth and depth_key in sources and sources[depth_key] is None:
+            book = raw_books[venue]
+            if not book["buy"] or not book["sell"] or max(row[0] for row in book["buy"]) >= min(row[0] for row in book["sell"]):
+                sources[depth_key] = "No valid uncrossed two-sided order book"
+        if (not need_depth or depth_key in sources and sources[depth_key] is None) and (not need_trades or trades_key in sources and sources[trades_key] is None):
+            usable_venues.append(venue)
+        else:
+            venue_trades[venue] = []
+            raw_books[venue] = {"buy": [], "sell": []}
+
+    ref_prices = [row[0] for book in raw_books.values() for rows in book.values() for row in rows]
+    ref_prices.extend(trade["price"] for trades in venue_trades.values() for trade in trades)
     if not ref_prices:
         snap = fetch_mt5_fx_snapshot(pair)
         if snap and snap.get("mid"):
@@ -810,6 +842,7 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
                     bpx = round(math.floor(px / bin_step + 0.5 + 1e-12) * bin_step, 8)
                     depth_maps[v][(sk, bpx)] = depth_maps[v].get((sk, bpx), 0.0) + usd
     return {
+        **summarize_feed_health(sources, usable=bool(usable_venues)),
         "midPrice": mid_px,
         "binStep": bin_step,
         "venueTrades": venue_trades,

@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from liquidation_terminal.server.feed_health import summarize_feed_health
+
 PKG_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -128,8 +130,6 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
             return hit[1]
         backoff_until = _FAPI_DATA_BACKOFF_UNTIL if is_fapi_data else (_FAPI_BACKOFF_UNTIL if "fapi.binance.com" in url else 0.0)
         if backoff_until and now < backoff_until:
-            if hit:
-                return hit[1]
             raise urllib.error.HTTPError(url, 429, "Circuit-breaker cooldown active", {}, None)
     last_err: Optional[Exception] = None
     for attempt in range(4):
@@ -155,10 +155,6 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                         _FAPI_DATA_BACKOFF_UNTIL = max(_FAPI_DATA_BACKOFF_UNTIL, until)
                     else:
                         _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, until)
-                with _HTTP_LOCK:
-                    stale = _HTTP_CACHE.get(url)
-                if stale:
-                    return stale[1]
                 raise
             if err.code in (503, 502) and attempt < 3:
                 delay = 0.7 * (2 ** attempt)
@@ -1282,6 +1278,7 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
             "events": [],
             "generatedAt": int(time.time()),
         }
+    sources: Dict[str, Optional[str]] = {}
     events: List[Dict[str, Any]] = []
     ctvals = _get_okx_swap_ctvals()
     qmap = _get_gate_quanto_multipliers()
@@ -1320,6 +1317,9 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
             except Exception:
                 continue
 
+    if any((time.time() - 60) * 1000 <= ev["t"] <= (time.time() + 5) * 1000 for ev in events):
+        sources["local_stream"] = None
+
     # 2. Live OKX SWAP forced-liquidation REST (fetched in parallel for sub-second response)
     okx_families = (
         ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XAU-USDT", "XRP-USDT", "DOGE-USDT", "ADA-USDT", "SUI-USDT", "INJ-USDT", "AVAX-USDT"]
@@ -1333,6 +1333,9 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
         try:
             url = f"https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&instFamily={fam}&state=filled"
             resp = _http_get_json(url, ttl_s=2.0, timeout=2.2)
+            if not isinstance(resp, dict) or str(resp.get("code", "0")) != "0" or not isinstance(resp.get("data"), list):
+                raise ValueError("Invalid OKX liquidation response")
+            sources[f"okx:{fam}"] = None
             base_sym = fam.split("-")[0]
             ct_val = ctvals.get(f"{fam}-SWAP") or okx_defaults.get(base_sym, 1.0)
             for block in (resp.get("data") if isinstance(resp, dict) else []) or []:
@@ -1356,8 +1359,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
                         "qty": round(coin_qty, 6),
                         "usd": round(usd, 2),
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            sources[f"okx:{fam}"] = str(exc)
         return rows_out
 
     try:
@@ -1377,6 +1380,9 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
     )
     try:
         g_rows = _http_get_json(gate_url, ttl_s=6.0, timeout=2.5)
+        if not isinstance(g_rows, list):
+            raise ValueError("Invalid Gate liquidation response")
+        sources["gate"] = None
         if isinstance(g_rows, list):
             for row in g_rows:
                 contract = str(row.get("contract") or "")
@@ -1403,8 +1409,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
                     "qty": round(coin_qty, 6),
                     "usd": round(usd, 2),
                 })
-    except Exception:
-        pass
+    except Exception as exc:
+        sources["gate"] = str(exc)
 
     # 4. Live Binance & Bybit forced-liquidation feed (via CoinGlass encrypted liquidation/order API,
     #    since Binance retired fapi/v1/allForceOrders REST -> 404 and throttles !forceOrder@arr on shared egress)
@@ -1417,7 +1423,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
             payload = _cg_fetch_decrypted(url, ttl_s=4.0)
             items = payload.get("list") if isinstance(payload, dict) else None
             if not isinstance(items, list):
-                return out_rows
+                raise ValueError("Invalid CoinGlass liquidation response")
+            sources[f"coinglass:{ex_name}"] = None
             v_lower = ex_name.lower()
             for r in items:
                 try:
@@ -1449,8 +1456,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
                     })
                 except Exception:
                     continue
-        except Exception:
-            pass
+        except Exception as exc:
+            sources[f"coinglass:{ex_name}"] = str(exc)
         return out_rows
 
     try:
@@ -1484,6 +1491,7 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
         "ok": True,
         "sym": sym_u,
         "supported": True,
+        **summarize_feed_health(sources),
         "minUsd": round(floor_usd, 2),
         "count": len(deduped),
         "longUsd": long_usd,
@@ -1647,12 +1655,6 @@ def _fetch_multi_venue_market_data(
     okx_defaults = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "ADA": 100.0, "XAU": 0.001, "SUI": 1.0, "INJ": 1.0, "AVAX": 1.0}
     gate_defaults = {"BTC_USDT": 0.0001, "ETH_USDT": 0.01, "SOL_USDT": 1.0, "XRP_USDT": 10.0, "XAU_USDT": 0.0001, "DOGE_USDT": 10.0, "INJ_USDT": 0.1, "SUI_USDT": 1.0}
 
-    def _safe_get(url: str, ttl_s: float = 3.0) -> Any:
-        try:
-            return _http_get_json(url, ttl_s=ttl_s, timeout=3.5)
-        except Exception:
-            return None
-
     urls: Dict[str, str] = {}
     if need_trades:
         urls.update({
@@ -1670,10 +1672,26 @@ def _fetch_multi_venue_market_data(
         })
 
     raw: Dict[str, Any] = {}
+    sources: Dict[str, Optional[str]] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = {k: pool.submit(_safe_get, u, 1.0 if not need_trades else 1.5) for k, u in urls.items()}
+        futs = {k: pool.submit(_http_get_json, u, ttl_s=1.0 if not need_trades else 1.5, timeout=3.5) for k, u in urls.items()}
         for k, f in futs.items():
-            raw[k] = f.result()
+            try:
+                value = f.result()
+                if k.startswith("bn_") or k.startswith("gate_"):
+                    valid = isinstance(value, list) if k.endswith("trades") else isinstance(value, dict) and isinstance(value.get("bids"), list) and isinstance(value.get("asks"), list)
+                elif k.startswith("okx_"):
+                    valid = isinstance(value, dict) and str(value.get("code", "0")) == "0" and isinstance(value.get("data"), list)
+                else:
+                    valid = isinstance(value, dict) and value.get("retCode", 0) == 0 and isinstance(value.get("result"), dict)
+                    if valid and k.endswith("trades"):
+                        valid = isinstance(value["result"].get("list"), list)
+                if not valid:
+                    raise ValueError("Invalid upstream response or unsupported instrument")
+                raw[k] = value
+                sources[k] = None
+            except Exception as exc:
+                sources[k] = str(exc)
 
     venue_trades: Dict[str, List[Dict[str, Any]]] = {"binance": [], "okx": [], "bybit": [], "gate": []}
     ref_prices: List[float] = []
@@ -1682,7 +1700,7 @@ def _fetch_multi_venue_market_data(
         for r in raw["bn_trades"]:
             try:
                 px, qty, t_ms = float(r.get("p") or 0.0), float(r.get("q") or 0.0), int(r.get("T") or 0)
-                if px > 0 and qty > 0 and t_ms > 0:
+                if math.isfinite(px) and math.isfinite(qty) and px > 0 and qty > 0 and t_ms > 0:
                     venue_trades["binance"].append({"t": t_ms, "price": px, "qty": qty, "side": "buy" if r.get("m") else "sell"})
                     ref_prices.append(px)
             except Exception:
@@ -1695,7 +1713,7 @@ def _fetch_multi_venue_market_data(
         for r in okx_data:
             try:
                 px, sz, t_ms = float(r.get("px") or 0.0), float(r.get("sz") or 0.0), int(r.get("ts") or 0)
-                if px > 0 and sz > 0 and t_ms > 0:
+                if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz > 0 and t_ms > 0:
                     pside = "buy" if str(r.get("side") or "").lower() == "sell" else "sell"
                     venue_trades["okx"].append({"t": t_ms, "price": px, "qty": sz * okx_ct, "side": pside})
                     ref_prices.append(px)
@@ -1707,7 +1725,7 @@ def _fetch_multi_venue_market_data(
         for r in byb_list:
             try:
                 px, qty, t_ms = float(r.get("price") or 0.0), float(r.get("size") or 0.0), int(r.get("time") or 0)
-                if px > 0 and qty > 0 and t_ms > 0:
+                if math.isfinite(px) and math.isfinite(qty) and px > 0 and qty > 0 and t_ms > 0:
                     pside = "buy" if str(r.get("side") or "").lower() == "sell" else "sell"
                     venue_trades["bybit"].append({"t": t_ms, "price": px, "qty": qty, "side": pside})
                     ref_prices.append(px)
@@ -1722,7 +1740,7 @@ def _fetch_multi_venue_market_data(
                 px, sz = float(r.get("price") or 0.0), float(r.get("size") or 0.0)
                 t_val = float(r.get("create_time_ms") or r.get("create_time") or 0.0)
                 t_ms = int(t_val if t_val > 1e12 else t_val * 1000.0)
-                if px > 0 and sz != 0 and t_ms > 0:
+                if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz != 0 and t_ms > 0:
                     pside = "buy" if sz < 0 else "sell"
                     venue_trades["gate"].append({"t": t_ms, "price": px, "qty": abs(sz) * gate_qm, "side": pside})
                     ref_prices.append(px)
@@ -1738,7 +1756,7 @@ def _fetch_multi_venue_market_data(
             for row in raw["bn_depth"].get(bs) or []:
                 try:
                     px, qty = float(row[0]), float(row[1])
-                    if px > 0 and qty > 0:
+                    if math.isfinite(px) and math.isfinite(qty) and px > 0 and qty > 0:
                         raw_books["binance"][sk].append((px, qty, px * qty))
                         ref_prices.append(px)
                 except Exception:
@@ -1750,7 +1768,7 @@ def _fetch_multi_venue_market_data(
             for row in okx_bk[0].get(bs) or []:
                 try:
                     px, sz = float(row[0]), float(row[1])
-                    if px > 0 and sz > 0:
+                    if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz > 0:
                         qty = sz * okx_ct
                         raw_books["okx"][sk].append((px, qty, px * qty))
                         ref_prices.append(px)
@@ -1762,7 +1780,7 @@ def _fetch_multi_venue_market_data(
             for row in raw["gate_depth"].get(bs) or []:
                 try:
                     px, sz = float(row.get("p") or 0.0), abs(float(row.get("s") or 0.0))
-                    if px > 0 and sz > 0:
+                    if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz > 0:
                         qty = sz * gate_qm
                         raw_books["gate"][sk].append((px, qty, px * qty))
                         ref_prices.append(px)
@@ -1775,12 +1793,34 @@ def _fetch_multi_venue_market_data(
             for row in byb_res.get(bs) or []:
                 try:
                     px, qty = float(row[0]), float(row[1])
-                    if px > 0 and qty > 0:
+                    if math.isfinite(px) and math.isfinite(qty) and px > 0 and qty > 0:
                         raw_books["bybit"][sk].append((px, qty, px * qty))
                         ref_prices.append(px)
                 except Exception:
                     continue
 
+    venue_keys = {"bn": "binance", "okx": "okx", "byb": "bybit", "gate": "gate"}
+    usable_venues = []
+    for prefix, venue in venue_keys.items():
+        depth_key, trades_key = f"{prefix}_depth", f"{prefix}_trades"
+        if need_depth and sources.get(depth_key) is None:
+            book = raw_books[venue]
+            if not book["buy"] or not book["sell"] or max(row[0] for row in book["buy"]) >= min(row[0] for row in book["sell"]):
+                sources[depth_key] = "No valid uncrossed two-sided order book"
+        if need_trades and sources.get(trades_key) is None:
+            value = raw[trades_key]
+            items = value if isinstance(value, list) else (value["data"] if prefix == "okx" else value["result"]["list"])
+            if items and not venue_trades[venue]:
+                sources[trades_key] = "No valid trade records in response"
+        if (not need_depth or sources[depth_key] is None) and (not need_trades or sources[trades_key] is None):
+            usable_venues.append(venue)
+        else:
+            # Incomplete/corrupt venues cannot contaminate detector inputs.
+            venue_trades[venue] = []
+            raw_books[venue] = {"buy": [], "sell": []}
+
+    ref_prices = [row[0] for book in raw_books.values() for rows in book.values() for row in rows]
+    ref_prices.extend(trade["price"] for trades in venue_trades.values() for trade in trades)
     mid_px = float(np.median(ref_prices)) if ref_prices else 0.0
     bin_step = _nice_iceberg_step(mid_px)
     depth_maps: Dict[str, Dict[Tuple[str, float], float]] = {"binance": {}, "okx": {}, "gate": {}, "bybit": {}}
@@ -1793,6 +1833,7 @@ def _fetch_multi_venue_market_data(
                     depth_maps[v][k] = depth_maps[v].get(k, 0.0) + usd
 
     return {
+        **summarize_feed_health(sources, usable=bool(usable_venues)),
         "midPrice": mid_px,
         "binStep": bin_step,
         "venueTrades": venue_trades,
@@ -1844,6 +1885,7 @@ def fetch_live_icebergs(sym: str = "SOL", limit: int = 100, min_usd: float = 500
 
     return {
         "ok": True,
+        **{k: mdata[k] for k in ("available", "degraded", "sourceHealth", "reason") if k in mdata},
         "sym": sym_u,
         "binStep": bin_step,
         "count": len(all_events),
@@ -1967,6 +2009,7 @@ def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any
     imb_pct = round(((tot_bid - tot_ask) / max(tot_bid + tot_ask, 1.0)) * 100.0, 2)
     return {
         "ok": True,
+        **{k: mdata[k] for k in ("available", "degraded", "sourceHealth", "reason") if k in mdata},
         "sym": sym_u,
         "binStep": bin_step,
         "bestBid": best_bid,
@@ -2141,6 +2184,7 @@ def fetch_live_deep_trades(sym: str = "SOL", limit: int = 100, min_usd: float = 
         venues[v] = venues.get(v, 0) + 1
     return {
         "ok": True,
+        **{k: mdata[k] for k in ("available", "degraded", "sourceHealth", "reason") if k in mdata},
         "sym": sym_u,
         "count": len(all_prints),
         "buyUsd": buy_usd,

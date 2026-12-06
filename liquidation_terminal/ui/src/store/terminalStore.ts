@@ -151,7 +151,7 @@ export interface TerminalState {
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade" | "risk";
+  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade" | "risk" | "institutions";
   liveKissWatches: (ActiveBosWatch & { sym: string })[];
   liveKissSignals: (FpSignal & { sym: string })[];
   tradeSpikeSignals: TradeSpikeSignal[];

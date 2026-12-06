@@ -42,3 +42,13 @@ jobs:
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r liquidation_terminal/requirements.txt pytest
       - run: python -m pytest liquidation_terminal/tests -q
+      - name: Install browser for terminal integration tests
+        run: npx playwright install --with-deps chromium
+      - name: Browser workflows (isolated test inputs, no live trading)
+        run: npm run terminal:test:browser
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: terminal-browser-failures
+          path: .cache/terminal-browser-results
+          if-no-files-found: ignore

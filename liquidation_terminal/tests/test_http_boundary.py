@@ -100,3 +100,59 @@ def test_ui_only_disables_execution_at_http_boundary(terminal_http, monkeypatch)
     assert status == 200 and json.loads(raw)["execution_control_available"] is False
     assert request(body={"enabled": True})[0] == 403
     assert writes == []
+
+
+@pytest.mark.parametrize("path,builder,key", [
+    ("/api/liq/live?sym=BTC", "fetch_binance_live_stats", "lastPrice"),
+    ("/api/liq/dom?sym=BTC", "fetch_live_dom_snapshot", "midPrice"),
+])
+@pytest.mark.parametrize("price", [None, 0, -1, float("nan"), float("inf")])
+def test_missing_market_data_is_unavailable_not_healthy_zero(terminal_http, monkeypatch, path, builder, key, price):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(server, builder, lambda *a, **kw: {"ok": True, key: price})
+    status, raw, _ = request(path=path, method="GET")
+    assert status == 502
+    assert "Market feed unavailable" in json.loads(raw)["error"]
+
+
+@pytest.mark.parametrize("path,builder,key", [
+    ("/api/liq/live?sym=BTC", "fetch_binance_live_stats", "lastPrice"),
+    ("/api/liq/dom?sym=BTC", "fetch_live_dom_snapshot", "midPrice"),
+])
+def test_valid_market_data_remains_available(terminal_http, monkeypatch, path, builder, key):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(server, builder, lambda *a, **kw: {"ok": True, key: 40000})
+    status, raw, _ = request(path=path, method="GET")
+    assert status == 200
+    assert json.loads(raw)[key] == 40000
+
+
+@pytest.mark.parametrize("path,builder", [
+    ("tape", "fetch_live_liq_tape"), ("icebergs", "fetch_live_icebergs"),
+    ("deep-trades", "fetch_live_deep_trades"), ("whales", "fetch_live_whale_orders"),
+])
+@pytest.mark.parametrize("available", [False, True])
+def test_upstream_coverage_at_http_boundary(terminal_http, monkeypatch, path, builder, available):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(server, builder, lambda *a, **kw: {"ok": True, "available": available,
+        "degraded": not available, "reason": "Market feed unavailable", "sourceHealth": {}, "events": []})
+    status, raw, _ = request(path=f"/api/liq/{path}?sym=BTC", method="GET")
+    payload = json.loads(raw)
+    assert status == (200 if available else 502)
+    assert payload["ok"] is available
+    assert "sourceHealth" in payload
+
+
+def test_institutional_registry_monitor_validation_and_unavailability(terminal_http, monkeypatch):
+    request, writes, _ = terminal_http
+    status, raw, _ = request(path="/api/liq/institutions", method="GET")
+    assert status == 200 and len(json.loads(raw)["entries"]) == 4
+    assert request(path="/api/liq/institutional-flows?id=https://evil.test", method="GET")[0] == 400
+    assert request(path="/api/liq/institutional-flows?id=blackrock-buidl-ethereum", method="GET")[0] == 400
+    monkeypatch.setattr(server.institutional_flows, "monitor", lambda _: {"ok": False, "available": False, "error": "offline", "events": None})
+    status, raw, _ = request(path="/api/liq/institutional-flows?id=blackrock-ibit-btc", method="GET")
+    assert status == 502 and json.loads(raw)["events"] is None
+    assert writes == []

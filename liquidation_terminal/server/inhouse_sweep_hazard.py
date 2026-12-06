@@ -699,6 +699,9 @@ def fetch_multi_asset_sweep_radar(
     Scan multiple perpetual assets in parallel and rank them by imminent heatmap-zone sweep urgency
     so the trader never has to manually watch multiple charts waiting for a sweep.
     """
+    from liquidation_terminal.server.feed_health import summarize_feed_health
+
+    sources: Dict[str, Optional[str]] = {}
     target_syms = [s.upper().strip() for s in (syms or list(DEFAULT_RADAR_SYMS)) if s.strip()][:20]
     btc_candles = None
     try:
@@ -709,6 +712,9 @@ def fetch_multi_asset_sweep_radar(
     def _scan_one(s_code: str) -> Optional[Dict[str, Any]]:
         try:
             res = fetch_live_sweep_timing(sym=s_code, chart_payload=None, btc_candles_shared=btc_candles)
+            if not res.get("ok") or not float(res.get("spot_price") or 0) > 0:
+                raise ValueError("No valid sweep input data")
+            sources[s_code] = None
             hz = res.get("hottest_zone")
             if not hz:
                 return None
@@ -722,7 +728,8 @@ def fetch_multi_asset_sweep_radar(
                 "long_top": res["long_walls_below"][0] if res["long_walls_below"] else None,
                 "dual_race": res["dual_wall_first_passage_race"],
             }
-        except Exception:
+        except Exception as exc:
+            sources[s_code] = str(exc)
             return None
 
     items: List[Dict[str, Any]] = []
@@ -735,6 +742,7 @@ def fetch_multi_asset_sweep_radar(
     items.sort(key=lambda r: (r["hottest_zone"]["eta_countdown_sec"], -r["hottest_zone"]["urgency_score"]))
     return {
         "ok": True,
+        **summarize_feed_health(sources),
         "generated_at_ms": int(time.time() * 1000),
         "count": len(items),
         "items": items,

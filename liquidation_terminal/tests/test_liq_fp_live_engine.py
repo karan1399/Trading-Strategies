@@ -1795,22 +1795,23 @@ def test_multi_exchange_iceberg_detection_and_ui(monkeypatch):
         if "okx.com/api/v5/market/trades" in url:
             return {"data": [{"px": "3652.0", "sz": "80", "side": "buy", "ts": str(now_ms - 900 + i * 100)} for i in range(6)]}
         if "okx.com/api/v5/market/books" in url:
-            return {"data": [{"bids": [], "asks": [["3652.0", "200"]]}]}
+            return {"data": [{"bids": [["3651.0", "200"]], "asks": [["3652.0", "200"]]}]}
         if "api.bybit.com/v5/market/recent-trade" in url:
             return {"result": {"list": [{"price": "3649.5", "size": "0.8", "side": "Sell", "time": str(now_ms - 800 + i * 100)} for i in range(6)]}}
         if "api.bybit.com/v5/market/orderbook" in url:
-            return {"result": {"b": [["3649.5", "2.0"]], "a": []}}
+            return {"result": {"b": [["3649.5", "2.0"]], "a": [["3650.5", "2.0"]]}}
         if "gateio.ws/api/v4/futures/usdt/trades" in url:
             t_sec = (now_ms - 700) / 1000.0
             return [{"price": "3650.5", "size": -800, "create_time": t_sec + i * 0.1} for i in range(6)]
         if "gateio.ws/api/v4/futures/usdt/order_book" in url:
-            return {"bids": [{"p": "3650.5", "s": 1000}], "asks": []}
+            return {"bids": [{"p": "3650.5", "s": 1000}], "asks": [{"p": "3651.5", "s": 1000}]}
         return {}
 
     monkeypatch.setattr(eng, "_http_get_json", _fake_http)
     res = eng.fetch_live_icebergs(sym="XAU", limit=50, min_usd=5000.0)
     assert res["ok"] is True
     assert res["count"] >= 4
+    assert res["available"] is True and res["degraded"] is False
     assert set(res["venues"].keys()) == {"binance", "okx", "bybit", "gate"}
     okx_sell = [e for e in res["events"] if e["venue"] == "okx"][0]
     assert okx_sell["side"] == "sell"

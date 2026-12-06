@@ -101,3 +101,15 @@ def test_stale_and_error_payloads_are_not_promoted_to_fresh_cache_entries():
     assert cache.count() == 1
     cache.get_or_build(("other",), 10, lambda: 3)
     assert ("k",) not in cache._data
+
+
+def test_source_unavailable_response_cannot_replace_a_successful_snapshot():
+    cache = TTLCache()
+    good = {"ok": True, "available": True, "sourceHealth": {"venue": {"available": True}}}
+    unavailable = {"ok": True, "available": False, "sourceHealth": {"venue": {"available": False}}}
+    cache.get_or_build(("flow",), 0, lambda: good)
+    assert cache.get_or_build(("flow",), 0, lambda: unavailable) == unavailable
+    assert cache._data[("flow",)][1] == good
+    empty = TTLCache()
+    empty.get_or_build(("flow",), 0, lambda: unavailable)
+    assert empty.count() == 0

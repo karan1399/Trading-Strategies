@@ -61,7 +61,8 @@ class TTLCache:
         try:
             value = builder()
             # Never cache a stale/error payload as a fresh successful fetch.
-            if not (isinstance(value, dict) and (value.get("stale") or value.get("ok") is False)):
+            if not (isinstance(value, dict) and (value.get("stale") or value.get("ok") is False
+                                                or (value.get("available") is False and "sourceHealth" in value))):
                 with self._lock:
                     if key not in self._data and len(self._data) >= self._max:
                         oldest = min(self._data, key=lambda k: self._data[k][0])
