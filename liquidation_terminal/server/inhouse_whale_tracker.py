@@ -248,10 +248,36 @@ def _http_get_json(url: str, timeout: float = 20.0) -> Any:
     return resp.json()
 
 
+_HL_POST_SEM = threading.Semaphore(4)
+
+
 def _http_post_info(payload: Dict[str, Any], timeout: float = 7.0) -> Any:
-    resp = _SESSION.post(HL_INFO_URL, json=payload, timeout=timeout)
-    resp.raise_for_status()
-    return resp.json()
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            with _HL_POST_SEM:
+                resp = _SESSION.post(HL_INFO_URL, json=payload, timeout=timeout)
+            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except requests.HTTPError as hexc:
+            last_exc = hexc
+            code = getattr(hexc.response, "status_code", 0)
+            if code in (429, 502, 503, 504) and attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            raise
+        except requests.RequestException as rexc:
+            last_exc = rexc
+            if attempt < 1:
+                time.sleep(0.2)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Hyperliquid POST retry exhausted")
 
 
 def _window_perf(row: Dict[str, Any], name: str) -> Tuple[float, float]:
@@ -285,7 +311,7 @@ def classify_whale_tier(account_value_usd: float, all_time_pnl_usd: float, roi_a
     return bool(all_time_pnl_usd >= 50_000.0), "TRADER"
 
 
-def _select_active_leaderboard_wallets(rows: Iterable[Dict[str, Any]], max_named: int = 24, max_unnamed: int = 12) -> List[Dict[str, Any]]:
+def _select_active_leaderboard_wallets(rows: Iterable[Dict[str, Any]], max_named: int = 12, max_unnamed: int = 4) -> List[Dict[str, Any]]:
     named_cands: List[Dict[str, Any]] = []
     unnamed_cands: List[Dict[str, Any]] = []
     seen = set()
@@ -514,7 +540,7 @@ def _fetch_dex_mids(dex_q: str, ttl_s: float = 3.0) -> Dict[str, float]:
     return out
 
 
-def _fetch_wallet_dex_state(addr: str, dex: str, state_ttl_s: float = 7.5) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def _fetch_wallet_dex_state(addr: str, dex: str, state_ttl_s: float = 20.0) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     now_s = time.time()
     ck = (f"{id(_http_post_info)}:{addr}", dex)
     with _STATE_CACHE_LOCK:
@@ -604,12 +630,59 @@ def fetch_live_whale_orders(
             or float(w.get("allTimePnlUsd") or 0.0) > 0.0
         ]
 
+    # Bound leaderboard fan-out so legacy 37-wallet caches never trigger Hyperliquid IP 429 bursts
+    if len(wallets) > 16:
+        custom_keep = [w for w in wallets if w.get("isCustom")]
+        lb_ranked = sorted(
+            (w for w in wallets if not w.get("isCustom")),
+            key=lambda x: (bool(x.get("hasName")), float(x.get("accountValueUsd") or 0.0), float(x.get("dayVlmUsd") or 0.0)),
+            reverse=True,
+        )[: max(0, 16 - len(custom_keep))]
+        wallets = custom_keep + lb_ranked
+
     dex_mids_needed = ["main", "xyz"] if (scope_norm == "all" or dex == "xyz") else ["main"]
+    mids_map: Dict[str, float] = {}
+    mids_errors: Dict[str, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(dex_mids_needed))) as mex:
+        mids_futs = {d_q: mex.submit(_fetch_dex_mids, d_q) for d_q in dex_mids_needed}
+        for _dq, mf in mids_futs.items():
+            try:
+                mids_map.update(mf.result())
+            except Exception as m_exc:
+                mids_errors[_dq] = str(m_exc)
+
+    # Fast-path symbols not listed on Hyperliquid (e.g., XMR) when in per-symbol scope
+    if scope_norm == "sym" and mids_map and (hl_coin not in mids_map):
+        health_unlisted = summarize_feed_health({f"mids:{dex}": None})
+        return {
+            "ok": True,
+            "supported": False,
+            **health_unlisted,
+            "reason": f"{sym_u} has no Hyperliquid perp contract",
+            "sym": sym_u,
+            "hlCoin": hl_coin,
+            "dex": dex,
+            "scope": scope_norm,
+            "midPrice": None,
+            "trackedWallets": len(wallets),
+            "namedWallets": sum(1 for w in wallets if w.get("hasName")),
+            "smartWallets": sum(1 for w in wallets if w.get("isSmartMoney")),
+            "activeWalletsWithOrders": 0,
+            "smartMoneyOrdersCount": 0,
+            "count": 0,
+            "buyOrdersUsd": 0.0,
+            "sellOrdersUsd": 0.0,
+            "orders": [],
+            "wallets": [],
+            "leaderboardAgeSec": lb_age,
+            "generatedAt": int(time.time()),
+        }
+
     query_dexes = ["xyz"] if (scope_norm == "sym" and dex == "xyz") else (["main", "xyz"] if scope_norm == "all" else ["main"])
     jobs: List[Tuple[Dict[str, Any], str]] = []
     for w in wallets:
         jobs.append((w, query_dexes[0]))
-        if len(query_dexes) > 1 and (w.get("isCustom") or w.get("accountValueUsd", 0.0) >= 500_000.0):
+        if len(query_dexes) > 1 and (w.get("isCustom") or w.get("accountValueUsd", 0.0) >= 2_000_000.0):
             jobs.append((w, "xyz"))
 
     sources: Dict[str, Optional[str]] = {}
@@ -628,20 +701,12 @@ def fetch_live_whale_orders(
                 sources[key] = str(exc)
             return w, d, [], {}
 
-    mids_map: Dict[str, float] = {}
     wallet_orders_map: Dict[str, List[Dict[str, Any]]] = {}
     wallet_states_map: Dict[str, Dict[str, Any]] = {}
     wallet_meta_map: Dict[str, Dict[str, Any]] = {w["address"]: w for w in wallets}
 
-    mids_errors: Dict[str, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        mids_futs = {d_q: ex.submit(_fetch_dex_mids, d_q) for d_q in dex_mids_needed}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         job_iter = list(ex.map(_run_job, jobs))
-        for _dq, mf in mids_futs.items():
-            try:
-                mids_map.update(mf.result())
-            except Exception as m_exc:
-                mids_errors[_dq] = str(m_exc)
 
     # If tracked wallets existed before named_only/smart_only filtering and 0 wallets matched,
     # an empty filter result is a valid HTTP 200 response unless Hyperliquid mids also errored.

@@ -155,11 +155,19 @@ function evaluateConfluence(
   }
   // Finished-auction zero-print at the relevant extreme.
   if (short ? bar.zeroTop === true : bar.zeroBot === true) keys.push("zero");
-  // VPIN-style informed-flow confirmation (reserved for feeds that carry it).
-  if (typeof bar.atr === "number" && Number.isFinite(bar.atr) && bar.atr > 0) {
-    // atr>0 is a structural-volatility gate; treated as a soft confirmation
-    // only when the bar also has a confirmed directional CLV, to avoid noise.
-    if (keys.includes("clv")) keys.push("vpin");
+  // VPIN-style informed-flow / extreme range-expansion toxicity confirmation:
+  // never auto-grant on ordinary `atr > 0` candles (which would bypass CONFLUENCE_MIN=2).
+  const vpinRank = (bar as { vpinRank?: unknown }).vpinRank;
+  if (typeof vpinRank === "number" && Number.isFinite(vpinRank) && vpinRank >= 0.72) {
+    keys.push("vpin");
+  } else if (
+    typeof bar.atr === "number" &&
+    Number.isFinite(bar.atr) &&
+    bar.atr > 0 &&
+    keys.includes("clv") &&
+    bar.high - bar.low >= 2.2 * bar.atr
+  ) {
+    keys.push("vpin");
   }
   const hasFeatures = keys.length > 0 ||
     (typeof bar.clv === "number" && Number.isFinite(bar.clv)) ||

@@ -261,17 +261,25 @@ export const App: React.FC = () => {
     }
   }, [s.selectedTradeWatch, s.data, focusTradeWatch]);
   useEffect(() => {
-    if (!s.tradeSpikeAlerts.length) return;
+    if (!s.tradeSpikeAlerts.length && !s.hitToasts.length) return;
     const id = window.setInterval(() => {
-      const nowSec = Math.floor(Date.now() / 1000);
-      for (const alert of useTerminalStore.getState().tradeSpikeAlerts) {
-        if (nowSec - alert.seenAt >= 60) {
-          useTerminalStore.getState().dismissTradeSpikeAlert(alert.signal.id);
+      const nowMs = Date.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const cur = useTerminalStore.getState();
+      for (const alert of cur.tradeSpikeAlerts) {
+        if (nowSec - alert.seenAt >= 20) {
+          cur.dismissTradeSpikeAlert(alert.signal.id);
         }
       }
-    }, 5000);
+      for (const toast of cur.hitToasts) {
+        const tailTs = Number(toast.id.split(":").pop() || 0);
+        if (tailTs > 1_600_000_000_000 && nowMs - tailTs >= 12000) {
+          cur.dismissToast(toast.id);
+        }
+      }
+    }, 3000);
     return () => window.clearInterval(id);
-  }, [s.tradeSpikeAlerts.length]);
+  }, [s.tradeSpikeAlerts.length, s.hitToasts.length]);
 
   const syncAxisCdPos = () => {
     const ctrl = chartCtrlRef.current;
@@ -814,17 +822,17 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Level Hit & Live Trade Signal Popups */}
+            {/* Non-Blocking Bottom-Left Level Hit & Live Trade Signal Notifications */}
             <div
               id="hitToastContainer"
-              className="absolute right-16 top-2 z-30 flex flex-col gap-1.5 max-w-[276px]"
+              className="pointer-events-none absolute left-3 bottom-3 z-30 flex flex-col gap-1.5 max-w-[262px]"
             >
-              {s.tradeSpikeAlerts.map(({ signal }) => {
+              {s.tradeSpikeAlerts.slice(0, 2).map(({ signal }) => {
                 const pol = spikePolarity(signal.side);
                 return (
                   <div
                     key={`spike:${signal.id}`}
-                    className={`trade-spike-popup ${signal.side === "long" ? "is-long" : "is-short"}`}
+                    className={`pointer-events-auto trade-spike-popup ${signal.side === "long" ? "is-long" : "is-short"}`}
                     role="alert"
                   >
                     <button
@@ -836,19 +844,16 @@ export const App: React.FC = () => {
                       }}
                     >
                       <div className="trade-spike-popup-title">
-                        <Radio size={12} aria-hidden="true" />
+                        <Radio size={11} aria-hidden="true" />
                         <span className="trade-spike-popup-sym">{signal.sym}</span>
                         <span className={`trade-spike-popup-pol is-${pol}`}>{POLARITY_LABEL[pol]}</span>
-                        <span className="trade-spike-popup-dir">{signal.side === "long" ? "Long-Liq" : "Short-Liq"} Break</span>
+                        <span className="trade-spike-popup-dir">{signal.side === "long" ? "BUY · SPK" : "SELL · SPK"}</span>
                       </div>
                       <div className="trade-spike-popup-sub">
                         <span className="trade-spike-popup-time">{formatPopupUtc(signal.confirmedAt)}</span>
                         <span className="trade-spike-popup-sep">·</span>
-                        <span>Spike {fmtUsd(signal.liquidationUsd)}{Number.isFinite(signal.zScore) ? ` (Z${signal.zScore!.toFixed(1)})` : ""}</span>
-                        <span className="trade-spike-popup-sep">·</span>
-                        <span>Break {fmtPx(signal.side === "short" ? signal.spikeLow : signal.spikeHigh)}</span>
+                        <span>{fmtUsd(signal.liquidationUsd)}{Number.isFinite(signal.zScore) ? ` (Z${signal.zScore!.toFixed(1)})` : ""}</span>
                       </div>
-                      <div className="trade-spike-popup-cta">Jump to {signal.sym} 15m →</div>
                     </button>
                     <button
                       type="button"
@@ -861,7 +866,7 @@ export const App: React.FC = () => {
                   </div>
                 );
               })}
-              {s.hitToasts.map((t) => (
+              {s.hitToasts.slice(0, 2).map((t) => (
                 <button
                   key={t.id}
                   onClick={() => {
@@ -877,22 +882,22 @@ export const App: React.FC = () => {
                     }
                     s.dismissToast(t.id);
                   }}
-                  className={`px-3 py-2 rounded-xl border shadow-xl cursor-pointer backdrop-blur-md text-[10.5px] text-left ${
+                  className={`pointer-events-auto px-2.5 py-1.5 rounded-lg border shadow-lg cursor-pointer backdrop-blur-md text-[10px] text-left transition hover:brightness-110 ${
                     t.kind === "bos_confirm"
                       ? t.side === "long"
-                        ? "bg-[#052922]/95 border-[#00e5a8] text-[#d1fae5] ring-1 ring-[#00e5a8]/40"
-                        : "bg-[#2a0c19]/95 border-[#ff3b6b] text-[#ffe4e6] ring-1 ring-[#ff3b6b]/40"
+                        ? "bg-[#061c1a]/95 border-[#00e5a8]/75 text-[#d1fae5]"
+                        : "bg-[#220a15]/95 border-[#f43f5e]/75 text-[#ffe4e6]"
                       : t.kind === "bos_watch"
-                        ? "bg-[#1e1b08]/95 border-amber-400 text-amber-100 ring-1 ring-amber-400/35"
+                        ? "bg-[#1a1507]/95 border-amber-400/70 text-amber-100"
                         : t.title.includes("SWEEP")
-                          ? "bg-[#241908]/95 border-amber-400/60 text-amber-100"
+                          ? "bg-[#1c1407]/95 border-amber-400/55 text-amber-100"
                           : t.side === "short"
-                            ? "bg-[#1a1024]/95 border-[#ff3b6b]/45 text-[#ffd0dc]"
-                            : "bg-[#081d21]/95 border-[#00e5a8]/45 text-[#b8ffea]"
+                            ? "bg-[#190d16]/95 border-[#f43f5e]/45 text-[#ffd0dc]"
+                            : "bg-[#07191d]/95 border-[#00e5a8]/45 text-[#b8ffea]"
                   }`}
                 >
-                  <div className="font-bold">{t.title}</div>
-                  <div className="text-[9.5px] opacity-80 mt-0.5">{t.subtitle}</div>
+                  <div className="font-bold truncate">{t.title}</div>
+                  <div className="text-[9px] opacity-80 truncate">{t.subtitle}</div>
                 </button>
               ))}
             </div>
@@ -958,7 +963,7 @@ export const App: React.FC = () => {
 
           {!s.zenMode && <nav className="analytics-nav" aria-label="Analytics panels">
           {([
-            ["signals", `Signals (${(s.sigData?.signals || []).length})`],
+            ["signals", `Signals (${(s.sigData?.signals || []).filter((sig: any) => s.enabledSigTypes.includes(sig.t)).length})`],
             ["walls", `Walls (${activeWallsCount})`],
             ["conf", `Conf & GEX`],
             ["icebergs", `Icebergs (${s.iceEvents.filter((e) => e.totalUsd >= s.iceThreshUsd).length})`],

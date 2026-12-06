@@ -269,3 +269,45 @@ def test_bos_radar_parallel_tracks_partial_source_health(monkeypatch):
     assert data["sourceHealth"]["ETH"]["available"] is False
     assert "1/2" in data["reason"]
 
+
+def test_unlisted_altcoin_on_secondary_venue_is_not_flagged_degraded(monkeypatch, tmp_path):
+    """Altcoins like XMR (listed on Binance/Bybit/Gate, delisted on OKX & Hyperliquid) must report degraded=False."""
+    monkeypatch.setattr(engine, "PKG_ROOT", tmp_path / "terminal")
+    monkeypatch.setattr(engine, "_get_okx_swap_ctvals", lambda: {"BTC-USDT-SWAP": 0.01})
+    monkeypatch.setattr(engine, "_get_gate_quanto_multipliers", lambda: {"XMR_USDT": 0.01, "BTC_USDT": 0.0001})
+    monkeypatch.setattr(engine, "_cg_fetch_decrypted", lambda *a, **kw: {"http_status": 403})
+
+    def fake_get(url, **kwargs):
+        if "fapi.binance.com" in url:
+            return [] if "aggTrades" in url else {"bids": [["165.0", "12"]], "asks": [["165.2", "10"]]}
+        if "api.bybit.com" in url:
+            if "recent-trade" in url:
+                return {"retCode": 0, "result": {"list": []}}
+            return {"retCode": 0, "result": {"b": [["165.0", "8"]], "a": [["165.2", "9"]]}}
+        if "api.gateio.ws" in url:
+            if "liq_orders" in url or "trades" in url:
+                return []
+            return {"bids": [{"p": "165.0", "s": "500"}], "asks": [{"p": "165.2", "s": "500"}]}
+        raise AssertionError(f"Unexpected request to unlisted venue URL: {url}")
+
+    monkeypatch.setattr(engine, "_http_get_json", fake_get)
+
+    dom = engine.fetch_live_dom_snapshot("XMR")
+    ice = engine.fetch_live_icebergs("XMR")
+    deep = engine.fetch_live_deep_trades("XMR")
+    tape = engine.fetch_live_liq_tape("XMR")
+    for res in (dom, ice, deep, tape):
+        assert res["available"] is True
+        assert res["degraded"] is False
+
+    # Hyperliquid whales fast-paths unlisted symbols without firing wallet bursts
+    monkeypatch.setattr(whales, "get_tracked_wallets", lambda **k: ([{"address": "0x" + "1" * 40, "hasName": True}], 0))
+    monkeypatch.setattr(whales, "_fetch_dex_mids", lambda d: {"BTC": 95000.0, "ETH": 3100.0})
+    monkeypatch.setattr(whales, "_fetch_wallet_dex_state", fail)
+    wh = whales.fetch_live_whale_orders("XMR", scope="sym")
+    assert wh["ok"] is True
+    assert wh["supported"] is False
+    assert wh["available"] is True
+    assert wh["degraded"] is False
+
+

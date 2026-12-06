@@ -760,8 +760,23 @@ def _build_universe_snapshot(extra_sym: Optional[str] = None) -> Dict[str, Any]:
                     sl_dist = float(spec["slAtr"]) * atr_v
                     tp_mult = max(float(spec["tp1R"]), 1.5)
                     sl_px = entry_px - s_dir * sl_dist
-                    tp1_px = entry_px + s_dir * float(spec["tp1R"]) * sl_dist
-                    tp2_px = entry_px + s_dir * max(2.0, tp_mult) * sl_dist
+                    # Mean-reversion sleeves exit dynamically at their calibrated equilibrium anchor (EMA/SMA/VWAP)
+                    mr_anchor: Optional[float] = None
+                    if sid == "s17_kl_triple_rsi":
+                        mr_anchor = float(f["ema5"][i])
+                    elif sid == "s20_crowded_funding_fade":
+                        mr_anchor = float(f["ema20"][i])
+                    elif sid == "s23_turtle_soup_stophunt":
+                        mr_anchor = float(f["ema12"][i])
+                    elif sid in ("s24_tdseq_cci_exhaustion", "s27_vpin_toxicity_reclaim"):
+                        mr_anchor = float(f["sma20"][i])
+                    if mr_anchor is not None and np.isfinite(mr_anchor) and mr_anchor > 0:
+                        mr_dist = max(s_dir * (mr_anchor - entry_px), 0.85 * atr_v)
+                        tp1_px = entry_px + s_dir * mr_dist
+                        tp2_px = entry_px + s_dir * max(1.65 * mr_dist, 1.8 * atr_v)
+                    else:
+                        tp1_px = entry_px + s_dir * float(spec["tp1R"]) * sl_dist
+                        tp2_px = entry_px + s_dir * max(2.0, tp_mult) * sl_dist
                     summary, checks, _, _ = _build_criteria_checks(sid, f, i, side_hint=s_dir)
                     bar_open_ts = int(f["ts"][i])
                     confirm_ts = bar_open_ts + bar_sec
@@ -892,12 +907,10 @@ def _companion_signals_for_sym(snap: Dict[str, Any], base_sym: str, lookback_bar
                 atr_a = _atr_wilder_1d(h_a, l_a, c_a, 14)
                 extra = {"fp": fp_ctx}
                 n_sub = len(c_a)
-                for comp_sid, comp_code, comp_name, sig_fn, def_p in (
-                    ("s01_williams_pullback", "S01", "Williams %R Footprint Pullback", s01_sig_at, S01_P),
-                    ("s07_daily_pivot_breakout", "S07", "Daily Pivot Orderflow Breakout", s07_sig_at, S07_P),
-                    ("s09_donchian_trend_cta", "S09", "Donchian 20-Bar CTA Trend", s09_sig_at, S09_P),
-                    ("s10_ema_pullback", "S10", "EMA Ribbon Orderflow Pullback", S10_sig_at, S10_P),
-                    ("s18_kl_flush_reclaim", "S18", "Liquidation Flush Reclaim", s18_sig_at, S18_P),
+                # Only S01 passed Cold OOS walk-forward audit (2025-2026, 12bp RT: N=502, WR=50.0%, PF=1.29, +50.4bp/trade);
+                # S07 (PF=0.91), S09 (PF=0.97), S10 (PF=0.94), and S18 (N=0) were pruned after empirical 4H audit.
+                for comp_sid, comp_code, comp_name, sig_fn, def_p, comp_pf, comp_wr in (
+                    ("s01_williams_pullback", "S01", "Williams %R Footprint Pullback", s01_sig_at, S01_P, 1.29, 50.0),
                 ):
                     for i in range(max(240, n_sub - 24), n_sub):
                         res_c = sig_fn(o_a, h_a, l_a, c_a, tmin_a, atr_a, i, def_p, extra)
@@ -921,8 +934,8 @@ def _companion_signals_for_sym(snap: Dict[str, Any], base_sym: str, lookback_bar
                             "side": "buy" if s_dir > 0 else "sell",
                             "grade": "A",
                             "score": 1.5,
-                            "oosPf": 1.18,
-                            "oosWr": 55.0,
+                            "oosPf": comp_pf,
+                            "oosWr": comp_wr,
                             "barTs": int(ts_a[i]),
                             "confirmTs": confirm_ts,
                             "confirmUtc": _fmt_utc(confirm_ts),
