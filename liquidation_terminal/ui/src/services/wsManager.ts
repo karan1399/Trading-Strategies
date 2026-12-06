@@ -772,6 +772,8 @@ export async function loadChart(forceFit = false, silent = false) {
   }
 }
 
+let fpFullInFlight = false;
+
 export async function loadFootprintBars(startTs?: number, endTs?: number) {
   const s = useTerminalStore.getState();
   const reqSym = s.sym;
@@ -781,6 +783,7 @@ export async function loadFootprintBars(startTs?: number, endTs?: number) {
   if (fpAbort) fpAbort.abort();
   const controller = new AbortController();
   fpAbort = controller;
+  fpFullInFlight = startTs === undefined;
   let q =
     `/api/liq/fp?sym=${encodeURIComponent(reqSym)}&tf=${reqTf}&window=${s.win}&model=${s.model}&mode=${s.mode}` +
     `&tick_mult=${reqMult}&imb=${reqImb}&imb_ratio=${reqImb}`;
@@ -812,10 +815,16 @@ export async function loadFootprintBars(startTs?: number, endTs?: number) {
       seedFormingLadderFromRest(j, reqTf);
     }
     _chartHooks?.onRedrawOverlay();
-  } catch {}
+  } catch {} finally {
+    if (fpAbort === controller) {
+      fpAbort = null;
+      fpFullInFlight = false;
+    }
+  }
 }
 
 export function maybeFetchVisibleFootprint(r: any) {
+  if (fpFullInFlight) return;
   const s = useTerminalStore.getState();
   const d = s.data;
   if (!d?.candles?.length || !r) return;
@@ -1395,7 +1404,7 @@ export function disconnectAllWs() {
   if (okxWs) { try { okxWs.close(); } catch {} okxWs = null; }
   chartAbort?.abort(); chartAbort = null;
   sigAbort?.abort(); sigAbort = null;
-  fpAbort?.abort(); fpAbort = null;
+  fpAbort?.abort(); fpAbort = null; fpFullInFlight = false;
   confAbort?.abort(); confAbort = null;
   bosRadarAbort?.abort(); bosRadarAbort = null;
   sweepRadarAbort?.abort(); sweepRadarAbort = null;

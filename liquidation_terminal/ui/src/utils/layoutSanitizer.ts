@@ -1,6 +1,6 @@
 export const LAYOUT_ENUMS: Record<string, ReadonlySet<string | number>> = {
   tf: new Set(["5m", "15m", "30m", "1h", "2h", "4h", "12h", "1d"]),
-  win: new Set(["12h", "24h", "1d", "3d", "5d", "7d", "14d", "30d", "90d", "180d", "1y", "2y", "all"]),
+  win: new Set(["12h", "24h", "1d", "3d", "5d", "7d", "14d", "30d", "90d", "180d", "ytd", "1y", "2y", "all"]),
   model: new Set([1, 2, 3]),
   mode: new Set(["coin", "pair"]),
   lens: new Set(["both", "walls", "heat", "bands"]),
@@ -8,7 +8,7 @@ export const LAYOUT_ENUMS: Record<string, ReadonlySet<string | number>> = {
   heatPalette: new Set(["deepcharts", "neon", "classic"]),
   chartLabels: new Set(["compact", "detailed"]),
   chartType: new Set(["candles", "footprint", "fp_liq"]),
-  fpClusterMode: new Set(["bid_ask", "delta_profile", "vol_profile"]),
+  fpClusterMode: new Set(["bid_ask", "delta_profile", "vol_delta", "heat_ladder", "vol_profile"]),
   fpTickMult: new Set([0, 0.5, 1, 2, 5, 10]),
   subMode: new Set(["all", "liqs", "wt", "oicvd", "off"]),
 };

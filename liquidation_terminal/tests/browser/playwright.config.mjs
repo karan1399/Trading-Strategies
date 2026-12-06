@@ -8,7 +8,7 @@ const venvPythonPosix = path.join(repoRoot, '.venv', 'bin', 'python');
 const venvPythonWin = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
 const resolvedPython =
   process.env.TERMINAL_PYTHON ||
-  (fs.existsSync(venvPythonPosix) ? venvPythonPosix : fs.existsSync(venvPythonWin) ? venvPythonWin : 'python3');
+  (fs.existsSync(venvPythonPosix) ? venvPythonPosix : fs.existsSync(venvPythonWin) ? venvPythonWin : 'python');
 
 export default defineConfig({
   testDir: '.',
@@ -18,7 +18,7 @@ export default defineConfig({
   workers: 1,
   fullyParallel: false,
   outputDir: '../../../.cache/terminal-browser-results',
-  reporter: [['list']],
+  reporter: process.env.GITHUB_ACTIONS ? [['list'], ['github']] : [['list']],
   use: {
     baseURL: 'http://127.0.0.1:3061',
     viewport: { width: 1440, height: 1000 },
