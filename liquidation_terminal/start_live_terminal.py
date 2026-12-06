@@ -16,6 +16,7 @@ Safety & Persistence Guarantees:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -94,6 +95,27 @@ def run_engine_loop(eng: LiqFpLiveEngine, poll_sec: int, stop_ev: threading.Even
         stop_ev.wait(timeout=interval)
 
 
+def _unlink_lock_if_owned(lock_path: Path) -> None:
+    try:
+        txt = lock_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    owner_pid = 0
+    if txt:
+        if txt.isdigit():
+            owner_pid = int(txt)
+        else:
+            try:
+                raw = json.loads(txt)
+                if isinstance(raw, dict):
+                    owner_pid = int(raw.get("pid") or 0)
+            except Exception:
+                owner_pid = 0
+    if owner_pid not in (0, os.getpid()):
+        return
+    lock_path.unlink(missing_ok=True)
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0 or pid == os.getpid():
         return False
@@ -161,7 +183,13 @@ def main() -> int:
 
         eng = None
         if not args.ui_only:
+            state_path = (
+                srv_mod.DEFAULT_STATE_PATH
+                if Path(args.db_path).resolve() == Path(DEFAULT_DB_PATH).resolve()
+                else Path(args.db_path).with_suffix(".state.json")
+            )
             eng = LiqFpLiveEngine(
+                state_path=state_path,
                 store=store,
                 universe=build_expanded_universe(),
                 setup_allowlist=P3_PURE_SETUPS,
@@ -179,8 +207,9 @@ def main() -> int:
             worker = threading.Thread(target=run_engine_loop, args=(eng, args.poll_sec, stop_ev), daemon=True)
             worker.start()
 
-        url = f"http://{args.host}:{args.port}/"
-        print(f"[P3 Live Terminal] Serving at {url}", flush=True)
+        browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+        url = f"http://{browser_host}:{args.port}/"
+        print(f"[P3 Live Terminal] Serving at http://{args.host}:{args.port}/", flush=True)
         print(f"[P3 Live Terminal] SQLite DB: {args.db_path} | {'UI ONLY · execution controls disabled' if args.ui_only else 'Initial switch: DRY RUN (OFF)'}", flush=True)
         if not args.no_browser:
             threading.Timer(1.2, lambda: webbrowser.open(url)).start()
@@ -200,7 +229,7 @@ def main() -> int:
             store.close()
             srv_mod.set_live_store(None)
         if lock_path is not None:
-            lock_path.unlink(missing_ok=True)
+            _unlink_lock_if_owned(lock_path)
 
 
 if __name__ == "__main__":

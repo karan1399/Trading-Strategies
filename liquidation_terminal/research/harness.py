@@ -156,8 +156,10 @@ def run_backtest(trades: Sequence[Trade], config: BacktestConfig) -> BacktestRes
     result.equity_curve = eq_curve
     result.metrics = compute_metrics(closed, eq_curve, config, last_ts)
     is_tr, oos_tr = split_oos(closed)
-    result.is_metrics = compute_metrics(is_tr, eq_curve, config, last_ts, subset=is_tr)
-    result.oos_metrics = compute_metrics(oos_tr, eq_curve, config, last_ts, subset=oos_tr)
+    is_last_ts = max((t["exit_time"] for t in is_tr), default=last_ts)
+    oos_last_ts = max((t["exit_time"] for t in oos_tr), default=last_ts)
+    result.is_metrics = compute_metrics(is_tr, _curve_from(is_tr, config), config, is_last_ts, subset=is_tr)
+    result.oos_metrics = compute_metrics(oos_tr, _curve_from(oos_tr, config), config, oos_last_ts, subset=oos_tr)
     return result
 
 
@@ -191,9 +193,12 @@ def compute_metrics(
             max_dd = max(max_dd, (peak_eq - eq) / peak_eq)
     m["max_dd_pct"] = 100.0 * max_dd
 
-    # per-trade R (risk multiple) and USD
-    risks = [float(t.get("stop_dist") or 0.0) * float(t.get("size") or 0.0) for t in subset]
-    risks = [r for r in risks if r > 0]
+    # per-trade R (risk multiple) and USD (paired per trade so zero-risk rows never misalign pnls)
+    r_multiples = [
+        float(t.get("pnl", 0.0)) / r
+        for t in subset
+        if (r := float(t.get("stop_dist") or 0.0) * float(t.get("size") or 0.0)) > 0
+    ]
     pnls = [float(t.get("pnl", 0.0)) for t in subset]
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p <= 0]
@@ -205,19 +210,21 @@ def compute_metrics(
     m["loss"] = float(sum(losses))
     m["profit_factor"] = (m["profit"] / abs(m["loss"])) if m["loss"] < 0 else float("inf") if m["profit"] > 0 else 0.0
     m["expectancy_usd"] = float(np.mean(pnls)) if pnls else 0.0
-    m["avg_r"] = float(np.mean([p / r for p, r in zip(pnls, risks) if r > 0])) if risks else 0.0
+    m["avg_r"] = float(np.mean(r_multiples)) if r_multiples else 0.0
 
     # Sharpe / Sortino from equity curve returns
     if len(equity_curve) >= 3:
         eq = np.array([e for _, e in equity_curve], dtype=float)
-        if len(eq) > 1 and np.std(eq) > 0:
+        valid_prev = eq[:-1] > 0
+        if len(eq) > 1 and np.all(valid_prev) and np.std(eq) > 0:
             rets = np.diff(eq) / eq[:-1]
-            ann = math.sqrt(len(rets)) * 1.0  # per-trade; annualized loosely
-            rf_per = config.risk_free / config.periods_per_year
-            m["sharpe"] = float((np.mean(rets) - rf_per) / np.std(rets) * ann)
-            downside = rets[rets < 0]
-            if len(downside) and np.std(downside) > 0:
-                m["sortino"] = float((np.mean(rets) - rf_per) / np.std(downside) * ann)
+            if np.std(rets) > 0:
+                ann = math.sqrt(len(rets)) * 1.0  # per-trade; annualized loosely
+                rf_per = config.risk_free / config.periods_per_year
+                m["sharpe"] = float((np.mean(rets) - rf_per) / np.std(rets) * ann)
+                downside = rets[rets < 0]
+                if len(downside) and np.std(downside) > 0:
+                    m["sortino"] = float((np.mean(rets) - rf_per) / np.std(downside) * ann)
 
     # exposure = sum of position holding time / total time
     exposure = 0.0
@@ -277,13 +284,20 @@ def walk_forward(
 
 
 def _curve_from(trades: Sequence[Trade], config: BacktestConfig) -> List[Tuple[int, float]]:
-    """Minimal equity curve for metrics when no engine run is available."""
+    """Minimal slice-local equity curve anchored at the slice's first entry timestamp."""
+    if not trades:
+        return [(0, config.init_capital)]
     eq = config.init_capital
-    curve: List[Tuple[int, float]] = []
+    first_ts = min(int(t["entry_time"]) for t in trades)
+    curve: List[Tuple[int, float]] = [(first_ts, eq)]
     for t in sorted(trades, key=lambda p: p["exit_time"]):
         eq += float(t.get("pnl", 0.0))
-        curve.append((t["exit_time"], eq))
-    return curve or [(0, config.init_capital)]
+        exit_ts = int(t["exit_time"])
+        if curve and curve[-1][0] == exit_ts and len(curve) > 1:
+            curve[-1] = (exit_ts, eq)
+        else:
+            curve.append((exit_ts, eq))
+    return curve
 
 
 def monte_carlo(

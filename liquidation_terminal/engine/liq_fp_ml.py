@@ -157,7 +157,7 @@ def compute_tf_arrays(bars: list[dict[str, Any]], oi_vals: list[float]) -> dict[
     tr_abs = np.maximum(hi - lo, np.maximum(np.abs(hi - prev_c), np.abs(lo - prev_c)))
     atr14 = pd.Series(tr_abs).ewm(alpha=1.0 / 14.0, adjust=False).mean().to_numpy(dtype=np.float64)
     atrp = atr14 / np.maximum(cl, 1e-9) * 100.0
-    atrp_med = pd.Series(atrp).rolling(100, min_periods=10).median().bfill().to_numpy(dtype=np.float64)
+    atrp_med = pd.Series(atrp).rolling(100, min_periods=1).median().to_numpy(dtype=np.float64)
 
     delta = np.where(vol > 0.0, 2.0 * tbv - vol, 0.0)
     chg = pd.Series(cl).diff()
@@ -390,12 +390,17 @@ def compute_target_risk_usd(
 
     Returns (target_usd, remaining_headroom_usd, conviction_mult).
     """
-    eq_cap = min(float(cap_usd), float(equity_usd) * 0.01, 25.0)
-    headroom = max(0.0, eq_cap - float(book_risk_usd))
+    eq_f = float(equity_usd) if equity_usd is not None else 0.0
+    cap_f = float(cap_usd) if cap_usd is not None else 0.0
+    book_f = float(book_risk_usd) if book_risk_usd is not None else 0.0
+    if not (math.isfinite(eq_f) and eq_f > 0.0 and math.isfinite(cap_f) and cap_f > 0.0 and math.isfinite(book_f)):
+        return 0.0, 0.0, 1.0
+    eq_cap = min(cap_f, eq_f * 0.01, 25.0)
+    headroom = max(0.0, eq_cap - max(0.0, book_f))
     span = max(0.05, 0.72 - float(threshold))
     rel = max(0.0, min(1.0, (float(ml_prob) - float(threshold)) / span))
     conv = 0.85 + 0.40 * rel  # 0.85x .. 1.25x
-    raw_target = float(equity_usd) * base_pct * conv
+    raw_target = eq_f * base_pct * conv
     return round(min(raw_target, headroom), 2), round(headroom, 2), round(conv, 4)
 
 
@@ -1008,11 +1013,16 @@ def compute_er_target_risk_usd(
     base_pct: float = 0.0045,
 ) -> tuple[float, float, float]:
     """Conviction-weighted risk strictly capped <= min(cap_usd, 1% equity, $25.00)."""
-    eq_cap = min(float(cap_usd), float(equity_usd) * 0.01, 25.0)
-    headroom = max(0.0, eq_cap - float(book_risk_usd))
+    eq_f = float(equity_usd) if equity_usd is not None else 0.0
+    cap_f = float(cap_usd) if cap_usd is not None else 0.0
+    book_f = float(book_risk_usd) if book_risk_usd is not None else 0.0
+    if not (math.isfinite(eq_f) and eq_f > 0.0 and math.isfinite(cap_f) and cap_f > 0.0 and math.isfinite(book_f)):
+        return 0.0, 0.0, 1.0
+    eq_cap = min(cap_f, eq_f * 0.01, 25.0)
+    headroom = max(0.0, eq_cap - max(0.0, book_f))
     rel = max(-0.5, min(1.0, (float(expected_r) - float(er_thr)) / 0.18))
     conv = float(max(0.45, min(1.35, 0.70 + 0.65 * max(0.0, rel))))
-    raw_target = float(equity_usd) * base_pct * conv
+    raw_target = eq_f * base_pct * conv
     return round(min(raw_target, headroom), 2), round(headroom, 2), round(conv, 4)
 
 

@@ -27,18 +27,29 @@ liquidation_terminal/
 │   ├── synth_liq_tf_direct.pkl            # Multi-timeframe liquidation direct predictor
 │   └── synth_liq_orderflow_{btc,eth,sol,xau,xrp}.{pkl,_audit.json}
 ├── reports/
+│   ├── 2026-12-06-full-audit-and-hardening.md
+│   ├── 2026-12-06-reliability-review.md
+│   ├── 2026-12-06-feature-verification.md
 │   ├── p3_oos_summary.json / p3_oos_trades.csv
 │   ├── exhaustion_defence_360_summary.json
 │   ├── liq_htf_mr_360_summary.json
 │   └── zscore_trail_compounding_summary.json
+├── research/
+│   ├── harness.py                         # Slice-isolated IS/OOS & walk-forward backtest harness
+│   ├── risk_engine.py                     # Constitutional 1% ceiling, >=2R & DD circuit-breaker engine
+│   ├── validate_edge.py                   # Causal multi-asset parameter & Monte Carlo validator
+│   └── institutional_registry.json        # Evidence-scoped institutional address registry
 ├── scripts/
 │   ├── reproduce_p3_oos.py                # OOS baseline reproduction script
 │   ├── research_exhaustion_defence_360.py
 │   ├── research_liq_htf_mr_360.py
 │   └── research_zscore_trail_compounding.py
 ├── tests/
-│   ├── test_liq_fp_live_engine.py
-│   └── test_synth_liq_orderflow.py
+│   ├── test_audit_regressions.py          # Full-stack audit regression suite (equity, DRY_PENDING, stale, causal)
+│   ├── test_feed_health.py / test_http_boundary.py / test_fx_and_quant.py
+│   ├── test_liq_fp_live_engine.py / test_synth_liq_orderflow.py
+│   ├── *.test.mjs                         # Node TypeScript transport, spike, risk & WS scaling tests
+│   └── browser/{playwright.config.mjs,fixture_server.py,terminal.spec.mjs}
 └── ui/                                    # React 19 + TypeScript + Tailwind v4 + LightweightCharts UI
     ├── build.mjs                          # Tailwind + tsc + Webpack bundle script -> ui/dist/
     ├── index.html
@@ -97,6 +108,22 @@ analytics may populate caches. Use a separate `--db-path` when inspecting.
 
 - Normal worker startup resets the execution switch to OFF; UI-only does not
   change an existing switch and never starts the worker.
+- Passing a custom `--db-path` automatically isolates both the SQLite ledger
+  and its companion `<db-stem>.state.json` snapshot so inspection/simulation
+  runs never overwrite `engine/data/liq_fp_live_state.json`.
+- Intraday drawdown breakers and `/api/liq/quant` dollar-risk sizing accept
+  **verified** MT5 equity only (`connected == True`, `account_match == True`,
+  non-replay scan mode). Wrong-account logins, offline `$2,500` simulation
+  fallbacks, and negative-EV (`REJECT`) barrier candidates never anchor
+  `dd_anchor["peak_eq"]` or recommend positive dollar risk.
+- Paper (`DRY`) `LIMIT` setups open as `DRY_PENDING` and transition to
+  `DRY_OPEN` only when subsequent bar range touches `entry_price` (expiring as
+  `DRY_EXPIRED` after 96h if untouched); `MARKET` setups open immediately as
+  `DRY_OPEN`.
+- Querying `?refresh=1` on `/api/liq/chart`, `/api/liq/signals`, `/api/liq/fp`,
+  `/api/liq/sweep-timing`, or `/api/liq/quant` bypasses the in-memory TTL
+  cache. `/api/liq/fp` accepts `&imb=` / `&imb_ratio=` and maps `tick_mult=0`
+  ("Auto") to `1.0x` base tick.
 - Live MT5 submission has account/trading interlocks. The browser additionally
   requires confirmation before enabling execution and refuses to arm from
   unavailable or outdated engine status. Execution remains solely the authorized
@@ -122,9 +149,12 @@ python -m pytest liquidation_terminal/tests -q
 ```
 
 The terminal-specific GitHub Actions workflow runs these checks independently
-of the repository's Next.js application. See
-[`reports/2026-12-06-reliability-review.md`](reports/2026-12-06-reliability-review.md)
-for verified scope, limitations, and remaining review work.
+of the repository's Next.js application. `playwright.config.mjs` automatically
+detects `.venv/bin/python` (or `.venv/Scripts/python.exe` / `python3`) when
+`TERMINAL_PYTHON` is unset. See
+[`reports/2026-12-06-full-audit-and-hardening.md`](reports/2026-12-06-full-audit-and-hardening.md)
+and [`reports/2026-12-06-reliability-review.md`](reports/2026-12-06-reliability-review.md)
+for verified scope, ranked audit fixes, limitations, and remaining operator-host boundaries.
 
 ### Browser workflows and current acceptance status
 

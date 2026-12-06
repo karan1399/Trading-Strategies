@@ -262,16 +262,19 @@ def compute_orderflow_liq_features(
     )
     if oi_is_coin:
         raw_oi = raw_oi * c
-    oi_ser = pd.Series(raw_oi).where(lambda s: np.isfinite(s) & (s > 0.0)).ffill().bfill()
+    oi_ser = pd.Series(raw_oi).where(lambda s: np.isfinite(s) & (s > 0.0)).ffill()
     oi_c = _finite_arr(oi_ser.to_numpy(dtype=np.float64), np.maximum(qv * 5.0, 1.0))
     oi_c = np.where(oi_c > 0.0, oi_c, np.maximum(qv * 5.0, 1.0))
+    oi_prev_seed = pd.Series(oi_c).shift(1).to_numpy(dtype=np.float64)
+    if len(oi_prev_seed) > 0:
+        oi_prev_seed[0] = oi_c[0]
     oi_o = _finite_arr(df["oi_o"].to_numpy(dtype=np.float64) if "oi_o" in df.columns else np.full(len(df), np.nan),
-                       pd.Series(oi_c).shift(1).bfill().to_numpy(dtype=np.float64))
+                       oi_prev_seed)
     oi_h = _finite_arr(df["oi_h"].to_numpy(dtype=np.float64) if "oi_h" in df.columns else np.full(len(df), np.nan),
                        np.maximum(oi_o, oi_c))
     oi_l = _finite_arr(df["oi_l"].to_numpy(dtype=np.float64) if "oi_l" in df.columns else np.full(len(df), np.nan),
                        np.minimum(oi_o, oi_c))
-    oi_prev = pd.Series(oi_c).shift(1).bfill().to_numpy(dtype=np.float64)
+    oi_prev = oi_prev_seed.copy()
 
     dn = np.maximum(0.0, o - l) / o
     up = np.maximum(0.0, h - o) / o
@@ -411,12 +414,20 @@ def compute_orderflow_liq_features(
             fp_imb_s = _finite_arr(tmp_f["imb_s"], 0.0)
             fp_imb_b = _finite_arr(tmp_f["imb_b"], 0.0)
 
-    # 5. Causal Volatility, Sweep Depth, Funding Prior & Causal Leverage Pool
-    atr = pd.Series((h - l) / o).shift(1).rolling(14, min_periods=1).mean().bfill().to_numpy(dtype=np.float64)
-    avg_qv = pd.Series(qv).shift(1).rolling(24, min_periods=1).mean().bfill().to_numpy(dtype=np.float64)
+    # 5. Causal Volatility, Sweep Depth, Funding Prior & Causal Leverage Pool (zero backward fill)
+    rng_rel = (h - l) / o
+    atr = pd.Series(rng_rel).shift(1).rolling(14, min_periods=1).mean().to_numpy(dtype=np.float64)
+    avg_qv = pd.Series(qv).shift(1).rolling(24, min_periods=1).mean().to_numpy(dtype=np.float64)
+    prev_lo24 = pd.Series(l).shift(1).rolling(24, min_periods=1).min().to_numpy(dtype=np.float64)
+    prev_hi24 = pd.Series(h).shift(1).rolling(24, min_periods=1).max().to_numpy(dtype=np.float64)
+    if len(df) > 0:
+        atr[0] = rng_rel[0]
+        avg_qv[0] = qv[0]
+        prev_lo24[0] = l[0]
+        prev_hi24[0] = h[0]
     vol_surge = np.tanh(np.log1p(qv / np.maximum(avg_qv, 1.0)) / 2.0)
-    swp_dn = np.maximum(0.0, pd.Series(l).shift(1).rolling(24, min_periods=1).min().bfill().to_numpy(dtype=np.float64) - l) / o
-    swp_up = np.maximum(0.0, h - pd.Series(h).shift(1).rolling(24, min_periods=1).max().bfill().to_numpy(dtype=np.float64)) / o
+    swp_dn = np.maximum(0.0, prev_lo24 - l) / o
+    swp_up = np.maximum(0.0, h - prev_hi24) / o
     fr_raw = df["fr_o"].to_numpy(dtype=np.float64) if "fr_o" in df.columns else (
         pd.Series(df["fr"]).shift(1).fillna(0.0).to_numpy(dtype=np.float64) if "fr" in df.columns else np.zeros(len(df))
     )
@@ -442,8 +453,10 @@ def compute_orderflow_liq_features(
         if f"{pref}_c" not in df.columns:
             z = np.zeros(len(df), dtype=np.float64)
             return z, z, z
-        oc = pd.Series(df[f"{pref}_c"].to_numpy(dtype=np.float64)).ffill().bfill().fillna(0.0).to_numpy(dtype=np.float64)
-        op = pd.Series(oc).shift(1).bfill().to_numpy(dtype=np.float64)
+        oc = pd.Series(df[f"{pref}_c"].to_numpy(dtype=np.float64)).ffill().fillna(0.0).to_numpy(dtype=np.float64)
+        op = pd.Series(oc).shift(1).to_numpy(dtype=np.float64)
+        if len(op) > 0:
+            op[0] = oc[0]
         oh = _mv_col(f"{pref}_h", op)
         ol = _mv_col(f"{pref}_l", oc)
         fl = np.maximum(0.0, np.maximum(oh, op) - ol)

@@ -592,7 +592,8 @@ def fetch_live_whale_orders(
     max_rows = max(10, min(250, int(limit)))
 
     custom_list = parse_custom_wallets(custom_raw)
-    wallets, lb_age = get_tracked_wallets(cache_path=cache_path, custom_wallets=custom_list)
+    raw_wallets, lb_age = get_tracked_wallets(cache_path=cache_path, custom_wallets=custom_list)
+    wallets = list(raw_wallets)
     if named_only:
         wallets = [w for w in wallets if w.get("hasName")]
     if smart_only:
@@ -612,16 +613,19 @@ def fetch_live_whale_orders(
             jobs.append((w, "xyz"))
 
     sources: Dict[str, Optional[str]] = {}
+    sources_lock = threading.Lock()
 
     def _run_job(item: Tuple[Dict[str, Any], str]) -> Tuple[Dict[str, Any], str, List[Dict[str, Any]], Dict[str, Any]]:
         w, d = item
         key = f"{d}:{w['address']}"
         try:
             ords, st = _fetch_wallet_dex_state(w["address"], d)
-            sources[key] = None
+            with sources_lock:
+                sources[key] = None
             return w, d, ords, st
         except Exception as exc:
-            sources[key] = str(exc)
+            with sources_lock:
+                sources[key] = str(exc)
             return w, d, [], {}
 
     mids_map: Dict[str, float] = {}
@@ -629,14 +633,24 @@ def fetch_live_whale_orders(
     wallet_states_map: Dict[str, Dict[str, Any]] = {}
     wallet_meta_map: Dict[str, Dict[str, Any]] = {w["address"]: w for w in wallets}
 
+    mids_errors: Dict[str, str] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         mids_futs = {d_q: ex.submit(_fetch_dex_mids, d_q) for d_q in dex_mids_needed}
         job_iter = list(ex.map(_run_job, jobs))
         for _dq, mf in mids_futs.items():
             try:
                 mids_map.update(mf.result())
-            except Exception:
-                pass
+            except Exception as m_exc:
+                mids_errors[_dq] = str(m_exc)
+
+    # If tracked wallets existed before named_only/smart_only filtering and 0 wallets matched,
+    # an empty filter result is a valid HTTP 200 response unless Hyperliquid mids also errored.
+    if not jobs and raw_wallets:
+        if len(mids_errors) == len(dex_mids_needed) and mids_errors:
+            for _dq, err_msg in mids_errors.items():
+                sources[f"mids:{_dq}"] = err_msg
+        else:
+            sources["leaderboard_filter"] = None
 
     for w, d, ords, st in job_iter:
         addr = w["address"]

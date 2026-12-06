@@ -36,10 +36,24 @@ class TTLCache:
             return {**value, "stale": True, "staleAgeSec": round(max(0, time.time() - stamp), 1)}
         return value
 
-    def get_or_build(self, key: tuple[Any, ...], ttl_s: float, builder: Callable[[], Any]) -> Any:
+    def peek(self, key: tuple[Any, ...], ttl_s: float) -> Any | None:
         with self._lock:
             entry = self._data.get(key)
             if entry and time.time() - entry[0] < ttl_s:
+                return entry[1]
+            return None
+
+    def get_or_build(
+        self,
+        key: tuple[Any, ...],
+        ttl_s: float,
+        builder: Callable[[], Any],
+        *,
+        force: bool = False,
+    ) -> Any:
+        with self._lock:
+            entry = self._data.get(key)
+            if not force and entry and time.time() - entry[0] < ttl_s:
                 return entry[1]
             flight = self._inflight.get(key)
             owner = flight is None

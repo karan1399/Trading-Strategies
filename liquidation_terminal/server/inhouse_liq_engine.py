@@ -172,7 +172,17 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
     raise RuntimeError("HTTP fetch failed")
 
 
-_FAPI_GEO_BLOCKED: bool = False
+_FAPI_GEO_BLOCKED_UNTIL: float = 0.0
+_FAPI_GEO_BLOCK_TTL_S: float = 300.0
+
+
+def _is_fapi_geo_blocked() -> bool:
+    return time.time() < _FAPI_GEO_BLOCKED_UNTIL
+
+
+def _mark_fapi_geo_blocked() -> None:
+    global _FAPI_GEO_BLOCKED_UNTIL
+    _FAPI_GEO_BLOCKED_UNTIL = time.time() + _FAPI_GEO_BLOCK_TTL_S
 
 
 def _binance_symbol(sym: str) -> str:
@@ -208,13 +218,12 @@ def fetch_binance_klines(
     end_ms: Optional[int] = None,
 ) -> List[Dict[str, float]]:
     """Fetch paginated Binance USDT-M perp klines, with automatic data-api.binance.vision fallback on HTTP 451."""
-    global _FAPI_GEO_BLOCKED
     bsym = _binance_symbol(symbol)
     orig_start, orig_end = start_ms, end_ms
     out: List[Dict[str, float]] = []
     cur_start, cur_end = start_ms, end_ms
     rem = limit
-    use_vision = _FAPI_GEO_BLOCKED
+    use_vision = _is_fapi_geo_blocked()
     while rem > 0:
         batch = min(1000, rem)
         if not use_vision:
@@ -230,7 +239,7 @@ def fetch_binance_klines(
             rows = _http_get_json(q)
         except urllib.error.HTTPError as herr:
             if not use_vision and herr.code in (451, 403):
-                _FAPI_GEO_BLOCKED = True
+                _mark_fapi_geo_blocked()
                 use_vision = True
                 continue
             raise
@@ -280,12 +289,11 @@ def fetch_binance_oi(
     end_ms: Optional[int] = None,
 ) -> Dict[int, float]:
     """Fetch Binance openInterestHist keyed by open candle ts (sec), falling back to OKX SWAP OI on HTTP 451."""
-    global _FAPI_GEO_BLOCKED
     bsym = _binance_symbol(symbol)
     raw: Dict[int, float] = {}
     cur_end = end_ms
     rem = limit + 16
-    use_okx = _FAPI_GEO_BLOCKED
+    use_okx = _is_fapi_geo_blocked()
     okx_period_map = {"5m": "5m", "15m": "15m", "30m": "1H", "1h": "1H", "2h": "1H", "4h": "4H", "12h": "4H", "1d": "1D"}
     while rem > 0:
         if not use_okx:
@@ -297,7 +305,7 @@ def fetch_binance_oi(
                 rows = _http_get_json(q)
             except urllib.error.HTTPError as herr:
                 if herr.code in (451, 403):
-                    _FAPI_GEO_BLOCKED = True
+                    _mark_fapi_geo_blocked()
                     use_okx = True
                     continue
                 raise
@@ -336,7 +344,6 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
     from liquidation_terminal.server.inhouse_fx_engine import fetch_fx_live_stats, is_fx_symbol
     if is_fx_symbol(symbol):
         return fetch_fx_live_stats(symbol)
-    global _FAPI_GEO_BLOCKED
     from concurrent.futures import ThreadPoolExecutor
 
     bsym = _binance_symbol(symbol)
@@ -353,17 +360,16 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
     }
 
     def _safe(url: str) -> Any:
-        global _FAPI_GEO_BLOCKED
         try:
             return _http_get_json(url, ttl_s=0.8, timeout=2.5)
         except urllib.error.HTTPError as herr:
             if "fapi.binance.com" in url and herr.code in (451, 403):
-                _FAPI_GEO_BLOCKED = True
+                _mark_fapi_geo_blocked()
             return None
         except Exception:
             return None
 
-    if not _FAPI_GEO_BLOCKED:
+    if not _is_fapi_geo_blocked():
         urls = {
             "t24": f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={bsym}",
             "oi": f"https://fapi.binance.com/fapi/v1/openInterest?symbol={bsym}",
@@ -502,60 +508,62 @@ def load_hybrid_klines_and_oi(
         try:
             import duckdb
             con = duckdb.connect()
-            if os.path.exists(pq_k):
-                rows = con.execute(
-                    f"""
-                    SELECT
-                        CAST(FLOOR(bar_1m / {bar_sec}) * {bar_sec} AS BIGINT) AS ts,
-                        FIRST(open ORDER BY bar_1m) AS o,
-                        MAX(high) AS h,
-                        MIN(low) AS l,
-                        LAST(close ORDER BY bar_1m) AS c,
-                        SUM(volume) AS vol_base,
-                        SUM(volume * close) AS qvol,
-                        SUM(taker_buy_vol * close) AS taker_buy_qvol
-                    FROM "{pq_k}"
-                    WHERE bar_1m >= ? AND bar_1m <= ?
-                    GROUP BY 1
-                    ORDER BY 1
-                    """,
-                    [start_sec, end_sec],
-                ).fetchall()
-                for ts, o, h, l, c, vb, qv, tbq in rows:
-                    ts_i = int(ts)
-                    by_ts[ts_i] = {
-                        "ts": ts_i,
-                        "o": float(o),
-                        "h": float(h),
-                        "l": float(l),
-                        "c": float(c),
-                        "vol_base": float(vb or 0.0),
-                        "qvol": float(qv or 0.0),
-                        "taker_buy_qvol": float(tbq or 0.0),
-                    }
-                if rows:
-                    used_pq_k = True
-                    pq_k_max_sec = max(by_ts.keys())
+            try:
+                if os.path.exists(pq_k):
+                    rows = con.execute(
+                        f"""
+                        SELECT
+                            CAST(FLOOR(bar_1m / {bar_sec}) * {bar_sec} AS BIGINT) AS ts,
+                            FIRST(open ORDER BY bar_1m) AS o,
+                            MAX(high) AS h,
+                            MIN(low) AS l,
+                            LAST(close ORDER BY bar_1m) AS c,
+                            SUM(volume) AS vol_base,
+                            SUM(volume * close) AS qvol,
+                            SUM(taker_buy_vol * close) AS taker_buy_qvol
+                        FROM "{pq_k}"
+                        WHERE bar_1m >= ? AND bar_1m <= ?
+                        GROUP BY 1
+                        ORDER BY 1
+                        """,
+                        [start_sec, end_sec],
+                    ).fetchall()
+                    for ts, o, h, l, c, vb, qv, tbq in rows:
+                        ts_i = int(ts)
+                        by_ts[ts_i] = {
+                            "ts": ts_i,
+                            "o": float(o),
+                            "h": float(h),
+                            "l": float(l),
+                            "c": float(c),
+                            "vol_base": float(vb or 0.0),
+                            "qvol": float(qv or 0.0),
+                            "taker_buy_qvol": float(tbq or 0.0),
+                        }
+                    if rows:
+                        used_pq_k = True
+                        pq_k_max_sec = max(by_ts.keys())
 
-            if os.path.exists(pq_m):
-                rows_oi = con.execute(
-                    f"""
-                    SELECT
-                        CAST(FLOOR(ts / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
-                        FIRST(oi_coin ORDER BY ts) AS oi_coin
-                    FROM "{pq_m}"
-                    WHERE ts >= ? AND ts <= ? AND oi_coin IS NOT NULL AND oi_coin > 0
-                    GROUP BY 1
-                    ORDER BY 1
-                    """,
-                    [start_sec - bar_sec, end_sec + bar_sec],
-                ).fetchall()
-                for bts, oi_val in rows_oi:
-                    oi_map[int(bts)] = float(oi_val)
-                if rows_oi:
-                    used_pq_oi = True
-                    pq_oi_max_sec = max(oi_map.keys())
-            con.close()
+                if os.path.exists(pq_m):
+                    rows_oi = con.execute(
+                        f"""
+                        SELECT
+                            CAST(FLOOR(ts / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
+                            FIRST(oi_coin ORDER BY ts) AS oi_coin
+                        FROM "{pq_m}"
+                        WHERE ts >= ? AND ts <= ? AND oi_coin IS NOT NULL AND oi_coin > 0
+                        GROUP BY 1
+                        ORDER BY 1
+                        """,
+                        [start_sec - bar_sec, end_sec + bar_sec],
+                    ).fetchall()
+                    for bts, oi_val in rows_oi:
+                        oi_map[int(bts)] = float(oi_val)
+                    if rows_oi:
+                        used_pq_oi = True
+                        pq_oi_max_sec = max(oi_map.keys())
+            finally:
+                con.close()
         except Exception:
             pass
 
@@ -563,15 +571,21 @@ def load_hybrid_klines_and_oi(
     rest_k_start_ms = ((pq_k_max_sec - bar_sec) * 1000) if pq_k_max_sec else start_ms
     rest_k_start_ms = max(start_ms, rest_k_start_ms)
     need_rest_bars = max(60, min(bars + 5, int(math.ceil((end_ms - rest_k_start_ms) / bar_ms)) + 16))
+    live_k_failed = False
+    live_k_err: Optional[str] = None
     try:
         kl_rest = fetch_binance_klines(sym, tf_k, need_rest_bars, start_ms=rest_k_start_ms, end_ms=end_ms)
         for c in kl_rest:
             by_ts[int(c["ts"])] = c
-    except Exception:
+    except Exception as exc:
         if not by_ts:
             raise
+        live_k_failed = True
+        live_k_err = str(exc)
 
     candles = [by_ts[k] for k in sorted(by_ts.keys()) if k >= start_sec][-bars:]
+    if not candles and by_ts:
+        candles = [by_ts[k] for k in sorted(by_ts.keys())][-bars:]
 
     # 3. Stitch live Binance REST OI + live forming openInterest tick (graceful fallback if backed off)
     rest_oi_floor_ms = end_ms - 29 * 86_400 * 1000
@@ -594,16 +608,28 @@ def load_hybrid_klines_and_oi(
         last_ts = int(candles[-1]["ts"])
         oi_map[last_ts + bar_sec] = float(live_stats["liveOiCoin"])
 
-    src_k = "parquet+live-binance-rest" if used_pq_k else "live-binance-rest"
+    src_k = (
+        "parquet-fallback-stale"
+        if (used_pq_k and live_k_failed)
+        else ("parquet+live-binance-rest" if used_pq_k else "live-binance-rest")
+    )
     src_oi = "parquet+live-binance-rest" if used_pq_oi else ("live-binance-rest-30d" if bars * bar_min <= 43200 else "live-binance-rest-30d-only")
-    meta = {
+    span_end_ts = int(candles[-1]["ts"]) if candles else end_sec
+    stale_age_sec = round(max(0.0, float(end_sec - (span_end_ts + bar_sec))), 1) if live_k_failed else 0.0
+    meta: Dict[str, Any] = {
         "klineSource": src_k,
         "oiSource": src_oi,
         "usedParquet": bool(used_pq_k or used_pq_oi),
+        "liveFetchFailed": live_k_failed,
         "liveStats": live_stats,
         "spanStartTs": int(candles[0]["ts"]) if candles else start_sec,
-        "spanEndTs": int(candles[-1]["ts"]) if candles else end_sec,
+        "spanEndTs": span_end_ts,
     }
+    if live_k_failed:
+        meta["stale"] = True
+        meta["staleAgeSec"] = stale_age_sec
+        meta["degraded"] = True
+        meta["reason"] = f"Live kline feed unavailable ({live_k_err or 'REST error'}); serving disk archive fallback"
     return candles, oi_map, meta
 
 
@@ -2242,11 +2268,11 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
     horizon_ms = 90 * 86_400_000
     year_ms = 365.0 * 86_400_000.0
 
-    def _safe_get(url: str) -> Any:
+    def _safe_get(url: str) -> Tuple[Any, Optional[str]]:
         try:
-            return _http_get_json(url, ttl_s=30.0, timeout=4.5)
-        except Exception:
-            return None
+            return _http_get_json(url, ttl_s=30.0, timeout=4.5), None
+        except Exception as exc:
+            return None, str(exc)
 
     urls: Dict[str, str] = {}
     if sym_u in ("BTC", "ETH"):
@@ -2255,13 +2281,32 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
         urls["bybit"] = f"https://api.bybit.com/v5/market/tickers?category=option&baseCoin={sym_u}"
 
     if not urls:
-        return {"ok": True, "available": False, "sym": sym_u, "reason": f"No live crypto options chain for {sym_u}", "levels": [], "strikes": []}
+        return {"ok": True, "available": False, "supported": False, "sym": sym_u, "reason": f"No live crypto options chain for {sym_u}", "levels": [], "strikes": []}
 
     raw: Dict[str, Any] = {}
+    sources_health: Dict[str, Optional[str]] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
         futs = {k: pool.submit(_safe_get, u) for k, u in urls.items()}
         for k, f in futs.items():
-            raw[k] = f.result()
+            val, err = f.result()
+            raw[k] = val
+            if err is not None:
+                sources_health[k] = err
+            elif k == "deribit":
+                sources_health[k] = None if isinstance((val or {}).get("result") if isinstance(val, dict) else None, list) else "Invalid Deribit options response"
+            else:
+                byb_ok = isinstance(val, dict) and str(val.get("retCode", "0")) in ("0", "") and isinstance((val.get("result") or {}).get("list"), list)
+                sources_health[k] = None if byb_ok else "Invalid Bybit options response"
+
+    health_summary = summarize_feed_health(sources_health)
+    if not health_summary["available"]:
+        return {
+            "ok": True,
+            **health_summary,
+            "sym": sym_u,
+            "levels": [],
+            "strikes": [],
+        }
 
     # Normalize into unified option legs: (strike, opt_type 'C'|'P', exp_ms, oi, iv_dec, und, source)
     legs: List[Dict[str, Any]] = []
@@ -2309,7 +2354,16 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
 
     active = [l for l in legs if l["expMs"] > now_ms and (l["expMs"] - now_ms) <= horizon_ms]
     if len(active) < 8:
-        return {"ok": True, "available": False, "sym": sym_u, "reason": "Insufficient active option legs (<8)", "levels": [], "strikes": []}
+        return {
+            "ok": True,
+            "available": False,
+            "degraded": bool(health_summary.get("degraded")),
+            "sym": sym_u,
+            "sources": sources_used,
+            "reason": "Insufficient active option legs (<8)",
+            "levels": [],
+            "strikes": [],
+        }
 
     spot = float(np.median([l["und"] for l in active]))
     strike_map: Dict[float, Dict[str, float]] = {}
@@ -2428,7 +2482,7 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
     )
     return {
         "ok": True,
-        "available": True,
+        **health_summary,
         "sym": sym_u,
         "sources": sources_used,
         "legsCounted": len(active),
@@ -2536,7 +2590,7 @@ def build_light_bos_candles(
     if tf_k not in TF_MINUTES or win_k not in WINDOW_DAYS:
         raise ValueError(f"Unsupported tf={tf} or window={window}")
     bar_min = TF_MINUTES[tf_k]
-    kl, oi, _ = load_hybrid_klines_and_oi(sym, tf_k, win_k, include_live_stats=False)
+    kl, oi, src_meta = load_hybrid_klines_and_oi(sym, tf_k, win_k, include_live_stats=False)
     of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
     from liquidation_terminal.engine.synth_liq_wt import predict_tf_direct_liquidations
 
@@ -2571,7 +2625,7 @@ def build_light_bos_candles(
                 "zeroBot": zero_bot[i],
             }
         )
-    return {
+    out_light: Dict[str, Any] = {
         "ok": True,
         "sym": sym.upper(),
         "barMinutes": bar_min,
@@ -2579,6 +2633,12 @@ def build_light_bos_candles(
         "candles": rows,
         "liqDivergence": _compute_liq_divergence(kl, synth_wt, of_l, of_s),
     }
+    if src_meta.get("stale"):
+        out_light["stale"] = True
+        out_light["staleAgeSec"] = src_meta.get("staleAgeSec", 0.0)
+        out_light["degraded"] = True
+        out_light["reason"] = src_meta.get("reason")
+    return out_light
 
 
 def _compute_liq_divergence(
@@ -2588,18 +2648,16 @@ def _compute_liq_divergence(
     of_s: List[Optional[float]],
     window: int = 96,
 ) -> Dict[str, Any]:
-    """Live model-vs-orderflow divergence monitor."""
+    """Live model-vs-orderflow divergence monitor (paired per-bar comparison)."""
     n = len(kl)
     start = max(0, n - window)
     synth_tot: List[float] = []
     of_tot: List[float] = []
     for i in range(start, n):
-        st = float(synth_wt["synth_l"][i]) + float(synth_wt["synth_s"][i])
-        ot = None
         if of_l[i] is not None and of_s[i] is not None:
+            st = float(synth_wt["synth_l"][i]) + float(synth_wt["synth_s"][i])
             ot = float(of_l[i]) + float(of_s[i])
-        synth_tot.append(st)
-        if ot is not None:
+            synth_tot.append(st)
             of_tot.append(ot)
     if len(of_tot) < 10:
         return {"ok": False, "reason": "insufficient orderflow overlap", "divergenceZ": 0.0,
@@ -2612,7 +2670,7 @@ def _compute_liq_divergence(
     z = float((s_mean - o_mean) / pooled) if pooled > 1e-9 else 0.0
     return {
         "ok": True,
-        "window": len(synth_tot),
+        "window": len(of_tot),
         "divergenceZ": round(z, 2),
         "synthMean": round(s_mean, 1),
         "orderflowMean": round(o_mean, 1),
@@ -2630,14 +2688,22 @@ def build_spike_feed_payload(
     if is_fx_symbol(sym):
         raise ValueError(f"Spot FX symbol {sym} has no exchange liquidation feed")
     light = build_light_bos_candles(sym, tf="15m", window="7d")
+    trend_stale = False
+    trend_reason: Optional[str] = None
     if trend_candles is None:
-        kl4 = fetch_binance_klines(sym, "4h", 300)
+        try:
+            kl4 = fetch_binance_klines(sym, "4h", 300)
+        except Exception:
+            kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
+            if meta4.get("stale"):
+                trend_stale = True
+                trend_reason = meta4.get("reason")
         trend_candles = [
             {"time": int(c["ts"]), "close": float(c["c"])}
             for c in kl4
             if float(c.get("c") or 0.0) > 0.0
         ]
-    return {
+    out_spike: Dict[str, Any] = {
         "ok": True,
         "sym": light["sym"],
         "barMinutes": light["barMinutes"],
@@ -2645,6 +2711,12 @@ def build_spike_feed_payload(
         "candles": light["candles"],
         "trendCandles": trend_candles,
     }
+    if light.get("stale") or trend_stale:
+        out_spike["stale"] = True
+        out_spike["staleAgeSec"] = light.get("staleAgeSec", 0.0)
+        out_spike["degraded"] = True
+        out_spike["reason"] = light.get("reason") or trend_reason
+    return out_spike
 
 
 def build_chart_payload(
@@ -2812,7 +2884,7 @@ def build_chart_payload(
             "cot": cot_fx,
         }
 
-    return {
+    chart_out: Dict[str, Any] = {
         "ok": True,
         "sym": (fx_spec["pair"] if fx_spec else sym.upper()),
         "assetClass": "forex" if is_fx else "crypto_tradfi",
@@ -2857,6 +2929,12 @@ def build_chart_payload(
         "candles": candle_rows,
         "generatedAt": int(time.time()),
     }
+    if src_meta.get("stale"):
+        chart_out["stale"] = True
+        chart_out["staleAgeSec"] = src_meta.get("staleAgeSec", 0.0)
+        chart_out["degraded"] = True
+        chart_out["reason"] = src_meta.get("reason")
+    return chart_out
 
 
 def build_multi_tf_confluence(

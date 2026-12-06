@@ -113,6 +113,20 @@ except ImportError:
 
 ENGINE_MAGIC = 42010
 ENGINE_COMMENT = "liq_4h_closed"
+
+
+def _infer_setup_from_mt5_comment(comment: str) -> str:
+    c = str(comment or "").strip()
+    if not c.lower().startswith("liq_"):
+        return "EXTERNAL"
+    cu = c.upper()
+    if "1H" in cu:
+        return "WT_LIQ_1H_CONT"
+    if "SHELF" in cu:
+        return "EMA_SHELF_LIQ_BOUNCE"
+    if "TREND" in cu or "P3_4H" in cu:
+        return "WT_LIQ_TREND_CONT"
+    return "WALL_LIM"
 TF_SEC_15M = 900
 TF_SEC_4H = 14400
 TF_SEC_TO_NAME = {v: k for k, v in TF_SEC_BY_NAME.items()}
@@ -726,8 +740,9 @@ def evaluate_closed_candidates_v3(
         else:
             sc = {"expected_r": 0.15, "er_thr": 0.05, "ml_pass": True, "confluence_votes": 5, "total_models": 5, "conv_mult": 1.0, "per_model": {}}
         tgt_usd, _, conv_mult = compute_er_target_risk_usd(equity_usd, sc["expected_r"], sc["er_thr"], 0.0)
-        if fp_tags:
-            tgt_usd = round(min(25.0, tgt_usd * 1.10), 2)
+        if fp_tags and tgt_usd > 0.0:
+            eq_cap_v3 = min(25.0, float(equity_usd) * 0.01) if math.isfinite(float(equity_usd)) and float(equity_usd) > 0.0 else 0.0
+            tgt_usd = round(min(eq_cap_v3, tgt_usd * 1.10), 2)
         out_ready.append({
             "sym": sym, "mt5_symbol": meta["mt5"], "tf": tf_name, "tf_sec": tf_sec,
             "setup_type": setup_type, "order_type": ord_type,
@@ -883,8 +898,9 @@ def evaluate_closed_candidates_multi_tf(
         else:
             sc = {"ml_prob": 0.65, "p_lr": 0.65, "p_lgb": 0.65, "ml_thr": 0.40, "ml_pass": True}
         tgt_usd, _, conv_mult = compute_target_risk_usd(equity_usd, sc["ml_prob"], sc["ml_thr"], 0.0)
-        if fp_tags:
-            tgt_usd = round(min(25.0, tgt_usd * 1.15), 2)
+        if fp_tags and tgt_usd > 0.0:
+            eq_cap_v2 = min(25.0, float(equity_usd) * 0.01) if math.isfinite(float(equity_usd)) and float(equity_usd) > 0.0 else 0.0
+            tgt_usd = round(min(eq_cap_v2, tgt_usd * 1.15), 2)
         out_ready.append({
             "sym": sym, "mt5_symbol": meta["mt5"], "tf": tf_name, "tf_sec": tf_sec,
             "setup_type": setup_type, "order_type": ord_type,
@@ -963,86 +979,37 @@ def fetch_closed_tf_bars_and_oi(
     cutoff = int(now_ts if now_ts is not None else time.time())
     itv = BINANCE_ITV_BY_SEC.get(tf_sec, "4h")
     con = duckdb.connect()
-    kf = BINANCE_FP_DIR / f"{bsym}_klines_1m.parquet"
-    af = BINANCE_FP_DIR / f"{bsym}_agg_footprint.parquet"
-    mf = BINANCE_FP_DIR / f"{bsym}_metrics_5m_full.parquet"
-    ff = BINANCE_FP_DIR / f"{bsym}_funding_8h.parquet"
+    try:
+        kf = BINANCE_FP_DIR / f"{bsym}_klines_1m.parquet"
+        af = BINANCE_FP_DIR / f"{bsym}_agg_footprint.parquet"
+        mf = BINANCE_FP_DIR / f"{bsym}_metrics_5m_full.parquet"
+        ff = BINANCE_FP_DIR / f"{bsym}_funding_8h.parquet"
 
-    bars_map: dict[int, dict[str, Any]] = {}
-    cache_fp = BINANCE_FP_DIR / "cache" / f"{bsym}_{'2h' if tf_sec == 7200 else '4h'}.parquet"
-    max_t_pq = 0
-    if kf.exists():
-        max_t_pq = int(con.execute(f'SELECT MAX(bar_1m) FROM "{kf}"').fetchone()[0] or 0)
-    elif cache_fp.exists():
-        max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{cache_fp}"').fetchone()[0] or 0)
-    elif mf.exists():
-        max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{mf}"').fetchone()[0] or 0)
-    elif ff.exists():
-        max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{ff}"').fetchone()[0] or 0)
-    anchor_pq = min(cutoff, max_t_pq) if max_t_pq > 0 else cutoff
-    min_t = max(0, anchor_pq - days * 86400)
+        bars_map: dict[int, dict[str, Any]] = {}
+        cache_fp = BINANCE_FP_DIR / "cache" / f"{bsym}_{'2h' if tf_sec == 7200 else '4h'}.parquet"
+        max_t_pq = 0
+        if kf.exists():
+            max_t_pq = int(con.execute(f'SELECT MAX(bar_1m) FROM "{kf}"').fetchone()[0] or 0)
+        elif cache_fp.exists():
+            max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{cache_fp}"').fetchone()[0] or 0)
+        elif mf.exists():
+            max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{mf}"').fetchone()[0] or 0)
+        elif ff.exists():
+            max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{ff}"').fetchone()[0] or 0)
+        anchor_pq = min(cutoff, max_t_pq) if max_t_pq > 0 else cutoff
+        min_t = max(0, anchor_pq - days * 86400)
 
-    if kf.exists() and af.exists():
-        rows = con.execute(f"""
-            WITH k1 AS (SELECT bar_1m, open, high, low, close, volume AS vol, taker_buy_vol AS tbv, volume * close AS qv FROM "{kf}" WHERE bar_1m >= {min_t}),
-            a1 AS (SELECT bar_1m, FIRST(open) AS open, MAX(high) AS high, MIN(low) AS low, LAST(close) AS close, SUM(buy_qty + sell_qty) AS vol, SUM(buy_qty) AS tbv, SUM(buy_usd + sell_usd) AS qv FROM "{af}" WHERE bar_1m >= {min_t} GROUP BY bar_1m)
-            SELECT CAST(FLOOR(bar_1m / {tf_sec}) * {tf_sec} AS BIGINT) AS ts,
-                   FIRST(open ORDER BY bar_1m), MAX(high), MIN(low), LAST(close ORDER BY bar_1m), SUM(qv), SUM(vol), SUM(tbv)
-            FROM (
-                SELECT * FROM a1 UNION ALL SELECT * FROM k1 WHERE bar_1m < (SELECT COALESCE(MIN(bar_1m), 9999999999) FROM a1)
-            ) GROUP BY 1 ORDER BY 1
-        """).fetchall()
-        for r in rows:
-            bts = int(r[0])
-            bars_map[bts] = {
-                "ts": bts, "close_ts": bts + tf_sec, "time": bts,
-                "o": float(r[1]), "h": float(r[2]), "l": float(r[3]), "c": float(r[4]),
-                "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]),
-                "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
-            }
-
-    # Overlay CoinGlass Footprint cached features (4H/2H) cleanly for exact train/live alignment
-    if tf_sec in (7200, 14400) and cache_fp.exists():
-        try:
-            fp_cols = (
-                "poc, zero_top, zero_bot, buy_imb, sell_imb, cg_abs_b, cg_abs_s, cg_div_b, cg_div_s, "
-                "cg_exh_b, cg_exh_s, cg_trap_b, cg_trap_s, cg_sdiv_b, cg_sdiv_s, vpin_rank, vwz48, fund_bp"
-            )
-            crows = con.execute(
-                f'SELECT ts, end_ts, o, h, l, c, v, bv, {fp_cols} FROM "{cache_fp}" WHERE ts >= {min_t} ORDER BY ts'
-            ).fetchdf()
-            for r in crows.itertuples(index=False):
-                bt = int(r.ts)
-                cur = bars_map.get(bt) or {
-                    "ts": bt, "close_ts": int(r.end_ts), "time": bt,
-                    "o": float(r.o), "h": float(r.h), "l": float(r.l), "c": float(r.c),
-                    "open": float(r.o), "high": float(r.h), "low": float(r.l), "close": float(r.c),
-                    "qvol": float(r.v) * float(r.c), "vol": float(r.v), "tbv": float(r.bv),
-                }
-                cur.update({
-                    "poc": float(r.poc), "zero_top": bool(r.zero_top), "zero_bot": bool(r.zero_bot),
-                    "buy_imb": int(r.buy_imb), "sell_imb": int(r.sell_imb),
-                    "cg_abs_b": bool(r.cg_abs_b), "cg_abs_s": bool(r.cg_abs_s),
-                    "cg_div_b": bool(r.cg_div_b), "cg_div_s": bool(r.cg_div_s),
-                    "cg_exh_b": bool(r.cg_exh_b), "cg_exh_s": bool(r.cg_exh_s),
-                    "cg_trap_b": bool(r.cg_trap_b), "cg_trap_s": bool(r.cg_trap_s),
-                    "cg_sdiv_b": bool(r.cg_sdiv_b), "cg_sdiv_s": bool(r.cg_sdiv_s),
-                    "vpin_rank": float(r.vpin_rank) if r.vpin_rank == r.vpin_rank else None,
-                    "vwz48": float(r.vwz48) if r.vwz48 == r.vwz48 else None,
-                })
-                bars_map[bt] = cur
-        except Exception:
-            pass
-    elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_fp.exists():
-        # Synthesize HTF (e.g. D1 = 86400s) from tracked 4H footprint cache when 1m parquet is absent
-        try:
-            drows = con.execute(f"""
-                SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
-                       FIRST(o ORDER BY ts), MAX(h), MIN(l), LAST(c ORDER BY ts),
-                       SUM(v * c), SUM(v), SUM(bv)
-                FROM "{cache_fp}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
+        if kf.exists() and af.exists():
+            rows = con.execute(f"""
+                WITH k1 AS (SELECT bar_1m, open, high, low, close, volume AS vol, taker_buy_vol AS tbv, volume * close AS qv FROM "{kf}" WHERE bar_1m >= {min_t}),
+                a1 AS (SELECT bar_1m, FIRST(open) AS open, MAX(high) AS high, MIN(low) AS low, LAST(close) AS close, SUM(buy_qty + sell_qty) AS vol, SUM(buy_qty) AS tbv, SUM(buy_usd + sell_usd) AS qv FROM "{af}" WHERE bar_1m >= {min_t} GROUP BY bar_1m)
+                SELECT CAST(FLOOR(bar_1m / {tf_sec}) * {tf_sec} AS BIGINT) AS ts,
+                       FIRST(open ORDER BY bar_1m), MAX(high), MIN(low), LAST(close ORDER BY bar_1m), SUM(qv), SUM(vol), SUM(tbv)
+                FROM (
+                    SELECT * FROM a1 UNION ALL SELECT * FROM k1 WHERE bar_1m < (SELECT COALESCE(MIN(bar_1m), 9999999999) FROM a1)
+                ) GROUP BY 1 ORDER BY 1
             """).fetchall()
-            for r in drows:
+            for r in rows:
                 bts = int(r[0])
                 bars_map[bts] = {
                     "ts": bts, "close_ts": bts + tf_sec, "time": bts,
@@ -1050,36 +1017,87 @@ def fetch_closed_tf_bars_and_oi(
                     "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]),
                     "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
                 }
-        except Exception:
-            pass
 
-    oi_map: dict[int, float] = {}
-    oi_min_map: dict[int, float] = {}
-    tls_map: dict[int, float] = {}
-    gls_map: dict[int, float] = {}
-    fr_map: dict[int, float] = {}
-    if mf.exists():
-        mrows = con.execute(f"""
-            SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
-                   LAST(oi_coin ORDER BY ts), MIN(oi_coin), LAST(top_ls ORDER BY ts), LAST(global_ls ORDER BY ts)
-            FROM "{mf}" WHERE ts >= {min_t - tf_sec} AND oi_coin > 0 GROUP BY 1 ORDER BY 1
-        """).fetchall()
-        for r in mrows:
-            bt = int(r[0])
-            oi_map[bt] = float(r[1])
-            oi_min_map[bt] = float(r[2] or r[1])
-            if r[3]:
-                tls_map[bt] = float(r[3])
-            if r[4]:
-                gls_map[bt] = float(r[4])
-    if ff.exists():
-        frows = con.execute(f"""
-            SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts, LAST(funding_rate ORDER BY ts)
-            FROM "{ff}" WHERE ts >= {min_t - 28800} GROUP BY 1 ORDER BY 1
-        """).fetchall()
-        for r in frows:
-            fr_map[int(r[0])] = float(r[1] or 0.0)
-    con.close()
+        # Overlay CoinGlass Footprint cached features (4H/2H) cleanly for exact train/live alignment
+        if tf_sec in (7200, 14400) and cache_fp.exists():
+            try:
+                fp_cols = (
+                    "poc, zero_top, zero_bot, buy_imb, sell_imb, cg_abs_b, cg_abs_s, cg_div_b, cg_div_s, "
+                    "cg_exh_b, cg_exh_s, cg_trap_b, cg_trap_s, cg_sdiv_b, cg_sdiv_s, vpin_rank, vwz48, fund_bp"
+                )
+                crows = con.execute(
+                    f'SELECT ts, end_ts, o, h, l, c, v, bv, {fp_cols} FROM "{cache_fp}" WHERE ts >= {min_t} ORDER BY ts'
+                ).fetchdf()
+                for r in crows.itertuples(index=False):
+                    bt = int(r.ts)
+                    cur = bars_map.get(bt) or {
+                        "ts": bt, "close_ts": int(r.end_ts), "time": bt,
+                        "o": float(r.o), "h": float(r.h), "l": float(r.l), "c": float(r.c),
+                        "open": float(r.o), "high": float(r.h), "low": float(r.l), "close": float(r.c),
+                        "qvol": float(r.v) * float(r.c), "vol": float(r.v), "tbv": float(r.bv),
+                    }
+                    cur.update({
+                        "poc": float(r.poc), "zero_top": bool(r.zero_top), "zero_bot": bool(r.zero_bot),
+                        "buy_imb": int(r.buy_imb), "sell_imb": int(r.sell_imb),
+                        "cg_abs_b": bool(r.cg_abs_b), "cg_abs_s": bool(r.cg_abs_s),
+                        "cg_div_b": bool(r.cg_div_b), "cg_div_s": bool(r.cg_div_s),
+                        "cg_exh_b": bool(r.cg_exh_b), "cg_exh_s": bool(r.cg_exh_s),
+                        "cg_trap_b": bool(r.cg_trap_b), "cg_trap_s": bool(r.cg_trap_s),
+                        "cg_sdiv_b": bool(r.cg_sdiv_b), "cg_sdiv_s": bool(r.cg_sdiv_s),
+                        "vpin_rank": float(r.vpin_rank) if r.vpin_rank == r.vpin_rank else None,
+                        "vwz48": float(r.vwz48) if r.vwz48 == r.vwz48 else None,
+                    })
+                    bars_map[bt] = cur
+            except Exception:
+                pass
+        elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_fp.exists():
+            # Synthesize HTF (e.g. D1 = 86400s) from tracked 4H footprint cache when 1m parquet is absent
+            try:
+                drows = con.execute(f"""
+                    SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
+                           FIRST(o ORDER BY ts), MAX(h), MIN(l), LAST(c ORDER BY ts),
+                           SUM(v * c), SUM(v), SUM(bv)
+                    FROM "{cache_fp}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
+                """).fetchall()
+                for r in drows:
+                    bts = int(r[0])
+                    bars_map[bts] = {
+                        "ts": bts, "close_ts": bts + tf_sec, "time": bts,
+                        "o": float(r[1]), "h": float(r[2]), "l": float(r[3]), "c": float(r[4]),
+                        "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]),
+                        "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
+                    }
+            except Exception:
+                pass
+
+        oi_map: dict[int, float] = {}
+        oi_min_map: dict[int, float] = {}
+        tls_map: dict[int, float] = {}
+        gls_map: dict[int, float] = {}
+        fr_map: dict[int, float] = {}
+        if mf.exists():
+            mrows = con.execute(f"""
+                SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
+                       LAST(oi_coin ORDER BY ts), MIN(oi_coin), LAST(top_ls ORDER BY ts), LAST(global_ls ORDER BY ts)
+                FROM "{mf}" WHERE ts >= {min_t - tf_sec} AND oi_coin > 0 GROUP BY 1 ORDER BY 1
+            """).fetchall()
+            for r in mrows:
+                bt = int(r[0])
+                oi_map[bt] = float(r[1])
+                oi_min_map[bt] = float(r[2] or r[1])
+                if r[3]:
+                    tls_map[bt] = float(r[3])
+                if r[4]:
+                    gls_map[bt] = float(r[4])
+        if ff.exists():
+            frows = con.execute(f"""
+                SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts, LAST(funding_rate ORDER BY ts)
+                FROM "{ff}" WHERE ts >= {min_t - 28800} GROUP BY 1 ORDER BY 1
+            """).fetchall()
+            for r in frows:
+                fr_map[int(r[0])] = float(r[1] or 0.0)
+    finally:
+        con.close()
 
     if use_live_rest:
         try:
@@ -1090,6 +1108,7 @@ def fetch_closed_tf_bars_and_oi(
                 close_s = (int(k[6]) + 1) // 1000
                 if close_s <= cutoff:
                     bars_map[bts] = {
+                        **(bars_map.get(bts) or {}),
                         "ts": bts, "close_ts": close_s, "time": bts,
                         "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4]),
                         "open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4]),
@@ -1396,7 +1415,10 @@ class LiqFpLiveEngine:
         ]
         if len(sym_active) >= 2:
             return False, f"MAX_PER_SYM_REACHED_{msym}"
-        if any(str((pos_trail_map.get(str(x.get("ticket", ""))) or {}).get("setup_type", "WALL_LIM")) == setup_fam for x in sym_active):
+        if any(
+            str((pos_trail_map.get(str(x.get("ticket", ""))) or {}).get("setup_type") or _infer_setup_from_mt5_comment(str(x.get("comment", "")))) == setup_fam
+            for x in sym_active
+        ):
             return False, f"DUPLICATE_SETUP_FAMILY_{msym}_{setup_fam}"
 
         # Sector-balanced correlation guard when sector taxonomy is active
@@ -1540,7 +1562,12 @@ class LiqFpLiveEngine:
             return []
         pos_trail = self.state.setdefault("pos_trail", {})
         edits: list[dict[str, Any]] = []
-        mt5_to_bsym = {v["mt5"]: k for k, v in self.universe.items()}
+        mt5_to_bsym: dict[str, str] = {}
+        for bsym_k, v in self.universe.items():
+            if v.get("mt5"):
+                mt5_to_bsym[str(v["mt5"])] = bsym_k
+            for cand_sym in v.get("mt5_candidates") or ():
+                mt5_to_bsym[str(cand_sym)] = bsym_k
         z_map = mtf_zones_map if mtf_zones_map is not None else self._mtf_zones_by_sym
 
         for p in (mt5.positions_get() or []):
@@ -1548,7 +1575,11 @@ class LiqFpLiveEngine:
                 continue
             tk = int(getattr(p, "ticket", 0) or 0)
             msym = str(p.symbol)
-            bsym = mt5_to_bsym.get(msym, msym)
+            rec = pos_trail.get(str(tk))
+            bsym = mt5_to_bsym.get(msym) or (str(rec["sym"]) if rec and rec.get("sym") else None)
+            if not bsym:
+                stripped = msym.split(".")[0].upper()
+                bsym = mt5_to_bsym.get(stripped, f"{stripped[:-3]}USDT" if stripped.endswith("USD") else msym)
             is_short = int(p.type) == 1
             side = "short" if is_short else "long"
             entry = float(p.price_open)
@@ -1565,7 +1596,6 @@ class LiqFpLiveEngine:
             if cur_px <= 0:
                 continue
 
-            rec = pos_trail.get(str(tk))
             if rec and rec.get("orig_sl"):
                 orig_sl = float(rec["orig_sl"])
                 prev_max_r = float(rec.get("max_r", 0.0))
@@ -1706,13 +1736,18 @@ class LiqFpLiveEngine:
                 reason = "ALGO_TRADING_OFF"
             else:
                 reason = f"WRONG_ACCOUNT(#{login}!=#{ACCOUNT_LOGIN})"
+            raw_eq = float(getattr(ai, "equity", 0.0) or 0.0)
+            raw_bal = float(getattr(ai, "balance", 0.0) or 0.0)
+            acct_eq = round(raw_eq, 2) if math.isfinite(raw_eq) and raw_eq > 0.0 else 0.0
+            acct_bal = round(raw_bal, 2) if math.isfinite(raw_bal) and raw_bal > 0.0 else 0.0
             out.update({
                 "connected": True,
                 "login": login,
                 "server": str(getattr(ai, "server", "") or ""),
                 "company": str(getattr(ai, "company", "") or ""),
-                "equity": round(float(getattr(ai, "equity", 0.0) or 0.0), 2),
-                "balance": round(float(getattr(ai, "balance", 0.0) or 0.0), 2),
+                "equity": acct_eq if acc_ok else 0.0,
+                "balance": acct_bal if acc_ok else 0.0,
+                "reported_equity": acct_eq,
                 "trade_allowed": trade_allowed,
                 "account_match": acc_ok,
                 "reason": reason,
@@ -1748,15 +1783,19 @@ class LiqFpLiveEngine:
         mt5_status = self.probe_mt5_status()
         acc_match = bool(mt5_status["account_match"])
 
+        verified_equity = 0.0
         try:
-            book_risk, equity, pos_out, ord_out = self.committed_book_risk_usd()
+            book_risk, raw_eq, pos_out, ord_out = self.committed_book_risk_usd()
+            if acc_match and math.isfinite(raw_eq) and raw_eq > 0.0:
+                verified_equity = raw_eq
+            equity = verified_equity
         except Exception:
             book_risk = 0.0
-            equity = float(mt5_status.get("equity") or self.state.get("equity_usd") or 2500.0)
+            equity = 0.0
             pos_out, ord_out = [], []
 
         if self.store is not None and dry is None and hasattr(self.store, "check_and_enforce_breakers"):
-            exec_enabled, _breaker_reason = self.store.check_and_enforce_breakers(equity, now_ts=now)
+            exec_enabled, _breaker_reason = self.store.check_and_enforce_breakers(verified_equity, now_ts=now)
             is_dry = not exec_enabled
 
         if (not is_dry) and (not (acc_match and mt5_status["trade_allowed"])) and self.store is not None:
@@ -1876,6 +1915,7 @@ class LiqFpLiveEngine:
                         now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=equity or 2466.0,
                     )
                 for res in cands:
+                    res["mt5_symbol"] = msym
                     if tf_sec == 14400 or msym not in regimes:
                         if "regime" in res:
                             regimes[msym] = res["regime"]
@@ -2068,7 +2108,7 @@ class LiqFpLiveEngine:
         }
         profile_lbl = (
             "P3_PURE (4H WT_LIQ_TREND_CONT + 1H WT_LIQ_1H_CONT)"
-            if self.setup_allowlist and self.setup_allowlist <= {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT"}
+            if is_pure_mode
             else "ALL_V3"
         )
         self.state.update({

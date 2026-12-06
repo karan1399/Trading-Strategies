@@ -32,3 +32,38 @@ export function isNewAggregateTrade(id: number, timeMs: number, lastId: number, 
   if (!Number.isFinite(timeMs) || timeMs <= 0) return false;
   return id > 0 && lastId > 0 ? id > lastId : timeMs >= lastTimeMs;
 }
+
+export function visionWsSymbol(bsymLower: string): string {
+  const s = String(bsymLower || "").toLowerCase();
+  if (s === "xauusdt") return "paxgusdt";
+  if (s.startsWith("1000") && s.length > 8) return s.slice(4);
+  return s;
+}
+
+export function spotFallbackPriceScale(
+  bsymLower: string,
+  vsymLower: string,
+  usingSpotFallback: boolean,
+): { pxMult: number; qtyMult: number } {
+  if (!usingSpotFallback) return { pxMult: 1, qtyMult: 1 };
+  const b = String(bsymLower || "").toLowerCase();
+  const v = String(vsymLower || "").toLowerCase();
+  if (b.startsWith("1000") && b.length > 8 && !v.startsWith("1000")) {
+    return { pxMult: 1000, qtyMult: 0.001 };
+  }
+  return { pxMult: 1, qtyMult: 1 };
+}
+
+export function scaleDepthLevels(rows: unknown[][], pxMult: number, qtyMult: number): [number, number][] {
+  if (pxMult === 1 && qtyMult === 1) return rows as [number, number][];
+  const out: [number, number][] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 2) continue;
+    const px = Number(row[0]);
+    const qty = Number(row[1]);
+    if (!Number.isFinite(px) || !Number.isFinite(qty)) continue;
+    out.push([px * pxMult, qty * qtyMult]);
+  }
+  return out;
+}
+

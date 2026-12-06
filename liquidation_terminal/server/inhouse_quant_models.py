@@ -475,6 +475,7 @@ def build_quant_telemetry(
     window: str = "7d",
     equity_usd: float = 0.0,
     max_book_risk_usd: float = 25.0,
+    preloaded_chart: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build full Hedge-Fund Quant & Market-Maker analytical payload for Crypto, TradFi, or Forex."""
     from liquidation_terminal.server.inhouse_fx_engine import (
@@ -508,7 +509,11 @@ def build_quant_telemetry(
     if len(kl) < 12:
         raise ValueError(f"Insufficient candles for quant analysis on {sym}")
 
-    chart_data = build_chart_payload(sym, tf=tf_k, window=win_k, model_id=1, mode="coin")
+    chart_data = (
+        preloaded_chart
+        if isinstance(preloaded_chart, dict) and preloaded_chart.get("keyLevels")
+        else build_chart_payload(sym, tf=tf_k, window=win_k, model_id=1, mode="coin")
+    )
     last_px = float(chart_data.get("lastPrice") or kl[-1]["c"])
     if not is_fx:
         decimals = 1 if last_px >= 1000 else (2 if last_px >= 20 else (4 if last_px >= 1 else 6))
@@ -598,15 +603,20 @@ def build_quant_telemetry(
     cvar99_pct = float(-np.mean(tail_1pct) * 100.0) if len(tail_1pct) > 0 else eff_vol_bar * 2.665 * 100.0
 
     best_cand = cand_long if cand_long.get("evR", -9) >= cand_short.get("evR", -9) else cand_short
+    best_ev = float(best_cand.get("evR") or 0.0)
     p_w = float(best_cand.get("pWinBlend") or 0.5)
     r_e = max(float(best_cand.get("effR") or 2.0), 0.1)
     kelly_full = max(0.0, (p_w * (r_e + 1.0) - 1.0) / r_e)
     half_kelly_pct = round(min(2.5, kelly_full * 0.5 * 100.0), 2)
-    raw_risk_usd = equity_usd * min(0.0025, max(0.0005, (kelly_full * 0.5) * 0.05))
-    # The preferred sleeve floor cannot override account/book caps. Round down
-    # to cents so even a sub-dollar account cannot exceed the 1% ceiling.
-    risk_cap = min(6.0, max_book_risk_usd * 0.5, equity_usd * 0.01)
-    rec_risk_usd = math.floor(min(risk_cap, max(2.50, raw_risk_usd)) * 100) / 100.0
+    # Never recommend positive dollar risk on unknown equity or negative-EV / zero-Kelly setups.
+    if equity_usd <= 0.0 or max_book_risk_usd <= 0.0 or kelly_full <= 0.0 or best_ev <= 0.0:
+        rec_risk_usd = 0.0
+    else:
+        raw_risk_usd = equity_usd * min(0.0025, max(0.0005, (kelly_full * 0.5) * 0.05))
+        # The preferred sleeve floor cannot override account/book caps. Round down
+        # to cents so even a sub-dollar account cannot exceed the 1% ceiling.
+        risk_cap = min(6.0, max_book_risk_usd * 0.5, equity_usd * 0.01)
+        rec_risk_usd = math.floor(min(risk_cap, max(2.50, raw_risk_usd)) * 100) / 100.0
 
     betas = _rolling_macro_betas(kl, decimals=decimals)
 
@@ -650,7 +660,7 @@ def build_quant_telemetry(
             "cot": cot,
         })
 
-    return {
+    quant_out: Dict[str, Any] = {
         "ok": True,
         "sym": (fx_spec["pair"] if fx_spec else sym.upper().strip()),
         "assetClass": "forex" if is_fx else "crypto_tradfi",
@@ -674,7 +684,7 @@ def build_quant_telemetry(
         "candidates": {
             "long": cand_long,
             "short": cand_short,
-            "preferredSide": best_cand.get("side"),
+            "preferredSide": best_cand.get("side") if best_ev > 0.0 else None,
         },
         "fxMacro": fx_macro,
         "sizing": {
@@ -688,3 +698,9 @@ def build_quant_telemetry(
         "computeMs": round((time.time() - t0) * 1000.0, 1),
         "generatedAt": int(time.time()),
     }
+    if src_meta.get("stale") or chart_data.get("stale"):
+        quant_out["stale"] = True
+        quant_out["staleAgeSec"] = src_meta.get("staleAgeSec") or chart_data.get("staleAgeSec") or 0.0
+        quant_out["degraded"] = True
+        quant_out["reason"] = src_meta.get("reason") or chart_data.get("reason")
+    return quant_out

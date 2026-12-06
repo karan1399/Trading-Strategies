@@ -15,6 +15,7 @@ import { RightOrderFlowDock } from "./components/RightOrderFlowDock";
 import { ChartToolbar, MarketOverview, WorkspaceHeader } from "./components/WorkspaceHeader";
 import { monitorTradeSpikes } from "./services/tradeSpikeMonitor";
 import {
+  disconnectAllWs,
   evaluateSweepZoneAlerts,
   loadAll,
   loadBosRadar,
@@ -345,6 +346,7 @@ export const App: React.FC = () => {
       window.clearInterval(radarTimer);
       window.clearInterval(sweepSecTick);
       window.clearInterval(clockTimer);
+      disconnectAllWs();
       ctrl.destroy();
       chartCtrlRef.current = null;
     };

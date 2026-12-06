@@ -224,7 +224,7 @@ def compute_unified_arrays(
     atr14 = pd.Series(tr_abs).ewm(alpha=1.0 / 14.0, adjust=False).mean().to_numpy(dtype=np.float64)
     atr20 = pd.Series(tr_abs).rolling(20, min_periods=1).mean().to_numpy(dtype=np.float64)
     atrp = atr14 / np.maximum(cl, 1e-9) * 100.0
-    atrp_med = pd.Series(atrp).rolling(100, min_periods=10).median().bfill().to_numpy(dtype=np.float64)
+    atrp_med = pd.Series(atrp).rolling(100, min_periods=1).median().to_numpy(dtype=np.float64)
 
     delta = np.where(vol > 0.0, 2.0 * tbv - vol, 0.0)
     dp_pct = np.where(vol > 0.0, delta / np.maximum(vol, 1e-12) * 100.0, 0.0)

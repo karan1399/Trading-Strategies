@@ -35,8 +35,12 @@ export const RiskPanel = React.memo(function RiskPanel() {
 
   useEffect(() => {
     try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch { /* storage can be unavailable */ }
-    setPeakEquity(cfg.equity);
   }, [cfg]);
+
+  useEffect(() => {
+    const base = Number.isFinite(cfg.equity) && cfg.equity > 0 ? cfg.equity : 0;
+    setPeakEquity(base + Math.max(0, Number.isFinite(realizedPnl) ? realizedPnl : 0));
+  }, [cfg.equity]);
 
   // auto-fill from the strongest BOS signal for the current symbol
   const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {

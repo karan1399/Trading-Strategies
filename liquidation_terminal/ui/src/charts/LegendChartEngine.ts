@@ -1821,8 +1821,38 @@ export function mountLegendCharts(
       applyVisibilityFlags();
     }
 
+    const markersChanged =
+      st.showSignals !== prev.showSignals ||
+      st.enabledSigTypes !== prev.enabledSigTypes ||
+      st.sigData !== prev.sigData ||
+      st.chartLabels !== prev.chartLabels ||
+      st.replayBarIdx !== prev.replayBarIdx ||
+      st.liveEngine !== prev.liveEngine ||
+      st.tradeSpikeSignals !== prev.tradeSpikeSignals ||
+      st.selectedTradeSpikeId !== prev.selectedTradeSpikeId ||
+      st.selectedTradeWatch !== prev.selectedTradeWatch;
+
+    const priceLinesChanged =
+      st.showKeyLevels !== prev.showKeyLevels ||
+      st.showSignals !== prev.showSignals ||
+      st.enabledSigTypes !== prev.enabledSigTypes ||
+      st.sigData !== prev.sigData ||
+      st.selectedSigIdx !== prev.selectedSigIdx ||
+      st.tradeSpikeSignals !== prev.tradeSpikeSignals ||
+      st.selectedTradeSpikeId !== prev.selectedTradeSpikeId ||
+      st.selectedTradeWatch !== prev.selectedTradeWatch ||
+      st.highlightedLevels !== prev.highlightedLevels ||
+      st.hitLevels !== prev.hitLevels ||
+      st.showGex !== prev.showGex ||
+      st.gexData !== prev.gexData ||
+      st.chartLabels !== prev.chartLabels ||
+      st.replayBarIdx !== prev.replayBarIdx ||
+      st.liveEngine !== prev.liveEngine;
+
     if (
       flagsChanged ||
+      markersChanged ||
+      priceLinesChanged ||
       st.fpData !== prev.fpData ||
       st.fpClusterMode !== prev.fpClusterMode ||
       st.fpTickMult !== prev.fpTickMult ||
@@ -1831,10 +1861,7 @@ export function mountLegendCharts(
       st.lens !== prev.lens ||
       st.sensitivity !== prev.sensitivity ||
       st.heatPalette !== prev.heatPalette ||
-      st.chartLabels !== prev.chartLabels ||
       st.showProfile !== prev.showProfile ||
-      st.showKeyLevels !== prev.showKeyLevels ||
-      st.showSignals !== prev.showSignals ||
       st.showIcebergs !== prev.showIcebergs ||
       st.iceEvents !== prev.iceEvents ||
       st.showWhaleOrders !== prev.showWhaleOrders ||
@@ -1844,26 +1871,18 @@ export function mountLegendCharts(
       st.showSweepTimers !== prev.showSweepTimers ||
       st.sweepTiming !== prev.sweepTiming ||
       st.sweepTimerMode !== prev.sweepTimerMode ||
-      st.showGex !== prev.showGex ||
-      st.gexData !== prev.gexData ||
-      st.enabledSigTypes !== prev.enabledSigTypes ||
-      st.sigData !== prev.sigData ||
-      st.selectedSigIdx !== prev.selectedSigIdx ||
-      st.tradeSpikeSignals !== prev.tradeSpikeSignals ||
-      st.selectedTradeSpikeId !== prev.selectedTradeSpikeId ||
-      st.selectedTradeWatch !== prev.selectedTradeWatch ||
-      st.highlightedLevels !== prev.highlightedLevels ||
-      st.selectedWallIdx !== prev.selectedWallIdx ||
-      st.replayBarIdx !== prev.replayBarIdx
+      st.selectedWallIdx !== prev.selectedWallIdx
     ) {
-      updateChartMarkers();
-      renderEnginePriceLines();
+      if (markersChanged) updateChartMarkers();
+      if (priceLinesChanged) renderEnginePriceLines();
       mainChart.applyOptions({});
     }
   });
 
   // Time-scale synchronization + Footprint backfill on pan
+  let latestVisRange: any = null;
   mainChart.timeScale().subscribeVisibleLogicalRangeChange((r: any) => {
+    latestVisRange = r;
     const s = useTerminalStore.getState();
     if (r && s.data) {
       const showExpand = r.from < -5 && s.win !== "all";
@@ -1873,7 +1892,10 @@ export function mountLegendCharts(
       if (!fpPanTimer) {
         fpPanTimer = window.setTimeout(() => {
           fpPanTimer = 0;
-          maybeFetchVisibleFootprint(r);
+          const curS = useTerminalStore.getState();
+          if ((curS.chartType === "footprint" || curS.chartType === "fp_liq") && latestVisRange) {
+            maybeFetchVisibleFootprint(latestVisRange);
+          }
         }, 280);
       }
     }
