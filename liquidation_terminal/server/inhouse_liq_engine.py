@@ -1533,11 +1533,18 @@ def _cg_fetch_decrypted(url: str, ttl_s: float = 4.0) -> Any:
             assert spec is not None and spec.loader is not None
             spec.loader.exec_module(mod)
             _CG_CLIENT_MOD = mod
-    with _HTTP_SEM:
-        res = _CG_CLIENT_MOD.fetch_decrypted(url)
-    if isinstance(res, dict) and ttl_s > 0:
+    try:
+        with _HTTP_SEM:
+            status, headers, body = _CG_CLIENT_MOD.cg_get(url, timeout=3.0)
+            if status != 200:
+                res = None
+            else:
+                res = _CG_CLIENT_MOD.decrypt_response(headers, body, str(int(time.time() * 1000)), url)
+    except Exception:
+        res = None
+    if ttl_s > 0:
         with _HTTP_LOCK:
-            _HTTP_CACHE[cache_key] = (time.time() + ttl_s, res)
+            _HTTP_CACHE[cache_key] = (time.time() + (ttl_s if isinstance(res, dict) else 30.0), res)
     return res
 
 
@@ -1606,18 +1613,23 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
         sources["local_stream"] = None
 
     # 2. Live OKX SWAP forced-liquidation REST (fetched in parallel for sub-second response)
+    okx_listed_for_sym = (sym_u == "ALL") or (not ctvals) or (f"{sym_u}-USDT-SWAP" in ctvals)
     okx_families = (
         ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XAU-USDT", "XRP-USDT", "DOGE-USDT", "ADA-USDT", "SUI-USDT", "INJ-USDT", "AVAX-USDT"]
         if sym_u == "ALL"
-        else [f"{sym_u}-USDT"]
+        else ([f"{sym_u}-USDT"] if okx_listed_for_sym else [])
     )
     okx_defaults = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "ADA": 100.0, "XAU": 0.001, "SUI": 1.0, "INJ": 1.0, "AVAX": 1.0}
+    unlisted_tape_sources: Dict[str, str] = {}
 
     def _pull_okx_fam(fam: str) -> List[Dict[str, Any]]:
         rows_out: List[Dict[str, Any]] = []
         try:
             url = f"https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&instFamily={fam}&state=filled"
             resp = _http_get_json(url, ttl_s=2.0, timeout=2.2)
+            if isinstance(resp, dict) and str(resp.get("code", "")) in ("51001", "51000"):
+                unlisted_tape_sources[f"okx:{fam}"] = "Instrument not listed on OKX"
+                return rows_out
             if not isinstance(resp, dict) or str(resp.get("code", "0")) != "0" or not isinstance(resp.get("data"), list):
                 raise ValueError("Invalid OKX liquidation response")
             sources[f"okx:{fam}"] = None
@@ -1644,31 +1656,38 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
                         "qty": round(coin_qty, 6),
                         "usd": round(usd, 2),
                     })
+        except urllib.error.HTTPError as hexc:
+            if hexc.code == 400 and sym_u != "ALL":
+                unlisted_tape_sources[f"okx:{fam}"] = f"HTTP {hexc.code} unlisted"
+            else:
+                sources[f"okx:{fam}"] = str(hexc)
         except Exception as exc:
             sources[f"okx:{fam}"] = str(exc)
         return rows_out
 
-    try:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(8, len(okx_families) + 1)) as pool:
-            for okx_rows in pool.map(_pull_okx_fam, okx_families):
-                events.extend(okx_rows)
-    except Exception:
-        pass
+    if okx_families:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(8, len(okx_families) + 1)) as pool:
+                for okx_rows in pool.map(_pull_okx_fam, okx_families):
+                    events.extend(okx_rows)
+        except Exception:
+            pass
 
     # 3. Live Gate.io USDT-M forced-liquidation REST (supports ALL market feed + exact per-contract filter)
     gate_defaults = {"BTC_USDT": 0.0001, "ETH_USDT": 0.01, "SOL_USDT": 1.0, "XRP_USDT": 10.0, "XAU_USDT": 0.0001, "DOGE_USDT": 10.0, "INJ_USDT": 0.1, "SUI_USDT": 1.0}
-    gate_url = (
-        "https://api.gateio.ws/api/v4/futures/usdt/liq_orders?limit=80"
-        if sym_u == "ALL"
-        else f"https://api.gateio.ws/api/v4/futures/usdt/liq_orders?contract={sym_u}_USDT&limit=80"
-    )
-    try:
-        g_rows = _http_get_json(gate_url, ttl_s=6.0, timeout=2.5)
-        if not isinstance(g_rows, list):
-            raise ValueError("Invalid Gate liquidation response")
-        sources["gate"] = None
-        if isinstance(g_rows, list):
+    gate_listed_for_sym = (sym_u == "ALL") or (not qmap) or (f"{sym_u}_USDT" in qmap)
+    if gate_listed_for_sym:
+        gate_url = (
+            "https://api.gateio.ws/api/v4/futures/usdt/liq_orders?limit=80"
+            if sym_u == "ALL"
+            else f"https://api.gateio.ws/api/v4/futures/usdt/liq_orders?contract={sym_u}_USDT&limit=80"
+        )
+        try:
+            g_rows = _http_get_json(gate_url, ttl_s=6.0, timeout=2.5)
+            if not isinstance(g_rows, list):
+                raise ValueError("Invalid Gate liquidation response")
+            sources["gate"] = None
             for row in g_rows:
                 contract = str(row.get("contract") or "")
                 px = float(row.get("fill_price") or row.get("order_price") or 0.0)
@@ -1694,11 +1713,15 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
                     "qty": round(coin_qty, 6),
                     "usd": round(usd, 2),
                 })
-    except Exception as exc:
-        sources["gate"] = str(exc)
+        except urllib.error.HTTPError as hexc:
+            if hexc.code in (400, 404) and sym_u != "ALL":
+                unlisted_tape_sources["gate"] = f"HTTP {hexc.code} unlisted"
+            else:
+                sources["gate"] = str(hexc)
+        except Exception as exc:
+            sources["gate"] = str(exc)
 
-    # 4. Live Binance & Bybit forced-liquidation feed (via CoinGlass encrypted liquidation/order API,
-    #    since Binance retired fapi/v1/allForceOrders REST -> 404 and throttles !forceOrder@arr on shared egress)
+    # 4. Opportunistic CoinGlass liquidation enrichment (when available; skipped cleanly when CG cipher/WAF rejects)
     def _pull_cg_ex(ex_name: str) -> List[Dict[str, Any]]:
         out_rows: List[Dict[str, Any]] = []
         sym_q = f"&symbol={sym_u}" if sym_u != "ALL" else ""
@@ -1708,7 +1731,8 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
             payload = _cg_fetch_decrypted(url, ttl_s=4.0)
             items = payload.get("list") if isinstance(payload, dict) else None
             if not isinstance(items, list):
-                raise ValueError("Invalid CoinGlass liquidation response")
+                # Opportunistic third-party scraper unavailable/unlisted — do not mark primary exchange feeds degraded
+                return out_rows
             sources[f"coinglass:{ex_name}"] = None
             v_lower = ex_name.lower()
             for r in items:
@@ -1753,6 +1777,16 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
     except Exception:
         pass
 
+    supported = True
+    unsupported_reason: Optional[str] = None
+    if not any(v is None for v in sources.values()):
+        if sym_u != "ALL" and not sources and (ctvals or qmap):
+            supported = False
+            sources["instrument_catalog"] = None
+            unsupported_reason = f"No public venue liquidation feed lists {sym_u}"
+        elif unlisted_tape_sources:
+            sources.update(unlisted_tape_sources)
+
     seen_k = set()
     deduped: List[Dict[str, Any]] = []
     for ev in sorted(events, key=lambda x: (-x["t"], -x["usd"])):
@@ -1772,11 +1806,14 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
     for e in deduped:
         v = str(e.get("venue") or "other")
         venues[v] = venues.get(v, 0) + 1
+    health = summarize_feed_health(sources)
+    if unsupported_reason and not health.get("reason"):
+        health["reason"] = unsupported_reason
     return {
         "ok": True,
         "sym": sym_u,
-        "supported": True,
-        **summarize_feed_health(sources),
+        "supported": supported,
+        **health,
         "minUsd": round(floor_usd, 2),
         "count": len(deduped),
         "longUsd": long_usd,
@@ -1940,29 +1977,42 @@ def _fetch_multi_venue_market_data(
     okx_defaults = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "ADA": 100.0, "XAU": 0.001, "SUI": 1.0, "INJ": 1.0, "AVAX": 1.0}
     gate_defaults = {"BTC_USDT": 0.0001, "ETH_USDT": 0.01, "SOL_USDT": 1.0, "XRP_USDT": 10.0, "XAU_USDT": 0.0001, "DOGE_USDT": 10.0, "INJ_USDT": 0.1, "SUI_USDT": 1.0}
 
+    okx_listed = (not ctvals) or (f"{sym_u}-USDT-SWAP" in ctvals)
+    gate_listed = (not qmap) or (f"{sym_u}_USDT" in qmap)
+
     urls: Dict[str, str] = {}
     if need_trades:
-        urls.update({
-            "bn_trades": f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={sym_u}USDT&limit=1000",
-            "okx_trades": f"https://www.okx.com/api/v5/market/trades?instId={sym_u}-USDT-SWAP&limit=500",
-            "byb_trades": f"https://api.bybit.com/v5/market/recent-trade?category=linear&symbol={sym_u}USDT&limit=1000",
-            "gate_trades": f"https://api.gateio.ws/api/v4/futures/usdt/trades?contract={sym_u}_USDT&limit=1000",
-        })
+        urls["bn_trades"] = f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={sym_u}USDT&limit=1000"
+        if okx_listed:
+            urls["okx_trades"] = f"https://www.okx.com/api/v5/market/trades?instId={sym_u}-USDT-SWAP&limit=500"
+        urls["byb_trades"] = f"https://api.bybit.com/v5/market/recent-trade?category=linear&symbol={sym_u}USDT&limit=1000"
+        if gate_listed:
+            urls["gate_trades"] = f"https://api.gateio.ws/api/v4/futures/usdt/trades?contract={sym_u}_USDT&limit=1000"
     if need_depth:
-        urls.update({
-            "bn_depth": f"https://fapi.binance.com/fapi/v1/depth?symbol={sym_u}USDT&limit=20",
-            "okx_depth": f"https://www.okx.com/api/v5/market/books?instId={sym_u}-USDT-SWAP&sz=20",
-            "byb_depth": f"https://api.bybit.com/v5/market/orderbook?category=linear&symbol={sym_u}USDT&limit=25",
-            "gate_depth": f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={sym_u}_USDT&limit=20",
-        })
+        urls["bn_depth"] = f"https://fapi.binance.com/fapi/v1/depth?symbol={sym_u}USDT&limit=20"
+        if okx_listed:
+            urls["okx_depth"] = f"https://www.okx.com/api/v5/market/books?instId={sym_u}-USDT-SWAP&sz=20"
+        urls["byb_depth"] = f"https://api.bybit.com/v5/market/orderbook?category=linear&symbol={sym_u}USDT&limit=25"
+        if gate_listed:
+            urls["gate_depth"] = f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={sym_u}_USDT&limit=20"
 
     raw: Dict[str, Any] = {}
     sources: Dict[str, Optional[str]] = {}
+    unlisted_sources: Dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
         futs = {k: pool.submit(_http_get_json, u, ttl_s=1.0 if not need_trades else 1.5, timeout=3.5) for k, u in urls.items()}
         for k, f in futs.items():
             try:
                 value = f.result()
+                if k.startswith("okx_") and isinstance(value, dict) and str(value.get("code", "")) in ("51001", "51000"):
+                    unlisted_sources[k] = "Instrument not listed on OKX"
+                    continue
+                if k.startswith("byb_") and isinstance(value, dict) and (
+                    value.get("retCode") in (10001, 100028)
+                    or "symbol" in str(value.get("retMsg") or "").lower()
+                ):
+                    unlisted_sources[k] = "Instrument not listed on Bybit"
+                    continue
                 if k.startswith("bn_") or k.startswith("gate_"):
                     valid = isinstance(value, list) if k.endswith("trades") else isinstance(value, dict) and isinstance(value.get("bids"), list) and isinstance(value.get("asks"), list)
                 elif k.startswith("okx_"):
@@ -1975,8 +2025,16 @@ def _fetch_multi_venue_market_data(
                     raise ValueError("Invalid upstream response or unsupported instrument")
                 raw[k] = value
                 sources[k] = None
+            except urllib.error.HTTPError as hexc:
+                if hexc.code in (400, 404) and (k.startswith("bn_") or k.startswith("gate_")):
+                    unlisted_sources[k] = f"HTTP {hexc.code} instrument not listed"
+                else:
+                    sources[k] = str(hexc)
             except Exception as exc:
                 sources[k] = str(exc)
+
+    if not any(v is None for v in sources.values()) and unlisted_sources:
+        sources.update(unlisted_sources)
 
     venue_trades: Dict[str, List[Dict[str, Any]]] = {"binance": [], "okx": [], "bybit": [], "gate": []}
     ref_prices: List[float] = []
@@ -2088,16 +2146,22 @@ def _fetch_multi_venue_market_data(
     usable_venues = []
     for prefix, venue in venue_keys.items():
         depth_key, trades_key = f"{prefix}_depth", f"{prefix}_trades"
-        if need_depth and sources.get(depth_key) is None:
+        if (not need_depth or depth_key not in sources) and (not need_trades or trades_key not in sources):
+            venue_trades[venue] = []
+            raw_books[venue] = {"buy": [], "sell": []}
+            continue
+        if need_depth and depth_key in sources and sources[depth_key] is None:
             book = raw_books[venue]
             if not book["buy"] or not book["sell"] or max(row[0] for row in book["buy"]) >= min(row[0] for row in book["sell"]):
                 sources[depth_key] = "No valid uncrossed two-sided order book"
-        if need_trades and sources.get(trades_key) is None:
+        if need_trades and trades_key in sources and sources[trades_key] is None:
             value = raw[trades_key]
             items = value if isinstance(value, list) else (value["data"] if prefix == "okx" else value["result"]["list"])
             if items and not venue_trades[venue]:
                 sources[trades_key] = "No valid trade records in response"
-        if (not need_depth or sources[depth_key] is None) and (not need_trades or sources[trades_key] is None):
+        if (not need_depth or (depth_key in sources and sources[depth_key] is None)) and (
+            not need_trades or (trades_key in sources and sources[trades_key] is None)
+        ):
             usable_venues.append(venue)
         else:
             # Incomplete/corrupt venues cannot contaminate detector inputs.

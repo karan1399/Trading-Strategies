@@ -1264,6 +1264,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
               <div className="py-8 text-center text-[#64789c] font-sans text-[11px] px-3">
                 {issueFor("whales") ? "Whale coverage unavailable — check feed diagnostics above." : s.whalesLoading
                   ? "Scanning live Hyperliquid / Hyperdash whale books..."
+                  : (s.whalesData as any)?.supported === false && s.whalesScope === "sym"
+                  ? `${s.sym} is not listed on Hyperliquid Perps. Switch to ALL COINS to inspect active cross-market whales.`
                   : fxActive && s.whalesScope === "sym" && !["EURUSD", "USDJPY", "GBPUSD"].includes(s.sym)
                   ? `${s.sym} has no Hyperliquid HIP-3 FX perp (supported: EURUSD · USDJPY · GBPUSD). Switch to ALL COINS to inspect active whales.`
                   : `No active resting whale orders >= ${fmtUsd(s.whalesMinUsd)} on ${s.whalesScope === "sym" ? (s.whalesData?.hlCoin || s.sym) : "ALL COINS"}. Try a lower filter or switch to ALL COINS.`}

@@ -133,30 +133,29 @@ export function mountLegendCharts(
   onHoverWall: (w: HoverWallState) => void,
   onCrosshairHud: (h: HoverHudPayload | null) => void,
 ): ChartController {
-  const dcLayout = { background: { color: "#000000" }, textColor: "#a8b0c6", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
-  const gridCol = "#1b2030";
-  // Grid removed — clean black chart (desk aesthetic).
-  const dcGrid = { vertLines: { visible: false }, horzLines: { visible: false } };
-  const borderCol = "#252a3b";
+  const dcLayout = { background: { color: "#070b12" }, textColor: "#94a3b8", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
+  const gridCol = "rgba(148, 163, 184, 0.045)";
+  const dcGrid = { vertLines: { visible: true, color: gridCol }, horzLines: { visible: true, color: gridCol } };
+  const borderCol = "#1e293b";
 
   const mainChart = LightweightCharts.createChart(mainEl, {
     layout: { ...dcLayout, fontSize: 11 },
     grid: dcGrid,
     crosshair: {
       mode: LightweightCharts.CrosshairMode.Normal,
-      vertLine: { color: "#666184", labelBackgroundColor: "#40365d" },
-      horzLine: { color: "#666184", labelBackgroundColor: "#40365d" },
+      vertLine: { color: "rgba(56, 189, 248, 0.42)", labelBackgroundColor: "#0f172a" },
+      horzLine: { color: "rgba(56, 189, 248, 0.42)", labelBackgroundColor: "#0f172a" },
     },
     timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
     rightPriceScale: {
       visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol,
-      entireTextOnly: true, alignLabels: true, scaleMargins: { top: 0.14, bottom: 0.08 },
+      entireTextOnly: true, alignLabels: true, scaleMargins: { top: 0.14, bottom: 0.10 },
     },
   });
 
   const subChart = LightweightCharts.createChart(subEl, {
     layout: { ...dcLayout, fontSize: 10 },
-    grid: dcGrid,
+    grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
     timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
     rightPriceScale: { visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol, entireTextOnly: true },
     leftPriceScale: { visible: false, autoScale: true, minimumWidth: 64, borderColor: borderCol },
@@ -164,7 +163,7 @@ export function mountLegendCharts(
 
   const wtChart = LightweightCharts.createChart(wtEl, {
     layout: { ...dcLayout, fontSize: 10 },
-    grid: dcGrid,
+    grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
     timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
     rightPriceScale: { visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol, entireTextOnly: true, scaleMargins: { top: 0.28, bottom: 0.14 } },
     leftPriceScale: { visible: false },
@@ -172,10 +171,10 @@ export function mountLegendCharts(
 
   const candleSeries = mainChart.addCandlestickSeries({
     upColor: "#00e5a8",
-    downColor: "#ff3b6b",
+    downColor: "#f43f5e",
     borderVisible: false,
     wickUpColor: "#00e5a8",
-    wickDownColor: "#ff3b6b",
+    wickDownColor: "#f43f5e",
   });
   const ema89Series = mainChart.addLineSeries({
     color: "rgba(56, 189, 248, 0.85)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
@@ -213,6 +212,8 @@ export function mountLegendCharts(
 
   let colHeatMap = new Map<number, [number, number][]>();
   let tsToIdx = new Map<number, number>();
+  let lastBarOuterTop = new Map<number, number>();
+  let lastBarOuterBot = new Map<number, number>();
   const enginePriceLines: any[] = [];
   let syncingRange = false;
   let fpPanTimer = 0;
@@ -279,7 +280,7 @@ export function mountLegendCharts(
                   }
                 }
 
-                // 2. Liquidation Walls
+                // 2. Liquidation Walls (Clean Forward Liquidity Magnets in Compact Mode, Full Span in Detailed Mode)
                 const profW = s.showProfile ? Math.min(96, W * 0.11) : 0;
                 const wallMaxX = s.showProfile ? W - profW - 60 : W - 12;
                 const detailed = s.chartLabels === "detailed";
@@ -290,12 +291,25 @@ export function mountLegendCharts(
                   const rawLastX = (tsApi.timeToCoordinate(lastC.time) ?? W * 0.78) + barW * 0.5;
                   const rightPlotX = Math.min(wallMaxX, rawLastX);
                   const sensMin = s.sensitivity === "low" ? 0.58 : s.sensitivity === "high" ? 0.28 : 0.42;
+                  const compactAllowed = new Set<number>();
+                  if (!detailed) {
+                    const rankedActive: { idx: number; norm: number }[] = [];
+                    for (let idx = 0; idx < d.walls.length; idx++) {
+                      const w: WallRow = d.walls[idx];
+                      if (idx === s.selectedWallIdx) { compactAllowed.add(idx); continue; }
+                      if (w.status !== "ACTIVE" || w.norm < Math.max(sensMin, 0.46)) continue;
+                      rankedActive.push({ idx, norm: w.norm });
+                    }
+                    rankedActive.sort((a, b) => b.norm - a.norm);
+                    for (const item of rankedActive.slice(0, 8)) compactAllowed.add(item.idx);
+                  }
                   ctx.save();
-                  ctx.font = "600 10.5px ui-monospace, Menlo, Consolas, monospace";
+                  ctx.font = "600 10px ui-monospace, Menlo, Consolas, monospace";
                   ctx.textBaseline = "middle";
                   for (let idx = 0; idx < d.walls.length; idx++) {
                     const w: WallRow = d.walls[idx];
                     const isSel = idx === s.selectedWallIdx;
+                    if (!detailed && !compactAllowed.has(idx)) continue;
                     if (w.norm < sensMin && !isSel) continue;
                     if (s.chartType === "fp_liq" && w.status !== "ACTIVE") continue;
                     const yc = p2y(w.price);
@@ -304,22 +318,37 @@ export function mountLegendCharts(
                     let x0 = rawX0 !== null ? rawX0 : w.start_ts < candles[0].time ? 0 : null;
                     if (x0 === null) continue;
                     let x1 = w.status === "ACTIVE" ? rightPlotX : (tsApi.timeToCoordinate(w.hit_ts ?? w.end_ts) ?? (w.end_ts < candles[0].time ? 0 : rightPlotX));
+                    if (!detailed && !isSel && w.status === "ACTIVE") {
+                      const forwardSpan = Math.min(220, Math.max(84, wallMaxX * 0.28));
+                      x0 = Math.max(x0, rightPlotX - forwardSpan);
+                    }
                     if (x1 <= 0 || x0 >= wallMaxX) continue;
                     x0 = Math.max(0, x0 - barW * 0.4);
-                    x1 = Math.min(wallMaxX, Math.max(x0 + 4, x1));
+                    x1 = Math.min(wallMaxX, Math.max(x0 + 6, x1));
 
                     const aliveAtReplay = s.replayBarIdx >= 0 && w.c0 <= s.replayBarIdx && (w.hit_bar === null || w.hit_bar >= s.replayBarIdx);
-                    const h = isSel ? 3.5 : detailed ? (w.norm >= 0.72 ? 3.0 : 1.8) : (w.norm >= 0.72 ? 2.0 : 1.0);
-                    const col = w.norm >= 0.70
-                      ? "rgba(251, 191, 36, 0.95)"
-                      : w.norm >= 0.42
-                      ? "rgba(255, 59, 107, 0.90)"
-                      : "rgba(168, 85, 247, 0.85)";
-                    ctx.globalAlpha = isSel ? 1.0 : s.replayBarIdx >= 0 && !aliveAtReplay ? 0.18 :
-                      !detailed || s.chartType === "fp_liq" ? 0.49 : w.status === "SWEPT" ? 0.70 : 0.90;
-                    ctx.fillStyle = col;
+                    const h = isSel ? 3.2 : detailed ? (w.norm >= 0.72 ? 2.6 : 1.6) : (w.norm >= 0.72 ? 2.2 : 1.3);
+                    const isShortWall = w.side === "short";
+                    const rgb = w.norm >= 0.72
+                      ? "251, 191, 36"
+                      : isShortWall
+                        ? "56, 189, 248"
+                        : "244, 63, 94";
+                    const col = `rgba(${rgb}, 0.90)`;
+                    if (!detailed && !isSel && x1 - x0 > 18) {
+                      const grad = ctx.createLinearGradient(x0, 0, x1, 0);
+                      grad.addColorStop(0, `rgba(${rgb}, 0.04)`);
+                      grad.addColorStop(0.55, `rgba(${rgb}, 0.34)`);
+                      grad.addColorStop(1, `rgba(${rgb}, 0.84)`);
+                      ctx.globalAlpha = s.replayBarIdx >= 0 && !aliveAtReplay ? 0.18 : 1.0;
+                      ctx.fillStyle = grad;
+                    } else {
+                      ctx.globalAlpha = isSel ? 1.0 : s.replayBarIdx >= 0 && !aliveAtReplay ? 0.18 :
+                        s.chartType === "fp_liq" ? 0.45 : w.status === "SWEPT" ? 0.58 : 0.85;
+                      ctx.fillStyle = col;
+                    }
                     ctx.beginPath();
-                    ctx.roundRect(x0, yc - h / 2, x1 - x0, h, Math.min(3.5, h / 2));
+                    ctx.roundRect(x0, yc - h / 2, x1 - x0, h, Math.min(3, h / 2));
                     ctx.fill();
 
                     if (detailed && w.status === "SWEPT" && x1 > 4 && x1 < wallMaxX - 2 && s.chartType === "candles") {
@@ -330,7 +359,7 @@ export function mountLegendCharts(
                         ctx.lineTo(x1, yc + 4.5); ctx.lineTo(x1 - 4.5, yc);
                         ctx.closePath(); ctx.fill();
                       } else if (w.reaction === "CASCADE_BREAK") {
-                        ctx.strokeStyle = "#ff3b6b"; ctx.lineWidth = 1.8;
+                        ctx.strokeStyle = "#f43f5e"; ctx.lineWidth = 1.8;
                         ctx.beginPath();
                         ctx.moveTo(x1 - 3.5, yc - 3.5); ctx.lineTo(x1 + 3.5, yc + 3.5);
                         ctx.moveTo(x1 + 3.5, yc - 3.5); ctx.lineTo(x1 - 3.5, yc + 3.5);
@@ -352,9 +381,9 @@ export function mountLegendCharts(
                         let lx = w.status === "ACTIVE" && x1 + tw + 12 <= wallMaxX ? x1 + 4 : x1 - tw - 10;
                         lx = Math.max(4, Math.min(wallMaxX - tw - 10, lx));
                         ctx.globalAlpha = 1.0;
-                        ctx.fillStyle = "rgba(6, 9, 19, 0.90)";
+                        ctx.fillStyle = "rgba(8, 13, 23, 0.92)";
                         ctx.fillRect(lx, yc - 7.5, tw + 8, 15);
-                        ctx.fillStyle = isSel ? "#38bdf8" : w.reaction === "SWEEP_REVERSAL" ? "#00e5a8" : w.reaction === "CASCADE_BREAK" ? "#ff3b6b" : col;
+                        ctx.fillStyle = isSel ? "#38bdf8" : w.reaction === "SWEEP_REVERSAL" ? "#00e5a8" : w.reaction === "CASCADE_BREAK" ? "#f43f5e" : col;
                         ctx.fillText(txt, lx + 4, yc + 0.5);
                       }
                     }
@@ -835,85 +864,16 @@ export function mountLegendCharts(
                   }
                 }
 
-                // Shared 2D collision registry across Signal Pills (SDIV/EXH/ABS/TRAP), Key Levels, PINs, Whales, & Icebergs
+                lastBarOuterTop = barOuterTop;
+                lastBarOuterBot = barOuterBot;
+
+                // Shared 2D collision registry across Key Levels, PINs, Whales, Icebergs & Sweep Timers
                 const usedBeamBoxes: { x0: number; x1: number; y: number; halfH?: number }[] = [];
                 const boxesOverlap = (x0: number, x1: number, y: number, halfH: number, padX = 4, padY = 2) =>
                   usedBeamBoxes.some((b) => {
                     const bh = b.halfH ?? 9;
                     return !(x1 + padX < b.x0 || x0 - padX > b.x1) && Math.abs(b.y - y) < (halfH + bh + padY);
                   });
-
-                // 3b. Rounded Signal Pill Badges
-                if (s.showSignals && s.sigData?.signals?.length && visCount <= 135) {
-                  const candles = d.candles;
-                  const topBoxes: { x0: number; x1: number; y: number }[] = [];
-                  const botBoxes: { x0: number; x1: number; y: number }[] = [];
-                  const hasDeltaHdr = showFootprint && Math.max(6, barW * 0.84) >= 24;
-                  const enabledSet = new Set(s.enabledSigTypes);
-                  ctx.save();
-                  ctx.font = "700 10px Inter, ui-sans-serif, system-ui, sans-serif";
-                  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-                  for (const sig of s.sigData.signals as FpSignal[]) {
-                    if (!enabledSet.has(sig.t)) continue;
-                    if (sig.t === "fin" && visCount > 65) continue;
-                    const sx = tsApi.timeToCoordinate(sig.ts);
-                    if (sx === null || sx < -40 || sx > W + 40) continue;
-                    const cIdx = tsToIdx.get(sig.ts);
-                    const bar = cIdx !== undefined ? candles[cIdx] : null;
-                    const isBuy = sig.side === "buy";
-
-                    if (sig.t === "sdiv" && sig.prevTs && sig.prevPrice) {
-                      const px0 = tsApi.timeToCoordinate(sig.prevTs);
-                      const py0 = p2y(sig.prevPrice);
-                      const py1 = p2y(sig.price);
-                      if (px0 !== null && py0 !== null && py1 !== null) {
-                        ctx.save(); ctx.setLineDash([4, 3]);
-                        ctx.strokeStyle = isBuy ? "rgba(0, 229, 168, 0.85)" : "rgba(255, 59, 107, 0.85)";
-                        ctx.lineWidth = 1.4;
-                        ctx.beginPath(); ctx.moveTo(px0, py0); ctx.lineTo(sx, py1); ctx.stroke();
-                        ctx.restore();
-                      }
-                    }
-
-                    const anchorPx = bar ? (isBuy ? bar.low : bar.high) : sig.price;
-                    const rawAy = p2y(anchorPx);
-                    const ay = isBuy
-                      ? Math.max(rawAy ?? -Infinity, barOuterBot.get(sig.ts) ?? -Infinity)
-                      : Math.min(rawAy ?? Infinity, barOuterTop.get(sig.ts) ?? Infinity);
-                    if (!Number.isFinite(ay) || ay < 6 || ay > H - 6) continue;
-
-                    const pm = PILL_META[sig.t] || PILL_META.div;
-                    const label = isBuy ? pm.buyTxt : pm.sellTxt;
-                    const bgCol = isBuy ? pm.buyBg : pm.sellBg;
-                    ctx.font = `700 9.5px "JetBrains Mono", ui-monospace, monospace`;
-                    const pw = ctx.measureText(label).width + 14, ph = 17;
-                    const x0 = Math.max(4, Math.min(W - pw - 6, sx - pw / 2)), x1 = x0 + pw;
-                    const boxes = isBuy ? botBoxes : topBoxes;
-                    let py = isBuy ? ay + 13 : ay - (hasDeltaHdr ? 27 : 13);
-                    for (let st = 0; st < 4; st++) {
-                      const hit = boxes.some((b) => !(x1 + 3 < b.x0 || x0 - 3 > b.x1) && Math.abs(b.y - py) < ph + 3);
-                      if (!hit) break;
-                      py += isBuy ? ph + 3 : -(ph + 3);
-                    }
-                    if (py < 12 || py > H - 12) continue;
-                    boxes.push({ x0, x1, y: py });
-                    usedBeamBoxes.push({ x0, x1, y: py, halfH: ph / 2 + 1 });
-                    // Modern pill: soft glow + subtle border + crisp label
-                    ctx.save();
-                    ctx.shadowColor = bgCol;
-                    ctx.shadowBlur = 8;
-                    ctx.fillStyle = bgCol;
-                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.fill();
-                    ctx.restore();
-                    ctx.strokeStyle = "rgba(255,255,255,0.14)";
-                    ctx.lineWidth = 0.75;
-                    ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 5); ctx.stroke();
-                    ctx.fillStyle = "#0a0a0f";
-                    ctx.textAlign = "center";
-                    ctx.fillText(label, x0 + pw / 2, py + 0.5);
-                  }
-                  ctx.restore();
-                }
 
                 const overlayMaxY = showFootprint && s.fpShowFooterStats && H > 260 ? H - 76 : H;
                 ctx.save();
@@ -1352,52 +1312,181 @@ export function mountLegendCharts(
                     ctx.restore();
                   }
                 }
-                const plan = displayedBosPlan(s);
-                if (plan && (!isFxSym(s.sym) || plan.liqSource === "fx_stop_pool_estimate")) {
-                  const startX = tsApi.timeToCoordinate(plan.ts);
-                  if (startX != null && startX < wallMaxX) {
-                    const guideEnd = Math.min(wallMaxX, Math.max(0, startX) + Math.max(85, Math.min(240, W * .30)));
-                    const levels = [
-                      [plan.retestEntry, "#b6a7ff", [5, 4]],
-                      [plan.sl, "#ff829f", [3, 5]],
-                      [plan.tp2r, "#55ddb4", [3, 5]],
-                    ] as const;
-                    ctx.save();
-                    ctx.globalAlpha = .80;
-                    for (const [price, color, dash] of levels) {
-                      if (price == null) continue;
-                      const y = p2y(price);
-                      if (y == null || y < 0 || y > overlayMaxY) continue;
-                      ctx.strokeStyle = color;
-                      ctx.lineWidth = 1.25;
-                      ctx.setLineDash([...dash]);
-                      ctx.beginPath();
-                      ctx.moveTo(Math.max(0, startX), y);
-                      ctx.lineTo(guideEnd, y);
-                      ctx.stroke();
+                ctx.restore();
+              });
+            },
+          };
+        },
+      }];
+    }
+  }
+
+  class SignalCalloutPrimitive {
+    _chart: any = null;
+    _series: any = null;
+    attached({ chart, series }: any) { this._chart = chart; this._series = series; }
+    paneViews() {
+      const self = this;
+      return [{
+        zOrder() { return "top"; },
+        renderer() {
+          return {
+            draw(target: any) {
+              const s = useTerminalStore.getState();
+              const d = s.data;
+              if (!self._chart || !self._series || !d?.candles?.length) return;
+              target.useMediaCoordinateSpace((scope: any) => {
+                const ctx: CanvasRenderingContext2D = scope.context;
+                const W: number = scope.mediaSize.width;
+                const H: number = scope.mediaSize.height;
+                const tsApi = self._chart.timeScale();
+                const p2y = (p: number) => self._series.priceToCoordinate(p);
+                const vis = tsApi.getVisibleLogicalRange();
+                const visCount = Math.max(6, vis ? vis.to - vis.from : 80);
+                const barW = Math.max(2, tsApi.width() / visCount);
+                const showFootprint = s.chartType === "footprint" || s.chartType === "fp_liq";
+                const overlayMaxY = showFootprint && s.fpShowFooterStats && H > 260 ? H - 76 : H;
+                const profW = s.showProfile ? Math.min(96, W * 0.11) : 0;
+                const wallMaxX = s.showProfile ? W - profW - 60 : W - 12;
+                const chartBarSec = (d.barMinutes || 15) * 60;
+                const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
+
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(0, 0, W, overlayMaxY);
+                ctx.clip();
+
+                // 1. Active / Selected Trade Setup R:R Position Projection Box (TradingView Style)
+                const bosPlan = displayedBosPlan(s);
+                const validBosPlan = bosPlan && (!isFxSym(s.sym) || bosPlan.liqSource === "fx_stop_pool_estimate") ? bosPlan : null;
+                const selectedSpike = s.selectedTradeSpikeId && s.tf === "15m"
+                  ? s.tradeSpikeSignals.find((row) =>
+                      row.id === s.selectedTradeSpikeId &&
+                      row.sym === s.sym &&
+                      (s.replayBarIdx < 0 || row.confirmBarAt <= d.candles[s.replayBarIdx]?.time))
+                  : null;
+                const activeSleeve = !validBosPlan && !selectedSpike && s.showSignals && (s.tf === "4h" || s.tf === "1d") && s.strategySleeves?.confirmedSignals?.length
+                  ? s.strategySleeves.confirmedSignals.find((slv) => slv.sym === s.sym && slv.barTs <= cutoff)
+                  : null;
+
+                let projStartTs: number | null = null;
+                let projEntry: number | null = null;
+                let projSl: number | null = null;
+                let projTp: number | null = null;
+                let projSide: "buy" | "sell" = "buy";
+                let projTag = "SETUP";
+                if (validBosPlan && validBosPlan.retestEntry != null) {
+                  projStartTs = validBosPlan.ts;
+                  projEntry = validBosPlan.retestEntry;
+                  projSl = validBosPlan.sl ?? null;
+                  projTp = validBosPlan.tp2r ?? null;
+                  projSide = validBosPlan.side === "buy" ? "buy" : "sell";
+                  projTag = validBosPlan.t === "krj" ? "KRJ" : validBosPlan.t === "ofb" ? "OFB" : validBosPlan.t === "lqr" ? "LQR" : "BOS";
+                } else if (activeSleeve) {
+                  projStartTs = activeSleeve.barTs;
+                  projEntry = activeSleeve.entryPrice;
+                  projSl = activeSleeve.sl;
+                  projTp = activeSleeve.tp2r;
+                  projSide = activeSleeve.side === "buy" ? "buy" : "sell";
+                  projTag = activeSleeve.shortCode;
+                }
+
+                if (projStartTs != null && projEntry != null) {
+                  // Snap to nearest <= candle time so off-grid 4H/1D sleeve timestamps still align cleanly
+                  let snappedTs = projStartTs;
+                  if (!tsToIdx.has(snappedTs)) {
+                    for (let k = d.candles.length - 1; k >= 0; k--) {
+                      if (d.candles[k].time <= projStartTs + chartBarSec) { snappedTs = d.candles[k].time; break; }
                     }
-                    ctx.restore();
+                  }
+                  const rawStartX = tsApi.timeToCoordinate(snappedTs);
+                  if (rawStartX != null && rawStartX < W - 8) {
+                    const x0 = Math.max(8, Math.min(rawStartX, W - 124));
+                    const x1 = Math.min(W - 6, Math.max(rawStartX + 88, x0 + Math.max(108, Math.min(220, W * 0.22))));
+                    const yEnt = p2y(projEntry);
+                    const ySl = projSl != null ? p2y(projSl) : null;
+                    const yTp = projTp != null ? p2y(projTp) : null;
+
+                    if (yEnt != null) {
+                      ctx.save();
+                      // Reward shaded zone (Entry -> TP)
+                      if (yTp != null) {
+                        const rTop = Math.max(0, Math.min(yEnt, yTp));
+                        const rBot = Math.min(overlayMaxY, Math.max(yEnt, yTp));
+                        if (rBot > rTop + 1) {
+                          ctx.fillStyle = "rgba(0, 229, 168, 0.075)";
+                          ctx.fillRect(x0, rTop, x1 - x0, rBot - rTop);
+                        }
+                      }
+                      // Risk shaded zone (Entry -> SL)
+                      if (ySl != null) {
+                        const sTop = Math.max(0, Math.min(yEnt, ySl));
+                        const sBot = Math.min(overlayMaxY, Math.max(yEnt, ySl));
+                        if (sBot > sTop + 1) {
+                          ctx.fillStyle = "rgba(244, 63, 94, 0.075)";
+                          ctx.fillRect(x0, sTop, x1 - x0, sBot - sTop);
+                        }
+                      }
+
+                      const drawBracketLine = (yv: number | null, col: string, dash: number[], tag: string) => {
+                        if (yv == null) return;
+                        const clamped = yv < 8 || yv > overlayMaxY - 8;
+                        const drawY = Math.max(11, Math.min(overlayMaxY - 11, yv));
+                        const displayTag = yv < 8 ? `↑ ${tag}` : yv > overlayMaxY - 8 ? `↓ ${tag}` : tag;
+                        if (!clamped) {
+                          ctx.strokeStyle = col;
+                          ctx.lineWidth = 1.35;
+                          ctx.setLineDash(dash);
+                          ctx.beginPath();
+                          ctx.moveTo(x0, Math.round(drawY) + 0.5);
+                          ctx.lineTo(x1, Math.round(drawY) + 0.5);
+                          ctx.stroke();
+                          ctx.setLineDash([]);
+                        }
+                        if (x1 - x0 >= 76) {
+                          ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+                          const tw = ctx.measureText(displayTag).width;
+                          const lx = Math.max(x0 + 4, x1 - tw - 10);
+                          ctx.fillStyle = "rgba(7, 11, 18, 0.94)";
+                          ctx.beginPath();
+                          ctx.roundRect(lx, drawY - 7, tw + 8, 14, 3);
+                          ctx.fill();
+                          ctx.strokeStyle = col;
+                          ctx.lineWidth = 0.9;
+                          ctx.stroke();
+                          ctx.fillStyle = col;
+                          ctx.textAlign = "left";
+                          ctx.textBaseline = "middle";
+                          ctx.fillText(displayTag, lx + 4, drawY + 0.5);
+                        }
+                      };
+                      drawBracketLine(yEnt, "#38bdf8", [5, 3], `${projTag} ${projSide === "buy" ? "LONG" : "SHORT"} ${fmtPx(projEntry, d.priceStep, d.priceDecimals)}`);
+                      drawBracketLine(yTp, "#00e5a8", [3, 3], `TP ${fmtPx(projTp ?? undefined, d.priceStep, d.priceDecimals)}`);
+                      drawBracketLine(ySl, "#f43f5e", [3, 3], `SL ${fmtPx(projSl ?? undefined, d.priceStep, d.priceDecimals)}`);
+                      ctx.restore();
+                    }
                   }
                 }
-                const trade = s.selectedTradeSpikeId && s.tf === "15m" && s.tradeSpikeSignals.find((row) =>
-                  row.id === s.selectedTradeSpikeId && row.sym === s.sym &&
-                  (s.replayBarIdx < 0 || row.confirmBarAt <= d.candles[s.replayBarIdx]?.time));
-                if (trade) {
-                  const spikeX = tsApi.timeToCoordinate(trade.spikeAt);
-                  const confirmX = tsApi.timeToCoordinate(trade.confirmBarAt);
-                  const breakY = p2y(trade.side === "short" ? trade.spikeLow : trade.spikeHigh);
+
+                // Selected 15m Spike Breakout Guide
+                if (selectedSpike) {
+                  const spikeX = tsApi.timeToCoordinate(selectedSpike.spikeAt);
+                  const confirmX = tsApi.timeToCoordinate(selectedSpike.confirmBarAt);
+                  const breakY = p2y(selectedSpike.side === "short" ? selectedSpike.spikeLow : selectedSpike.spikeHigh);
                   if (spikeX != null && confirmX != null && breakY != null) {
                     ctx.save();
-                    ctx.strokeStyle = trade.side === "long" ? "#55ddb4" : "#ff829f";
+                    ctx.strokeStyle = selectedSpike.side === "long" ? "#00e5a8" : "#f43f5e";
                     ctx.lineWidth = 1.5;
                     ctx.setLineDash([5, 4]);
                     ctx.beginPath();
                     ctx.moveTo(Math.max(0, spikeX), breakY);
-                    ctx.lineTo(Math.min(wallMaxX, confirmX + 36), breakY);
+                    ctx.lineTo(Math.min(wallMaxX, confirmX + 42), breakY);
                     ctx.stroke();
                     ctx.restore();
                   }
                 }
+
+                // Selected 15m Spike Watch Guide
                 const watch = s.selectedTradeWatch && s.tf === "15m" && s.selectedTradeWatch.sym === s.sym ? s.selectedTradeWatch : null;
                 if (watch) {
                   const spikeX = tsApi.timeToCoordinate(watch.spikeAt);
@@ -1405,15 +1494,359 @@ export function mountLegendCharts(
                   if (spikeX != null && breakY != null) {
                     ctx.save();
                     ctx.strokeStyle = "#fbbf24";
-                    ctx.lineWidth = 1.4;
+                    ctx.lineWidth = 1.35;
                     ctx.setLineDash([4, 4]);
                     ctx.beginPath();
                     ctx.moveTo(Math.max(0, spikeX), breakY);
                     ctx.lineTo(wallMaxX, breakY);
                     ctx.stroke();
+                    ctx.setLineDash([]);
+                    if (spikeX >= 8 && spikeX <= wallMaxX - 18) {
+                      const wTag = `⏱ WATCH ${watch.side === "long" ? "BUY >" : "SELL <"} ${fmtPx(watch.side === "long" ? watch.spikeHigh : watch.spikeLow, d.priceStep, d.priceDecimals)}`;
+                      ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+                      const tw = ctx.measureText(wTag).width;
+                      const wx = Math.max(8, Math.min(wallMaxX - tw - 14, spikeX + 6));
+                      const wy = Math.max(14, Math.min(overlayMaxY - 14, breakY - 13));
+                      ctx.fillStyle = "rgba(18, 14, 6, 0.94)";
+                      ctx.beginPath(); ctx.roundRect(wx, wy - 8, tw + 12, 16, 4); ctx.fill();
+                      ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 1.0; ctx.stroke();
+                      ctx.fillStyle = "#fde68a"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+                      ctx.fillText(wTag, wx + 6, wy + 0.5);
+                    }
                     ctx.restore();
                   }
                 }
+
+                // 2. Modern Institutional Trading Signal Callout Signs at Candles
+                if (s.showSignals) {
+                  interface CalloutItem {
+                    ts: number;
+                    isBuy: boolean;
+                    isPrimaryTrade: boolean;
+                    tag: string;
+                    selected: boolean;
+                    prevTs?: number;
+                    prevPrice?: number;
+                    sigPrice?: number;
+                  }
+                  const callouts: CalloutItem[] = [];
+                  const enabled = new Set(s.enabledSigTypes);
+                  const seenSlot = new Set<string>();
+
+                  // 2a. Validated Chart Trade Setups (BOS / LQR / KRJ / OFB) + Opt-In Footprint Micro-Pills
+                  if (s.sigData?.signals?.length) {
+                    const sigArr = s.sigData.signals as FpSignal[];
+                    for (let idx = 0; idx < sigArr.length; idx++) {
+                      const sig = sigArr[idx];
+                      const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" || sig.t === "ofb";
+                      const knownAt = isPlanSig ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
+                      if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
+                      if (!isPlanSig && visCount > 95) continue;
+                      const isBuy = sig.side === "buy";
+                      let tag = sig.short || sig.t.toUpperCase();
+                      if (sig.t === "lqb") tag = sig.grade ? `BOS ${sig.grade}` : "BOS";
+                      else if (sig.t === "lqr") tag = sig.grade ? `LQR ${sig.grade}` : "LQR";
+                      else if (sig.t === "krj") tag = sig.grade ? `KRJ ${sig.grade}` : "KRJ";
+                      else if (sig.t === "ofb") tag = sig.grade ? `OFB ${sig.grade}` : "OFB";
+                      else {
+                        const pm = PILL_META[sig.t];
+                        if (pm) tag = isBuy ? pm.buyTxt : pm.sellTxt;
+                      }
+                      const slotKey = `${sig.ts}:${isBuy ? "B" : "S"}:${isPlanSig ? "P" : sig.t}`;
+                      if (seenSlot.has(slotKey)) continue;
+                      seenSlot.add(slotKey);
+                      callouts.push({
+                        ts: sig.ts,
+                        isBuy,
+                        isPrimaryTrade: isPlanSig,
+                        tag,
+                        selected: idx === s.selectedSigIdx || (validBosPlan != null && validBosPlan.ts === sig.ts && validBosPlan.t === sig.t),
+                        prevTs: sig.t === "sdiv" ? sig.prevTs : undefined,
+                        prevPrice: sig.t === "sdiv" ? sig.prevPrice : undefined,
+                        sigPrice: sig.price,
+                      });
+                    }
+                  }
+
+                  // 2b. Live 15M Liquidation Spike Signals
+                  if (s.tf === "15m" && s.tradeSpikeSignals?.length) {
+                    for (const spk of s.tradeSpikeSignals) {
+                      if (spk.sym !== s.sym || spk.confirmedAt > cutoff || !tsToIdx.has(spk.confirmBarAt)) continue;
+                      const isBuy = spk.side === "long";
+                      const slotKey = `${spk.confirmBarAt}:${isBuy ? "B" : "S"}:SPK`;
+                      if (seenSlot.has(slotKey)) continue;
+                      seenSlot.add(slotKey);
+                      callouts.push({
+                        ts: spk.confirmBarAt,
+                        isBuy,
+                        isPrimaryTrade: true,
+                        tag: spk.tier ? `SPK ${spk.tier}` : "SPK",
+                        selected: spk.id === s.selectedTradeSpikeId,
+                      });
+                    }
+                  }
+
+                  // 2c. Validated 4H / 1D Quant Strategy Sleeves (S20, S27, S23, S01, etc.)
+                  if ((s.tf === "4h" || s.tf === "1d") && s.strategySleeves?.confirmedSignals?.length) {
+                    const cTimes = d.candles.map((c: any) => Number(c.time));
+                    const minT = cTimes[0], maxT = cTimes[cTimes.length - 1];
+                    for (const slv of s.strategySleeves.confirmedSignals) {
+                      if (slv.sym !== s.sym || slv.barTs < minT || slv.barTs > maxT + chartBarSec || slv.barTs > cutoff) continue;
+                      let snapT = cTimes[cTimes.length - 1];
+                      for (let k = cTimes.length - 1; k >= 0; k--) {
+                        if (cTimes[k] <= slv.barTs) { snapT = cTimes[k]; break; }
+                      }
+                      const isBuy = slv.side === "buy";
+                      const slotKey = `${snapT}:${isBuy ? "B" : "S"}:${slv.shortCode}`;
+                      if (seenSlot.has(slotKey)) continue;
+                      seenSlot.add(slotKey);
+                      callouts.push({
+                        ts: snapT,
+                        isBuy,
+                        isPrimaryTrade: true,
+                        tag: slv.shortCode,
+                        selected: activeSleeve?.id === slv.id,
+                      });
+                    }
+                  }
+
+                  // 2d. Live MT5 Engine Closed Signals
+                  if (s.liveEngine?.closed_signals?.length) {
+                    const symKey = `${s.sym}USDT`;
+                    const cTimes = d.candles.map((c: any) => Number(c.time));
+                    const minT = cTimes[0], maxT = cTimes[cTimes.length - 1];
+                    for (const ms of s.liveEngine.closed_signals) {
+                      if (ms.sym !== symKey || ms.ml_pass === false) continue;
+                      const rawT = Number(ms.bar_ts || ms.ts || 0);
+                      if (rawT < minT || rawT > maxT + chartBarSec || rawT > cutoff) continue;
+                      let snapT = cTimes[cTimes.length - 1];
+                      for (let k = cTimes.length - 1; k >= 0; k--) {
+                        if (cTimes[k] <= rawT) { snapT = cTimes[k]; break; }
+                      }
+                      const isBuy = String(ms.side || "").toLowerCase() === "long";
+                      const slotKey = `${snapT}:${isBuy ? "B" : "S"}:ML`;
+                      if (seenSlot.has(slotKey)) continue;
+                      seenSlot.add(slotKey);
+                      callouts.push({
+                        ts: snapT,
+                        isBuy,
+                        isPrimaryTrade: true,
+                        tag: ms.setup_type ? String(ms.setup_type).slice(0, 4).toUpperCase() : "ML",
+                        selected: false,
+                      });
+                    }
+                  }
+
+                  // Sort so primary trade setups claim the closest slot to the candle wick before any opt-in diagnostics
+                  callouts.sort((a, b) => (Number(b.selected) - Number(a.selected)) || (Number(b.isPrimaryTrade) - Number(a.isPrimaryTrade)) || (b.ts - a.ts));
+
+                  const topCalloutBoxes: { x0: number; x1: number; y: number; halfH: number }[] = [];
+                  const botCalloutBoxes: { x0: number; x1: number; y: number; halfH: number }[] = [];
+                  const hasDeltaHdr = showFootprint && Math.max(6, barW * 0.84) >= 24;
+
+                  for (const item of callouts) {
+                    const sx = tsApi.timeToCoordinate(item.ts);
+                    if (sx === null || sx < -36 || sx > W + 36) continue;
+                    const cIdx = tsToIdx.get(item.ts);
+                    const bar = cIdx !== undefined ? d.candles[cIdx] : null;
+                    if (!bar) continue;
+
+                    if (item.prevTs && item.prevPrice && item.sigPrice) {
+                      const px0 = tsApi.timeToCoordinate(item.prevTs);
+                      const py0 = p2y(item.prevPrice);
+                      const py1 = p2y(item.sigPrice);
+                      if (px0 !== null && py0 !== null && py1 !== null) {
+                        ctx.save();
+                        ctx.setLineDash([4, 3]);
+                        ctx.strokeStyle = item.isBuy ? "rgba(0, 229, 168, 0.78)" : "rgba(244, 63, 94, 0.78)";
+                        ctx.lineWidth = 1.3;
+                        ctx.beginPath(); ctx.moveTo(px0, py0); ctx.lineTo(sx, py1); ctx.stroke();
+                        ctx.restore();
+                      }
+                    }
+
+                    const rawWickY = p2y(item.isBuy ? bar.low : bar.high);
+                    if (rawWickY === null) continue;
+                    const wickY = item.isBuy
+                      ? Math.max(rawWickY, lastBarOuterBot.get(item.ts) ?? -Infinity)
+                      : Math.min(rawWickY, lastBarOuterTop.get(item.ts) ?? Infinity);
+                    if (!Number.isFinite(wickY) || wickY < 6 || wickY > overlayMaxY - 6) continue;
+
+                    const accentHex = item.isBuy ? "#00e5a8" : "#f43f5e";
+                    const accentSoft = item.isBuy ? "rgba(0, 229, 168, 0.24)" : "rgba(244, 63, 94, 0.24)";
+                    const borderCol = item.selected
+                      ? "#38bdf8"
+                      : item.isBuy
+                        ? "rgba(0, 229, 168, 0.72)"
+                        : "rgba(244, 63, 94, 0.72)";
+
+                    // Wide-zoom macro chevron mode (> 215 visible bars)
+                    if (visCount > 215) {
+                      const dotY = item.isBuy ? wickY + 6 : wickY - 6;
+                      ctx.save();
+                      ctx.fillStyle = accentSoft;
+                      ctx.beginPath(); ctx.arc(sx, dotY, 5.5, 0, Math.PI * 2); ctx.fill();
+                      ctx.fillStyle = accentHex;
+                      ctx.beginPath();
+                      if (item.isBuy) {
+                        ctx.moveTo(sx, dotY - 3.5);
+                        ctx.lineTo(sx + 3.8, dotY + 2.8);
+                        ctx.lineTo(sx - 3.8, dotY + 2.8);
+                      } else {
+                        ctx.moveTo(sx, dotY + 3.5);
+                        ctx.lineTo(sx + 3.8, dotY - 2.8);
+                        ctx.lineTo(sx - 3.8, dotY - 2.8);
+                      }
+                      ctx.closePath();
+                      ctx.fill();
+                      ctx.restore();
+                      continue;
+                    }
+
+                    // Secondary opt-in footprint micro-pill (compact subtle tag)
+                    if (!item.isPrimaryTrade) {
+                      ctx.save();
+                      ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+                      const pw = ctx.measureText(item.tag).width + 10;
+                      const ph = 15;
+                      const x0 = Math.max(6, Math.min(wallMaxX - pw - 4, sx - pw / 2));
+                      const x1 = x0 + pw;
+                      const boxes = item.isBuy ? botCalloutBoxes : topCalloutBoxes;
+                      let py = item.isBuy ? wickY + 14 : wickY - (hasDeltaHdr ? 26 : 14);
+                      for (let st = 0; st < 4; st++) {
+                        if (!boxes.some((b) => !(x1 + 4 < b.x0 || x0 - 4 > b.x1) && Math.abs(b.y - py) < ph / 2 + b.halfH + 3)) break;
+                        py += item.isBuy ? ph + 4 : -(ph + 4);
+                      }
+                      if (py >= 10 && py <= overlayMaxY - 10) {
+                        boxes.push({ x0, x1, y: py, halfH: ph / 2 });
+                        ctx.fillStyle = "rgba(10, 16, 28, 0.90)";
+                        ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 4); ctx.fill();
+                        ctx.strokeStyle = item.isBuy ? "rgba(56, 189, 248, 0.45)" : "rgba(244, 114, 182, 0.45)";
+                        ctx.lineWidth = 0.85;
+                        ctx.stroke();
+                        ctx.fillStyle = item.isBuy ? "#7dd3fc" : "#f9a8d4";
+                        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+                        ctx.fillText(item.tag, x0 + pw / 2, py + 0.5);
+                      }
+                      ctx.restore();
+                      continue;
+                    }
+
+                    // Primary Institutional Trading Signal Sign: [ ▲ BUY · BOS A+ ] / [ ▼ SELL · KRJ ]
+                    const showTag = visCount <= 125 || item.selected;
+                    const sideLabel = item.isBuy ? "▲ BUY" : "▼ SELL";
+                    ctx.save();
+                    ctx.font = '800 9.8px "Inter", system-ui, -apple-system, sans-serif';
+                    const sideW = ctx.measureText(sideLabel).width;
+                    let tagW = 0;
+                    const tagText = showTag ? item.tag : "";
+                    if (tagText) {
+                      ctx.font = '700 9.0px "JetBrains Mono", ui-monospace, monospace';
+                      tagW = ctx.measureText(tagText).width + 9;
+                    }
+                    const ph = showTag ? 20 : 17;
+                    const pw = Math.round(13 + sideW + tagW);
+                    const x0 = Math.max(6, Math.min(wallMaxX - pw - 4, Math.round(sx - pw / 2)));
+                    const x1 = x0 + pw;
+                    const boxes = item.isBuy ? botCalloutBoxes : topCalloutBoxes;
+                    const baseGap = hasDeltaHdr && !item.isBuy ? 28 : 19;
+                    let py = item.isBuy ? wickY + baseGap : wickY - baseGap;
+                    let placed = false;
+                    for (let st = 0; st < 5; st++) {
+                      const hit = boxes.some((b) => !(x1 + 5 < b.x0 || x0 - 5 > b.x1) && Math.abs(b.y - py) < ph / 2 + b.halfH + 4);
+                      if (!hit) { placed = true; break; }
+                      py += item.isBuy ? ph + 5 : -(ph + 5);
+                    }
+                    if (!placed || py - ph / 2 < 4 || py + ph / 2 > overlayMaxY - 4) {
+                      ctx.restore();
+                      continue;
+                    }
+                    boxes.push({ x0, x1, y: py, halfH: ph / 2 });
+
+                    // 1) Luminous Wick Anchor Dot
+                    const anchorDotY = item.isBuy ? wickY + 3 : wickY - 3;
+                    ctx.fillStyle = accentSoft;
+                    ctx.beginPath(); ctx.arc(sx, anchorDotY, 5.8, 0, Math.PI * 2); ctx.fill();
+                    ctx.fillStyle = accentHex;
+                    ctx.beginPath(); ctx.arc(sx, anchorDotY, 2.5, 0, Math.PI * 2); ctx.fill();
+
+                    // 2) Pointer Stem + Speech Triangle into Pill Edge
+                    const pillEdgeY = item.isBuy ? py - ph / 2 : py + ph / 2;
+                    const ptrX = Math.max(x0 + 8, Math.min(x1 - 8, sx));
+                    ctx.strokeStyle = item.isBuy ? "rgba(0, 229, 168, 0.58)" : "rgba(244, 63, 94, 0.58)";
+                    ctx.lineWidth = 1.15;
+                    ctx.beginPath();
+                    ctx.moveTo(sx, anchorDotY + (item.isBuy ? 2.5 : -2.5));
+                    ctx.lineTo(ptrX, pillEdgeY + (item.isBuy ? -3.5 : 3.5));
+                    ctx.stroke();
+
+                    // 3) Dark-Glass Callout Card + Drop Shadow
+                    ctx.save();
+                    ctx.shadowColor = item.selected ? "rgba(56, 189, 248, 0.35)" : "rgba(2, 6, 18, 0.78)";
+                    ctx.shadowBlur = item.selected ? 12 : 9;
+                    ctx.shadowOffsetY = 2;
+                    ctx.fillStyle = item.isBuy ? "rgba(7, 20, 22, 0.95)" : "rgba(24, 10, 18, 0.95)";
+                    ctx.beginPath();
+                    ctx.roundRect(x0, py - ph / 2, pw, ph, 5);
+                    ctx.fill();
+                    ctx.restore();
+
+                    // Pointer triangle attached to card edge
+                    ctx.fillStyle = accentHex;
+                    ctx.beginPath();
+                    if (item.isBuy) {
+                      ctx.moveTo(ptrX, pillEdgeY - 4);
+                      ctx.lineTo(ptrX - 3.6, pillEdgeY + 0.5);
+                      ctx.lineTo(ptrX + 3.6, pillEdgeY + 0.5);
+                    } else {
+                      ctx.moveTo(ptrX, pillEdgeY + 4);
+                      ctx.lineTo(ptrX - 3.6, pillEdgeY - 0.5);
+                      ctx.lineTo(ptrX + 3.6, pillEdgeY - 0.5);
+                    }
+                    ctx.closePath();
+                    ctx.fill();
+
+                    // 3px Solid Directional Left Accent Bar clipped inside card
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.roundRect(x0, py - ph / 2, pw, ph, 5);
+                    ctx.clip();
+                    ctx.fillStyle = accentHex;
+                    ctx.fillRect(x0, py - ph / 2, 3, ph);
+                    ctx.restore();
+
+                    // Crisp Card Border
+                    ctx.strokeStyle = borderCol;
+                    ctx.lineWidth = item.selected ? 1.5 : 1.0;
+                    ctx.beginPath();
+                    ctx.roundRect(x0, py - ph / 2, pw, ph, 5);
+                    ctx.stroke();
+
+                    // 4) Two-Tone Crisp Label Typography
+                    const textStartX = x0 + 7.5;
+                    ctx.textAlign = "left";
+                    ctx.textBaseline = "middle";
+                    ctx.font = '800 9.8px "Inter", system-ui, -apple-system, sans-serif';
+                    ctx.fillStyle = item.isBuy ? "#00f5b8" : "#ff6b88";
+                    ctx.fillText(sideLabel, textStartX, py + 0.5);
+
+                    if (tagText) {
+                      const sepX = Math.round(textStartX + sideW + 4.5) + 0.5;
+                      ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+                      ctx.lineWidth = 1;
+                      ctx.beginPath();
+                      ctx.moveTo(sepX, py - 5);
+                      ctx.lineTo(sepX, py + 5);
+                      ctx.stroke();
+
+                      ctx.font = '700 9.0px "JetBrains Mono", ui-monospace, monospace';
+                      ctx.fillStyle = "#eef4ff";
+                      ctx.fillText(tagText, sepX + 4.5, py + 0.5);
+                    }
+                    ctx.restore();
+                  }
+                }
+
                 ctx.restore();
               });
             },
@@ -1424,6 +1857,7 @@ export function mountLegendCharts(
   }
 
   candleSeries.attachPrimitive(new DeepChartsOverlayPrimitive());
+  candleSeries.attachPrimitive(new SignalCalloutPrimitive());
 
   function resetAllScales(fitTime = false) {
     mainChart.priceScale("right").applyOptions({ autoScale: true, mode: 0 });
@@ -1545,105 +1979,16 @@ export function mountLegendCharts(
   }
 
   function updateChartMarkers() {
-    const s = useTerminalStore.getState();
-    const d = s.data;
-    if (!d) return;
-    const markers: any[] = [];
-    const vis = mainChart.timeScale().getVisibleLogicalRange();
-    const visCount = vis ? vis.to - vis.from : 60;
-    const enabled = new Set(s.enabledSigTypes);
-    const detailed = s.chartLabels === "detailed";
-    const chartBarSec = (d.barMinutes || 15) * 60;
-    const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
-    if (s.showSignals && s.sigData?.signals) {
-      for (const sig of s.sigData.signals as FpSignal[]) {
-        const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" || sig.t === "ofb";
-        const knownAt = isPlanSig ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
-        if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
-        if (!isPlanSig && visCount <= 135) continue;
-        const isBuy = sig.side === "buy";
-        const isLqb = sig.t === "lqb";
-        const isLqr = sig.t === "lqr";
-        const col = isLqb
-          ? (isBuy ? "#00e5a8" : "#ff3b6b")
-          : isLqr
-            ? (isBuy ? "#22d3ee" : "#f472b6")
-            : sig.t === "krj"
-              ? "#f59e0b"
-              : sig.t === "ofb"
-                ? (isBuy ? "#10b981" : "#ef4444")
-                : !detailed ? undefined : sig.t === "fin"
-                  ? (isBuy ? "#22d3ee" : "#a855f7")
-                  : "#38bdf8";
-        const tfTag = sig.signalTf === "1h" ? "1H" : sig.signalTf === "15m" ? "15M" : "";
-        const txt = isLqb
-          ? detailed ? `${tfTag} BOS ${sig.grade || ""}`.trim() : sig.grade === "A+" ? "A+" : undefined
-          : isLqr
-            ? detailed ? `${tfTag} LQR ${sig.grade || ""}`.trim() : "LQR"
-            : sig.t === "krj"
-              ? detailed ? `${tfTag} KRJ ${sig.grade || ""}`.trim() : "KRJ"
-              : sig.t === "ofb"
-                ? detailed ? `${tfTag} OFB ${sig.grade || ""}`.trim() : "OFB"
-                : sig.t === "fin"
-                  ? (isBuy ? "0xB" : "0xT")
-                  : sig.short;
-        markers.push({
-          time: sig.ts, position: isBuy ? "belowBar" : "aboveBar",
-          color: col,
-          shape: sig.t === "fin" ? "circle" : isBuy ? "arrowUp" : "arrowDown",
-          text: txt,
-        });
-      }
-    }
-    if (s.showSignals && s.liveEngine?.closed_signals && d.candles?.length) {
-      const symKey = `${s.sym}USDT`;
-      const cTimes = d.candles.map((c: any) => Number(c.time));
-      const minT = cTimes[0], maxT = cTimes[cTimes.length - 1];
-      const tfSecChart = Math.max(60, Number(d.barMinutes || 15) * 60);
-      for (const ms of s.liveEngine.closed_signals) {
-        if (ms.sym !== symKey || ms.ml_pass === false) continue;
-        const rawT = Number(ms.bar_ts || ms.ts || 0);
-        if (rawT < minT || rawT > maxT + tfSecChart || rawT > cutoff) continue;
-        let snapT = cTimes[cTimes.length - 1];
-        for (let k = cTimes.length - 1; k >= 0; k--) { if (cTimes[k] <= rawT) { snapT = cTimes[k]; break; } }
-        const isLong = String(ms.side || "").toLowerCase() === "long";
-        markers.push({
-          time: snapT, position: isLong ? "belowBar" : "aboveBar",
-          color: isLong ? "#00e5a8" : "#fbbf24", shape: isLong ? "arrowUp" : "arrowDown",
-          text: detailed ? `${ms.setup_type ? String(ms.setup_type).slice(0, 4) : "ML"} ${ms.tf || "4H"} ${isLong ? "L" : "S"}` : undefined,
-        });
-      }
-    }
-    if (s.showSignals && s.tf === "15m") {
-      for (const signal of s.tradeSpikeSignals) {
-        if (signal.sym !== s.sym || signal.confirmedAt > cutoff || !tsToIdx.has(signal.confirmBarAt)) continue;
-        const long = signal.side === "long";
-        markers.push({
-          time: signal.confirmBarAt, position: long ? "belowBar" : "aboveBar",
-          color: long ? "#55ddb4" : "#ff829f", shape: long ? "arrowUp" : "arrowDown",
-          text: detailed || signal.id === s.selectedTradeSpikeId ? `${long ? "L-Liq" : "S-Liq"} break${Number.isFinite(signal.zScore) ? ` Z${signal.zScore!.toFixed(1)}` : ""}` : undefined,
-        });
-      }
-      const watch = s.selectedTradeWatch;
-      if (watch && watch.sym === s.sym && tsToIdx.has(watch.spikeAt)) {
-        const long = watch.side === "long";
-        markers.push({
-          time: watch.spikeAt, position: long ? "aboveBar" : "belowBar",
-          color: "#fbbf24", shape: "circle",
-          text: `Watch ${long ? ">" : "<"} ${fmtPx(long ? watch.spikeHigh : watch.spikeLow, d.priceStep, d.priceDecimals)}${Number.isFinite(watch.zScore) ? ` (${long ? "L" : "S"} Z${watch.zScore!.toFixed(1)})` : ""}`,
-        });
-      }
-    }
-    markers.sort((a, b) => a.time - b.time);
-    candleSeries.setMarkers(markers.slice(-160));
+    // Foreground SignalCalloutPrimitive renders modern institutional BUY/SELL callout signs
+    // with 2D anti-overlap and pointer stems directly at candle wicks; clear legacy text markers.
+    candleSeries.setMarkers([]);
   }
 
   function applyVisibilityFlags() {
     const s = useTerminalStore.getState();
     const hideCandles = s.chartType !== "candles";
-    const isNeon = s.heatPalette === "neon";
-    const bullCol = isNeon ? "#00FF66" : "#00e5a8";
-    const bearCol = isNeon ? "#8B3DFF" : "#ff3b6b";
+    const bullCol = "#00e5a8";
+    const bearCol = "#f43f5e";
     candleSeries.applyOptions({
       visible: true,
       upColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
@@ -1654,7 +1999,7 @@ export function mountLegendCharts(
     mainChart.priceScale("right").applyOptions({
       scaleMargins: {
         top: 0.14,
-        bottom: hideCandles && s.fpShowFooterStats ? 0.22 : 0.08,
+        bottom: hideCandles && s.fpShowFooterStats ? 0.22 : 0.10,
       },
     });
     ema89Series.applyOptions({ visible: s.showEmaRibbon });
@@ -1684,9 +2029,8 @@ export function mountLegendCharts(
 
       const s = useTerminalStore.getState();
       const hideCandles = s.chartType !== "candles";
-      const isNeon = s.heatPalette === "neon";
-      const bullCol = isNeon ? "#00FF66" : "#00e5a8";
-      const bearCol = isNeon ? "#8B3DFF" : "#ff3b6b";
+      const bullCol = "#00e5a8";
+      const bearCol = "#f43f5e";
       const lp = Number(d.lastPrice || 0);
       const explicitDec = d.priceDecimals != null && d.priceDecimals !== "" ? Number(d.priceDecimals) : NaN;
       const pfPrec =
@@ -1812,17 +2156,23 @@ export function mountLegendCharts(
 
     if (st.heatPalette !== prev.heatPalette) {
       const isNeon = st.heatPalette === "neon";
-      const bgCol = "#000000";
-      const bdCol = isNeon ? "rgba(81, 47, 235, 0.24)" : borderCol;
+      const bgCol = "#070b12";
+      const bdCol = isNeon ? "rgba(56, 189, 248, 0.24)" : borderCol;
       const themeOpt = {
-        layout: { background: { color: bgCol }, textColor: isNeon ? "#cbd5e1" : "#9db0d1" },
-        grid: { vertLines: { visible: false }, horzLines: { visible: false } },
+        layout: { background: { color: bgCol }, textColor: "#94a3b8" },
+        grid: { vertLines: { visible: true, color: gridCol }, horzLines: { visible: true, color: gridCol } },
         timeScale: { borderColor: bdCol },
         rightPriceScale: { borderColor: bdCol },
       };
       mainChart.applyOptions(themeOpt);
-      subChart.applyOptions(themeOpt);
-      wtChart.applyOptions(themeOpt);
+      subChart.applyOptions({
+        ...themeOpt,
+        grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
+      });
+      wtChart.applyOptions({
+        ...themeOpt,
+        grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
+      });
       applyVisibilityFlags();
     }
 
@@ -1830,6 +2180,7 @@ export function mountLegendCharts(
       st.showSignals !== prev.showSignals ||
       st.enabledSigTypes !== prev.enabledSigTypes ||
       st.sigData !== prev.sigData ||
+      st.strategySleeves !== prev.strategySleeves ||
       st.chartLabels !== prev.chartLabels ||
       st.replayBarIdx !== prev.replayBarIdx ||
       st.liveEngine !== prev.liveEngine ||

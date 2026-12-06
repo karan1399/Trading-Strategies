@@ -338,7 +338,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   mode: layoutDefault("coin", "mode"),
   lens: layoutDefault("walls", "lens"),
   sensitivity: layoutDefault("med", "sensitivity"),
-  heatPalette: layoutDefault("neon", "heatPalette"),
+  heatPalette: layoutDefault("deepcharts", "heatPalette"),
   chartLabels: layoutDefault("compact", "chartLabels"),
   chartType: layoutDefault("candles", "chartType"),
   fpClusterMode: layoutDefault("bid_ask", "fpClusterMode"),
@@ -435,7 +435,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   hoverIdx: -1,
   customHudText: null,
 
-  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb", "lqr", "krj", "ofb"],
+  enabledSigTypes: ["lqb", "lqr", "krj", "ofb"],
   sigFilter: "all",
   sigSearch: "",
   wallFilter: "all",

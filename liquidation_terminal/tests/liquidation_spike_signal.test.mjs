@@ -153,8 +153,8 @@ test("confluence gate is skipped when the feed carries no confirmation features 
 });
 
 test("discards a spike with fewer than two aligned confirmations", () => {
-  // Only CLV aligns for a short -> 1 confirmation -> gate blocks the watch.
-  const sample = fixtureWithFeatures("short", { clv: -0.6, vwz: 0.0, zeroTop: false });
+  // Only CLV aligns for a short -> 1 confirmation -> gate blocks the watch (even when ordinary atr > 0 is present).
+  const sample = fixtureWithFeatures("short", { clv: -0.6, vwz: 0.0, zeroTop: false, atr: 1.5 });
   sample.candles[97].close = 98.75;
   assert.equal(scan(sample).signals.length, 0);
   assert.equal(scan(sample).watches.length, 0);
