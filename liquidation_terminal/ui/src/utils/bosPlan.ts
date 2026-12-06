@@ -17,7 +17,7 @@ export function displayedBosPlan(state: PlanState): FpSignal | undefined {
   const end = (candles[lastIndex]?.time ?? 0) + (state.replayBarIdx >= 0 ? barSec : 0);
   let recent: FpSignal | undefined;
   for (const sig of (state.sigData?.signals ?? []) as FpSignal[]) {
-    const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj";
+    const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" || sig.t === "ofb";
     if (!isPlanSig || !state.enabledSigTypes.includes(sig.t) || sig.isClosed === false || !sig.retestEntry || !sig.sl || !sig.tp2r) continue;
     const confirmed = bosConfirmedAt(sig, barSec);
     const age = end - confirmed;

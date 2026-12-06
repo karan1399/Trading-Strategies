@@ -74,7 +74,7 @@ def _get_htf_bos_context(
     fetch_external_h1: bool = True,
     fetch_external_h4: bool = True,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[List[Dict[str, float]]]]:
-    """Fetch lightweight cached companion H4 (for EMA89/233 parity) and H1 (only when base chart < 420 bars) without REST bursts."""
+    """Fetch lightweight cached companion H1 (for 1H EMA89/233 parity) and H4 (for macro confluence) without REST bursts."""
     h4_c: Optional[List[Dict[str, float]]] = None
     h1_c: Optional[List[Dict[str, Any]]] = None
     if fetch_external_h4:
@@ -92,17 +92,35 @@ def _get_htf_bos_context(
             hit = CACHE._data.get(("bos-h4", rs))
             if hit:
                 h4_c = hit[1]
-    # 7d+ of 15m candles (>= 420 bars) already resamples internally to >= 105 1H bars for W=96 without an extra HTTP call
-    if fetch_external_h1 and TF_MINUTES.get(base_tf, 15) < 60 and base_bar_count < 420:
+    need_h1_bars = (base_bar_count * TF_MINUTES.get(base_tf, 15)) < (260 * 60)
+    if fetch_external_h1 and TF_MINUTES.get(base_tf, 15) <= 60 and need_h1_bars:
         try:
-            h1_light = CACHE.get_or_build(
-                ("bos-light", rs, "1h", "14d"),
-                ttl_s=60.0,
-                builder=lambda s_sym=rs: build_light_bos_candles(s_sym, tf="1h", window="14d"),
+            h1_kl = CACHE.get_or_build(
+                ("bos-h1", rs),
+                ttl_s=300.0,
+                builder=lambda s_sym=rs: [
+                    {
+                        "time": int(c["ts"]),
+                        "open": float(c["o"]),
+                        "high": float(c["h"]),
+                        "low": float(c["l"]),
+                        "close": float(c["c"]),
+                        "qvol": float(c.get("qvol") or 0.0),
+                        "bosQvol": float(c.get("qvol") or 0.0),
+                        "takerBuyQvol": float(c.get("taker_buy_qvol") or 0.0),
+                    }
+                    for c in fetch_binance_klines(s_sym, "1h", 320)
+                    if float(c.get("c") or 0.0) > 0.0
+                ],
             )
-            h1_c = (h1_light or {}).get("candles") or None
+            h1_c = h1_kl if isinstance(h1_kl, list) and h1_kl else None
         except Exception:
             h1_c = None
+    elif need_h1_bars:
+        with CACHE._lock:
+            hit1 = CACHE._data.get(("bos-h1", rs))
+            if hit1 and isinstance(hit1[1], list):
+                h1_c = hit1[1]
     return h1_c, h4_c
 
 
@@ -129,7 +147,9 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                     builder=lambda s_sym=rs, w_s=radar_win: build_light_bos_candles(s_sym, tf=tf, window=w_s),
                 )
                 candles_r = light.get("candles") or []
-                h1_c, h4_c = _get_htf_bos_context(rs, tf, base_bar_count=len(candles_r), fetch_external_h1=False, fetch_external_h4=False)
+                if len(candles_r) < 52:
+                    raise ValueError("Insufficient candle data for BOS radar")
+                h1_c, h4_c = _get_htf_bos_context(rs, tf, base_bar_count=len(candles_r), fetch_external_h1=True, fetch_external_h4=False)
                 sig_p = scan_bos_only(rs, candles_r, light["barMinutes"], h1_candles=h1_c, h4_candles=h4_c)
             if sig_p.get("ok") is not True or int(sig_p.get("totalBars") or 0) < 52:
                 raise ValueError("Insufficient candle data for BOS radar")
@@ -140,8 +160,8 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
             total_b = int(sig_p.get("totalBars") or 0)
             for sg in sig_p.get("signals") or []:
                 s_type = sg.get("t")
-                max_age = 8 if (s_type == "krj" and sg.get("signalTf") == "1h") else 4
-                if s_type in ("lqb", "lqr", "krj") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
+                max_age = 16 if (s_type in ("krj", "ofb") and sg.get("signalTf") == "1h") else 8
+                if s_type in ("lqb", "lqr", "krj", "ofb") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
                     confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
         except Exception as exc:
             sources[rs] = str(exc)
@@ -403,22 +423,30 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 now_i = int(time.time())
                 bar_15m = now_i // 900
-                bar_4h = now_i // 14400
+                bar_1h = now_i // 3600
 
                 def _build_sf():
                     with _SPIKE_FEED_SEM:
+                        trend: Optional[List[Dict[str, float]]] = None
                         try:
                             trend = CACHE.get_or_build(
-                                ("spike-feed-4h", sym, bar_4h),
-                                ttl_s=900.0,
+                                ("spike-feed-1h", sym, bar_1h),
+                                ttl_s=300.0,
                                 builder=lambda: [
-                                    {"time": int(c["ts"]), "close": float(c["c"])}
-                                    for c in fetch_binance_klines(sym, "4h", 300)
+                                    {
+                                        "time": int(c["ts"]),
+                                        "open": float(c.get("o") or c["c"]),
+                                        "high": float(c.get("h") or c["c"]),
+                                        "low": float(c.get("l") or c["c"]),
+                                        "close": float(c["c"]),
+                                        "qvol": float(c.get("qvol") or 0.0),
+                                    }
+                                    for c in fetch_binance_klines(sym, "1h", 320)
                                     if float(c.get("c") or 0.0) > 0.0
                                 ],
                             )
                         except Exception:
-                            trend = []
+                            trend = None
                         return build_spike_feed_payload(sym, trend_candles=trend)
 
                 payload = CACHE.get_or_build(

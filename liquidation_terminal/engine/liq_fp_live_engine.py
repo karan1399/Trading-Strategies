@@ -980,13 +980,16 @@ def fetch_closed_tf_bars_and_oi(
     itv = BINANCE_ITV_BY_SEC.get(tf_sec, "4h")
     con = duckdb.connect()
     try:
-        kf = BINANCE_FP_DIR / f"{bsym}_klines_1m.parquet"
-        af = BINANCE_FP_DIR / f"{bsym}_agg_footprint.parquet"
-        mf = BINANCE_FP_DIR / f"{bsym}_metrics_5m_full.parquet"
-        ff = BINANCE_FP_DIR / f"{bsym}_funding_8h.parquet"
+        from historical_data.paths import agg_tail_path, funding_path, klines_path, metrics_full_path, orderflow_tf_path
+
+        kf = klines_path(bsym, "1M", base_dir=BINANCE_FP_DIR)
+        af = agg_tail_path(bsym, base_dir=BINANCE_FP_DIR)
+        mf = metrics_full_path(bsym, base_dir=BINANCE_FP_DIR)
+        ff = funding_path(bsym, base_dir=BINANCE_FP_DIR)
 
         bars_map: dict[int, dict[str, Any]] = {}
-        cache_fp = BINANCE_FP_DIR / "cache" / f"{bsym}_{'2h' if tf_sec == 7200 else '4h'}.parquet"
+        tf_tag = {300: "5M", 900: "15M", 3600: "1H", 7200: "2H", 14400: "4H"}.get(tf_sec, "4H")
+        cache_fp = orderflow_tf_path(bsym, tf_tag, base_dir=BINANCE_FP_DIR)
         max_t_pq = 0
         if kf.exists():
             max_t_pq = int(con.execute(f'SELECT MAX(bar_1m) FROM "{kf}"').fetchone()[0] or 0)

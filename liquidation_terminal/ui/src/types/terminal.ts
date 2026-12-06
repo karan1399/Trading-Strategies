@@ -63,7 +63,7 @@ export interface FpBarEntry {
 
 export interface FpSignal {
   i: number;
-  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv" | "lqb" | "lqr" | "krj";
+  t: "fin" | "trap" | "abs" | "exh" | "div" | "sdiv" | "lqb" | "lqr" | "krj" | "ofb";
   typeName: string;
   short: string;
   side: "buy" | "sell";
@@ -124,7 +124,7 @@ export interface FpSignal {
 
 export interface ActiveBosWatch {
   sym?: string;
-  t?: "lqb" | "lqr" | "krj";
+  t?: "lqb" | "lqr" | "krj" | "ofb";
   tf?: string;
   side: "buy" | "sell";
   grade: "A+" | "A" | "B" | string;

@@ -892,9 +892,11 @@ def train_and_calibrate_asset(
     out_pkl = model_out or (PKG_ROOT / "models" / f"synth_liq_orderflow_{sym.lower()}.pkl")
     out_json = out_pkl.with_name(f"{out_pkl.stem}_audit.json")
 
+    from historical_data.paths import klines_path, metrics_full_path
+
     k1_frames = []
     for p in (
-        REPO_ROOT / "historical_data" / "binance_footprint" / f"{sym_pair}_klines_1m.parquet",
+        klines_path(sym_pair, "1M"),
         REPO_ROOT / "engine" / "data" / "live_cache" / f"{sym_pair}_1m_live.parquet",
     ):
         if p.exists():
@@ -904,7 +906,7 @@ def train_and_calibrate_asset(
         if k1_frames else None
     )
 
-    m5_path = REPO_ROOT / "historical_data" / "binance_footprint" / f"{sym_pair}_metrics_5m_full.parquet"
+    m5_path = metrics_full_path(sym_pair)
     m5f = pd.read_parquet(m5_path).sort_values("ts").reset_index(drop=True) if m5_path.exists() else None
 
     tf_models: dict[str, Any] = {}

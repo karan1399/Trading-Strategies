@@ -173,3 +173,53 @@ def test_bos_radar_empty_candles_are_not_a_successful_scan(monkeypatch):
     data = server._build_bos_radar(["BTC"], "15m", "7d", 1, "coin")
     assert data["available"] is False
     assert data["scanned"] == 0
+
+
+def test_fetch_binance_klines_falls_back_to_okx_when_binance_unavailable(monkeypatch):
+    def fake_get(url, **kwargs):
+        if "binance" in url:
+            raise OSError("429 rate limited")
+        if "okx.com/api/v5/market/candles" in url:
+            return {
+                "code": "0",
+                "data": [
+                    ["1796346000000", "101.0", "103.5", "100.5", "102.8", "500", "500", "51400", "1"],
+                    ["1796342400000", "100.0", "101.5", "99.5", "101.0", "400", "400", "40400", "1"],
+                ],
+            }
+        raise OSError("unexpected url")
+
+    monkeypatch.setattr(engine, "_http_get_json", fake_get)
+    kl = engine.fetch_binance_klines("WIF", "1h", 2)
+    assert len(kl) == 2
+    assert kl[0]["ts"] == 1796342400
+    assert kl[1]["ts"] == 1796346000
+    assert kl[1]["c"] == pytest.approx(102.8)
+    assert kl[1]["qvol"] == pytest.approx(51400.0)
+
+
+def test_institutional_flows_esplora_mirror_failover(monkeypatch):
+    import io
+    from liquidation_terminal.server import institutional_flows as flows
+
+    seen = []
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=12):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen.append(url)
+        if "mempool.space" in url:
+            raise OSError("mempool timeout")
+        return FakeResp(b'{"chain_stats":{"funded_txo_sum":100,"spent_txo_sum":0}}')
+
+    monkeypatch.setattr(flows.request, "urlopen", fake_urlopen)
+    data = flows._json("/address/bc1qtest")
+    assert data["chain_stats"]["funded_txo_sum"] == 100
+    assert any("mempool.space" in u for u in seen)
+    assert any("blockstream.info" in u for u in seen)
+

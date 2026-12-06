@@ -36,6 +36,7 @@ PKG_ROOT = Path(__file__).resolve().parents[1]
 _HTTP_LOCK = threading.Lock()
 _HTTP_CACHE: Dict[str, Tuple[float, Any]] = {}
 _HTTP_SEM = threading.Semaphore(16)
+_FAPI_SEM = threading.Semaphore(6)
 
 
 # Exact CoinGlass window cadence & bar counts extracted from Model 1 JS
@@ -132,41 +133,46 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
         if backoff_until and now < backoff_until:
             raise urllib.error.HTTPError(url, 429, "Circuit-breaker cooldown active", {}, None)
     last_err: Optional[Exception] = None
-    for attempt in range(4):
-        try:
-            with _HTTP_SEM:
-                req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            with _HTTP_LOCK:
-                if len(_HTTP_CACHE) > 512:
-                    oldest = min(_HTTP_CACHE.items(), key=lambda kv: kv[1][0])[0]
-                    _HTTP_CACHE.pop(oldest, None)
-                _HTTP_CACHE[url] = (time.time(), data)
-            return data
-        except urllib.error.HTTPError as err:
-            last_err = err
-            if err.code in (418, 429):
-                if "fapi.binance.com" in url:
-                    ra = err.headers.get("Retry-After") if err.headers else None
-                    cd = float(ra) if (ra and ra.isdigit()) else (90.0 if err.code == 418 else 30.0)
-                    until = time.time() + min(cd, 180.0)
-                    if is_fapi_data:
-                        _FAPI_DATA_BACKOFF_UNTIL = max(_FAPI_DATA_BACKOFF_UNTIL, until)
-                    else:
-                        _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, until)
-                raise
-            if err.code in (503, 502) and attempt < 3:
-                delay = 0.7 * (2 ** attempt)
-                time.sleep(min(delay, 4.0))
-                continue
-            raise
-        except Exception as err:
-            last_err = err
-            if attempt < 2:
-                time.sleep(0.5 * (attempt + 1))
-                continue
-            raise
+    urls_to_try = [url]
+    if "://www.okx.com/" in url:
+        urls_to_try.append(url.replace("://www.okx.com/", "://aws.okx.com/", 1))
+    sem = _FAPI_SEM if "fapi.binance.com" in url else _HTTP_SEM
+    for candidate_url in urls_to_try:
+        for attempt in range(3 if len(urls_to_try) > 1 else 4):
+            try:
+                with sem:
+                    req = urllib.request.Request(candidate_url, headers={"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                with _HTTP_LOCK:
+                    if len(_HTTP_CACHE) > 512:
+                        oldest = min(_HTTP_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                        _HTTP_CACHE.pop(oldest, None)
+                    _HTTP_CACHE[url] = (time.time(), data)
+                return data
+            except urllib.error.HTTPError as err:
+                last_err = err
+                if err.code in (418, 429):
+                    if "fapi.binance.com" in candidate_url:
+                        ra = err.headers.get("Retry-After") if err.headers else None
+                        cd = float(ra) if (ra and ra.isdigit()) else (90.0 if err.code == 418 else 30.0)
+                        until = time.time() + min(cd, 180.0)
+                        if is_fapi_data:
+                            _FAPI_DATA_BACKOFF_UNTIL = max(_FAPI_DATA_BACKOFF_UNTIL, until)
+                        else:
+                            _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, until)
+                    raise
+                if err.code in (503, 502) and attempt < 2:
+                    delay = 0.7 * (2 ** attempt)
+                    time.sleep(min(delay, 3.0))
+                    continue
+                break
+            except Exception as err:
+                last_err = err
+                if attempt < 1:
+                    time.sleep(0.35 * (attempt + 1))
+                    continue
+                break
     if last_err is not None:
         raise last_err
     raise RuntimeError("HTTP fetch failed")
@@ -210,6 +216,131 @@ def _okx_inst_id(bsym: str) -> str:
     return f"{base}-USDT-SWAP"
 
 
+_NON_BINANCE_PERP_BASES = {
+    "XPT", "PLATINUM", "XPD", "PALLADIUM", "CL", "USO", "WTI", "UKO", "BZ", "BRENT",
+    "NATGAS", "NG", "COPPER", "HG", "SPX500", "SP500", "NDX100", "JP225",
+}
+
+
+def _fetch_okx_klines_fallback(
+    bsym: str,
+    interval: str,
+    limit: int,
+    start_ms: Optional[int] = None,
+    end_ms: Optional[int] = None,
+) -> List[Dict[str, float]]:
+    okx_bar_map = {"5m": "5m", "15m": "15m", "30m": "30m", "1h": "1H", "2h": "2H", "4h": "4H", "1d": "1Dutc"}
+    bar = okx_bar_map.get(interval)
+    if not bar:
+        return []
+    inst_id = _okx_inst_id(bsym)
+    ctvals = _get_okx_swap_ctvals()
+    base = bsym[:-4] if bsym.endswith("USDT") else bsym
+    ct_val = float(ctvals.get(inst_id) or 1.0)
+    scale = 1000.0 if bsym.startswith("1000") and not base.startswith("1000") else 1.0
+    out: List[Dict[str, float]] = []
+    cur_after = end_ms
+    rem = limit
+    while rem > 0:
+        batch = min(300, rem)
+        q = f"https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={batch}"
+        if cur_after is not None:
+            q += f"&after={cur_after + 1}"
+        resp = _http_get_json(q, timeout=5.0, ttl_s=12.0)
+        rows = resp.get("data") if isinstance(resp, dict) and str(resp.get("code", "")) == "0" else None
+        if not rows:
+            break
+        # OKX returns newest-first: [ts, o, h, l, c, vol_contracts, volCcy_coin, volCcyQuote_usdt, confirm]
+        parsed: List[Dict[str, float]] = []
+        for r in reversed(rows):
+            c_px = float(r[4]) * scale
+            vol_coin = float(r[6]) if len(r) > 6 and float(r[6] or 0) > 0 else float(r[5]) * ct_val
+            qv = float(r[7]) if len(r) > 7 and float(r[7] or 0) > 0 else vol_coin * float(r[4])
+            parsed.append({
+                "ts": int(r[0]) // 1000,
+                "o": float(r[1]) * scale,
+                "h": float(r[2]) * scale,
+                "l": float(r[3]) * scale,
+                "c": c_px,
+                "vol_base": vol_coin / scale,
+                "qvol": qv,
+                "taker_buy_qvol": 0.5 * qv,
+            })
+        out = parsed + out
+        rem -= len(rows)
+        oldest_ms = int(rows[-1][0])
+        if len(rows) < batch or (start_ms is not None and oldest_ms <= start_ms):
+            break
+        cur_after = oldest_ms - 1
+    return out
+
+
+def _fetch_hl_klines_fallback(
+    sym: str,
+    interval: str,
+    limit: int,
+    start_ms: Optional[int] = None,
+    end_ms: Optional[int] = None,
+) -> List[Dict[str, float]]:
+    from liquidation_terminal.server.inhouse_whale_tracker import HL_INFO_URL, resolve_hl_coin
+
+    coin, _dex = resolve_hl_coin(sym)
+    bar_min = TF_MINUTES.get(interval, 15)
+    now_ms = int(time.time() * 1000)
+    e_ms = end_ms if end_ms is not None else now_ms
+    s_ms = start_ms if start_ms is not None else (e_ms - (limit + 8) * bar_min * 60 * 1000)
+    body = json.dumps({
+        "type": "candleSnapshot",
+        "req": {"coin": coin, "interval": interval, "startTime": int(s_ms), "endTime": int(e_ms)},
+    }).encode("utf-8")
+    cache_key = f"POST:{HL_INFO_URL}:{coin}:{interval}:{s_ms // 60000}:{e_ms // 60000}"
+    with _HTTP_LOCK:
+        hit = _HTTP_CACHE.get(cache_key)
+        if hit and (time.time() - hit[0]) < 15.0:
+            rows = hit[1]
+        else:
+            rows = None
+    if rows is None:
+        with _HTTP_SEM:
+            req = urllib.request.Request(
+                HL_INFO_URL,
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "TradingStrategies-InHouseLiq/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                rows = json.loads(resp.read().decode("utf-8"))
+        with _HTTP_LOCK:
+            _HTTP_CACHE[cache_key] = (time.time(), rows)
+    if not isinstance(rows, list) or not rows:
+        return []
+    scale = 0.001 if coin.startswith("k") and not sym.upper().startswith("1000") else 1.0
+    out: List[Dict[str, float]] = []
+    for r in rows:
+        try:
+            o_px = float(r["o"]) * scale
+            h_px = float(r["h"]) * scale
+            l_px = float(r["l"]) * scale
+            c_px = float(r["c"]) * scale
+            v_b = float(r.get("v") or 0.0) / max(scale, 1e-9)
+            qv = v_b * c_px
+            rng = max(h_px - l_px, 1e-12)
+            tb_share = min(0.85, max(0.15, 0.5 + 0.35 * ((c_px - o_px) / rng)))
+            out.append({
+                "ts": int(r["t"]) // 1000,
+                "o": o_px,
+                "h": h_px,
+                "l": l_px,
+                "c": c_px,
+                "vol_base": v_b,
+                "qvol": qv,
+                "taker_buy_qvol": qv * tb_share,
+            })
+        except Exception:
+            continue
+    return out
+
+
 def fetch_binance_klines(
     symbol: str,
     interval: str,
@@ -217,59 +348,96 @@ def fetch_binance_klines(
     start_ms: Optional[int] = None,
     end_ms: Optional[int] = None,
 ) -> List[Dict[str, float]]:
-    """Fetch paginated Binance USDT-M perp klines, with automatic data-api.binance.vision fallback on HTTP 451."""
+    """Fetch paginated Binance USDT-M perp klines, with automatic Vision / OKX / Hyperliquid failover."""
     bsym = _binance_symbol(symbol)
+    base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
     orig_start, orig_end = start_ms, end_ms
     out: List[Dict[str, float]] = []
-    cur_start, cur_end = start_ms, end_ms
-    rem = limit
-    use_vision = _is_fapi_geo_blocked()
-    while rem > 0:
-        batch = min(1000, rem)
-        if not use_vision:
-            q = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval={interval}&limit={batch}"
-        else:
-            vsym = _binance_vision_symbol(bsym)
-            q = f"https://data-api.binance.vision/api/v3/klines?symbol={vsym}&interval={interval}&limit={batch}"
-        if cur_start is not None and cur_end is None:
-            q += f"&startTime={cur_start}"
-        if cur_end is not None:
-            q += f"&endTime={cur_end}"
+
+    if base_u in _NON_BINANCE_PERP_BASES:
         try:
-            rows = _http_get_json(q)
-        except urllib.error.HTTPError as herr:
-            if not use_vision and herr.code in (451, 403):
-                _mark_fapi_geo_blocked()
-                use_vision = True
-                continue
-            raise
-        if not rows:
-            break
-        scale = 0.001 if (use_vision and bsym.startswith("1000") and not _binance_vision_symbol(bsym).startswith("1000")) else 1.0
-        inv_scale = 1.0 / scale
-        parsed = [
-            {
-                "ts": int(r[0]) // 1000,
-                "o": float(r[1]) * inv_scale,
-                "h": float(r[2]) * inv_scale,
-                "l": float(r[3]) * inv_scale,
-                "c": float(r[4]) * inv_scale,
-                "vol_base": float(r[5]) * scale,
-                "qvol": float(r[7]),
-                "taker_buy_qvol": float(r[10]),
-            }
-            for r in rows
-        ]
-        out = parsed + out if cur_end is not None else out + parsed
-        rem -= len(rows)
-        if len(rows) < batch:
-            break
-        if cur_end is not None:
-            cur_end = int(rows[0][0]) - 1
-            if cur_start is not None and cur_end < cur_start:
+            out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
+        except Exception:
+            out = []
+        if not out:
+            out = _fetch_okx_klines_fallback(bsym, interval, limit, start_ms=orig_start, end_ms=orig_end)
+        if not out:
+            raise RuntimeError(f"No live kline venue available for {symbol}")
+    else:
+        cur_start, cur_end = start_ms, end_ms
+        rem = limit
+        use_vision = _is_fapi_geo_blocked()
+        primary_err: Optional[Exception] = None
+        while rem > 0:
+            batch = min(1000, rem)
+            if not use_vision:
+                q = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval={interval}&limit={batch}"
+            else:
+                vsym = _binance_vision_symbol(bsym)
+                q = f"https://data-api.binance.vision/api/v3/klines?symbol={vsym}&interval={interval}&limit={batch}"
+            if cur_start is not None and cur_end is None:
+                q += f"&startTime={cur_start}"
+            if cur_end is not None:
+                q += f"&endTime={cur_end}"
+            try:
+                rows = _http_get_json(q)
+            except urllib.error.HTTPError as herr:
+                if not use_vision and herr.code in (400, 403, 418, 429, 451):
+                    if herr.code in (451, 403):
+                        _mark_fapi_geo_blocked()
+                    use_vision = True
+                    continue
+                primary_err = herr
                 break
-        else:
-            cur_start = int(rows[-1][0]) + 1
+            except Exception as exc:
+                if not use_vision:
+                    use_vision = True
+                    continue
+                primary_err = exc
+                break
+            if not rows:
+                break
+            scale = 0.001 if (use_vision and bsym.startswith("1000") and not _binance_vision_symbol(bsym).startswith("1000")) else 1.0
+            inv_scale = 1.0 / scale
+            parsed = [
+                {
+                    "ts": int(r[0]) // 1000,
+                    "o": float(r[1]) * inv_scale,
+                    "h": float(r[2]) * inv_scale,
+                    "l": float(r[3]) * inv_scale,
+                    "c": float(r[4]) * inv_scale,
+                    "vol_base": float(r[5]) * scale,
+                    "qvol": float(r[7]),
+                    "taker_buy_qvol": float(r[10]),
+                }
+                for r in rows
+            ]
+            out = parsed + out if cur_end is not None else out + parsed
+            rem -= len(rows)
+            if len(rows) < batch:
+                break
+            if cur_end is not None:
+                cur_end = int(rows[0][0]) - 1
+                if cur_start is not None and cur_end < cur_start:
+                    break
+            else:
+                cur_start = int(rows[-1][0]) + 1
+
+        if not out:
+            try:
+                out = _fetch_okx_klines_fallback(bsym, interval, limit, start_ms=orig_start, end_ms=orig_end)
+            except Exception:
+                out = []
+        if not out and _http_get_json.__module__ == __name__:
+            try:
+                out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
+            except Exception:
+                out = []
+        if not out:
+            if primary_err is not None:
+                raise primary_err
+            return []
+
     by_ts = {c["ts"]: c for c in out}
     keys = sorted(by_ts.keys())
     if orig_start is not None:
@@ -443,13 +611,21 @@ def _resolve_window_bounds(win_k: str, bar_min: int, bsym: str) -> Tuple[int, in
         start_ms = int(ytd0.timestamp() * 1000)
         bars = max(48, int(round((end_ms - start_ms) / bar_ms)) + 1)
     elif win_k == "all":
-        pq_m = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_metrics_5m_full.parquet")
-        pq_k = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_klines_1m.parquet")
+        from historical_data.paths import klines_path, metrics_full_path, orderflow_tf_path
+
+        base_fp = Path(HIST_FOOTPRINT_DIR)
+        pq_tf = str(orderflow_tf_path(bsym, "1H", base_dir=base_fp))
+        pq_m = str(metrics_full_path(bsym, base_dir=base_fp))
+        pq_k = str(klines_path(bsym, "1M", base_dir=base_fp))
         earliest_sec = int(now_dt.timestamp()) - 365 * 86400
         try:
             import duckdb
             con = duckdb.connect()
-            if os.path.exists(pq_m):
+            if os.path.exists(pq_tf):
+                mn = con.execute(f'SELECT MIN(ts) FROM "{pq_tf}"').fetchone()[0]
+                if mn:
+                    earliest_sec = int(mn)
+            elif os.path.exists(pq_m):
                 mn = con.execute(f'SELECT MIN(ts) FROM "{pq_m}"').fetchone()[0]
                 if mn:
                     earliest_sec = int(mn)
@@ -478,10 +654,11 @@ def load_hybrid_klines_and_oi(
     include_live_stats: bool = True,
 ) -> Tuple[List[Dict[str, float]], Dict[int, float], Dict[str, Any]]:
     """
-    Seamlessly stitch local 5-year Binance Footprint parquets (1m klines + 5m exact OI)
-    with live Binance Futures REST API (or MT5+CME+HL live FX adapters when `is_fx_symbol`).
+    Seamlessly stitch local 5-year Binance Footprint parquets (canonical orderflow_tf_path,
+    1m klines + 5m exact OI) with live Binance Futures REST API (or MT5+CME+HL live FX adapters).
     Returns (candles, oi_series, source_meta).
     """
+    from historical_data.paths import klines_path, metrics_full_path, metrics_tail_path, orderflow_tf_path
     from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol, load_fx_klines_and_context
     if is_fx_symbol(sym):
         return load_fx_klines_and_context(sym, tf_k, win_k)
@@ -493,8 +670,11 @@ def load_hybrid_klines_and_oi(
     start_sec = start_ms // 1000
     end_sec = end_ms // 1000
 
-    pq_k = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_klines_1m.parquet")
-    pq_m = os.path.join(HIST_FOOTPRINT_DIR, f"{bsym}_metrics_5m_full.parquet")
+    base_fp = Path(HIST_FOOTPRINT_DIR)
+    pq_tf = str(orderflow_tf_path(bsym, tf_k, base_dir=base_fp)) if tf_k in ("5m", "15m", "1h", "2h", "4h") else ""
+    pq_k = str(klines_path(bsym, "1M", base_dir=base_fp))
+    pq_m = str(metrics_full_path(bsym, base_dir=base_fp))
+    pq_mt = str(metrics_tail_path(bsym, base_dir=base_fp))
 
     by_ts: Dict[int, Dict[str, float]] = {}
     oi_map: Dict[int, float] = {}
@@ -503,13 +683,56 @@ def load_hybrid_klines_and_oi(
     pq_k_max_sec = None
     pq_oi_max_sec = None
 
-    # 1. Read local historical 1m klines & 5m metrics when window reaches before REST tail or > 1000 bars
-    if os.path.exists(pq_k) or os.path.exists(pq_m):
+    # 1. Read canonical orderflow_tf_path first (ultra-fast pre-aggregated OHLCV + OI + orderflow),
+    # falling back to raw 1m klines & 5m metrics parquets.
+    if (pq_tf and os.path.exists(pq_tf)) or os.path.exists(pq_k) or os.path.exists(pq_m) or os.path.exists(pq_mt):
         try:
             import duckdb
             con = duckdb.connect()
             try:
-                if os.path.exists(pq_k):
+                if pq_tf and os.path.exists(pq_tf):
+                    cols_set = {str(r[0]) for r in con.execute(f'DESCRIBE SELECT * FROM "{pq_tf}"').fetchall()}
+                    if {"ts", "o", "h", "l", "c", "v"}.issubset(cols_set):
+                        bv_expr = "bv" if "bv" in cols_set else "0.5 * v"
+                        oi_expr = "oi_coin" if "oi_coin" in cols_set else "NULL"
+                        rows_tf = con.execute(
+                            f"""
+                            SELECT
+                                CAST(ts AS BIGINT) AS ts,
+                                o, h, l, c, v,
+                                {bv_expr} AS bv,
+                                {oi_expr} AS oi_c
+                            FROM "{pq_tf}"
+                            WHERE ts >= ? AND ts <= ?
+                            ORDER BY ts ASC
+                            """,
+                            [start_sec, end_sec],
+                        ).fetchall()
+                        for ts_v, o_v, h_v, l_v, c_v, v_v, bv_v, oi_v in rows_tf:
+                            ts_i = int(ts_v)
+                            mid_px = 0.25 * (float(o_v) + float(h_v) + float(l_v) + float(c_v))
+                            vb_f = float(v_v or 0.0)
+                            bv_f = float(bv_v or 0.0)
+                            by_ts[ts_i] = {
+                                "ts": ts_i,
+                                "o": float(o_v),
+                                "h": float(h_v),
+                                "l": float(l_v),
+                                "c": float(c_v),
+                                "vol_base": vb_f,
+                                "qvol": vb_f * mid_px,
+                                "taker_buy_qvol": bv_f * mid_px,
+                            }
+                            if oi_v is not None and float(oi_v) > 0:
+                                oi_map[ts_i] = float(oi_v)
+                        if rows_tf:
+                            used_pq_k = True
+                            pq_k_max_sec = max(by_ts.keys())
+                            if oi_map:
+                                used_pq_oi = True
+                                pq_oi_max_sec = max(oi_map.keys())
+
+                if not used_pq_k and os.path.exists(pq_k):
                     rows = con.execute(
                         f"""
                         SELECT
@@ -544,24 +767,25 @@ def load_hybrid_klines_and_oi(
                         used_pq_k = True
                         pq_k_max_sec = max(by_ts.keys())
 
-                if os.path.exists(pq_m):
-                    rows_oi = con.execute(
-                        f"""
-                        SELECT
-                            CAST(FLOOR(ts / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
-                            FIRST(oi_coin ORDER BY ts) AS oi_coin
-                        FROM "{pq_m}"
-                        WHERE ts >= ? AND ts <= ? AND oi_coin IS NOT NULL AND oi_coin > 0
-                        GROUP BY 1
-                        ORDER BY 1
-                        """,
-                        [start_sec - bar_sec, end_sec + bar_sec],
-                    ).fetchall()
-                    for bts, oi_val in rows_oi:
-                        oi_map[int(bts)] = float(oi_val)
-                    if rows_oi:
-                        used_pq_oi = True
-                        pq_oi_max_sec = max(oi_map.keys())
+                for mp_path in (pq_m, pq_mt):
+                    if os.path.exists(mp_path):
+                        rows_oi = con.execute(
+                            f"""
+                            SELECT
+                                CAST(FLOOR(ts / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
+                                FIRST(oi_coin ORDER BY ts) AS oi_coin
+                            FROM "{mp_path}"
+                            WHERE ts >= ? AND ts <= ? AND oi_coin IS NOT NULL AND oi_coin > 0
+                            GROUP BY 1
+                            ORDER BY 1
+                            """,
+                            [start_sec - bar_sec, end_sec + bar_sec],
+                        ).fetchall()
+                        for bts, oi_val in rows_oi:
+                            oi_map[int(bts)] = float(oi_val)
+                        if rows_oi:
+                            used_pq_oi = True
+                            pq_oi_max_sec = max(oi_map.keys())
             finally:
                 con.close()
         except Exception:
@@ -2682,7 +2906,7 @@ def build_spike_feed_payload(
     sym: str,
     trend_candles: Optional[List[Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
-    """Build lightweight 15m liq + 4h close feed for background multi-market spike scanning."""
+    """Build lightweight 15m liq + 1h HTF EMA89/233 close feed for background multi-market spike scanning."""
     from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
 
     if is_fx_symbol(sym):
@@ -2692,15 +2916,22 @@ def build_spike_feed_payload(
     trend_reason: Optional[str] = None
     if trend_candles is None:
         try:
-            kl4 = fetch_binance_klines(sym, "4h", 300)
+            kl1 = fetch_binance_klines(sym, "1h", 320)
         except Exception:
-            kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
-            if meta4.get("stale"):
+            kl1, _oi1, meta1 = load_hybrid_klines_and_oi(sym, "1h", "30d", include_live_stats=False)
+            if meta1.get("stale"):
                 trend_stale = True
-                trend_reason = meta4.get("reason")
+                trend_reason = meta1.get("reason")
         trend_candles = [
-            {"time": int(c["ts"]), "close": float(c["c"])}
-            for c in kl4
+            {
+                "time": int(c["ts"]),
+                "open": float(c.get("o") or c["c"]),
+                "high": float(c.get("h") or c["c"]),
+                "low": float(c.get("l") or c["c"]),
+                "close": float(c["c"]),
+                "qvol": float(c.get("qvol") or 0.0),
+            }
+            for c in kl1
             if float(c.get("c") or 0.0) > 0.0
         ]
     out_spike: Dict[str, Any] = {

@@ -87,6 +87,7 @@ const PILL_META: Record<string, { buyBg: string; sellBg: string; buyTxt: string;
   sdiv: { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(255, 59, 107, 0.95)",  buyTxt: "Bull SDiv", sellTxt: "Bear SDiv" },
   lqr:  { buyBg: "rgba(34, 211, 238, 0.92)", sellBg: "rgba(244, 114, 182, 0.92)", buyTxt: "LQR",       sellTxt: "LQR" },
   krj:  { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(245, 158, 11, 0.95)",  buyTxt: "KRJ",       sellTxt: "KRJ" },
+  ofb:  { buyBg: "rgba(16, 185, 129, 0.95)", sellBg: "rgba(239, 68, 68, 0.95)",   buyTxt: "OFB",       sellTxt: "OFB" },
 };
 
 export interface HoverWallState {
@@ -1556,7 +1557,7 @@ export function mountLegendCharts(
     const cutoff = s.replayBarIdx >= 0 ? d.candles[s.replayBarIdx]?.time + chartBarSec : Infinity;
     if (s.showSignals && s.sigData?.signals) {
       for (const sig of s.sigData.signals as FpSignal[]) {
-        const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj";
+        const isPlanSig = sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" || sig.t === "ofb";
         const knownAt = isPlanSig ? bosConfirmedAt(sig, chartBarSec) : sig.causalConfirmTs ?? sig.ts;
         if (!enabled.has(sig.t) || !tsToIdx.has(sig.ts) || knownAt > cutoff) continue;
         if (!isPlanSig && visCount <= 135) continue;
@@ -1569,9 +1570,11 @@ export function mountLegendCharts(
             ? (isBuy ? "#22d3ee" : "#f472b6")
             : sig.t === "krj"
               ? "#f59e0b"
-              : !detailed ? undefined : sig.t === "fin"
-                ? (isBuy ? "#22d3ee" : "#a855f7")
-                : "#38bdf8";
+              : sig.t === "ofb"
+                ? (isBuy ? "#10b981" : "#ef4444")
+                : !detailed ? undefined : sig.t === "fin"
+                  ? (isBuy ? "#22d3ee" : "#a855f7")
+                  : "#38bdf8";
         const tfTag = sig.signalTf === "1h" ? "1H" : sig.signalTf === "15m" ? "15M" : "";
         const txt = isLqb
           ? detailed ? `${tfTag} BOS ${sig.grade || ""}`.trim() : sig.grade === "A+" ? "A+" : undefined
@@ -1579,9 +1582,11 @@ export function mountLegendCharts(
             ? detailed ? `${tfTag} LQR ${sig.grade || ""}`.trim() : "LQR"
             : sig.t === "krj"
               ? detailed ? `${tfTag} KRJ ${sig.grade || ""}`.trim() : "KRJ"
-              : sig.t === "fin"
-                ? (isBuy ? "0xB" : "0xT")
-                : sig.short;
+              : sig.t === "ofb"
+                ? detailed ? `${tfTag} OFB ${sig.grade || ""}`.trim() : "OFB"
+                : sig.t === "fin"
+                  ? (isBuy ? "0xB" : "0xT")
+                  : sig.short;
         markers.push({
           time: sig.ts, position: isBuy ? "belowBar" : "aboveBar",
           color: col,

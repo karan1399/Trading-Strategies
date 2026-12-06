@@ -200,38 +200,47 @@ def test_lqb_15m_along_trend_watch_then_confirm_and_zero_lookahead() -> None:
     assert sig_full["sl"] == pytest.approx(sig["sl"])
 
 
-def test_lqb_1h_against_trend_exhaustion_sell_and_parabolic_guard() -> None:
-    """Against-Trend (1H W=96): exhaustion short squeeze fade fires strictly on 1H BOS when climax+wick hold."""
-    candles = _make_baseline_series(120, base=2_000.0, drift_per_bar=0.8, step_sec=3600, qvol=120_000_000.0, syn_base=300_000.0)
-    # Use bar 105: +2.2SD short-squeeze exhaustion spike with prominent upper rejection wick (>= 0.20) & realistic 2.5x ATR range
+def test_lqb_1h_trend_aligned_sell_and_counter_trend_blocked() -> None:
+    """1H W=96 (`TREND_LIQ_1H`): counter-trend 1H sells against bullish EMA89>EMA233 are blocked; bear-rally squeeze rejections with EMA89<EMA233 fire."""
+    bull_candles = _make_baseline_series(120, base=2_000.0, drift_per_bar=0.8, step_sec=3600, qvol=120_000_000.0, syn_base=300_000.0)
+    c104_b = float(bull_candles[104]["close"])
+    bull_candles[105] = _make_candle(bull_candles[105]["time"], c104_b + 2.0, c104_b + 22.0, c104_b + 1.0, c104_b + 7.0, qvol=650_000_000.0, syn_l=100_000.0, syn_s=45_000_000.0)
+    bull_candles[106] = _make_candle(bull_candles[106]["time"], c104_b + 7.0, c104_b + 8.0, c104_b - 5.0, c104_b - 2.0, qvol=220_000_000.0)
+    bull_candles[107] = _make_candle(bull_candles[107]["time"], c104_b - 2.0, c104_b, c104_b - 8.0, c104_b - 4.0, qvol=90_000_000.0)
+    res_counter = scan_bos_only("ETH", bull_candles[:108], bar_minutes=60)
+    assert not any(s["t"] == "lqb" and s["side"] == "sell" for s in res_counter["signals"])
+
+    # Bearish 1H EMA89 < 1H EMA233 regime: short-squeeze rally rejection + bearish BOS below spike low fires TREND_LIQ_1H sell
+    candles = _make_baseline_series(120, base=2_200.0, drift_per_bar=-1.2, step_sec=3600, qvol=120_000_000.0, syn_base=300_000.0)
     c104 = float(candles[104]["close"])
     candles[105] = _make_candle(
         ts=candles[105]["time"],
         o=c104 + 2.0,
-        h=c104 + 22.0,   # wick = 15 / 21 = 0.71 >= 0.20; risk ~ 21 + 0.85*ATR(~8) ~ 28 <= 3.5*ATR
+        h=c104 + 22.0,
         l=c104 + 1.0,
         c=c104 + 7.0,
         qvol=650_000_000.0,
         syn_l=100_000.0,
         syn_s=45_000_000.0,
     )
-    # Bar 106 (closed): bearish 1H BOS close below bar 105 low (c104 + 1.0)
     candles[106] = _make_candle(candles[106]["time"], c104 + 7.0, c104 + 8.0, c104 - 5.0, c104 - 2.0, qvol=220_000_000.0)
     candles[107] = _make_candle(candles[107]["time"], c104 - 2.0, c104, c104 - 8.0, c104 - 4.0, qvol=90_000_000.0)
 
     res = scan_bos_only("ETH", candles[:108], bar_minutes=60)
     sig = next(s for s in res["signals"] if s["t"] == "lqb" and s["i"] == 106)
     assert sig["side"] == "sell"
-    assert sig["setupMode"] == "COUNTER_1H"
+    assert sig["setupMode"] == "TREND_LIQ_1H"
     assert sig["signalTf"] == "1h"
     assert sig["zWindow"] == 96
+    assert sig["ema89Aligned"] is True
+    assert sig["htfAligned"] is True
     assert sig["grade"] in ("A+", "A")
     assert sig["sl"] > sig["retestEntry"] > sig["tp2r"]
 
 
-def test_lqb_1h_counter_mapped_to_15m_and_cascade_invalidation() -> None:
-    """Verified Dual-TF composition: 1H counter signal anchors onto closing 15m candle and cascade invalidation aborts cleanly."""
-    h1_candles = _make_baseline_series(120, base=2_000.0, drift_per_bar=0.8, step_sec=3600, qvol=120_000_000.0, syn_base=300_000.0)
+def test_lqb_1h_trend_mapped_to_15m_and_cascade_invalidation() -> None:
+    """Verified Dual-TF composition: 1H TREND_LIQ_1H signal anchors onto closing 15m candle and cascade invalidation aborts cleanly."""
+    h1_candles = _make_baseline_series(120, base=2_200.0, drift_per_bar=-1.2, step_sec=3600, qvol=120_000_000.0, syn_base=300_000.0)
     c104 = float(h1_candles[104]["close"])
     h1_candles[105] = _make_candle(h1_candles[105]["time"], c104 + 2.0, c104 + 22.0, c104 + 1.0, c104 + 7.0, qvol=650_000_000.0, syn_l=100_000.0, syn_s=45_000_000.0)
     h1_candles[106] = _make_candle(h1_candles[106]["time"], c104 + 7.0, c104 + 8.0, c104 - 5.0, c104 - 2.0, qvol=220_000_000.0)
@@ -243,16 +252,16 @@ def test_lqb_1h_counter_mapped_to_15m_and_cascade_invalidation() -> None:
         b["time"] = t_start_15m + idx * 900
 
     res = scan_bos_only("ETH", m15_bars, bar_minutes=15, h1_candles=h1_candles[:109])
-    counter_sigs = [s for s in res["signals"] if s["t"] == "lqb" and s.get("setupMode") == "COUNTER_1H"]
-    assert len(counter_sigs) >= 1
-    cs = counter_sigs[0]
+    htf_sigs = [s for s in res["signals"] if s["t"] == "lqb" and s.get("setupMode") == "TREND_LIQ_1H"]
+    assert len(htf_sigs) >= 1
+    cs = htf_sigs[0]
     assert cs["signalTf"] == "1h"
     # 1H bar at h1_candles[106]["time"] closes at +2700s 15m bar
     assert cs["ts"] == int(h1_candles[106]["time"]) + 2700
     assert cs["causalConfirmTs"] == int(h1_candles[106]["time"]) + 3600
 
-    # Now test cascade invalidation on 1H counter BUY (price keeps crashing past inv_lvl -> ZERO signals, ZERO watches)
-    h1_inv = _make_baseline_series(115, base=50_000.0, drift_per_bar=-40.0, step_sec=3600, qvol=200_000_000.0, syn_base=500_000.0)
+    # Now test cascade invalidation on 1H trend BUY (price crashes past inv_lvl -> ZERO signals, ZERO watches)
+    h1_inv = _make_baseline_series(115, base=50_000.0, drift_per_bar=40.0, step_sec=3600, qvol=200_000_000.0, syn_base=500_000.0)
     base_i = float(h1_inv[109]["close"])
     h1_inv[110] = _make_candle(h1_inv[110]["time"], base_i, base_i + 150.0, base_i - 1_500.0, base_i - 500.0, qvol=1.4e9, syn_l=240_000_000.0, syn_s=100_000.0)
     h1_inv[111] = _make_candle(h1_inv[111]["time"], base_i - 500.0, base_i - 400.0, base_i - 2_800.0, base_i - 2_700.0, qvol=9e8, syn_l=3_000_000.0, syn_s=100_000.0)
@@ -263,20 +272,17 @@ def test_lqb_1h_counter_mapped_to_15m_and_cascade_invalidation() -> None:
 
 
 def test_lqb_multi_wave_cascade_not_masked_on_w96() -> None:
-    """Follow-up capitulation ($180M vs $1.8M median) MUST still arm a 1H watch even when an earlier $450M cascade inflated raw std96."""
-    h1_candles = _make_baseline_series(120, base=50_200.0, drift_per_bar=-35.0, step_sec=3600, qvol=180_000_000.0, syn_base=1_800_000.0)
-    # Huge prior cascade at bar 104
+    """Follow-up pullback washout ($180M vs $1.8M median) in a bullish 1H EMA89>EMA233 trend MUST still arm a 1H watch after a $450M wave."""
+    h1_candles = _make_baseline_series(120, base=50_200.0, drift_per_bar=45.0, step_sec=3600, qvol=180_000_000.0, syn_base=1_800_000.0)
     b104 = float(h1_candles[103]["close"])
     h1_candles[104] = _make_candle(h1_candles[104]["time"], b104, b104 + 100.0, b104 - 1_100.0, b104 - 800.0, qvol=1.5e9, syn_l=450_000_000.0, syn_s=200_000.0)
-    # Second-wave capitulation washout at bar 112 with prominent lower wick (>= 0.25), volume surge, & <= -2SD VWAP
-    # Put bar 112 inside same UTC day cleanly (bar 96 == day 4 start)
     b112 = float(h1_candles[111]["close"])
     h1_candles[112] = _make_candle(
         h1_candles[112]["time"],
         o=b112 - 200.0,
         h=b112 - 120.0,
         l=b112 - 1_650.0,
-        c=b112 - 350.0,  # large lower rejection wick (1300 / 1530 = 0.85 >= 0.25)
+        c=b112 - 350.0,
         qvol=950_000_000.0,
         syn_l=180_000_000.0,
         syn_s=300_000.0,
@@ -286,10 +292,39 @@ def test_lqb_multi_wave_cascade_not_masked_on_w96() -> None:
 
     res = scan_bos_only("BTC", h1_candles[:115], bar_minutes=60)
     assert len(res["activeBosWatches"]) >= 1
-    w = res["activeBosWatches"][0]
-    assert w["setupMode"] == "COUNTER_1H"
+    w = next(x for x in res["activeBosWatches"] if x["t"] == "lqb")
+    assert w["setupMode"] == "TREND_LIQ_1H"
     assert w["side"] == "buy"
     assert w["watchLevel"] == pytest.approx(b112 - 120.0)
+
+
+def test_ofb_1h_orderflow_donchian_breakout_and_ema_stack_gate() -> None:
+    """OFB_DON48_1H: 48H Donchian expansion + 1.35x Vol + |CLV|>=0.45 fires when 1H EMA89 & EMA233 align, and blocks counter-trend."""
+    bull = _make_baseline_series(120, base=2_000.0, drift_per_bar=1.2, step_sec=3600, qvol=100_000_000.0, syn_base=200_000.0)
+    don_hi = max(float(c["high"]) for c in bull[60:108])
+    bull[108] = _make_candle(
+        bull[108]["time"],
+        o=don_hi - 3.0,
+        h=don_hi + 18.0,
+        l=don_hi - 5.0,
+        c=don_hi + 16.0,  # CLV = +0.826 >= 0.45, closes above 48H Donchian high
+        qvol=220_000_000.0,
+    )
+    bull[108]["takerBuyQvol"] = 145_000_000.0  # positive initiative delta
+    res_bull = scan_bos_only("SOL", bull[:110], bar_minutes=60)
+    ofb_buy = [s for s in res_bull["signals"] if s["t"] == "ofb"]
+    assert len(ofb_buy) >= 1
+    assert ofb_buy[-1]["side"] == "buy"
+    assert ofb_buy[-1]["setupMode"] == "OFB_DON48_1H"
+    assert ofb_buy[-1]["trailRule"] == "5.5x 1H ATR Chand"
+    assert ofb_buy[-1]["sl"] < ofb_buy[-1]["retestEntry"]
+
+    # Counter-trend breakdown on bullish EMA89>EMA233 must NOT emit a short OFB signal
+    don_lo = min(float(c["low"]) for c in bull[60:108])
+    bull[108] = _make_candle(bull[108]["time"], don_lo + 4.0, don_lo + 6.0, don_lo - 20.0, don_lo - 18.0, qvol=250_000_000.0)
+    bull[108]["takerBuyQvol"] = 60_000_000.0
+    res_counter = scan_bos_only("SOL", bull[:110], bar_minutes=60)
+    assert not any(s["t"] == "ofb" and s["side"] == "sell" for s in res_counter["signals"])
 
 
 def test_build_spike_feed_payload_emits_liq_source_and_rejects_fx(monkeypatch: pytest.MonkeyPatch) -> None:

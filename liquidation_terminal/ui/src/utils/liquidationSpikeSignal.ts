@@ -1,7 +1,8 @@
 export const SPIKE_BAR_SECONDS = 15 * 60;
-export const TREND_BAR_SECONDS = 4 * 60 * 60;
+export const TREND_BAR_SECONDS = 60 * 60;
 export const SPIKE_LOOKBACK = 96;
 export const CONFIRMATION_BARS = 6;
+export const TREND_FAST_EMA_PERIOD = 89;
 export const TREND_EMA_PERIOD = 233;
 
 // Confluence-gated entry (validated OOS on the 4h footprint cache: the raw
@@ -15,7 +16,11 @@ export const VWZ_GATE = 1.0;        // |VWZ48| threshold for value/extension
 
 export interface PriceCandle {
   time: number;
+  open?: number;
+  high?: number;
+  low?: number;
   close: number;
+  qvol?: number;
 }
 
 export interface LiquidationCandle extends PriceCandle {
@@ -75,6 +80,7 @@ export interface TradeSpikeSignal extends LiquidationSpike {
   confirmClose: number;
   trendCloseAt: number;
   trendClose: number;
+  ema89: number;
   ema233: number;
   /** Number of order-flow confirmations that passed (0..3). */
   confluenceCount: number;
@@ -94,21 +100,30 @@ function percentile(sorted: number[], fraction: number) {
   return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower);
 }
 
-function ema233Series(candles: readonly PriceCandle[], cutoff: number) {
-  const trend: { closeAt: number; close: number; ema: number }[] = [];
+function emaTrendSeries(candles: readonly PriceCandle[], cutoff: number) {
+  const trend: { closeAt: number; close: number; ema89: number; ema: number }[] = [];
   let count = 0;
-  let seed = 0;
+  let seed89 = 0;
+  let seed233 = 0;
+  let ema89 = 0;
   let ema = 0;
   for (const candle of candles) {
     const closeAt = candle.time + TREND_BAR_SECONDS;
     if (closeAt > cutoff) break;
     if (!Number.isFinite(candle.close) || candle.close <= 0) continue;
     count++;
-    if (count <= TREND_EMA_PERIOD) seed += candle.close;
+    if (count <= TREND_FAST_EMA_PERIOD) seed89 += candle.close;
+    if (count >= TREND_FAST_EMA_PERIOD) {
+      ema89 = count === TREND_FAST_EMA_PERIOD
+        ? seed89 / TREND_FAST_EMA_PERIOD
+        : ema89 + (candle.close - ema89) * (2 / (TREND_FAST_EMA_PERIOD + 1));
+    }
+    if (count <= TREND_EMA_PERIOD) seed233 += candle.close;
     if (count < TREND_EMA_PERIOD) continue;
-    ema = count === TREND_EMA_PERIOD ? seed / TREND_EMA_PERIOD :
-      ema + (candle.close - ema) * (2 / (TREND_EMA_PERIOD + 1));
-    trend.push({ closeAt, close: candle.close, ema });
+    ema = count === TREND_EMA_PERIOD
+      ? seed233 / TREND_EMA_PERIOD
+      : ema + (candle.close - ema) * (2 / (TREND_EMA_PERIOD + 1));
+    trend.push({ closeAt, close: candle.close, ema89, ema });
   }
   return trend;
 }
@@ -168,12 +183,12 @@ function tierFor(confluenceCount: number, hasFeatures: boolean, liquidationUsd: 
 export function scanLiquidationSpikeSignals(
   sym: string,
   candles: readonly LiquidationCandle[],
-  fourHourCandles: readonly PriceCandle[],
+  oneHourCandles: readonly PriceCandle[],
   cutoff: number,
 ) {
   const signals: TradeSpikeSignal[] = [];
   const watches: Partial<Record<SpikeSide, LiquidationSpike & { _conf: ConfluenceKey[]; _hasFeat: boolean }>> = {};
-  const trend = ema233Series(fourHourCandles, cutoff);
+  const trend = emaTrendSeries(oneHourCandles, cutoff);
   let trendIndex = -1;
   let lastClosedAt: number | null = null;
   let eligibleBars = 0;
@@ -198,13 +213,17 @@ export function scanLiquidationSpikeSignals(
       const barsAgo = (bar.time - watch.spikeAt) / SPIKE_BAR_SECONDS;
       const broke = short ? bar.close < watch.spikeLow : bar.close > watch.spikeHigh;
       const invalidated = short ? bar.close > watch.spikeHigh : bar.close < watch.spikeLow;
-      const aligned = hasFreshTrend && (short ? htf.close < htf.ema : htf.close > htf.ema);
+      const aligned = hasFreshTrend && (
+        short
+          ? (htf.close < htf.ema89 && htf.ema89 <= htf.ema * 1.0001)
+          : (htf.close > htf.ema89 && htf.ema89 >= htf.ema * 0.9999)
+      );
       if (barsAgo <= CONFIRMATION_BARS && broke && aligned) {
         const { conviction, tier } = tierFor(watch._conf.length, watch._hasFeat, watch.liquidationUsd, watch.thresholdUsd);
         signals.push({
           ...watch, id: `${sym}:${side}:${watch.spikeAt}`,
           confirmBarAt: bar.time, confirmedAt: confirmAt, confirmClose: bar.close,
-          trendCloseAt: htf.closeAt, trendClose: htf.close, ema233: htf.ema,
+          trendCloseAt: htf.closeAt, trendClose: htf.close, ema89: htf.ema89, ema233: htf.ema,
           confluenceCount: watch._conf.length, confluence: watch._conf, conviction, tier,
         } as TradeSpikeSignal);
       }

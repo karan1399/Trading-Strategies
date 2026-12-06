@@ -166,7 +166,7 @@ test('order-flow views and tape filters are usable; unavailable APIs remain expl
   await sound.click();
   await expect(sound).toHaveAttribute('aria-checked', old === 'true' ? 'false' : 'true');
   await page.getByRole('button', { name: 'Strategy rules' }).click();
-  await expect(page.locator('.trade-signals-panel')).toContainText('4H EMA 233');
+  await expect(page.locator('.trade-signals-panel')).toContainText('1H EMA 89 & 1H EMA 233');
 });
 
 test('each analytics drawer opens, including explicit quant-unavailable state', async ({ page }) => {
