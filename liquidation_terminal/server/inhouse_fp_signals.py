@@ -290,6 +290,48 @@ def _ema(arr: List[float], span: int) -> List[float]:
     return out
 
 
+_ORIG_URLLIB_URLOPEN = urllib.request.urlopen
+_FP_HTTP_TLS = threading.local()
+
+
+def _fp_get_session():
+    sess = getattr(_FP_HTTP_TLS, "session", None)
+    if sess is None:
+        try:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.headers.update({"User-Agent": "TradingStrategies-InHouseFP/1.0"})
+            _FP_HTTP_TLS.session = sess
+        except Exception:
+            sess = False
+            _FP_HTTP_TLS.session = False
+    return sess if sess else None
+
+
+def _fp_http_get_json(url: str, timeout: float = 5.0) -> Any:
+    """Fetch JSON using Keep-Alive pooled requests.Session, while respecting monkeypatched urllib.request.urlopen."""
+    if urllib.request.urlopen is not _ORIG_URLLIB_URLOPEN:
+        req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    sess = _fp_get_session()
+    if sess is None:
+        req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    resp = sess.get(url, timeout=timeout)
+    if resp.status_code >= 400:
+        raise urllib.error.HTTPError(url, resp.status_code, resp.reason or "", resp.headers, None)
+    return resp.json()
+
+
+_PQ_FP_CACHE: Dict[Tuple[str, int, int, int, float, float], Tuple[float, Dict[int, Dict[float, Tuple[float, float]]], Dict[int, Tuple[float, float]], int]] = {}
+_PQ_FP_LOCK = threading.Lock()
 _LIVE_FP_CACHE: Dict[Tuple[str, int, float], Dict[str, Any]] = {}
 _LIVE_FP_LOCK = threading.Lock()
 _LIVE_FP_KEY_LOCKS: Dict[Tuple[str, int, float], threading.Lock] = {}
@@ -332,7 +374,7 @@ def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: in
     now_s = time.time()
     with _LIVE_1M_LOCK:
         cached = _LIVE_1M_KLINE_CACHE.get(bsym)
-    if cached and (now_s - cached[0]) < 45.0:
+    if cached and (now_s - cached[0]) < 60.0:
         rows = cached[1]
         if rows and rows[0][0] * 1000 <= start_ms + 120000 and rows[-1][0] * 1000 >= end_ms - 180000:
             return rows
@@ -349,9 +391,7 @@ def _fetch_live_1m_klines(bsym: str, start_ms: int, end_ms: int, max_batches: in
             vsym = _fp_vision_symbol(bsym)
             url = f"https://data-api.binance.vision/api/v3/klines?symbol={vsym}&interval=1m&endTime={cur_end}&limit=1000"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
+            raw = _fp_http_get_json(url, timeout=6.0)
         except urllib.error.HTTPError as herr:
             if not use_vision and herr.code in (451, 403):
                 _mark_fp_fapi_geo_blocked()
@@ -470,9 +510,7 @@ def _fetch_live_agg_trades(
         for _ in range(min(4, max_batches)):
             url = _agg_url(cur_id)
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
-                with urllib.request.urlopen(req, timeout=4.5) as resp:
-                    rows = json.loads(resp.read().decode("utf-8"))
+                rows = _fp_http_get_json(url, timeout=4.5)
             except urllib.error.HTTPError as herr:
                 if not use_vision and herr.code in (451, 403):
                     _mark_fp_fapi_geo_blocked()
@@ -499,9 +537,7 @@ def _fetch_live_agg_trades(
     for _ in range(max_batches):
         url = _agg_url(from_id)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                rows = json.loads(resp.read().decode("utf-8"))
+            rows = _fp_http_get_json(url, timeout=5.0)
         except urllib.error.HTTPError as herr:
             if not use_vision and herr.code in (451, 403):
                 _mark_fp_fapi_geo_blocked()
@@ -552,66 +588,87 @@ def _load_parquet_fp_buckets_ex(
 
     if os.path.exists(pq_path):
         try:
-            import duckdb
+            pq_mtime = round(os.path.getmtime(pq_path), 3)
+            pq_ck = (pq_path, int(bar_sec), int(t_min), int(t_max), float(fp_tick), pq_mtime)
+            now_pq = time.time()
+            with _PQ_FP_LOCK:
+                pq_hit = _PQ_FP_CACHE.get(pq_ck)
+            if pq_hit and (now_pq - pq_hit[0]) < 120.0:
+                out = {k: dict(v) for k, v in pq_hit[1].items()}
+                intra_minmax = dict(pq_hit[2])
+                max_raw_1m_ts = pq_hit[3]
+                if out:
+                    src = "parquet+live-aggTrades"
+            else:
+                import duckdb
 
-            con = duckdb.connect()
-            try:
-                rows = con.execute(
-                    f"""
-                    SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
-                           CAST(FLOOR(price_bucket / {float(fp_tick)} + 0.5) AS BIGINT) * {float(fp_tick)} AS rpx,
-                           SUM(buy_qty) AS bq,
-                           SUM(sell_qty) AS sq
-                    FROM "{pq_path}"
-                    WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
-                    GROUP BY 1, 2
-                    ORDER BY 1 ASC, 2 ASC
-                    """
-                ).fetchall()
-                sub_d_rows = con.execute(
-                    f"""
-                    SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
-                           bar_1m,
-                           SUM(buy_qty - sell_qty) AS net_d
-                    FROM "{pq_path}"
-                    WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
-                    GROUP BY 1, 2
-                    ORDER BY 1 ASC, 2 ASC
-                    """
-                ).fetchall()
-            finally:
-                con.close()
-            for bts, rpx, bq, sq in rows:
-                bi = int(bts)
-                rp = bin_price_half_up(float(rpx), fp_tick)
-                d = out.setdefault(bi, {})
-                prev_b, prev_s = d.get(rp, (0.0, 0.0))
-                d[rp] = (prev_b + float(bq or 0.0), prev_s + float(sq or 0.0))
-            cur_b: Optional[int] = None
-            run_d = 0.0
-            mn_d = 0.0
-            mx_d = 0.0
-            for bts, b1m, net_d in sub_d_rows:
-                bi = int(bts)
-                b1i = int(b1m)
-                if b1i > max_raw_1m_ts:
-                    max_raw_1m_ts = b1i
-                if cur_b != bi:
-                    if cur_b is not None:
-                        intra_minmax[cur_b] = (mn_d, mx_d)
-                    cur_b = bi
-                    run_d = 0.0
-                    mn_d = 0.0
-                    mx_d = 0.0
-                run_d += float(net_d or 0.0)
-                if run_d < mn_d:
-                    mn_d = run_d
-                if run_d > mx_d:
-                    mx_d = run_d
-            if cur_b is not None:
-                intra_minmax[cur_b] = (mn_d, mx_d)
-            if out:
-                src = "parquet+live-aggTrades"
+                con = duckdb.connect()
+                try:
+                    rows = con.execute(
+                        f"""
+                        SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
+                               CAST(FLOOR(price_bucket / {float(fp_tick)} + 0.5) AS BIGINT) * {float(fp_tick)} AS rpx,
+                               SUM(buy_qty) AS bq,
+                               SUM(sell_qty) AS sq
+                        FROM "{pq_path}"
+                        WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
+                        GROUP BY 1, 2
+                        ORDER BY 1 ASC, 2 ASC
+                        """
+                    ).fetchall()
+                    sub_d_rows = con.execute(
+                        f"""
+                        SELECT (bar_1m // {int(bar_sec)}) * {int(bar_sec)} AS bts,
+                               bar_1m,
+                               SUM(buy_qty - sell_qty) AS net_d
+                        FROM "{pq_path}"
+                        WHERE bar_1m >= {int(t_min)} AND bar_1m < {int(t_max + bar_sec)}
+                        GROUP BY 1, 2
+                        ORDER BY 1 ASC, 2 ASC
+                        """
+                    ).fetchall()
+                finally:
+                    con.close()
+                for bts, rpx, bq, sq in rows:
+                    bi = int(bts)
+                    rp = bin_price_half_up(float(rpx), fp_tick)
+                    d = out.setdefault(bi, {})
+                    prev_b, prev_s = d.get(rp, (0.0, 0.0))
+                    d[rp] = (prev_b + float(bq or 0.0), prev_s + float(sq or 0.0))
+                cur_b: Optional[int] = None
+                run_d = 0.0
+                mn_d = 0.0
+                mx_d = 0.0
+                for bts, b1m, net_d in sub_d_rows:
+                    bi = int(bts)
+                    b1i = int(b1m)
+                    if b1i > max_raw_1m_ts:
+                        max_raw_1m_ts = b1i
+                    if cur_b != bi:
+                        if cur_b is not None:
+                            intra_minmax[cur_b] = (mn_d, mx_d)
+                        cur_b = bi
+                        run_d = 0.0
+                        mn_d = 0.0
+                        mx_d = 0.0
+                    run_d += float(net_d or 0.0)
+                    if run_d < mn_d:
+                        mn_d = run_d
+                    if run_d > mx_d:
+                        mx_d = run_d
+                if cur_b is not None:
+                    intra_minmax[cur_b] = (mn_d, mx_d)
+                if out:
+                    src = "parquet+live-aggTrades"
+                with _PQ_FP_LOCK:
+                    if len(_PQ_FP_CACHE) >= 24:
+                        _PQ_FP_CACHE.pop(next(iter(_PQ_FP_CACHE)))
+                    _PQ_FP_CACHE[pq_ck] = (
+                        now_pq,
+                        {k: dict(v) for k, v in out.items()},
+                        dict(intra_minmax),
+                        max_raw_1m_ts,
+                    )
         except Exception:
             pass
 
@@ -695,11 +752,11 @@ def _load_parquet_fp_buckets_ex(
                     cached_entry["last_agg_id"] = last_agg_id
                     cached_entry["last_trade_ts_ms"] = last_trade_ts_ms
             else:
-                trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_ms + 2000, max_batches=14)
+                trades = _fetch_live_agg_trades(bsym, gap_start_sec * 1000, now_ms + 2000, max_batches=6)
                 if trades:
                     tail_map = {}
                     run_state = {}
-                    truncated = len(trades) >= 13000 and int(trades[0]["T"]) > gap_start_sec * 1000 + 5000
+                    truncated = len(trades) >= 5400 and int(trades[0]["T"]) > gap_start_sec * 1000 + 5000
                     last_agg_id, last_trade_ts_ms = _ingest_trades_into_state(
                         trades, tail_map, run_state, drop_first_partial=truncated,
                     )
@@ -1025,6 +1082,11 @@ def _compute_utc_day_vwap_bands(candles: List[Dict[str, Any]]) -> Tuple[List[flo
     return vwap, z_low, z_high, atr14, sd
 
 
+def _bar_vwap_z(price: float, vwap_v: float, sd_v: float) -> float:
+    """UTC-day VWAP Z-score for `price`, returning 0.0 when SD is degenerate."""
+    return ((price - vwap_v) / sd_v) if (vwap_v > 0.0 and sd_v > 1e-12) else 0.0
+
+
 _BOS_METALS_COMMODITIES = frozenset({"XAU", "XAG", "XPT", "XPD", "CL", "COPPER", "UKO"})
 _BOS_DIP_PULLBACK_ASSETS = frozenset({"ADA", "AAVE", "BCH", "BNB", "DASH", "DOGE", "ETH", "NEAR", "XRP", "XLM", "VET"})
 _BOS_W = 96
@@ -1296,7 +1358,7 @@ def _scan_liq_spike_reclaim(
 
     long_z_signed = _rolling_liq_z_signed(long_liqs, last_closed_idx, w=_BOS_W)
     short_z_signed = _rolling_liq_z_signed(short_liqs, last_closed_idx, w=_BOS_W)
-    _, _, _, atr14, _ = _compute_utc_day_vwap_bands(candles)
+    vwap, _, _, atr14, vwap_sd = _compute_utc_day_vwap_bands(candles)
     eff_h1 = h1_candles if (h1_candles and len(h1_candles) >= 90) else _resample_to_1h(candles, 15)
     h1_e89, h1_e233 = _align_htf_emas(candles, bar_sec, eff_h1, 3600, min_bars_e233=90)
     h4_e89, h4_e233 = _align_htf_emas(candles, bar_sec, h4_candles, 14400, min_bars_e233=180)
@@ -1356,7 +1418,8 @@ def _scan_liq_spike_reclaim(
                 choch_formed = (lows[j] > lows[j - 1]) if is_long_reclaim else (highs[j] < highs[j - 1])
             seg_lo = min(lows[k + 1 : j + 1])
             seg_hi = max(highs[k + 1 : j + 1])
-            broke = (highs[j] >= spike_high) if is_long_reclaim else (lows[j] <= spike_low)
+            # BOS confirmation strictly requires a closed 15m candle beyond the spike extreme (never wick-only).
+            broke = (closes[j] > spike_high) if is_long_reclaim else (closes[j] < spike_low)
             htf_ok = _htf_above(j) if is_long_reclaim else _htf_below(j)
             if broke and choch_formed and htf_ok:
                 atr_j = max(atr14[j], highs[j] - lows[j], 1e-9)
@@ -1376,7 +1439,8 @@ def _scan_liq_spike_reclaim(
                     tp_2r = retest_entry - 2.0 * risk
                 if risk > 0 and risk <= 3.5 * atr_j:
                     grade = "A+" if liq_z >= 3.0 else ("A" if liq_z >= 2.5 else "B")
-                    prob = _bos_probability(grade, liq_z, 0.0, 0.0, ema_ok_at(j), htf_ok, "LQR_RECLAIM_15M")
+                    wz_j = _bar_vwap_z(closes[j], vwap[j], vwap_sd[j])
+                    prob = _bos_probability(grade, liq_z, wz_j, 0.0, ema_ok_at(j), htf_ok, "LQR_RECLAIM_15M")
                     resolved = True
                     dir_lbl = "Bullish Reclaim Long" if is_long_reclaim else "Bearish Reclaim Short"
                     liq_side_lbl = "Long" if is_long_reclaim else "Short"
@@ -1384,7 +1448,7 @@ def _scan_liq_spike_reclaim(
                     detail = (
                         f"15m {liq_side_lbl}-Liq ${liq_usd / 1e6:.2f}M (Z96={liq_z:.1f}) @ "
                         f"{datetime.fromtimestamp(times[k], tz=timezone.utc).strftime('%m-%d %H:%M')} -> "
-                        f"CHOCH + break {'high' if is_long_reclaim else 'low'} "
+                        f"CHOCH + 15m close {'above' if is_long_reclaim else 'below'} "
                         f"{_fmt_px_adaptive(break_level)} @ "
                         f"{datetime.fromtimestamp(times[j], tz=timezone.utc).strftime('%m-%d %H:%M')}. "
                         f"Retest {_fmt_px_adaptive(retest_entry)} | SL {_fmt_px_adaptive(sl)} | 2R {_fmt_px_adaptive(tp_2r)}"
@@ -1423,6 +1487,8 @@ def _scan_liq_spike_reclaim(
                             "ema89Aligned": ema_ok_at(j),
                             "htfAligned": htf_ok,
                             "htfEma233": round(float(h4_e233[j] if (h4_e233[j] is not None and h4_e233[j] > 0) else ema233[j]), 6),
+                            "vwap": round(vwap[j], 6),
+                            "vwapZ": round(wz_j, 2),
                             "chochState": "formed",
                             "probability": prob,
                             "expectedR": _bos_expected_r(retest_entry, sl, tp_2r, prob),
@@ -1437,8 +1503,10 @@ def _scan_liq_spike_reclaim(
         seg_lo = min(lows[k + 1 : last_closed_idx + 1]) if k < last_closed_idx else lows[k]
         seg_hi = max(highs[k + 1 : last_closed_idx + 1]) if k < last_closed_idx else highs[k]
         choch_now = False if k == last_closed_idx else ((seg_lo >= spike_low) if is_long_reclaim else (seg_hi <= spike_high))
-        broke_now = (highs[-1] >= spike_high) if is_long_reclaim else (lows[-1] <= spike_low)
+        broke_now = (closes[-1] > spike_high) if is_long_reclaim else (closes[-1] < spike_low)
         htf_now = _htf_above(last_closed_idx) if is_long_reclaim else _htf_below(last_closed_idx)
+        if not htf_now:
+            continue
         atr_i = max(atr14[k], highs[k] - lows[k], 1e-9)
         if is_long_reclaim:
             swing_w = seg_lo  # CHOCH higher-low
@@ -1449,7 +1517,8 @@ def _scan_liq_spike_reclaim(
             est_sl = swing_w + max(0.85 * atr_i, 0.0015 * break_level)
             est_tp2r = break_level - 2.0 * max(abs(break_level - est_sl), 1e-9)
         grade = "A+" if liq_z >= 3.0 else ("A" if liq_z >= 2.5 else "B")
-        prob = _bos_probability(grade, liq_z, 0.0, 0.0, ema_ok_at(-1), htf_now, "LQR_RECLAIM_15M")
+        wz_w = _bar_vwap_z(closes[-1], vwap[-1], vwap_sd[-1])
+        prob = _bos_probability(grade, liq_z, wz_w, 0.0, ema_ok_at(-1), htf_now, "LQR_RECLAIM_15M")
         watches.append({
             "tf": "15m",
             "t": "lqr",
@@ -1483,6 +1552,8 @@ def _scan_liq_spike_reclaim(
             "ema89Aligned": ema_ok_at(-1),
             "htfAligned": htf_now,
             "htfEma233": round(float(h4_e233[-1] if (h4_e233[-1] is not None and h4_e233[-1] > 0) else ema233[-1]), 6),
+            "vwap": round(vwap[-1], 6),
+            "vwapZ": round(wz_w, 2),
             "probability": prob,
             "expectedR": _bos_expected_r(break_level, est_sl, est_tp2r, prob),
         })
@@ -1920,7 +1991,7 @@ def _scan_kiss_reject_tf(
     vols = [max(_bos_turnover(c), float(c.get("volume") or c.get("tick_volume") or 0.0), 1.0) for c in candles]
 
     # Rolling ATR(14), RSI(14), VolSMA(20), and UTC Daily VWAP
-    vwap, _, _, atr14, _ = _compute_utc_day_vwap_bands(candles)
+    vwap, _, _, atr14, vwap_sd = _compute_utc_day_vwap_bands(candles)
     rsi14 = _wilder_rsi(closes, 14)
     vol_ma20 = [0.0] * n
     for i in range(20, n):
@@ -2060,6 +2131,8 @@ def _scan_kiss_reject_tf(
                                     "beLevel": round(be_lvl, 6),
                                     "tp2r": round(tp_2r, 6),
                                     "tpVwap": round(vwap[i], 6) if vwap[i] > 0 else round(tp_2r, 6),
+                                    "vwap": round(vwap[i], 6),
+                                    "vwapZ": round(_bar_vwap_z(closes[i], vwap[i], vwap_sd[i]), 2),
                                     "trailRule": "BE@+1R · 2.5x ATR Chand",
                                     "linesHit": hits,
                                     "rsi14": round(rsi_pk, 1),
@@ -2135,6 +2208,8 @@ def _scan_kiss_reject_tf(
                                     "beLevel": round(be_lvl, 6),
                                     "tp2r": round(tp_2r, 6),
                                     "tpVwap": round(vwap[i], 6) if vwap[i] > 0 else round(tp_2r, 6),
+                                    "vwap": round(vwap[i], 6),
+                                    "vwapZ": round(_bar_vwap_z(closes[i], vwap[i], vwap_sd[i]), 2),
                                     "trailRule": "BE@+1R · 2.5x ATR Chand",
                                     "linesHit": hits_b,
                                     "rsi14": round(rsi_tr, 1),
@@ -2201,7 +2276,7 @@ def _scan_kiss_reject_tf(
                             "formingLow": round(lows[wi], 6),
                             "formingBreaksWatch": bool(closes[wi] < shelf_w and (closes[wi] < opens[wi] or closes[wi] < closes[wi - 1])),
                             "vwap": round(vwap[wi], 6) if vwap[wi] > 0 else round(shelf_w, 6),
-                            "vwapZ": 0.0,
+                            "vwapZ": round(_bar_vwap_z(closes[wi], vwap[wi], vwap_sd[wi]), 2),
                             "liqUsd": 0.0,
                             "liqZ": 0.0,
                             "barsElapsed": 0,
@@ -2265,7 +2340,7 @@ def _scan_kiss_reject_tf(
                             "formingLow": round(lows[wi], 6),
                             "formingBreaksWatch": bool(closes[wi] > shelf_wb and (closes[wi] > opens[wi] or closes[wi] > closes[wi - 1])),
                             "vwap": round(vwap[wi], 6) if vwap[wi] > 0 else round(shelf_wb, 6),
-                            "vwapZ": 0.0,
+                            "vwapZ": round(_bar_vwap_z(closes[wi], vwap[wi], vwap_sd[wi]), 2),
                             "liqUsd": 0.0,
                             "liqZ": 0.0,
                             "barsElapsed": 0,
@@ -2317,7 +2392,7 @@ def _scan_orderflow_breakout_1h(
     e89 = _ema(closes, 89)
     e233 = _ema(closes, 233)
     _, h4_e233 = _align_htf_emas(candles_1h, 3600, h4_candles, 14400, min_bars_e233=120)
-    vwap, _, _, atr14, _ = _compute_utc_day_vwap_bands(candles_1h)
+    vwap, _, _, atr14, vwap_sd = _compute_utc_day_vwap_bands(candles_1h)
 
     events: List[Dict[str, Any]] = []
     cooldown_until = -1
@@ -2404,6 +2479,8 @@ def _scan_orderflow_breakout_1h(
                 "beLevel": round(be_lvl, 6),
                 "tp2r": round(tp_2r, 6),
                 "tpVwap": round(vwap[i], 6) if vwap[i] > 0 else round(tp_2r, 6),
+                "vwap": round(vwap[i], 6),
+                "vwapZ": round(_bar_vwap_z(closes[i], vwap[i], vwap_sd[i]), 2),
                 "trailRule": "5.5x 1H ATR Chand",
                 "linesHit": hits,
                 "volRatio": round(vr_i, 2),
@@ -2447,7 +2524,7 @@ def _scan_orderflow_breakout_1h(
                     "formingLow": round(lows[wi], 6),
                     "formingBreaksWatch": bool(closes[wi] > don_hi_w),
                     "vwap": round(vwap[wi], 6) if vwap[wi] > 0 else round(don_hi_w, 6),
-                    "vwapZ": 0.0,
+                    "vwapZ": round(_bar_vwap_z(closes[wi], vwap[wi], vwap_sd[wi]), 2),
                     "liqUsd": 0.0,
                     "liqZ": 0.0,
                     "barsElapsed": 0,
@@ -2484,7 +2561,7 @@ def _scan_orderflow_breakout_1h(
                     "formingLow": round(lows[wi], 6),
                     "formingBreaksWatch": bool(closes[wi] < don_lo_w),
                     "vwap": round(vwap[wi], 6) if vwap[wi] > 0 else round(don_lo_w, 6),
-                    "vwapZ": 0.0,
+                    "vwapZ": round(_bar_vwap_z(closes[wi], vwap[wi], vwap_sd[wi]), 2),
                     "liqUsd": 0.0,
                     "liqZ": 0.0,
                     "barsElapsed": 0,

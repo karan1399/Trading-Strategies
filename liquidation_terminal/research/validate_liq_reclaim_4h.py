@@ -109,7 +109,7 @@ def scan_reclaim(candles: list[dict], z_thresh: float, gate: bool = True,
                         choch_formed = lows[j] > lows[j - 1]
                     else:
                         choch_formed = highs[j] < highs[j - 1]
-                broke = (highs[j] >= sh) if is_l else (lows[j] <= sl)
+                broke = (closes[j] > sh) if is_l else (closes[j] < sl)
                 htf_ok = True
                 if gate:
                     htf_ok = (closes[j] > ema233[j]) if is_l else (closes[j] < ema233[j])

@@ -6,7 +6,7 @@ import {
   TREND_BAR_SECONDS,
   scanLiquidationSpikeSignals,
 } from "../ui/src/utils/liquidationSpikeSignal.ts";
-import { computeSeparateLiqZScores } from "../ui/src/utils/liqZScore.ts";
+import { computeLiqZNeg, computeSeparateLiqZScores } from "../ui/src/utils/liqZScore.ts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll } from "../ui/src/utils/tradeSpikeFeed.ts";
 
 const firstBar = TREND_BAR_SECONDS * 300;
@@ -261,4 +261,22 @@ test("computes separate long/short liquidation Z-scores and uses each side respe
   }));
   const swSep = computeSeparateLiqZScores(sweptOnly, 19, 96);
   assert.ok(swSep && swSep.long.z > 2.0, `expected swept fallback Z > 2.0, got ${swSep?.long.z}`);
+});
+
+test("computeLiqZNeg preserves signed z alongside clamped negZ and suppression gate", () => {
+  const spikeAndQuiet = Array.from({ length: 24 }, (_, i) => ({
+    time: firstBar + i * SPIKE_BAR_SECONDS,
+    synthLongLiqUsd: i === 23 ? 350_000 : 120_000 + (i % 4) * 15_000,
+    synthShortLiqUsd: i === 23 ? 50 : 120_000 + (i % 4) * 15_000,
+    liqSource: "synth_of",
+  }));
+  const longGate = computeLiqZNeg(spikeAndQuiet, 23, "long", 96);
+  const shortGate = computeLiqZNeg(spikeAndQuiet, 23, "short", 96);
+  assert.ok(longGate && longGate.z > 2.0, `expected signed long z > 2, got ${longGate?.z}`);
+  assert.equal(longGate.negZ, 0);
+  assert.equal(longGate.suppressed, false);
+
+  assert.ok(shortGate && shortGate.z <= -1.0, `expected signed short z <= -1, got ${shortGate?.z}`);
+  assert.equal(shortGate.negZ, shortGate.z);
+  assert.equal(shortGate.suppressed, true);
 });

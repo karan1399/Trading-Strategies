@@ -264,3 +264,79 @@ def test_separate_long_and_short_z_and_latest_candle_radar():
     from liquidation_terminal.server.inhouse_fp_signals import _rolling_liq_z_signed
     z_arr = _rolling_liq_z_signed(series, len(series) - 1, w=96)
     assert z_arr[-1] > 1.2, f"expected post-cascade surge Z > 1.2, got {z_arr[-1]}"
+
+
+def test_lqr_emits_non_zero_vwap_z_for_confirmed_and_watch():
+    """Both confirmed LQR entries and active LQR watches must report non-zero UTC-day vwapZ."""
+    n, k = 1600, 1570
+    candles = _build_candles(n, k, "short")
+    for idx, cd in enumerate(candles):
+        cd["qvol"] = 5_000_000.0 + (idx % 4) * 250_000.0
+    candles[k]["synthShortLiqUsd"] = 60_000.0
+    candles[k]["synthLongLiqUsd"] = 0.0
+    confirmed, _ = _scan(candles)
+    assert len(confirmed) >= 1
+    extra = confirmed[0]["extra"]
+    assert float(extra["vwap"]) > 0.0
+    assert float(extra["vwapZ"]) != 0.0
+
+    # Forming-watch path at latest closed bar (n - 2) must also populate vwap & non-zero vwapZ
+    # after varying UTC-day prices earlier in the same UTC day.
+    last_closed = len(candles) - 2
+    candles_w = _build_candles(n, k, "short")
+    for idx, cd in enumerate(candles_w):
+        cd["qvol"] = 5_000_000.0
+        cd["synthLongLiqUsd"] = 900.0 + (idx % 7) * 40.0
+        cd["synthShortLiqUsd"] = 900.0 + (idx % 7) * 40.0
+    # Ensure distinct intraday movement within the final UTC day before bar n-2.
+    candles_w[last_closed - 3]["close"] = candles_w[last_closed - 3]["close"] + 180.0
+    candles_w[last_closed - 3]["high"] = candles_w[last_closed - 3]["close"] + 40.0
+    candles_w[last_closed]["close"] = candles_w[last_closed]["close"] - 180.0
+    candles_w[-1]["close"] = candles_w[last_closed]["close"] - 220.0
+    candles_w[last_closed]["synthShortLiqUsd"] = 80_000.0
+    _c2, watches2 = _scan(candles_w)
+    assert len(watches2) == 1
+    assert float(watches2[0]["vwap"]) > 0.0
+    assert float(watches2[0]["vwapZ"]) != 0.0
+
+
+def test_lqr_requires_candle_close_below_low_not_wick_touch():
+    """A wick below spike_low without a 15m close below it must NOT confirm an LQR BOS short."""
+    n, k = 1600, 1570
+    candles = _build_candles(n, k, "short")
+    spike_low = candles[k]["low"]
+    # Bar k+1..n-1: form CHOCH (lower highs) and wick BELOW spike_low, but CLOSE strictly above spike_low.
+    for i in range(k + 1, n):
+        candles[i]["high"] = candles[k]["high"] - 20.0 - min(i - k, 4) * 5.0
+        candles[i]["open"] = spike_low + 40.0
+        candles[i]["close"] = spike_low + 15.0  # strictly above spike_low => no close break
+        candles[i]["low"] = spike_low - 35.0     # wick pokes below spike_low
+    confirmed_wick, watch_wick = _scan(candles)
+    assert len(confirmed_wick) == 0, "wick touch below spike_low must not confirm LQR short"
+    assert len(watch_wick) == 1
+    assert watch_wick[0]["formingBreaksWatch"] is False
+
+    # Once a closed 15m bar (n - 3) actually CLOSES below spike_low, confirmation fires on that bar.
+    candles[n - 3]["close"] = spike_low - 30.0
+    candles[n - 3]["low"] = spike_low - 45.0
+    candles[n - 2]["close"] = spike_low - 35.0
+    candles[n - 2]["low"] = spike_low - 50.0
+    confirmed_close, _ = _scan(candles)
+    assert len(confirmed_close) == 1
+    assert confirmed_close[0]["side"] == "sell"
+    assert confirmed_close[0]["confirmBarTf"] == n - 3
+
+
+def test_lqr_watch_suppressed_when_htf_trend_opposes():
+    """In a downtrend (close < 4H EMA233), a long-liq spike must NOT emit a counter-trend LONG watch."""
+    n, k = 1600, 1585
+    candles = _build_candles(n, k, "long", base=45_000.0)
+    # Remove any breakout above spike_high so bar k stays in watch territory.
+    for i in range(k + 1, n):
+        candles[i]["high"] = candles[k]["high"] - 50.0
+        candles[i]["close"] = candles[k]["close"] - 60.0
+        candles[i]["low"] = candles[i]["close"] - 40.0
+    # 4H EMA233 at 55,000 => overall trend is strictly DOWN against LONG reclaim.
+    confirmed, watches = _scan_liq_spike_reclaim(candles, "TESTUSDT", h4_candles=_make_h4(price=55_000.0))
+    assert confirmed == []
+    assert [w for w in watches if w["side"] == "buy"] == []

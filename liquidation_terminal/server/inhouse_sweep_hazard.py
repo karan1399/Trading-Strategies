@@ -660,23 +660,32 @@ def fetch_live_sweep_timing(
     btc_candles_shared: Optional[List[Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
-    candles, oi_map, src_meta = load_hybrid_klines_and_oi(sym, "15m", "3d")
-    live_px = None
-    try:
-        st = fetch_binance_live_stats(sym)
-        lp = float(st.get("lastPrice") or st.get("markPrice") or 0.0)
-        if lp > 0:
-            live_px = lp
-    except Exception:
-        pass
-    btc_candles = btc_candles_shared
-    if btc_candles is None and (not is_fx_symbol(sym)) and sym not in ("BTC", "BTCUSDT"):
+
+    need_btc = btc_candles_shared is None and (not is_fx_symbol(sym)) and sym not in ("BTC", "BTCUSDT")
+
+    def _safe_stats() -> Optional[float]:
         try:
-            btc_candles, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d")
+            st = fetch_binance_live_stats(sym)
+            lp = float(st.get("lastPrice") or st.get("markPrice") or 0.0)
+            return lp if lp > 0 else None
         except Exception:
-            btc_candles = None
-    elif is_fx_symbol(sym):
-        btc_candles = None
+            return None
+
+    def _safe_btc() -> Optional[List[Dict[str, float]]]:
+        try:
+            bc, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d")
+            return bc
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3 if need_btc else 2) as pool:
+        fut_kl = pool.submit(load_hybrid_klines_and_oi, sym, "15m", "3d")
+        fut_px = pool.submit(_safe_stats)
+        fut_btc = pool.submit(_safe_btc) if need_btc else None
+        candles, oi_map, src_meta = fut_kl.result()
+        live_px = fut_px.result()
+        btc_candles = fut_btc.result() if fut_btc is not None else (None if is_fx_symbol(sym) else btc_candles_shared)
+
     out = compute_causal_sweep_timing(
         sym=sym,
         candles=candles,
@@ -709,16 +718,15 @@ def fetch_multi_asset_sweep_radar(
     except Exception:
         btc_candles = None
 
-    def _scan_one(s_code: str) -> Optional[Dict[str, Any]]:
+    def _scan_one(s_code: str) -> Tuple[str, Optional[str], Optional[Dict[str, Any]]]:
         try:
             res = fetch_live_sweep_timing(sym=s_code, chart_payload=None, btc_candles_shared=btc_candles)
             if not res.get("ok") or not float(res.get("spot_price") or 0) > 0:
                 raise ValueError("No valid sweep input data")
-            sources[s_code] = None
             hz = res.get("hottest_zone")
             if not hz:
-                return None
-            return {
+                return s_code, None, None
+            return s_code, None, {
                 "sym": s_code,
                 "spot_price": res["spot_price"],
                 "computed_at_ms": res["computed_at_ms"],
@@ -729,13 +737,13 @@ def fetch_multi_asset_sweep_radar(
                 "dual_race": res["dual_wall_first_passage_race"],
             }
         except Exception as exc:
-            sources[s_code] = str(exc)
-            return None
+            return s_code, str(exc), None
 
     items: List[Dict[str, Any]] = []
-    # Bound concurrent full-payload radar fetches to avoid triggering Binance FAPI 429 cooldowns
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(target_syms)))) as pool:
-        for res_item in pool.map(_scan_one, target_syms):
+    # Bound concurrent radar fetches for speed without triggering Binance FAPI 429 cooldowns
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(target_syms)))) as pool:
+        for s_code, err, res_item in pool.map(_scan_one, target_syms):
+            sources[s_code] = err
             if res_item is not None:
                 items.append(res_item)
 

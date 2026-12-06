@@ -894,7 +894,7 @@ export async function loadConfluence() {
   const controller = new AbortController();
   confAbort = controller;
   try {
-    const resp = await fetchTerminal(`/api/liq/confluence?sym=${encodeURIComponent(reqSym)}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/confluence?sym=${encodeURIComponent(reqSym)}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal }, 25_000);
     const conf = await resp.json();
     const cur = useTerminalStore.getState();
     if (confAbort !== controller || !sameChartQuery(cur, s)) return;
@@ -960,7 +960,11 @@ export async function refreshLiveStats() {
   }
 }
 
+let liqTapeInFlight = false;
+
 export async function loadLiqTape() {
+  if (liqTapeInFlight) return;
+  liqTapeInFlight = true;
   const s = useTerminalStore.getState();
   const prevTopTs = s.liqTapeRows[0]?.t || 0;
   const minUsd = Math.max(0, Number(s.bigLiqThreshUsd || 0));
@@ -988,7 +992,9 @@ export async function loadLiqTape() {
       useTerminalStore.getState().addLiqTapeEvents(combined, false, newestTxt);
     }
     useTerminalStore.setState({ liqTapeSeeded: true });
-  } catch {}
+  } catch {} finally {
+    liqTapeInFlight = false;
+  }
 }
 
 export async function loadIcebergs() {
@@ -1047,6 +1053,7 @@ export async function loadQuantTelemetry() {
     const resp = await fetchTerminal(
       `/api/liq/quant?sym=${encodeURIComponent(reqSym)}&tf=${encodeURIComponent(s.tf)}&window=${encodeURIComponent(s.win)}`,
       { signal: controller.signal },
+      25_000,
     );
     const j = await resp.json();
     if (quantReq?.controller !== controller || !sameChartQuery(s, useTerminalStore.getState())) return;
@@ -1184,7 +1191,7 @@ export function evaluateBosSignalAlerts() {
       const k = `${w.t || "bos"}w:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
       const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
       const vwLbl = w.setupMode === "TREND_SQZ_15M" ? (w.side === "buy" ? "+SD SQZ" : "-SD FLUSH") : (w.side === "buy" ? "-2SD VWAP" : "+2SD VWAP");
-      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS");
+      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS");
       const title = `👁 [${w.grade}·${modeLbl}] ${s.sym} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel, s.data?.priceStep, s.data?.priceDecimals)})`;
       const sub = isKiss
         ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
@@ -1231,7 +1238,7 @@ export function evaluateBosSignalAlerts() {
       if (w.grade !== "A+" && (!isKiss || w.grade !== "A")) continue;
       const k = `${w.t || "bos"}w:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
       const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
-      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "INTRABAR BREAK" : "WATCHING BOS");
+      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS");
       const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
       const sub = isKiss
         ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
@@ -1272,7 +1279,7 @@ export async function loadBosRadar() {
   try {
     const syms = Array.from(new Set(["BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA", ...(isFxSym(s.sym) ? [] : [s.sym])])).slice(0, 14).join(",");
     const url = `/api/liq/bos-radar?syms=${encodeURIComponent(syms)}&tf=${encodeURIComponent(s.tf === "5m" || s.tf === "15m" || s.tf === "30m" ? s.tf : "15m")}&window=3d&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetchTerminal(url, { signal: controller.signal });
+    const resp = await fetchTerminal(url, { signal: controller.signal }, 30_000);
     const j = await resp.json();
     if (bosRadarAbort === controller && j?.ok) {
       useTerminalStore.setState({ bosRadar: j });
@@ -1383,7 +1390,7 @@ export async function loadSweepRadar() {
     const symsSet = new Set([...(packEntry?.syms || []), s.sym]);
     const symsParam = Array.from(symsSet).slice(0, 20).join(",");
     const url = `/api/liq/sweep-radar?pack=${encodeURIComponent(packId)}&syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetchTerminal(url, { signal: controller.signal });
+    const resp = await fetchTerminal(url, { signal: controller.signal }, 35_000);
     const j = await resp.json();
     if (sweepRadarAbort === controller && j?.ok) {
       useTerminalStore.setState({ sweepRadar: j, sweepRadarLoading: false });
@@ -1427,33 +1434,51 @@ export function disconnectAllWs() {
   gexReq?.controller.abort(); gexReq = null;
 }
 
+async function runBounded(tasks: Array<() => Promise<any>>, concurrency = 4) {
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+    while (idx < tasks.length) {
+      const next = tasks[idx++];
+      try { await next(); } catch {}
+    }
+  });
+  await Promise.all(workers);
+}
+
 export async function loadAll(fit = false) {
   const s = useTerminalStore.getState();
   if (!s.data) clearRealtimeBuffers();
   lastFpSpanKey = "";
   connectWs();
   connectMultiLiqWs();
-  const tasks: Promise<any>[] = [
-    loadChart(fit).then(() => loadSweepTiming()),
-    loadSignals(),
-    loadConfluence(),
+  // Stage 1: warm the primary chart cache + lightweight status/DOM/tape inside Chrome's 6-socket cap.
+  const chartReady = loadChart(fit);
+  const wave1 = Promise.all([
+    chartReady,
     loadLiveEngine(),
-    loadLiqTape(),
-    loadIcebergs(),
-    loadDeepTrades(),
     loadDomSnapshot(),
-    loadWhales(),
-    loadGexLevels(),
-    loadFootprintBars(),
-    loadQuantTelemetry(),
+    loadLiqTape(),
+  ]);
+  await chartReady;
+  // Stage 2: run chart-dependent footprint/signals/sweep/quant & radar panels in a bounded 4-socket queue.
+  const wave2Tasks: Array<() => Promise<any>> = [
+    () => loadSignals(),
+    () => loadFootprintBars(),
+    () => loadSweepTiming(),
+    () => loadConfluence(),
+    () => loadQuantTelemetry(),
+    () => loadIcebergs(),
+    () => loadDeepTrades(),
+    () => loadWhales(),
+    () => loadGexLevels(),
   ];
   if (!s.sweepRadar && !s.sweepRadarLoading) {
-    tasks.push(loadSweepRadar());
+    wave2Tasks.push(() => loadSweepRadar());
   }
   if (!s.bosRadar) {
-    tasks.push(loadBosRadar());
+    wave2Tasks.push(() => loadBosRadar());
   }
-  await Promise.all(tasks);
+  await Promise.all([wave1, runBounded(wave2Tasks, 3)]);
 }
 
 export async function toggleExecutionSwitch() {

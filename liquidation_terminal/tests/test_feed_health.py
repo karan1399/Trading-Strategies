@@ -223,3 +223,49 @@ def test_institutional_flows_esplora_mirror_failover(monkeypatch):
     assert any("mempool.space" in u for u in seen)
     assert any("blockstream.info" in u for u in seen)
 
+
+def test_bos_radar_parallel_tracks_partial_source_health(monkeypatch):
+    from liquidation_terminal.server import inhouse_liq_server as server
+
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+
+    def fake_light(sym, tf="15m", window="7d"):
+        if sym == "ETH":
+            raise OSError("upstream down for ETH")
+        base_ts = 1_700_000_000
+        candles = [
+            {
+                "time": base_ts + i * 900,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "qvol": 1_000_000.0,
+                "takerBuyQvol": 500_000.0,
+                "synthLongLiqUsd": 100.0,
+                "synthShortLiqUsd": 100.0,
+            }
+            for i in range(60)
+        ]
+        return {"candles": candles, "barMinutes": 15}
+
+    monkeypatch.setattr(server, "build_light_bos_candles", fake_light)
+    monkeypatch.setattr(server, "_get_htf_bos_context", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(
+        server,
+        "scan_bos_only",
+        lambda sym, candles, bar_minutes, **kw: {
+            "ok": True,
+            "totalBars": len(candles),
+            "activeBosWatches": [],
+            "signals": [],
+        },
+    )
+    data = server._build_bos_radar(["BTC", "ETH"], "15m", "3d", 1, "coin")
+    assert data["scanned"] == 1
+    assert data["available"] is True
+    assert data["degraded"] is True
+    assert data["sourceHealth"]["BTC"]["available"] is True
+    assert data["sourceHealth"]["ETH"]["available"] is False
+    assert "1/2" in data["reason"]
+

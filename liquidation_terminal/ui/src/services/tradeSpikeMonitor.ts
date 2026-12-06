@@ -206,7 +206,10 @@ export function monitorTradeSpikes() {
 
   const pump = () => {
     if (lifecycle.signal.aborted || inFlight >= MAX_IN_FLIGHT) return;
-    const active = useTerminalStore.getState().sym;
+    const st = useTerminalStore.getState();
+    // Yield browser HTTP/1.1 sockets while primary chart + panel waves are syncing.
+    if (st.syncing) return;
+    const active = st.sym;
     if (!markets.has(active) && !isFxSym(active)) {
       addMarket(active);
       publish();

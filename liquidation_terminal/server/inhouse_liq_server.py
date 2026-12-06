@@ -8,6 +8,7 @@ inhouse_liq_engine.py + inhouse_fp_signals.py (100% Binance Exchange-Direct, zer
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hmac
 import json
 import math
@@ -125,13 +126,14 @@ def _get_htf_bos_context(
 
 
 def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: str) -> Dict[str, Any]:
-    """Scan core symbols cleanly using warm signals cache or single-pass 7d Dual-TF kline+liq overlay (<4s cold, zero 429 burst)."""
+    """Scan core symbols in bounded parallel using warm signals cache or 7d Dual-TF kline+liq overlay (<4s cold)."""
     watches: List[Dict[str, Any]] = []
     confirmed: List[Dict[str, Any]] = []
     scanned = 0
     sources: Dict[str, Optional[str]] = {}
     radar_win = "7d" if (TF_MINUTES.get(tf, 15) < 60 and win in ("12h", "24h", "1d", "3d")) else win
-    for idx, rs in enumerate(syms_list):
+
+    def _scan_one(rs: str) -> Tuple[str, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
         try:
             sig_p = None
             with CACHE._lock:
@@ -149,25 +151,37 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 candles_r = light.get("candles") or []
                 if len(candles_r) < 52:
                     raise ValueError("Insufficient candle data for BOS radar")
-                h1_c, h4_c = _get_htf_bos_context(rs, tf, base_bar_count=len(candles_r), fetch_external_h1=True, fetch_external_h4=False)
+                h1_c, h4_c = _get_htf_bos_context(
+                    rs, tf, base_bar_count=len(candles_r), fetch_external_h1=True, fetch_external_h4=False,
+                )
                 sig_p = scan_bos_only(rs, candles_r, light["barMinutes"], h1_candles=h1_c, h4_candles=h4_c)
             if sig_p.get("ok") is not True or int(sig_p.get("totalBars") or 0) < 52:
                 raise ValueError("Insufficient candle data for BOS radar")
-            sources[rs] = None
-            scanned += 1
-            for w in sig_p.get("activeBosWatches") or []:
-                watches.append({**w, "sym": rs, "tf": w.get("tf") or tf})
+            sym_w = [{**w, "sym": rs, "tf": w.get("tf") or tf} for w in (sig_p.get("activeBosWatches") or [])]
+            sym_c: List[Dict[str, Any]] = []
             total_b = int(sig_p.get("totalBars") or 0)
             for sg in sig_p.get("signals") or []:
                 s_type = sg.get("t")
                 max_age = 16 if (s_type in ("krj", "ofb") and sg.get("signalTf") == "1h") else 8
                 if s_type in ("lqb", "lqr", "krj", "ofb") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
-                    confirmed.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
+                    sym_c.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
+            return rs, None, sym_w, sym_c
         except Exception as exc:
-            sources[rs] = str(exc)
-            continue
-        if idx + 1 < len(syms_list):
-            time.sleep(0.04)
+            return rs, str(exc), [], []
+
+    if len(syms_list) <= 1:
+        rows = [_scan_one(rs) for rs in syms_list]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(syms_list))) as pool:
+            rows = list(pool.map(_scan_one, syms_list))
+
+    for rs, err, sym_w, sym_c in rows:
+        sources[rs] = err
+        if err is None:
+            scanned += 1
+            watches.extend(sym_w)
+            confirmed.extend(sym_c)
+
     watches.sort(key=lambda w: (0 if w.get("grade") == "A+" else (1 if w.get("grade") == "A" else 2), -float(w.get("liqUsd") or 0)))
     confirmed.sort(key=lambda s_it: (-int(s_it.get("ts") or 0), 0 if s_it.get("grade") == "A+" else 1))
     return {
@@ -501,16 +515,37 @@ class LiqHandler(BaseHTTPRequestHandler):
             ttl = 20.0 if win in ("12h", "24h", "1d", "3d", "5d", "7d", "14d", "30d") else 60.0
             try:
                 def _build_sigs():
-                    chart_p = CACHE.get_or_build(
-                        ("chart", sym, tf, win, model, mode),
-                        ttl_s=ttl,
-                        builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
-                        force=refresh,
-                    )
-                    if chart_p.get("stale"):
-                        raise RuntimeError("Chart data is stale; signals refresh withheld")
-                    base_candles = chart_p["candles"]
-                    h1_c, h4_c = _get_htf_bos_context(sym, tf, base_bar_count=len(base_candles), fetch_external_h1=True, fetch_external_h4=True)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        chart_fut = pool.submit(
+                            CACHE.get_or_build,
+                            ("chart", sym, tf, win, model, mode),
+                            ttl_s=ttl,
+                            builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
+                            force=refresh,
+                        )
+                        htf_fut = (
+                            pool.submit(
+                                _get_htf_bos_context,
+                                sym,
+                                tf,
+                                0,
+                                True,
+                                True,
+                            )
+                            if TF_MINUTES.get(tf, 15) <= 60
+                            else None
+                        )
+                        chart_p = chart_fut.result()
+                        if chart_p.get("stale"):
+                            raise RuntimeError("Chart data is stale; signals refresh withheld")
+                        base_candles = chart_p["candles"]
+                        h1_c, h4_c = (
+                            htf_fut.result()
+                            if htf_fut is not None
+                            else _get_htf_bos_context(
+                                sym, tf, base_bar_count=len(base_candles), fetch_external_h1=True, fetch_external_h4=True,
+                            )
+                        )
                     return compute_signals_and_study(
                         sym,
                         base_candles,
@@ -548,7 +583,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             ttl = 4.0
             try:
                 def _build_fp():
-                    chart_p = None if refresh else CACHE.peek(("chart", sym, tf, win, model, mode), ttl_s=4.0)
+                    chart_p = None if refresh else CACHE.peek(("chart", sym, tf, win, model, mode), ttl_s=20.0)
                     stale_src: Dict[str, Any] = {}
                     if isinstance(chart_p, dict) and chart_p.get("candles"):
                         fp_candles = chart_p["candles"]
@@ -744,7 +779,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     try:
                         cp = CACHE.get_or_build(
                             ("chart", sym, tf, win, model, mode),
-                            ttl_s=8.0,
+                            ttl_s=20.0 if win in ("12h", "24h", "1d", "3d", "5d", "7d", "14d", "30d") else 60.0,
                             builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
                             force=refresh,
                         )
@@ -835,7 +870,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 payload = CACHE.get_or_build(
                     ("bos-radar", tuple(syms_list), tf, win, model, mode),
-                    ttl_s=20.0,
+                    ttl_s=30.0,
                     builder=lambda: _build_bos_radar(syms_list, tf, win, model, mode),
                 )
                 self._send_json(200, payload)

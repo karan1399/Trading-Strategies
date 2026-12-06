@@ -37,6 +37,27 @@ _HTTP_LOCK = threading.Lock()
 _HTTP_CACHE: Dict[str, Tuple[float, Any]] = {}
 _HTTP_SEM = threading.Semaphore(16)
 _FAPI_SEM = threading.Semaphore(6)
+_ORIG_ENG_URLOPEN = urllib.request.urlopen
+_ENG_HTTP_TLS = threading.local()
+
+
+def _eng_get_session():
+    sess = getattr(_ENG_HTTP_TLS, "session", None)
+    if sess is None:
+        try:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=24)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.headers.update({"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
+            _ENG_HTTP_TLS.session = sess
+        except Exception:
+            sess = False
+            _ENG_HTTP_TLS.session = False
+    return sess if sess else None
 
 
 # Exact CoinGlass window cadence & bar counts extracted from Model 1 JS
@@ -141,9 +162,23 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
         for attempt in range(3 if len(urls_to_try) > 1 else 4):
             try:
                 with sem:
-                    req = urllib.request.Request(candidate_url, headers={"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
+                    if urllib.request.urlopen is not _ORIG_ENG_URLOPEN:
+                        req = urllib.request.Request(candidate_url, headers={"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
+                        with urllib.request.urlopen(req, timeout=timeout) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                    else:
+                        sess = _eng_get_session()
+                        if sess is None:
+                            req = urllib.request.Request(candidate_url, headers={"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
+                            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                                data = json.loads(resp.read().decode("utf-8"))
+                        else:
+                            resp = sess.get(candidate_url, timeout=timeout)
+                            if resp.status_code >= 400:
+                                raise urllib.error.HTTPError(
+                                    candidate_url, resp.status_code, resp.reason or "", resp.headers, None,
+                                )
+                            data = resp.json()
                 with _HTTP_LOCK:
                     if len(_HTTP_CACHE) > 512:
                         oldest = min(_HTTP_CACHE.items(), key=lambda kv: kv[1][0])[0]

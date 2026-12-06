@@ -1520,7 +1520,7 @@ export function mountLegendCharts(
         const wPx = Number(w.watchLevel);
         const invPx = Number(w.invalidationLevel);
         const dirTag = w.side === "buy" ? "BOS> " : "BOS< ";
-        const statusTag = w.formingBreaksWatch ? "INTRABAR " : "WATCH ";
+        const statusTag = w.formingBreaksWatch ? "CLOSING " : "WAIT CLOSE ";
         const tfTag = w.tf ? `${String(w.tf).toUpperCase()} ` : "";
         addLine(wPx, w.side === "buy" ? "#fbbf24" : "#fb7185", 2, `${statusTag}[${w.grade}] ${tfTag}${dirTag}`);
         if (invPx > 0) addLine(invPx, "rgba(148,163,184,0.65)", 3, "LIQ INV");

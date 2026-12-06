@@ -124,10 +124,18 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const scopedSpikeWatches = watches.filter((w) => matchScope(w.sym) && matchSide(w.side));
   const scopedSpikeRows = signals.filter((s) => matchScope(s.sym) && matchSide(s.side));
 
-  // Negative Z-score liquidation (suppressed) for long & short — the gate for
-  // 15m BOS-along-HTF-trend entries. Computed from the latest chart candle.
+  const replayBarIdx = useTerminalStore((st) => st.replayBarIdx);
+  const hoverIdx = useTerminalStore((st) => st.hoverIdx);
+  // Negative Z-score liquidation (suppressed) for long & short — synced with Header bar selection.
   const candles = data?.candles;
-  const lastIdx = candles && candles.length ? candles.length - 1 : -1;
+  const lastIdx =
+    candles && candles.length
+      ? (hoverIdx >= 0 && hoverIdx < candles.length
+          ? hoverIdx
+          : replayBarIdx >= 0 && replayBarIdx < candles.length
+            ? replayBarIdx
+            : candles.length - 1)
+      : -1;
   const longNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "long") : null;
   const shortNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "short") : null;
 
@@ -280,13 +288,33 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           <div className="negate-z-grid">
             <div className={`negate-z-cell ${longNegZ?.suppressed ? "is-ready" : ""}`}>
               <span className="negate-z-label tone-down">Long-Liq</span>
-              <span className="negate-z-val">{longNegZ == null ? "—" : `${longNegZ.negZ.toFixed(2)}σ`}</span>
-              <span className="negate-z-state">{longNegZ?.suppressed ? "SUPPRESSED · gate open" : "active"}</span>
+              <span className="negate-z-val">
+                {longNegZ == null ? "—" : `${longNegZ.z >= 0 ? "+" : ""}${longNegZ.z.toFixed(2)}σ`}
+              </span>
+              <span className="negate-z-state">
+                {longNegZ == null
+                  ? "—"
+                  : longNegZ.suppressed
+                    ? "SUPPRESSED · gate open"
+                    : longNegZ.z >= 2.0
+                      ? "SPIKING (+Z ≥ 2σ)"
+                      : "active · need ≤ -1σ"}
+              </span>
             </div>
             <div className={`negate-z-cell ${shortNegZ?.suppressed ? "is-ready" : ""}`}>
               <span className="negate-z-label tone-up">Short-Liq</span>
-              <span className="negate-z-val">{shortNegZ == null ? "—" : `${shortNegZ.negZ.toFixed(2)}σ`}</span>
-              <span className="negate-z-state">{shortNegZ?.suppressed ? "SUPPRESSED · gate open" : "active"}</span>
+              <span className="negate-z-val">
+                {shortNegZ == null ? "—" : `${shortNegZ.z >= 0 ? "+" : ""}${shortNegZ.z.toFixed(2)}σ`}
+              </span>
+              <span className="negate-z-state">
+                {shortNegZ == null
+                  ? "—"
+                  : shortNegZ.suppressed
+                    ? "SUPPRESSED · gate open"
+                    : shortNegZ.z >= 2.0
+                      ? "SPIKING (+Z ≥ 2σ)"
+                      : "active · need ≤ -1σ"}
+              </span>
             </div>
           </div>
           <p className="negate-z-note">
@@ -326,14 +354,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                       <Clock3 size={10} aria-hidden="true" />
                       {isNonLiq
                         ? (watch.formingBreaksWatch ? `${isOfb ? "Brk" : "Rej"} · ${watch.barsRemaining}m` : `${isOfb ? "Don48" : "Kiss"} · ${watch.barsRemaining}m`)
-                        : (watch.formingBreaksWatch ? "Breaking" : `${watch.barsRemaining}b`)}
+                        : (watch.formingBreaksWatch ? `Closing · ${watch.barsRemaining}b` : `Wait Close · ${watch.barsRemaining}b`)}
                     </span>
                     <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
                   </div>
 
                   <div className="sig-kv-grid">
                     <div className="sig-kv">
-                      <span className="sig-k">Trigger</span>
+                      <span className="sig-k">{isNonLiq ? "Trigger" : `${(watch.tf || "15m").toUpperCase()} Close BOS`}</span>
                       <span className="sig-v">{watch.side === "buy" ? ">" : "<"} {fmtPx(watch.watchLevel)}</span>
                     </div>
                     <div className="sig-kv">

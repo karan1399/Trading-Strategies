@@ -301,34 +301,51 @@ export const App: React.FC = () => {
     );
     chartCtrlRef.current = ctrl;
 
+    let lastLiveStatsAt = 0;
     const flowTimer = window.setInterval(() => {
       const cur = useTerminalStore.getState();
+      if (cur.syncing) return;
       loadLiqTape();
       if (cur.sideTab === "ice" || cur.showIcebergs) loadIcebergs();
       if (cur.sideTab === "dom") {
         loadDomSnapshot();
         loadDeepTrades();
       }
-    }, 2000);
+    }, 3000);
     const whalesTimer = window.setInterval(() => {
       const cur = useTerminalStore.getState();
+      if (cur.syncing) return;
       if (cur.sideTab === "whales" || cur.showWhaleOrders) loadWhales();
-    }, 12000);
-    const quantTimer = window.setInterval(() => {
-      void loadQuantTelemetry();
     }, 15000);
-    const statsTimer = window.setInterval(refreshLiveStats, 750);
+    const quantTimer = window.setInterval(() => {
+      if (useTerminalStore.getState().syncing) return;
+      void loadQuantTelemetry();
+    }, 20000);
+    const statsTimer = window.setInterval(() => {
+      const cur = useTerminalStore.getState();
+      if (cur.syncing) return;
+      const minGapMs = cur.wsStatus === "WS LIVE" && !isFxSym(cur.sym) ? 2500 : 1000;
+      const now = Date.now();
+      if (now - lastLiveStatsAt < minGapMs) return;
+      lastLiveStatsAt = now;
+      void refreshLiveStats();
+    }, 1000);
     const chartBgTimer = window.setInterval(() => {
-      if (useTerminalStore.getState().replayBarIdx < 0) loadChart(false, true);
-    }, 8000);
-    const engineTimer = window.setInterval(loadLiveEngine, 12000);
+      const cur = useTerminalStore.getState();
+      if (!cur.syncing && cur.replayBarIdx < 0) loadChart(false, true);
+    }, 15000);
+    const engineTimer = window.setInterval(() => {
+      if (!useTerminalStore.getState().syncing) void loadLiveEngine();
+    }, 12000);
     const sweepTimer = window.setInterval(() => {
-      if (useTerminalStore.getState().replayBarIdx < 0) void loadSweepTiming();
-    }, 10000);
+      const cur = useTerminalStore.getState();
+      if (!cur.syncing && cur.replayBarIdx < 0) void loadSweepTiming();
+    }, 12000);
     const radarTimer = window.setInterval(() => {
+      if (useTerminalStore.getState().syncing) return;
       void loadSweepRadar();
       void loadBosRadar();
-    }, 25000);
+    }, 30000);
     const sweepSecTick = window.setInterval(() => {
       const cur = useTerminalStore.getState();
       setNowTickMs(Date.now());

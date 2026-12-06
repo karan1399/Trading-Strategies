@@ -116,17 +116,17 @@ export function computeSideLiqZScore(
   return { z, cur, window: arr.length };
 }
 
-/** Negative-Z result: the suppressed (z < 0) magnitude for a side, or 0. */
+/** Negative-Z result: signed Z plus the suppressed (z < 0) magnitude for a side. */
 export function computeLiqZNeg(
   candles: any[] | null | undefined,
   targetIdx: number,
   side: "long" | "short",
   window = 96,
-): { negZ: number; cur: number; window: number; suppressed: boolean } | null {
+): { z: number; negZ: number; cur: number; window: number; suppressed: boolean } | null {
   const r = computeSideLiqZScore(candles, targetIdx, side, window);
   if (!r) return null;
   const negZ = Math.min(0, r.z);
-  return { negZ, cur: r.cur, window: r.window, suppressed: r.z <= -1.0 };
+  return { z: r.z, negZ, cur: r.cur, window: r.window, suppressed: r.z <= -1.0 };
 }
 
 /**

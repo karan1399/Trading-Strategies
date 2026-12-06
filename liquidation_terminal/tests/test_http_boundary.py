@@ -156,3 +156,40 @@ def test_institutional_registry_monitor_validation_and_unavailability(terminal_h
     status, raw, _ = request(path="/api/liq/institutional-flows?id=blackrock-ibit-btc", method="GET")
     assert status == 502 and json.loads(raw)["events"] is None
     assert writes == []
+
+
+def test_signals_endpoint_parallel_cache_build_handles_force_kwarg(terminal_http, monkeypatch):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    sample_candles = [
+        {"time": 1_700_000_000 + i * 900, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.2}
+        for i in range(60)
+    ]
+    monkeypatch.setattr(
+        server,
+        "build_chart_payload",
+        lambda sym, tf="15m", window="7d", model_id=1, mode="coin": {
+            "ok": True,
+            "stale": False,
+            "barMinutes": 15,
+            "candles": sample_candles,
+            "walls": [],
+        },
+    )
+    monkeypatch.setattr(server, "_get_htf_bos_context", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(
+        server,
+        "compute_signals_and_study",
+        lambda sym, candles, bar_minutes, walls, **kw: {
+            "ok": True,
+            "sym": sym,
+            "totalBars": len(candles),
+            "signals": [],
+            "activeBosWatches": [],
+        },
+    )
+    status, raw, _ = request(path="/api/liq/signals?sym=BTC&tf=15m&window=7d&model=1&mode=coin", method="GET")
+    assert status == 200
+    payload = json.loads(raw)
+    assert payload["ok"] is True
+    assert payload["sym"] == "BTC"

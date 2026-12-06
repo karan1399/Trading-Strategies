@@ -265,7 +265,7 @@ def compute_orderflow_liq_features(
     oi_ser = pd.Series(raw_oi).where(lambda s: np.isfinite(s) & (s > 0.0)).ffill()
     oi_c = _finite_arr(oi_ser.to_numpy(dtype=np.float64), np.maximum(qv * 5.0, 1.0))
     oi_c = np.where(oi_c > 0.0, oi_c, np.maximum(qv * 5.0, 1.0))
-    oi_prev_seed = pd.Series(oi_c).shift(1).to_numpy(dtype=np.float64)
+    oi_prev_seed = pd.Series(oi_c).shift(1).to_numpy(dtype=np.float64, copy=True)
     if len(oi_prev_seed) > 0:
         oi_prev_seed[0] = oi_c[0]
     oi_o = _finite_arr(df["oi_o"].to_numpy(dtype=np.float64) if "oi_o" in df.columns else np.full(len(df), np.nan),
@@ -416,10 +416,10 @@ def compute_orderflow_liq_features(
 
     # 5. Causal Volatility, Sweep Depth, Funding Prior & Causal Leverage Pool (zero backward fill)
     rng_rel = (h - l) / o
-    atr = pd.Series(rng_rel).shift(1).rolling(14, min_periods=1).mean().to_numpy(dtype=np.float64)
-    avg_qv = pd.Series(qv).shift(1).rolling(24, min_periods=1).mean().to_numpy(dtype=np.float64)
-    prev_lo24 = pd.Series(l).shift(1).rolling(24, min_periods=1).min().to_numpy(dtype=np.float64)
-    prev_hi24 = pd.Series(h).shift(1).rolling(24, min_periods=1).max().to_numpy(dtype=np.float64)
+    atr = pd.Series(rng_rel).shift(1).rolling(14, min_periods=1).mean().to_numpy(dtype=np.float64, copy=True)
+    avg_qv = pd.Series(qv).shift(1).rolling(24, min_periods=1).mean().to_numpy(dtype=np.float64, copy=True)
+    prev_lo24 = pd.Series(l).shift(1).rolling(24, min_periods=1).min().to_numpy(dtype=np.float64, copy=True)
+    prev_hi24 = pd.Series(h).shift(1).rolling(24, min_periods=1).max().to_numpy(dtype=np.float64, copy=True)
     if len(df) > 0:
         atr[0] = rng_rel[0]
         avg_qv[0] = qv[0]
@@ -454,7 +454,7 @@ def compute_orderflow_liq_features(
             z = np.zeros(len(df), dtype=np.float64)
             return z, z, z
         oc = pd.Series(df[f"{pref}_c"].to_numpy(dtype=np.float64)).ffill().fillna(0.0).to_numpy(dtype=np.float64)
-        op = pd.Series(oc).shift(1).to_numpy(dtype=np.float64)
+        op = pd.Series(oc).shift(1).to_numpy(dtype=np.float64, copy=True)
         if len(op) > 0:
             op[0] = oc[0]
         oh = _mv_col(f"{pref}_h", op)

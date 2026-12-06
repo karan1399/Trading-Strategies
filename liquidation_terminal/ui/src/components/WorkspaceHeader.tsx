@@ -139,7 +139,7 @@ export function MarketOverview() {
     sym: state.sym, tf: state.tf, data: state.data, livePrice: state.livePrice, liveStats: state.liveStats,
     liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
     nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
-    hoverIdx: state.hoverIdx,
+    hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx,
   })));
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -161,13 +161,18 @@ export function MarketOverview() {
   const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
   // Separate Long and Short Liquidation Z-Scores against each side's own trailing
-  // 96-candle history (hovered candle, or last candle when nothing is hovered).
+  // 96-candle history (hovered bar -> active replay bar -> last chart candle).
   const sepLiqZ = useMemo(() => {
     const candles = s.data?.candles;
     if (!candles || candles.length < 2) return null;
-    const targetIdx = s.hoverIdx >= 0 && s.hoverIdx < candles.length ? s.hoverIdx : candles.length - 1;
+    const targetIdx =
+      s.hoverIdx >= 0 && s.hoverIdx < candles.length
+        ? s.hoverIdx
+        : s.replayBarIdx >= 0 && s.replayBarIdx < candles.length
+          ? s.replayBarIdx
+          : candles.length - 1;
     return computeSeparateLiqZScores(candles, targetIdx, 96);
-  }, [s.data, s.hoverIdx]);
+  }, [s.data, s.hoverIdx, s.replayBarIdx]);
   const fmtZ = (z: number) => `${z >= 0 ? "+" : ""}${Math.abs(z) >= 10 ? z.toFixed(1) : z.toFixed(2)}σ`;
   const zSideTone = (z: number, side: "long" | "short") =>
     z > 2 ? (side === "long" ? "tone-up" : "tone-down") : z >= 1 ? "tone-warm" : "muted";
