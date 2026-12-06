@@ -61,20 +61,29 @@ function Metric({ label, value, detail, tone }: {
 }
 
 export function WorkspaceHeader() {
-  const { liveEngine, syncing, wsStatus } = useTerminalStore(useShallow((s) => ({
+  const { liveEngine, syncing, wsStatus, engineError, engineLastReceivedAt } = useTerminalStore(useShallow((s) => ({
     liveEngine: s.liveEngine, syncing: s.syncing, wsStatus: s.wsStatus,
+    engineError: s.engineError, engineLastReceivedAt: s.engineLastReceivedAt,
   })));
   const [toggling, setToggling] = useState(false);
   const [executionError, setExecutionError] = useState("");
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const engineStale = Boolean(engineError || (engineLastReceivedAt > 0 && now - engineLastReceivedAt > 30_000));
   const enabled = Boolean(liveEngine?.execution_enabled);
   const mt5 = liveEngine?.mt5_status;
   const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
   const pnl = liveEngine?.pnl_summary;
-  const engineLabel = !liveEngine ? "Engine status pending" : enabled ? (ready ? "MT5 execution on" : "MT5 armed") : "Dry run";
+  const readOnly = liveEngine?.execution_control_available === false;
+  const engineLabel = readOnly ? "Read-only" : engineStale ? (enabled ? "Armed · status stale" : "Engine offline") : !liveEngine ? "Engine status pending" : enabled ? (ready ? "MT5 execution on" : "MT5 armed") : "Dry run";
   const engineTone = !liveEngine ? "" : enabled && ready ? "tone-up" : "tone-warm";
   const connected = wsStatus === "WS LIVE" || wsStatus === "MT5+FX LIVE";
 
   async function changeExecutionMode() {
+    if (!enabled && !window.confirm("Enable LIVE MT5 execution? The engine may place real orders when its account and trading interlocks pass. Choose Cancel to stay in dry run.")) return;
     setToggling(true);
     setExecutionError("");
     try {
@@ -110,7 +119,7 @@ export function WorkspaceHeader() {
           </strong>
         </button>
         <button id="engineSwitchBtn" className={`shell-button execution-button ${engineTone}`} role="switch"
-          aria-checked={enabled} aria-label={`MT5 auto execution · ${engineLabel}`} disabled={!liveEngine || toggling}
+          aria-checked={enabled} aria-label={`MT5 auto execution · ${engineLabel}`} disabled={readOnly || !liveEngine || toggling || (engineStale && !enabled)}
           title={enabled ? (mt5?.reason || engineLabel) : "Dry run · log only"} onClick={changeExecutionMode}>
           <i aria-hidden="true" />{toggling ? "Updating…" : engineLabel}
         </button>
@@ -118,6 +127,7 @@ export function WorkspaceHeader() {
           disabled={syncing} onClick={() => void loadAll(true)}>
           <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
         </button>
+        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 30 seconds"}>Engine status unavailable · last values retained</span>}
         {executionError && <span className="execution-error" role="alert">{executionError}</span>}
       </div>
     </header>

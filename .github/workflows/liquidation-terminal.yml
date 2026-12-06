@@ -1,0 +1,44 @@
+name: Liquidation terminal checks
+
+on:
+  pull_request:
+    paths:
+      - "liquidation_terminal/**"
+      - "package*.json"
+      - ".github/workflows/liquidation-terminal.yml"
+  push:
+    branches: [main]
+    paths:
+      - "liquidation_terminal/**"
+      - "package*.json"
+      - ".github/workflows/liquidation-terminal.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  terminal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run terminal:build
+      - run: npm run terminal:test:ui
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: liquidation_terminal/requirements.txt
+      - name: Install CPU-only ML runtime and test dependencies
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r liquidation_terminal/requirements.txt pytest
+      - run: python -m pytest liquidation_terminal/tests -q

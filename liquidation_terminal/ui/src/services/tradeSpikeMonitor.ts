@@ -59,7 +59,7 @@ async function fetchSpikeFeed(sym: string, signal: AbortSignal): Promise<ChartFe
   const response = await fetch(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal });
   if (!response.ok) throw new Error(`Spike feed error ${response.status}`);
   const feed = await response.json();
-  if (!feed.ok || !Array.isArray(feed.candles) || !feed.candles.length ||
+  if (!feed.ok || feed.stale || !Array.isArray(feed.candles) || !feed.candles.length ||
       !Array.isArray(feed.trendCandles) || !Number.isFinite(feed.generatedAt)) {
     throw new Error("Spike feed unavailable");
   }
@@ -80,7 +80,7 @@ function cacheTrend(market: MarketScan, rawTrend: readonly PriceCandle[], genera
 
 function readFreshWorkspaceFeed(sym: string, now: number): ChartFeed<LiquidationCandle> | null {
   const d = useTerminalStore.getState().data;
-  return d?.sym === sym && d.tf === "15m" && d.window === "7d" && d.model === 1 && d.mode === "coin" &&
+  return !d?.stale && d?.sym === sym && d.tf === "15m" && d.window === "7d" && d.model === 1 && d.mode === "coin" &&
     Array.isArray(d.candles) && d.candles.length > 0 && now - d.generatedAt <= 10 ? d : null;
 }
 
