@@ -96,7 +96,11 @@ function applyPrintToLiveLadder(px: number, qty: number, isBuyerMaker: boolean, 
 function seedFormingLadderFromRest(j: any, tf: string) {
   const tfSec = tfToSeconds(tf);
   const nowBucket = Math.floor(Date.now() / 1000 / tfSec) * tfSec;
-  const targetTs = Number(j.formingBarTs || nowBucket);
+  const defaultBucket =
+    !j.formingBarTs && !j.bars?.[String(nowBucket)] && j.bars?.[String(nowBucket - tfSec)]
+      ? nowBucket - tfSec
+      : nowBucket;
+  const targetTs = Number(j.formingBarTs || defaultBucket);
   if (!(targetTs > 0) || targetTs < nowBucket - tfSec) return;
 
   const tick = Number(j.fpTick) > 0 ? Number(j.fpTick) : (useTerminalStore.getState().liveFpTick || 0.05);
@@ -865,9 +869,14 @@ export async function loadSignals() {
         const keys = Object.keys(sd.recentLadders).sort();
         const lastKey = keys[keys.length - 1];
         if (lastKey) {
+          const lastLad = sd.recentLadders[lastKey];
+          const pocTag =
+            lastLad?.pocPrice != null
+              ? ` · POC ${isFxSym(reqSym) ? "" : "$"}${fmtPx(lastLad.pocPrice, cur.data?.priceStep, cur.data?.priceDecimals)}`
+              : "";
           useTerminalStore.getState().showLadderPreview(
-            sd.recentLadders[lastKey],
-            `${reqSym} Latest Closed (step ${sd.fpTick})`,
+            lastLad,
+            `${reqSym} Latest Closed${pocTag} (step ${sd.fpTick})`,
             "CLOSED",
             null,
           );
