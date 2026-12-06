@@ -732,7 +732,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                   ? "bg-sky-500/15 text-sky-200 border-sky-400/35"
                   : "bg-amber-500/15 text-amber-200 border-amber-400/35"
               }`}>
-                {q?.regime?.label || "LOADING REGIME..."}
+                {q?.regime?.label || (s.quantLoading ? "LOADING REGIME..." : "REGIME UNAVAILABLE")}
               </span>
               {q && (
                 <span className="text-[#9db0d1] text-[10px]">
@@ -755,7 +755,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
           {!q?.ok ? (
             <div className="py-6 text-center text-[11px] text-[#64789c]">
-              Computing Garman-Klass, GJR-GARCH(1,1,1), Hurst R/S, Lo-MacKinlay VR(q), Avellaneda-Stoikov, VPIN, Kyle λ & Double-Barrier First-Passage models...
+              {s.quantLoading ? "Computing Garman-Klass, GJR-GARCH(1,1,1), Hurst R/S, Lo-MacKinlay VR(q), Avellaneda-Stoikov, VPIN, Kyle λ & Double-Barrier First-Passage models..." : "Quant data unavailable. Check the data API diagnostics and use Recompute to retry."}
             </div>
           ) : (
             <>

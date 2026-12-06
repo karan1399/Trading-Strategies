@@ -473,7 +473,7 @@ def build_quant_telemetry(
     sym: str,
     tf: str = "15m",
     window: str = "7d",
-    equity_usd: float = 4882.70,
+    equity_usd: float = 0.0,
     max_book_risk_usd: float = 25.0,
 ) -> Dict[str, Any]:
     """Build full Hedge-Fund Quant & Market-Maker analytical payload for Crypto, TradFi, or Forex."""
@@ -493,6 +493,9 @@ def build_quant_telemetry(
         load_hybrid_klines_and_oi,
     )
 
+    # Unknown/invalid account values must never produce a positive risk sleeve.
+    equity_usd = float(equity_usd) if math.isfinite(float(equity_usd)) and float(equity_usd) > 0 else 0.0
+    max_book_risk_usd = float(max_book_risk_usd) if math.isfinite(float(max_book_risk_usd)) and float(max_book_risk_usd) > 0 else 0.0
     t0 = time.time()
     tf_k = tf.lower().strip() if tf.lower().strip() in TF_MINUTES else "15m"
     win_k = window.lower().strip() if window.lower().strip() in WINDOW_DAYS else "7d"
@@ -600,8 +603,10 @@ def build_quant_telemetry(
     kelly_full = max(0.0, (p_w * (r_e + 1.0) - 1.0) / r_e)
     half_kelly_pct = round(min(2.5, kelly_full * 0.5 * 100.0), 2)
     raw_risk_usd = equity_usd * min(0.0025, max(0.0005, (kelly_full * 0.5) * 0.05))
-    # Bounded institutional $2.50 - $6.00 risk sleeve matching desk mandate
-    rec_risk_usd = round(float(np.clip(raw_risk_usd if raw_risk_usd > 0 else 3.0, 2.50, min(6.00, max_book_risk_usd * 0.5))), 2)
+    # The preferred sleeve floor cannot override account/book caps. Round down
+    # to cents so even a sub-dollar account cannot exceed the 1% ceiling.
+    risk_cap = min(6.0, max_book_risk_usd * 0.5, equity_usd * 0.01)
+    rec_risk_usd = math.floor(min(risk_cap, max(2.50, raw_risk_usd)) * 100) / 100.0
 
     betas = _rolling_macro_betas(kl, decimals=decimals)
 

@@ -5,6 +5,7 @@ import {
   TradeSpikeSignal, scanLiquidationSpikeSignals,
 } from "../utils/liquidationSpikeSignal";
 import { scanKissRejectLive } from "../utils/kissRejectSignal";
+import { fetchTerminal } from "./terminalApi";
 import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll, TRADE_LOG_LIMIT, TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
@@ -56,7 +57,7 @@ function hydrateLog() {
 }
 
 async function fetchSpikeFeed(sym: string, signal: AbortSignal): Promise<ChartFeed<LiquidationCandle>> {
-  const response = await fetch(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal });
+  const response = await fetchTerminal(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal });
   if (!response.ok) throw new Error(`Spike feed error ${response.status}`);
   const feed = await response.json();
   if (!feed.ok || feed.stale || !Array.isArray(feed.candles) || !feed.candles.length ||

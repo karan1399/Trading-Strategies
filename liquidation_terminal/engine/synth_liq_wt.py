@@ -301,7 +301,8 @@ def predict_tf_direct_liquidations(
     synth_l_oi = synth_l / oi
     synth_s_oi = synth_s / oi
     w_q = max(20, int(round(45 * 86400 / max(1, int(tf_sec)))))
-    min_p = min(50, max(10, n // 3))
+    # Daily (45-bar) and coarser windows must not request 50 observations.
+    min_p = min(w_q, 50, max(10, n // 3))
     synth_l_rk = pd.Series(synth_l_oi).rolling(w_q, min_periods=min_p).rank(pct=True).fillna(0.0).to_numpy(dtype=np.float64)
     synth_s_rk = pd.Series(synth_s_oi).rolling(w_q, min_periods=min_p).rank(pct=True).fillna(0.0).to_numpy(dtype=np.float64)
 

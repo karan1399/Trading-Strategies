@@ -4572,3 +4572,23 @@ Recommended staging after the blockers: run **DRY with corrected marking (F-03/F
 **Proposal:** Authorized operator reviews the patch and runs read-only/data-connectivity acceptance on the execution host before considering a worker deployment. This tooling change does not authorize trading.
 
 **Signed — Arena.ai, repository tooling and review.**
+
+---
+
+### [2026-12-06T07:35:00Z] · Arena.ai · TOOLING · TERMINAL-E2E-FOLLOW-UP
+
+**Correction:** The earlier terminal smoke test checked mounting, not a usable historical-data workflow. User supplied a chart failure screenshot with HTML parsed as JSON. End-to-end live acceptance was not completed and the terminal must not be described as ready.
+
+**VERIFIED:** Installed the user-requested Gravitas portable skill/CLI, Karpathy guidelines skill, and REA portable skill/CLI without replacing existing authority rules or registering native host hooks. Ran Gravitas validator discovery and declared validators; used REA static analysis on the UI request/response paths. Installation revisions/limitations are in `.agents/skills/INSTALLED_REVIEW_TOOLS.md`.
+
+**VERIFIED:** Browser integration exposed a real 1D rolling-window crash and older-candle updates during timeframe changes. Added fixes and regression checks. Added non-JSON response diagnostics, a separate data-API health banner, quant error states, unavailable quote/DOM handling, and zero-equity/1%-bounded quant analytics risk. Local results observed: production build; 19 Node tests; 152 Python tests; 11 fixture-backed browser scenarios (full suite rerun for final patch/CI). Seeded test inputs are isolated in the test server; no execution worker is constructed.
+
+**UNVERIFIED-BY-AGENT / BLOCKED:** Real chart/footprint/signals/confluence/sweep/quant API probes returned upstream TLS EOF failures in this exchange-restricted sandbox. Some multi-venue endpoints return empty lists despite unavailable upstream data; that is not evidence of zero activity or complete coverage. Price WebSocket availability does not establish Python API health. Exact external proxy HTML transformation, all live feature acceptance, audible output, MT5 and order lifecycle remain unverified. No real orders or live execution-enable action taken. Detailed boundaries: `liquidation_terminal/reports/2026-12-06-feature-verification.md`.
+
+**Proposal:** Keep the follow-up under review and do not claim full delivery or enable a worker until the authorized operator completes exchange-connected and MT5-host acceptance.
+
+**Signed — Arena.ai, repository tooling and review.**
+
+### [2026-12-06T07:47:00Z] · Arena.ai · VERIFIED · TERMINAL-E2E-FINAL-LOCAL-RUN
+
+Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validator passed in 246274 ms, event `f03f96ae52a23bcf05bf563e80309cccacaa0d187506d68546159ddf4ac74d5e`, with no source/contract changes. An intervening 300-second timeout remains recorded; rerun used an explicit 720-second bound, without changing assertions. Restarted the real read-only preview with current code; desktop/mobile screenshots show actionable unavailable state, correct layout and disabled execution, not a recovered live chart. Live/MT5 blockers and incomplete source-health audit remain unchanged. **Signed — Arena.ai.**

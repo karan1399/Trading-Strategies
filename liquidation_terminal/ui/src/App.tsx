@@ -7,6 +7,7 @@ import {
   HoverWallState,
   mountLegendCharts,
 } from "./charts/LegendChartEngine";
+import { ApiHealthBanner } from "./components/ApiHealthBanner";
 import { BottomAnalyticsDrawer } from "./components/BottomAnalyticsDrawer";
 import { CommandPaletteModal } from "./components/CommandPaletteModal";
 import { LeftToolRail } from "./components/LeftToolRail";
@@ -530,6 +531,7 @@ export const App: React.FC = () => {
       {!s.zenMode && <><WorkspaceHeader /><MarketOverview /></>}
       <div className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}>
         <main className="chart-panel" aria-label="Market chart workspace">
+          <ApiHealthBanner />
           <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} onShowTradeSignals={showTradeSignals} />
           <div className="chart-body">
             {!s.zenMode && <LeftToolRail chartCtrl={chartCtrlRef} />}

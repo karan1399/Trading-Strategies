@@ -240,6 +240,14 @@ def _valid_authority(authority: str) -> bool:
         return False
 
 
+def _require_market_price(payload: Dict[str, Any], price_key: str) -> Dict[str, Any]:
+    """A successful transport with no usable quote is not a healthy market feed."""
+    price = float(payload.get(price_key) or 0.0)
+    if not math.isfinite(price) or price <= 0:
+        raise RuntimeError(f"Market feed unavailable: no valid {price_key}; check upstream connectivity")
+    return payload
+
+
 class LiqHandler(BaseHTTPRequestHandler):
     def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
         try:
@@ -329,7 +337,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 payload = CACHE.get_or_build(
                     ("live", sym),
                     ttl_s=0.8,
-                    builder=lambda: {"ok": True, **fetch_binance_live_stats(sym)},
+                    builder=lambda: _require_market_price({"ok": True, **fetch_binance_live_stats(sym)}, "lastPrice"),
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -555,7 +563,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 payload = CACHE.get_or_build(
                     ("dom", sym, levels),
                     ttl_s=1.0,
-                    builder=lambda: fetch_live_dom_snapshot(sym=sym, levels=levels),
+                    builder=lambda: _require_market_price(fetch_live_dom_snapshot(sym=sym, levels=levels), "midPrice"),
                 )
                 self._send_json(200, payload)
             except Exception as exc:
@@ -750,8 +758,9 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 eng_state = build_live_engine_payload()
                 eq = float(eng_state.get("equity_usd") or 0.0)
+                eq = eq if math.isfinite(eq) and eq > 0 else 0.0
                 payload = CACHE.get_or_build(
-                    ("quant", sym, tf, win),
+                    ("quant", sym, tf, win, eq),
                     ttl_s=12.0,
                     builder=lambda: build_quant_telemetry(sym=sym, tf=tf, window=win, equity_usd=eq),
                 )

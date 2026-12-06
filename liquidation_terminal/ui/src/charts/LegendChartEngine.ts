@@ -1662,6 +1662,7 @@ export function mountLegendCharts(
     if (s.data) applySubPaneData(s.data);
   }
 
+  let lastRenderedBarTime: number | null = null;
   registerChartHooks({
     onChartPayload: (d, fit) => {
       const prevRange = !fit ? mainChart.timeScale().getVisibleLogicalRange() : null;
@@ -1709,6 +1710,7 @@ export function mountLegendCharts(
         priceFormat: { type: "price", precision: pfPrec, minMove: pfMinMove },
       });
       candleSeries.setData(d.candles.map((c: any) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
+      lastRenderedBarTime = d.candles.length ? Number(d.candles[d.candles.length - 1].time) : null;
       const e89 = calcEmaSeries(d.candles, 89);
       const e233 = calcEmaSeries(d.candles, 233);
       const vw = calcSessionVwapBands(d.candles);
@@ -1736,8 +1738,13 @@ export function mountLegendCharts(
       mainChart.applyOptions({});
     },
     onLiveCandle: (c) => {
-      if (!useTerminalStore.getState().data?.candles?.length) return;
+      const state = useTerminalStore.getState();
+      // While switching timeframe the old series can end later than the new
+      // forming bucket. Never feed that bucket into the previous query's chart.
+      if (!state.data?.candles?.length || state.data.sym !== state.sym || state.data.tf !== state.tf) return;
+      if (!Number.isFinite(c.time) || (lastRenderedBarTime !== null && c.time < lastRenderedBarTime)) return;
       candleSeries.update(c);
+      lastRenderedBarTime = c.time;
     },
     onEngineOrPinChanged: () => { updateChartMarkers(); renderEnginePriceLines(); mainChart.applyOptions({}); },
     onRedrawOverlay: () => { mainChart.applyOptions({}); },
@@ -1748,6 +1755,7 @@ export function mountLegendCharts(
     if (st.sym !== prev.sym || (st.data === null && prev.data !== null)) {
       colHeatMap.clear();
       tsToIdx.clear();
+      lastRenderedBarTime = null;
       candleSeries.setData([]);
       ema89Series.setData([]);
       ema233Series.setData([]);

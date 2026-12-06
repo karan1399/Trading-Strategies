@@ -100,3 +100,30 @@ def test_ui_only_disables_execution_at_http_boundary(terminal_http, monkeypatch)
     assert status == 200 and json.loads(raw)["execution_control_available"] is False
     assert request(body={"enabled": True})[0] == 403
     assert writes == []
+
+
+@pytest.mark.parametrize("path,builder,key", [
+    ("/api/liq/live?sym=BTC", "fetch_binance_live_stats", "lastPrice"),
+    ("/api/liq/dom?sym=BTC", "fetch_live_dom_snapshot", "midPrice"),
+])
+@pytest.mark.parametrize("price", [None, 0, -1, float("nan"), float("inf")])
+def test_missing_market_data_is_unavailable_not_healthy_zero(terminal_http, monkeypatch, path, builder, key, price):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(server, builder, lambda *a, **kw: {"ok": True, key: price})
+    status, raw, _ = request(path=path, method="GET")
+    assert status == 502
+    assert "Market feed unavailable" in json.loads(raw)["error"]
+
+
+@pytest.mark.parametrize("path,builder,key", [
+    ("/api/liq/live?sym=BTC", "fetch_binance_live_stats", "lastPrice"),
+    ("/api/liq/dom?sym=BTC", "fetch_live_dom_snapshot", "midPrice"),
+])
+def test_valid_market_data_remains_available(terminal_http, monkeypatch, path, builder, key):
+    request, _, _ = terminal_http
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(server, builder, lambda *a, **kw: {"ok": True, key: 40000})
+    status, raw, _ = request(path=path, method="GET")
+    assert status == 200
+    assert json.loads(raw)[key] == 40000

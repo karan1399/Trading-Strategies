@@ -125,3 +125,20 @@ The terminal-specific GitHub Actions workflow runs these checks independently
 of the repository's Next.js application. See
 [`reports/2026-12-06-reliability-review.md`](reports/2026-12-06-reliability-review.md)
 for verified scope, limitations, and remaining review work.
+
+### Browser workflows and current acceptance status
+
+```sh
+npx playwright install --with-deps chromium
+npm run terminal:test:browser
+```
+
+This starts a test-only server on port 3061 with deterministic market inputs.
+It checks HTTP-to-browser calculations/rendering, query changes, settings,
+replay/focus controls, populated order-flow interactions, disabled execution,
+HTML gateway errors/retry and mobile navigation. It does **not** certify live
+exchange/MT5 operation. No test inputs are enabled by the production launcher.
+Use `TERMINAL_PYTHON` to select a virtualenv Python if it is not activated.
+See the [follow-up feature verification matrix](reports/2026-12-06-feature-verification.md)
+for the incomplete live acceptance and remaining blockers. A green WebSocket
+badge or empty event panel is not proof that the historical-data APIs work.
