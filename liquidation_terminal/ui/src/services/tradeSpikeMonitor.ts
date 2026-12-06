@@ -69,7 +69,7 @@ async function fetchSpikeFeed(sym: string, signal: AbortSignal): Promise<ChartFe
 
 function cacheTrend(market: MarketScan, rawTrend: readonly PriceCandle[], generatedAt: number, now: number) {
   const candles = rawTrend.filter((bar) => bar.time + TREND_BAR_SECONDS <= generatedAt)
-    .map(({ time, close }) => ({ time, close }));
+    .map(({ time, open, high, low, close, qvol }) => ({ time, open, high, low, close, qvol }));
   const nextClose = (Math.floor(generatedAt / TREND_BAR_SECONDS) + 1) * TREND_BAR_SECONDS;
   const latestClose = (candles.at(-1)?.time ?? 0) + TREND_BAR_SECONDS;
   market.trend = {

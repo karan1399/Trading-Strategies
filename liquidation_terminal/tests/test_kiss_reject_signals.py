@@ -131,3 +131,29 @@ def test_krj_forming_bar_emits_live_active_watch() -> None:
     assert w["formingBreaksWatch"] is True
     assert w["trailRule"] == "BE@+1R · 2.5x ATR Chand"
     assert isinstance(w["linesHit"], list) and len(w["linesHit"]) >= 1
+
+
+def test_krj_1h_ema89_233_bullish_shelf_long() -> None:
+    """Bidirectional KRJ: mirror-image uptrend (1H Close > 1H EMA89 > 1H EMA233) fires buy on lower-wick sweep of rising shelf."""
+    bear_candles, h4_bear = _build_1h_kiss_fixture()
+    bull_candles = [
+        _bar(c["time"], 200.0 - c["open"], 200.0 - c["low"], 200.0 - c["high"], 200.0 - c["close"], qvol=c["qvol"])
+        for c in bear_candles
+    ]
+    h4_bull = [{"ts": x["ts"], "c": 200.0 - x["c"]} for x in h4_bear]
+
+    res = scan_bos_only("ETH", bull_candles[:115], bar_minutes=60, h4_candles=h4_bull)
+    krj_longs = [s for s in res["signals"] if s["t"] == "krj" and s["i"] == 113]
+    assert len(krj_longs) == 1
+    sig = krj_longs[0]
+    assert sig["side"] == "buy"
+    assert sig["setupMode"] == "KISS_1H"
+    assert sig["ema89Aligned"] is True
+    assert sig["htfAligned"] is True
+    assert 32.0 <= float(sig["rsi14"]) <= 52.0
+    assert sig["sl"] < sig["retestEntry"] < sig["beLevel"] < sig["tp2r"]
+
+    # Bearish 4H macro regime MUST block the long signal cleanly
+    res_blocked = scan_bos_only("ETH", bull_candles[:115], bar_minutes=60, h4_candles=h4_bear)
+    assert not any(s["t"] == "krj" and s["side"] == "buy" for s in res_blocked["signals"])
+

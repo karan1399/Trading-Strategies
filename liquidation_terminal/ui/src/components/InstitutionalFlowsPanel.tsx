@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { fetchTerminal } from "../services/terminalApi";
+import { fetchTerminal, reportApiHealth } from "../services/terminalApi";
 
 interface Evidence { publisher: string; url: string; publishedAt: string | null; reviewedAt: string; claim: string }
 interface Entry { id: string; entity: string; chain: string; address: string; role: string; attribution: string; monitor: boolean; coverage: string; evidence: Evidence[]; explorerUrl: string }
@@ -30,10 +30,11 @@ export function InstitutionalFlowsPanel() {
     }).catch(err => { if (!controller.signal.aborted) setCatalogError(err.message); });
     return () => controller.abort();
   }, [retry]);
+  useEffect(() => () => { reportApiHealth("/api/liq/institutional-flows", undefined); }, []);
   const entry = catalog?.entries.find(e => e.id === id);
   useEffect(() => {
     setSnapshot(null); setError("");
-    if (!entry?.monitor) { setLoading(false); return; }
+    if (!entry?.monitor) { reportApiHealth("/api/liq/institutional-flows", undefined); setLoading(false); return; }
     const controller = new AbortController();
     let busy = false;
     const refresh = async () => {

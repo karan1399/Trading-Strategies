@@ -478,10 +478,12 @@ def score_setup(
 
 
 def _load_parquet_sym_tf(sym: str, tf_sec: int, data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
+    from historical_data.paths import funding_path, klines_path, metrics_full_path
+
     con = duckdb.connect()
-    p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-    pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-    pf = str(data_dir / f"{sym}_funding_8h.parquet")
+    p1 = str(klines_path(sym, "1M", base_dir=data_dir))
+    pm = str(metrics_full_path(sym, base_dir=data_dir))
+    pf = str(funding_path(sym, base_dir=data_dir))
     df_1m = con.execute(
         f"SELECT bar_1m AS ts, open, high, low, close, volume, taker_buy_vol FROM '{p1}' ORDER BY bar_1m"
     ).fetchdf()
@@ -1491,13 +1493,15 @@ def _load_v3_sym_tf(
     min_ts: int = 0,
 ) -> pd.DataFrame:
     """Load TF bars via CoinGlass cache (4H/2H) or fast DuckDB arg_max 1m aggregation (1H/15m)."""
-    con = duckdb.connect()
-    p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-    pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-    pf = str(data_dir / f"{sym}_funding_8h.parquet")
+    from historical_data.paths import funding_path, klines_path, metrics_full_path, orderflow_tf_path
 
-    cache_name = {14400: f"{sym}_4h.parquet", 7200: f"{sym}_2h.parquet"}.get(tf_sec)
-    cache_path = (data_dir / "cache" / cache_name) if cache_name else None
+    con = duckdb.connect()
+    p1 = str(klines_path(sym, "1M", base_dir=data_dir))
+    pm = str(metrics_full_path(sym, base_dir=data_dir))
+    pf = str(funding_path(sym, base_dir=data_dir))
+
+    tf_tag = {14400: "4H", 7200: "2H", 3600: "1H", 900: "15M"}.get(tf_sec)
+    cache_path = orderflow_tf_path(sym, tf_tag, base_dir=data_dir) if tf_tag else None
 
     if cache_path is not None and cache_path.exists():
         df_tf = pd.read_parquet(cache_path).sort_values("ts").reset_index(drop=True)
@@ -1771,11 +1775,13 @@ def train_and_save_ensemble_v3(
 
     rows: list[tuple[Any, ...]] = []
     for sym, tfs in ASSET_TFS_V3.items():
+        from historical_data.paths import funding_path, klines_path, metrics_full_path
+
         sp_bps = float(CORE_UNIVERSE[sym]["default_sp_bps"])
         sp_frac = sp_bps / 10000.0
-        p1 = str(data_dir / f"{sym}_klines_1m.parquet")
-        pm = str(data_dir / f"{sym}_metrics_5m_full.parquet")
-        pf = str(data_dir / f"{sym}_funding_8h.parquet")
+        p1 = str(klines_path(sym, "1M", base_dir=data_dir))
+        pm = str(metrics_full_path(sym, base_dir=data_dir))
+        pf = str(funding_path(sym, base_dir=data_dir))
         df_m_sym = con_sym.execute(f"SELECT ts AS mts, oi_coin, oi_usd, top_ls, global_ls, taker_ls FROM '{pm}' ORDER BY ts").fetchdf()
         df_fr_sym = con_sym.execute(f"SELECT ts AS fts, funding_rate FROM '{pf}' ORDER BY ts").fetchdf()
         df1m = con_sym.execute(f"SELECT bar_1m AS ts, high, low, close FROM '{p1}' ORDER BY bar_1m").fetchdf()

@@ -18,6 +18,11 @@ from liquidation_terminal.server.cache import TTLCache
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "research/institutional_registry.json"
 API = "https://mempool.space/api"
+ESPLORA_APIS = (
+    API,
+    "https://blockstream.info/api",
+    "https://mempool.emzy.de/api",
+)
 MAX_MONEY = 21_000_000 * 100_000_000
 _SUCCESS = TTLCache(max_items=8, wait_timeout_s=22)
 _PROBES = TTLCache(max_items=8, wait_timeout_s=20)
@@ -28,12 +33,24 @@ def registry() -> dict:
 
 
 def _json(path: str):
-    req = request.Request(API + path, headers={"User-Agent": "TradingStrategies-ReadOnly/1.0", "Accept": "application/json"})
-    with request.urlopen(req, timeout=8) as response:
-        raw = response.read(2_000_001)
-        if len(raw) > 2_000_000:
-            raise ValueError("Chain response exceeds size limit")
-        return json.loads(raw)
+    last_err: Exception | None = None
+    bases = (API, *[b for b in ESPLORA_APIS if b != API])
+    for base in bases:
+        req = request.Request(
+            base + path,
+            headers={"User-Agent": "TradingStrategies-ReadOnly/1.0", "Accept": "application/json"},
+        )
+        try:
+            with request.urlopen(req, timeout=5) as response:
+                raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise ValueError("Chain response exceeds size limit")
+                return json.loads(raw)
+        except Exception as err:
+            last_err = err
+            continue
+    assert last_err is not None
+    raise last_err
 
 
 def _integer(value, name: str, maximum: int = MAX_MONEY) -> int:

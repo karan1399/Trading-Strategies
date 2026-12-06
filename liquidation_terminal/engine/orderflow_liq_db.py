@@ -63,9 +63,11 @@ def _causal_log_zscore(s: pd.Series, window: int = 96, min_periods: int = 20) ->
 
 
 def _load_k1_all(con: duckdb.DuckDBPyConnection, sym_pair: str, min_ts: int) -> pd.DataFrame:
+    from historical_data.paths import klines_path
+
     paths = [
         p for p in (
-            BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet",
+            klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR),
             LIVE_CACHE_DIR / f"{sym_pair}_1m_live.parquet",
         ) if p.exists()
     ]
@@ -130,8 +132,10 @@ def build_asset_tf_table(
     own_con = con is None
     con = duckdb.connect() if own_con else con
     try:
+        from historical_data.paths import klines_path
+
         max_ts_est = 1_800_000_000
-        k1_raw_p = BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet"
+        k1_raw_p = klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR)
         if not k1_raw_p.exists():
             return None
         max_ts_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_raw_p)}'").fetchall()
@@ -176,7 +180,9 @@ def build_asset_tf_table(
         return None
 
     # 2. Optional Footprint Ladder Microstructure
-    fp_p = BINANCE_FP_DIR / f"{sym_pair}_agg_footprint.parquet"
+    from historical_data.paths import agg_tail_path, funding_path, metrics_full_path
+
+    fp_p = agg_tail_path(sym_pair, base_dir=BINANCE_FP_DIR)
     if fp_p.exists():
         gfp = con.execute(
             f"""
@@ -199,7 +205,7 @@ def build_asset_tf_table(
             df[col] = np.nan
 
     # 3. 5m Metrics (OI, L/S) & 8h Funding priors (causal backward join on ts - 60 for bar open / close_ts for bar close)
-    m5_p = BINANCE_FP_DIR / f"{sym_pair}_metrics_5m_full.parquet"
+    m5_p = metrics_full_path(sym_pair, base_dir=BINANCE_FP_DIR)
     m5_df = None
     if m5_p.exists():
         m5_df = con.execute(
@@ -214,7 +220,7 @@ def build_asset_tf_table(
             m5_prev = m5_df[["ts", "top_ls", "global_ls"]].dropna().rename(columns={"top_ls": "pre_top_ls", "global_ls": "pre_global_ls"})
             df["ts_pre"] = df["ts"] - 300
             df = pd.merge_asof(df.sort_values("ts_pre"), m5_prev, left_on="ts_pre", right_on="ts", direction="backward", suffixes=("", "_drop")).drop(columns=["ts_drop", "ts_pre"])
-    fr_p = BINANCE_FP_DIR / f"{sym_pair}_funding_8h.parquet"
+    fr_p = funding_path(sym_pair, base_dir=BINANCE_FP_DIR)
     if fr_p.exists():
         fr_df = con.execute(f"SELECT ts AS fts, funding_rate AS fr_o FROM '{str(fr_p)}' ORDER BY ts").fetchdf()
         df = pd.merge_asof(df.sort_values("ts"), fr_df, left_on="ts", right_on="fts", direction="backward").drop(columns=["fts"])
@@ -356,10 +362,12 @@ def maintain_orderflow_liq_db(
     built: list[Path] = []
     try:
         for sym in symbols:
+            from historical_data.paths import klines_path
+
             sym_u = sym.upper().replace("USDT", "").strip()
             sym_pair = f"{sym_u}USDT"
             min_all = 0
-            k1_p = BINANCE_FP_DIR / f"{sym_pair}_klines_1m.parquet"
+            k1_p = klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR)
             if not k1_p.exists():
                 continue
             rmax = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_p)}'").fetchall()
@@ -410,10 +418,17 @@ if __name__ == "__main__":
 
     if args.sync:
         if args.symbols.strip().upper() == "ALL":
-            syms = sorted(
-                p.name.replace("_klines_1m.parquet", "").replace("USDT", "")
-                for p in BINANCE_FP_DIR.glob("*_klines_1m.parquet")
-            )
+            from historical_data.paths import list_agg_tail_symbols
+
+            found_k1 = {
+                p.stem.replace("_klines_1m", "").replace("USDT", "")
+                for d in (BINANCE_FP_DIR / "raw" / "klines" / "1M", BINANCE_FP_DIR)
+                if d.is_dir()
+                for p in d.glob("*.parquet")
+                if p.name.endswith("_klines_1m.parquet") or d.name == "1M"
+            }
+            found_k1.update(s.replace("USDT", "") for s in list_agg_tail_symbols(BINANCE_FP_DIR))
+            syms = sorted(s for s in found_k1 if s)
         else:
             syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
         tfs = [t.strip() for t in args.tfs.split(",") if t.strip()]

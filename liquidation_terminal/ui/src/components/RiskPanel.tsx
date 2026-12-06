@@ -52,7 +52,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
     }
     const symKiss = liveKissSignals.filter((s) => s.sym === sym);
     const confirmed = [...((sigData?.signals || []) as FpSignal[]), ...symKiss].filter(
-      (s) => (s.t === "lqb" || s.t === "krj") && s.isClosed && (s.grade === "A+" || s.grade === "A") && Number(s.retestEntry || 0) > 0 && Number(s.sl || 0) > 0,
+      (s) => (s.t === "lqb" || s.t === "lqr" || s.t === "krj" || s.t === "ofb") && s.isClosed && (s.grade === "A+" || s.grade === "A") && Number(s.retestEntry || 0) > 0 && Number(s.sl || 0) > 0,
     );
     if (confirmed.length) {
       const s = confirmed[0];

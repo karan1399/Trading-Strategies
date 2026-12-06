@@ -24,7 +24,7 @@ function fixture(side = "short") {
     liqSource: "synth_of",
   }));
   candles[96][short ? "synthShortLiqUsd" : "synthLongLiqUsd"] = 2_000_000;
-  const trend = Array.from({ length: 308 }, (_, index) => ({
+  const trend = Array.from({ length: 332 }, (_, index) => ({
     time: index * TREND_BAR_SECONDS,
     close: short ? 148 - .15 * index : 52 + .15 * index,
   }));
@@ -33,7 +33,7 @@ function fixture(side = "short") {
 
 const scan = ({ candles, trend }, cutoff = Infinity) => scanLiquidationSpikeSignals("TEST", candles, trend, cutoff);
 
-test("requires a later closed candle, rejects wick-only breaks and uses the last closed 4h EMA", () => {
+test("requires a later closed candle, rejects wick-only breaks and uses the last closed 1h EMA89 & EMA233 stack", () => {
   const sample = fixture();
   const { candles } = sample;
   candles[97].low = 98;
@@ -48,18 +48,27 @@ test("requires a later closed candle, rejects wick-only breaks and uses the last
   assert.equal(signal.confirmBarAt, candles[98].time);
   assert.equal(signal.confirmedAt, signal.confirmBarAt + SPIKE_BAR_SECONDS);
   assert.ok(signal.trendCloseAt <= signal.confirmedAt);
-  assert.ok(signal.trendClose < signal.ema233);
+  assert.ok(signal.trendClose < signal.ema89 && signal.ema89 < signal.ema233);
   assert.equal(signal.thresholdUsd, 300_000);
   assert.equal(scan({ ...sample, candles: candles.slice(0, 99) }, candles[99].time).signals.length, 0);
 });
 
-test("mirrors the rule for a long after a long-liquidation spike", () => {
+test("mirrors the rule for a long after a long-liquidation spike and blocks unaligned 1h EMA89/233 stacks", () => {
   const sample = fixture("long");
   sample.candles[97].close = 101.25;
   const [signal] = scan(sample).signals;
   assert.equal(signal.side, "long");
   assert.equal(signal.confirmClose, 101.25);
-  assert.ok(signal.trendClose > signal.ema233);
+  assert.ok(signal.trendClose > signal.ema89 && signal.ema89 > signal.ema233);
+
+  // If recent 1h bars bounce slightly above EMA233 while 1h EMA89 is still below 1h EMA233, long is blocked
+  const mixedStack = fixture("long");
+  mixedStack.trend = Array.from({ length: 332 }, (_, idx) => ({
+    time: idx * TREND_BAR_SECONDS,
+    close: idx < 318 ? 160 - 0.25 * idx : 115,
+  }));
+  mixedStack.candles[97].close = 101.25;
+  assert.equal(scan(mixedStack).signals.length, 0);
 });
 
 test("rejects breaks with the wrong trend, after expiry, or across a missing candle", () => {

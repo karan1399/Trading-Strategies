@@ -166,26 +166,31 @@ export const App: React.FC = () => {
   const inspectBosWatch = useCallback((watch: ActiveBosWatch) => {
     const state = useTerminalStore.getState();
     const isKiss = watch.t === "krj";
-    const bosTf = watch.tf || (watch.setupMode === "KISS_1H" ? "1h" : "15m");
+    const isOfb = watch.t === "ofb";
+    const bosTf = watch.tf || (watch.setupMode === "KISS_1H" || watch.setupMode === "OFB_DON48_1H" || watch.setupMode === "TREND_LIQ_1H" ? "1h" : "15m");
     const bosSym = watch.sym || state.sym;
     if (state.sym !== bosSym) state.setSym(bosSym);
     if (state.tf !== bosTf) state.setTf(bosTf);
     const sideLbl = watch.side === "buy" ? "LONG" : "SHORT";
-    const modeLbl = watch.setupMode === "COUNTER_1H"
-      ? "1H COUNTER"
-      : watch.setupMode === "KISS_1H"
-        ? "1H KISS"
-        : watch.setupMode === "KISS_15M"
-          ? "15M KISS"
-          : (watch.setupMode === "LQR_RECLAIM_15M" || watch.setupMode === "RECLAIM")
-            ? "15M RECLAIM"
-            : watch.setupMode === "TREND_SQZ_15M"
-              ? "15M SQZ"
-              : watch.setupMode === "TREND_PB_15M"
-                ? "15M PB"
-                : "15M TREND";
-    const leftLbl = isKiss ? `${watch.barsRemaining}m left` : `${watch.barsRemaining} bars left`;
-    const hud = `${isKiss ? "KISS WATCH" : watch.t === "lqr" ? "LQR WATCH" : "BOS WATCH"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${watch.grade} · Close ${watch.side === "buy" ? ">" : "<"} ${fmtPx(watch.watchLevel)} · ${leftLbl}`;
+    const modeLbl = watch.setupMode === "OFB_DON48_1H"
+      ? "1H OFB"
+      : watch.setupMode === "TREND_LIQ_1H"
+        ? "1H LIQ BOS"
+        : watch.setupMode === "COUNTER_1H"
+          ? "1H COUNTER"
+          : watch.setupMode === "KISS_1H"
+            ? "1H KISS"
+            : watch.setupMode === "KISS_15M"
+              ? "15M KISS"
+              : (watch.setupMode === "LQR_RECLAIM_15M" || watch.setupMode === "RECLAIM")
+                ? "15M RECLAIM"
+                : watch.setupMode === "TREND_SQZ_15M"
+                  ? "15M SQZ"
+                  : watch.setupMode === "TREND_PB_15M"
+                    ? "15M PB"
+                    : "15M TREND";
+    const leftLbl = (isKiss || isOfb) ? `${watch.barsRemaining}m left` : `${watch.barsRemaining} bars left`;
+    const hud = `${isKiss ? "KISS WATCH" : isOfb ? "OFB WATCH" : watch.t === "lqr" ? "LQR WATCH" : "BOS WATCH"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${watch.grade} · Close ${watch.side === "buy" ? ">" : "<"} ${fmtPx(watch.watchLevel)} · ${leftLbl}`;
     useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
     const after = useTerminalStore.getState();
     const candles = after.data?.candles || [];
@@ -206,17 +211,21 @@ export const App: React.FC = () => {
     const daysOld = (Date.now() / 1000 - (sig.causalConfirmTs || sig.ts)) / 86_400;
     const needWin = daysOld < 6 ? "7d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
     const sideLbl = sig.side === "buy" ? "LONG" : "SHORT";
-    const modeLbl = sig.setupMode === "COUNTER_1H"
-      ? "1H COUNTER"
-      : sig.setupMode === "KISS_1H"
-        ? "1H KISS"
-        : sig.setupMode === "KISS_15M"
-          ? "15M KISS"
-          : sig.setupMode === "RECLAIM"
-            ? "15M RECLAIM"
-            : "15M TREND";
-    const planTag = sig.t === "krj" ? `Trail ${sig.trailRule || "BE@1R · 2.5xATR"}` : `2R ${fmtPx(sig.tp2r)}`;
-    const hud = `${sig.t === "krj" ? "KISS REJECT" : sig.t === "lqr" ? "LQR RECLAIM" : "BOS CONFIRM"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${sig.grade || "B"} · Entry ${fmtPx(sig.retestEntry)} · ${planTag}`;
+    const modeLbl = sig.setupMode === "OFB_DON48_1H"
+      ? "1H OFB"
+      : sig.setupMode === "TREND_LIQ_1H"
+        ? "1H LIQ BOS"
+        : sig.setupMode === "COUNTER_1H"
+          ? "1H COUNTER"
+          : sig.setupMode === "KISS_1H"
+            ? "1H KISS"
+            : sig.setupMode === "KISS_15M"
+              ? "15M KISS"
+              : (sig.setupMode === "LQR_RECLAIM_15M" || sig.setupMode === "RECLAIM")
+                ? "15M RECLAIM"
+                : "15M TREND";
+    const planTag = (sig.t === "krj" || sig.t === "ofb") ? `Trail ${sig.trailRule || "ATR Chand"}` : `2R ${fmtPx(sig.tp2r)}`;
+    const hud = `${sig.t === "krj" ? "KISS REJECT" : sig.t === "ofb" ? "OFB BREAKOUT" : sig.t === "lqr" ? "LQR RECLAIM" : "BOS CONFIRM"}: ${bosSym} ${sideLbl} · ${modeLbl} · ${sig.grade || "B"} · Entry ${fmtPx(sig.retestEntry)} · ${planTag}`;
     useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
     const after = useTerminalStore.getState();
     const candles = after.data?.candles || [];
@@ -667,29 +676,33 @@ export const App: React.FC = () => {
             <details className="bos-plan" key={`${s.sym}:${bosPlan.ts}:${bosPlan.side}`}>
               <summary aria-label="Break of structure setup details">
                 <span className={`bos-grade ${legacyFxPlan ? "tone-warm" : bosPlan.side === "buy" ? "tone-up" : "tone-down"}`}>{bosPlan.grade} {bosPlan.side === "buy" ? "Long" : "Short"}</span>
-                <strong>{(bosPlan.signalTf || s.tf).toUpperCase()} {bosPlan.t === "krj" ? "KISS" : bosPlan.t === "lqr" ? "LQR" : "BOS"}</strong>
-                {legacyFxPlan && bosPlan.t !== "krj" && <span className="tone-warm">Legacy FX estimate</span>}
-                <span className="bos-level">{bosPlan.t === "krj" ? "Entry" : "Retest"} <b>{planPx(bosPlan.retestEntry)}</b></span>
+                <strong>{(bosPlan.signalTf || s.tf).toUpperCase()} {bosPlan.t === "krj" ? "KISS" : bosPlan.t === "ofb" ? "OFB" : bosPlan.t === "lqr" ? "LQR" : "BOS"}</strong>
+                {legacyFxPlan && bosPlan.t !== "krj" && bosPlan.t !== "ofb" && <span className="tone-warm">Legacy FX estimate</span>}
+                <span className="bos-level">{bosPlan.t === "krj" || bosPlan.t === "ofb" ? "Entry" : "Retest"} <b>{planPx(bosPlan.retestEntry)}</b></span>
                 <span className="bos-level">Stop <b className="tone-down">{planPx(bosPlan.sl)}</b></span>
-                <span className="bos-level">{bosPlan.t === "krj" ? "Trail" : "2R"} <b className="tone-up">{bosPlan.t === "krj" ? (bosPlan.trailRule || "BE@1R · 2.5xATR") : planPx(bosPlan.tp2r)}</b></span>
+                <span className="bos-level">{bosPlan.t === "krj" || bosPlan.t === "ofb" ? "Trail" : "2R"} <b className="tone-up">{bosPlan.t === "krj" || bosPlan.t === "ofb" ? (bosPlan.trailRule || "ATR Chand") : planPx(bosPlan.tp2r)}</b></span>
                 <span className="bos-open-label">Details</span>
               </summary>
               <div className="bos-plan-details">
                 <span>
-                  {bosPlan.setupMode === "COUNTER_1H"
-                    ? "Counter-trend reversal"
-                    : bosPlan.setupMode === "KISS_1H" || bosPlan.setupMode === "KISS_15M"
-                      ? `VWAP/EMA Kiss & Reject (${(bosPlan.linesHit || []).join("+") || "EMA"})`
-                      : bosPlan.setupMode === "RECLAIM"
-                        ? "Liq Spike Reclaim (LQR)"
-                        : bosPlan.setupMode === "TREND_PB_15M"
-                          ? "Trend pullback"
-                          : "Trend squeeze"}
+                  {bosPlan.setupMode === "OFB_DON48_1H"
+                    ? `48H Donchian Orderflow Breakout (${(bosPlan.linesHit || []).join("+") || "1H_E89/233"})`
+                    : bosPlan.setupMode === "TREND_LIQ_1H"
+                      ? "1H EMA89/233 Liq BOS"
+                      : bosPlan.setupMode === "COUNTER_1H"
+                        ? "Counter-trend reversal"
+                        : bosPlan.setupMode === "KISS_1H" || bosPlan.setupMode === "KISS_15M"
+                          ? `VWAP/EMA Kiss & Reject (${(bosPlan.linesHit || []).join("+") || "EMA"})`
+                          : bosPlan.setupMode === "RECLAIM" || bosPlan.setupMode === "LQR_RECLAIM_15M"
+                            ? "Liq Spike Reclaim (LQR)"
+                            : bosPlan.setupMode === "TREND_PB_15M"
+                              ? "Trend pullback"
+                              : "Trend squeeze"}
                 </span>
-                {bosPlan.t === "krj" && bosPlan.rsi14 != null && <span>RSI(14) <b>{bosPlan.rsi14.toFixed(1)}</b> · Vol <b>{bosPlan.volRatio ?? "--"}x</b></span>}
+                {(bosPlan.t === "krj" || bosPlan.t === "ofb") && bosPlan.volRatio != null && <span>{bosPlan.rsi14 != null ? <>RSI(14) <b>{bosPlan.rsi14.toFixed(1)}</b> · </> : null}Vol <b>{bosPlan.volRatio}x</b></span>}
                 {bosPlan.vwapZ != null && <span>VWAP stretch <b>{bosPlan.vwapZ.toFixed(2)}σ</b></span>}
                 {bosPlan.liqZ != null && <span>Liquidity score <b>{bosPlan.liqZ.toFixed(2)}</b></span>}
-                <span>{bosPlan.t === "krj" ? "BE @ 1R -> 2.5x ATR Chandelier" : legacyFxPlan ? "Historical heatmap input" : isFxSym(s.sym) ? "FX stop-pool estimate" : "Liquidation estimate"}</span>
+                <span>{bosPlan.t === "krj" ? "BE @ 1R -> 2.5x ATR Chandelier" : bosPlan.t === "ofb" ? "5.5x 1H ATR Chandelier Runner" : legacyFxPlan ? "Historical heatmap input" : isFxSym(s.sym) ? "FX stop-pool estimate" : "Liquidation estimate"}</span>
                 <span>Confirmed {new Date(bosConfirmedAt(bosPlan, (s.data?.barMinutes || 15) * 60) * 1000).toISOString().slice(11, 16)} UTC</span>
                 <span>Retest fill unverified</span>
               </div>

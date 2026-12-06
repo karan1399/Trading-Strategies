@@ -432,7 +432,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   hoverIdx: -1,
   customHudText: null,
 
-  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb", "lqr", "krj"],
+  enabledSigTypes: ["fin", "trap", "abs", "exh", "div", "sdiv", "lqb", "lqr", "krj", "ofb"],
   sigFilter: "all",
   sigSearch: "",
   wallFilter: "all",

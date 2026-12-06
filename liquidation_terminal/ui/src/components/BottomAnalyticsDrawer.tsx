@@ -444,7 +444,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
         <div className={`${s.studioTab === "signals" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#060913]/50 border-b border-sky-400/[0.08] shrink-0 flex-wrap">
             <div className="flex items-center gap-1">
-              {["all", "buy", "sell", "lqb", "lqr", "krj", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
+              {["all", "buy", "sell", "lqb", "lqr", "krj", "ofb", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
                 <button
                   key={f}
                   onClick={() => s.setFilterState({ sigFilter: f })}
@@ -480,7 +480,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
               data={signals}
               columns={signalCols}
               onRowClick={(sig) => {
-                useTerminalStore.setState({ selectedSigIdx: sig.i, ...(sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" ? { customHudText: null } : {}) });
+                useTerminalStore.setState({ selectedSigIdx: sig.i, ...(sig.t === "lqb" || sig.t === "lqr" || sig.t === "krj" || sig.t === "ofb" ? { customHudText: null } : {}) });
                 if (sig.ladder) {
                   s.showLadderPreview(sig.ladder, `${s.sym} @ ${sig.utc}`, "SIGNAL BAR", sig.printStr || null);
                 }
