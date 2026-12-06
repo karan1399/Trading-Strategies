@@ -46,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--poll-sec", type=int, default=60)
     ap.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    ap.add_argument("--ui-only", action="store_true", help="Serve analytics without starting or arming the trading worker")
     ap.add_argument("--dry-once", action="store_true", help="Run one engine cycle synchronously and exit")
     return ap
 
@@ -132,7 +133,7 @@ def acquire_instance_lock(lock_path: Path) -> Path:
             except Exception:
                 old_pid = 0
             if _pid_alive(old_pid):
-                raise RuntimeError(f"Another :3057 terminal instance is already running (PID={old_pid}, lock={lock_path})")
+                raise RuntimeError(f"Another terminal engine instance is already running (PID={old_pid}, lock={lock_path})")
             try:
                 lock_path.unlink(missing_ok=True)
             except OSError:
@@ -142,49 +143,64 @@ def acquire_instance_lock(lock_path: Path) -> Path:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.ui_only and args.dry_once:
+        raise SystemExit("--ui-only and --dry-once cannot be combined")
     lock_path: Path | None = None
-    if not args.dry_once:
-        lock_path = acquire_instance_lock(args.db_path.parent / f".terminal_{args.port}.lock")
-    store = LiveTradeStore(args.db_path)
-    store.reset_execution_on_boot()
-    srv_mod.set_live_store(store)
-
-    eng = LiqFpLiveEngine(
-        store=store,
-        universe=build_expanded_universe(),
-        setup_allowlist=P3_PURE_SETUPS,
-        runner_mode=True,
-    )
-    if args.dry_once:
-        st = eng.step_once(dry=True)
-        print(f"[Launcher] dry-once complete: mode={st['mode']} setups={len(st.get('active_setups', []))}", flush=True)
-        store.close()
-        return 0
-
-    ensure_ui_built()
-    srv = srv_mod.ReusableThreadingHTTPServer((args.host, args.port), srv_mod.LiqHandler)
+    store = None
+    srv = None
+    worker = None
     stop_ev = threading.Event()
-    worker = threading.Thread(target=run_engine_loop, args=(eng, args.poll_sec, stop_ev), daemon=True)
-    worker.start()
-
-    url = f"http://{args.host}:{args.port}/"
-    print(f"[P3 Live Terminal] Serving UI + P3 Engine at {url}", flush=True)
-    print(f"[P3 Live Terminal] SQLite DB: {args.db_path} | Initial switch: DRY RUN (OFF)", flush=True)
-    if not args.no_browser:
-        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-
     try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        print("\n[P3 Live Terminal] Shutting down cleanly...", flush=True)
+        if not args.ui_only:
+            # One execution worker per ledger, even when HTTP ports differ.
+            lock_path = acquire_instance_lock(args.db_path.with_suffix(".engine.lock"))
+        store = LiveTradeStore(args.db_path)
+        if not args.ui_only:
+            store.reset_execution_on_boot()
+        srv_mod.set_live_store(store)
+
+        eng = None
+        if not args.ui_only:
+            eng = LiqFpLiveEngine(
+                store=store,
+                universe=build_expanded_universe(),
+                setup_allowlist=P3_PURE_SETUPS,
+                runner_mode=True,
+            )
+        if args.dry_once:
+            st = eng.step_once(dry=True)
+            print(f"[Launcher] dry-once complete: mode={st['mode']} setups={len(st.get('active_setups', []))}", flush=True)
+            return 0
+
+        ensure_ui_built()
+        srv = srv_mod.ReusableThreadingHTTPServer((args.host, args.port), srv_mod.LiqHandler)
+        srv.execution_control_enabled = not args.ui_only
+        if eng is not None:
+            worker = threading.Thread(target=run_engine_loop, args=(eng, args.poll_sec, stop_ev), daemon=True)
+            worker.start()
+
+        url = f"http://{args.host}:{args.port}/"
+        print(f"[P3 Live Terminal] Serving at {url}", flush=True)
+        print(f"[P3 Live Terminal] SQLite DB: {args.db_path} | {'UI ONLY · execution controls disabled' if args.ui_only else 'Initial switch: DRY RUN (OFF)'}", flush=True)
+        if not args.no_browser:
+            threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            print("\n[P3 Live Terminal] Shutting down...", flush=True)
+        return 0
     finally:
         stop_ev.set()
-        srv.shutdown()
-        srv.server_close()
-        store.close()
+        if srv is not None:
+            srv.server_close()
+        if worker is not None:
+            worker.join(timeout=15)
+        # Do not close SQLite underneath an in-progress worker cycle.
+        if store is not None and not (worker and worker.is_alive()):
+            store.close()
+            srv_mod.set_live_store(None)
         if lock_path is not None:
             lock_path.unlink(missing_ok=True)
-    return 0
 
 
 if __name__ == "__main__":

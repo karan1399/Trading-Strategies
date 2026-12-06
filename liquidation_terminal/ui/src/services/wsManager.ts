@@ -1,3 +1,5 @@
+import { fetchTerminal, sameChartQuery } from "./terminalApi";
+import { RealtimeBook, isNewAggregateTrade } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, FpBarEntry, FpSignal, isFxSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
@@ -169,6 +171,7 @@ function applyRealtimePriceTick(px: number, expandWick: boolean, barSecOverride?
   const tfSec = tfToSeconds(s.tf);
   const nowBucket = barSecOverride ?? Math.floor(Date.now() / 1000 / tfSec) * tfSec;
 
+  if (formingBar && nowBucket < formingBar.time) return;
   if (!formingBar || nowBucket > formingBar.time) {
     formingBar = { time: nowBucket, open: px, high: px, low: px, close: px };
     if (nowBucket !== liveBarTs) resetFormingLadderForBar(nowBucket, true);
@@ -182,6 +185,7 @@ function applyRealtimePriceTick(px: number, expandWick: boolean, barSecOverride?
   flushLiveCandleRaf();
 }
 const liveBookDepth = new Map<string, number>();
+const venueBooks = new Map<string, RealtimeBook>();
 const liveTapeBuckets = new Map<string, { t: number; px: number; qty: number; usd: number }[]>();
 
 let chartAbort: AbortController | null = null;
@@ -216,6 +220,7 @@ export function clearRealtimeBuffers() {
   pendingWsAggTrades = [];
   liveBarTs = 0;
   liveBookDepth.clear();
+  venueBooks.clear();
   liveTapeBuckets.clear();
   formingBar = null;
   lastAggTradeMs = 0;
@@ -294,21 +299,15 @@ function updateRealtimeDepth(venue: string, bids: [any, any][], asks: [any, any]
   const refPx = Number(bids?.[0]?.[0] || asks?.[0]?.[0] || s.livePrice || 0);
   if (!(refPx > 0)) return;
   const step = niceIcebergStep(refPx);
-  const bkt = (p: number) => binPriceHalfUp(p, step, 8);
-  if (isSnapshot) {
-    for (const k of Array.from(liveBookDepth.keys())) {
-      if (k.startsWith(`${venue}:${s.sym}:`)) liveBookDepth.delete(k);
-    }
+  let book = venueBooks.get(venue);
+  if (!book) { book = new RealtimeBook(); venueBooks.set(venue, book); }
+  book.update(bids, asks, ctMult, isSnapshot);
+  const prefix = `${venue}:${s.sym}:`;
+  for (const key of liveBookDepth.keys()) {
+    if (key.startsWith(prefix)) liveBookDepth.delete(key);
   }
-  for (const [sideKey, arr] of [["buy", bids], ["sell", asks]] as const) {
-    for (const row of arr || []) {
-      const px = Number(row[0]);
-      const sz = Number(row[1]) * ctMult;
-      if (!(px > 0)) continue;
-      const key = `${venue}:${s.sym}:${sideKey}:${bkt(px)}`;
-      if (sz <= 0) liveBookDepth.delete(key);
-      else liveBookDepth.set(key, (isSnapshot ? (liveBookDepth.get(key) || 0) : 0) + px * sz);
-    }
+  for (const [key, usd] of book.buckets((px) => binPriceHalfUp(px, step, 8))) {
+    liveBookDepth.set(`${prefix}${key}`, usd);
   }
 }
 
@@ -561,7 +560,7 @@ export function connectWs() {
       openedOnce = true;
       if (ws !== sock) return;
       lastWsMsgMs = Date.now();
-      useTerminalStore.setState({ wsStatus: "WS LIVE" });
+      useTerminalStore.setState({ wsStatus: fstreamBlocked ? "SPOT FALLBACK" : "WS LIVE" });
       wsWatchdogTimer = window.setInterval(() => {
         if (ws !== sock) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = 0; return; }
         if (sock.readyState === WebSocket.OPEN && Date.now() - lastWsMsgMs > 12000) {
@@ -576,7 +575,9 @@ export function connectWs() {
       const cur = useTerminalStore.getState();
       if (isFxSym(cur.sym)) return;
       lastWsMsgMs = Date.now();
-      const pkt = JSON.parse(evt.data);
+      let pkt: any;
+      try { pkt = JSON.parse(String(evt.data)); } catch { return; }
+      if (!pkt || typeof pkt !== "object") return;
       const stream: string = pkt.stream || "";
       const msg = pkt.data || pkt;
 
@@ -614,10 +615,12 @@ export function connectWs() {
         const aggId = Number(msg.a || 0);
         const isBuyerMaker = Boolean(msg.m);
         const tMs = Number(msg.T || msg.E || Date.now());
-        if (px > 0 && qty > 0) {
+        if (Number.isFinite(px) && px > 0 && Number.isFinite(qty) && qty > 0) {
+          if (!isNewAggregateTrade(aggId, tMs, liveLadderStats.lastAggId, liveLadderStats.lastTradeTsMs)) return;
           lastAggTradeMs = Date.now();
           const tfSec = tfToSeconds(cur.tf);
           const tradeBucket = Math.floor(tMs / 1000 / tfSec) * tfSec;
+          if (formingBar && tradeBucket < formingBar.time) return;
           applyRealtimePriceTick(px, true, tradeBucket);
           ingestRealtimeIcebergTrade("binance", cur.sym, isBuyerMaker ? "buy" : "sell", px, qty, tMs);
 
@@ -658,6 +661,14 @@ export function connectWs() {
       const k = msg.k;
       if (!k) return;
       const barSec = Math.floor(k.t / 1000);
+      if (![barSec, Number(k.o), Number(k.h), Number(k.l), Number(k.c)].every(Number.isFinite)) return;
+      if (k.x) {
+        window.setTimeout(() => {
+          if (ws !== sock) return;
+          void loadFootprintBars(); void loadSignals();
+        }, 900);
+      }
+      if (formingBar && barSec < formingBar.time) return;
       if (liveBarTs && barSec !== liveBarTs) resetFormingLadderForBar(barSec, true);
       liveBarTs = barSec;
       formingBar = {
@@ -669,9 +680,6 @@ export function connectWs() {
       };
       flushLiveCandleRaf();
       scheduleOverlayRedraw();
-      if (k.x) {
-        window.setTimeout(() => { void loadFootprintBars(); void loadSignals(); }, 900);
-      }
     };
     sock.onclose = () => {
       if (sock._intentional || ws !== sock) return;
@@ -710,7 +718,7 @@ export async function loadChart(forceFit = false, silent = false) {
       cur.win === s.win && cur.model === s.model && cur.mode === s.mode;
   };
   try {
-    const resp = await fetch(`/api/liq/chart?sym=${encodeURIComponent(reqSym)}&tf=${reqTf}&window=${s.win}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/chart?sym=${encodeURIComponent(reqSym)}&tf=${reqTf}&window=${s.win}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal }, 45_000);
     const d = await resp.json();
     if (!isCurrent()) return;
     if (!resp.ok || !d.ok || !d.candles?.length) {
@@ -773,7 +781,7 @@ export async function loadFootprintBars(startTs?: number, endTs?: number) {
     `&tick_mult=${reqMult}&imb_ratio=${reqImb}`;
   if (startTs !== undefined && endTs !== undefined) q += `&start=${startTs}&end=${endTs}`;
   try {
-    const resp = await fetch(q, { signal: controller.signal });
+    const resp = await fetchTerminal(q, { signal: controller.signal });
     const j = await resp.json();
     const cur = useTerminalStore.getState();
     if (fpAbort !== controller || !j?.ok || cur.sym !== reqSym || cur.tf !== reqTf ||
@@ -827,12 +835,13 @@ export async function loadSignals() {
   const s = useTerminalStore.getState();
   const reqSym = s.sym;
   if (sigAbort) sigAbort.abort();
-  sigAbort = new AbortController();
+  const controller = new AbortController();
+  sigAbort = controller;
   try {
-    const resp = await fetch(`/api/liq/signals?sym=${encodeURIComponent(reqSym)}&tf=${s.tf}&window=${s.win}&model=${s.model}&mode=${s.mode}`, { signal: sigAbort.signal });
+    const resp = await fetchTerminal(`/api/liq/signals?sym=${encodeURIComponent(reqSym)}&tf=${s.tf}&window=${s.win}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal });
     const sd = await resp.json();
     const cur = useTerminalStore.getState();
-    if (sd.ok && cur.sym === reqSym) {
+    if (sd.ok && !sd.stale && sigAbort === controller && sameChartQuery(cur, s)) {
       useTerminalStore.setState((c) => ({
         sigData: sd,
         liveFpTick: sd.fpTick > 0 ? sd.fpTick : c.liveFpTick,
@@ -859,12 +868,13 @@ export async function loadConfluence() {
   const s = useTerminalStore.getState();
   const reqSym = s.sym;
   if (confAbort) confAbort.abort();
-  confAbort = new AbortController();
+  const controller = new AbortController();
+  confAbort = controller;
   try {
-    const resp = await fetch(`/api/liq/confluence?sym=${encodeURIComponent(reqSym)}&model=${s.model}&mode=${s.mode}`, { signal: confAbort.signal });
+    const resp = await fetchTerminal(`/api/liq/confluence?sym=${encodeURIComponent(reqSym)}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal });
     const conf = await resp.json();
     const cur = useTerminalStore.getState();
-    if (cur.sym !== reqSym) return;
+    if (confAbort !== controller || !sameChartQuery(cur, s)) return;
     useTerminalStore.setState({ conf });
     const lc = cur.data?.candles?.slice(-1)?.[0];
     if (lc) useTerminalStore.getState().evaluateLevelHits(lc.high, lc.low, lc.close, lc.time);
@@ -872,13 +882,28 @@ export async function loadConfluence() {
   } catch {}
 }
 
-export async function loadLiveEngine() {
-  try {
-    const resp = await fetch(`/api/liq/live-engine`);
-    const liveEngine = await resp.json();
-    useTerminalStore.setState({ liveEngine });
-    _chartHooks?.onEngineOrPinChanged();
-  } catch {}
+let engineRequest: Promise<void> | null = null;
+let engineRevision = 0;
+
+export function loadLiveEngine(): Promise<void> {
+  if (engineRequest) return engineRequest;
+  const revision = engineRevision;
+  engineRequest = (async () => {
+    try {
+      const resp = await fetchTerminal("/api/liq/live-engine");
+      const liveEngine = await resp.json();
+      if (revision !== engineRevision) return;
+      useTerminalStore.setState({ liveEngine, engineLastReceivedAt: Date.now(), engineError: null });
+      _chartHooks?.onEngineOrPinChanged();
+    } catch (error) {
+      if (revision === engineRevision) {
+        useTerminalStore.setState({ engineError: error instanceof Error ? error.message : "Engine unavailable" });
+      }
+    } finally {
+      engineRequest = null;
+    }
+  })();
+  return engineRequest;
 }
 
 let liveStatsRequest: { sym: string; controller: AbortController } | null = null;
@@ -891,7 +916,7 @@ export async function refreshLiveStats() {
   liveStatsRequest = { sym: reqSym, controller };
   const timeout = window.setTimeout(() => controller.abort(), 10_000);
   try {
-    const resp = await fetch(`/api/liq/live?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/live?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
     const j = await resp.json();
     const cur = useTerminalStore.getState();
     if (j.ok && cur.sym === reqSym && liveStatsRequest?.controller === controller) {
@@ -922,7 +947,7 @@ export async function loadLiqTape() {
     if (qSym === "ALL" && s.sym && !isFxSym(s.sym)) {
       urls.push(`/api/liq/tape?sym=${encodeURIComponent(s.sym)}&limit=40&min_usd=${minUsd}`);
     }
-    const resps = await Promise.all(urls.map((u) => fetch(u).then((r) => r.json()).catch(() => null)));
+    const resps = await Promise.all(urls.map((u) => fetchTerminal(u).then((r) => r.json()).catch(() => null)));
     const combined: LiqTapeEvent[] = [];
     for (const j of resps) if (j?.ok && Array.isArray(j.events)) combined.push(...j.events);
     if (combined.length) {
@@ -953,9 +978,9 @@ export async function loadIcebergs() {
   const controller = new AbortController();
   iceReq = { key: reqKey, controller };
   try {
-    const resp = await fetch(`/api/liq/icebergs?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/icebergs?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
+    if (j?.ok && iceReq?.controller === controller && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
       useTerminalStore.getState().addIcebergEvents(j.events, useTerminalStore.getState().iceSeeded);
       useTerminalStore.setState({ iceSeeded: true });
       _chartHooks?.onRedrawOverlay();
@@ -975,9 +1000,9 @@ export async function loadDeepTrades() {
   const controller = new AbortController();
   deepReq = { key: reqKey, controller };
   try {
-    const resp = await fetch(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
+    if (j?.ok && deepReq?.controller === controller && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
       useTerminalStore.getState().addDeepTradeEvents(j.events, useTerminalStore.getState().deepTradesSeeded);
       useTerminalStore.setState({ deepTradesSeeded: true });
     }
@@ -996,20 +1021,24 @@ export async function loadQuantTelemetry() {
   quantReq = { key: reqKey, controller };
   useTerminalStore.setState({ quantLoading: true });
   try {
-    const resp = await fetch(
+    const resp = await fetchTerminal(
       `/api/liq/quant?sym=${encodeURIComponent(reqSym)}&tf=${encodeURIComponent(s.tf)}&window=${encodeURIComponent(s.win)}`,
       { signal: controller.signal },
     );
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+    if (quantReq?.controller !== controller || !sameChartQuery(s, useTerminalStore.getState())) return;
+    if (j?.ok) {
       useTerminalStore.setState({ quantData: j, quantLoading: false });
     } else {
       useTerminalStore.setState({ quantLoading: false });
     }
   } catch (err: any) {
-    if (err?.name !== "AbortError") useTerminalStore.setState({ quantLoading: false });
+    if (quantReq?.controller === controller && err?.name !== "AbortError") useTerminalStore.setState({ quantLoading: false });
   } finally {
-    if (quantReq?.controller === controller) quantReq = null;
+    if (quantReq?.controller === controller) {
+      quantReq = null;
+      useTerminalStore.setState({ quantLoading: false });
+    }
   }
 }
 
@@ -1021,9 +1050,10 @@ export async function loadDomSnapshot() {
   const controller = new AbortController();
   domReq = { key: reqSym, controller };
   try {
-    const resp = await fetch(`/api/liq/dom?sym=${encodeURIComponent(reqSym)}&levels=20`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/dom?sym=${encodeURIComponent(reqSym)}&levels=20`, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+    if (domReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
+    if (j?.ok) {
       useTerminalStore.setState({ domSnapshot: j });
     }
   } catch {} finally {
@@ -1054,20 +1084,24 @@ export async function loadWhales() {
       `&named_only=${namedOnly}` +
       `&smart_only=${smartOnly}` +
       `&custom=${encodeURIComponent(custom)}`;
-    const resp = await fetch(url, { signal: controller.signal });
+    const resp = await fetchTerminal(url, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+    if (whalesReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
+    if (j?.ok) {
       useTerminalStore.setState({ whalesData: j, whalesLoading: false });
       _chartHooks?.onRedrawOverlay();
     } else {
       useTerminalStore.setState({ whalesLoading: false });
     }
   } catch (err: any) {
-    if (err?.name !== "AbortError") {
+    if (whalesReq?.controller === controller && err?.name !== "AbortError") {
       useTerminalStore.setState({ whalesLoading: false });
     }
   } finally {
-    if (whalesReq?.controller === controller) whalesReq = null;
+    if (whalesReq?.controller === controller) {
+      whalesReq = null;
+      useTerminalStore.setState({ whalesLoading: false });
+    }
   }
 }
 
@@ -1079,9 +1113,10 @@ export async function loadGexLevels() {
   const controller = new AbortController();
   gexReq = { key: reqSym, controller };
   try {
-    const resp = await fetch(`/api/liq/gex?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
+    const resp = await fetchTerminal(`/api/liq/gex?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
     const j = await resp.json();
-    if (j?.ok && reqSym === useTerminalStore.getState().sym) {
+    if (gexReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
+    if (j?.ok) {
       useTerminalStore.setState({ gexData: j });
       _chartHooks?.onEngineOrPinChanged();
     }
@@ -1214,7 +1249,7 @@ export async function loadBosRadar() {
   try {
     const syms = Array.from(new Set(["BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA", ...(isFxSym(s.sym) ? [] : [s.sym])])).slice(0, 14).join(",");
     const url = `/api/liq/bos-radar?syms=${encodeURIComponent(syms)}&tf=${encodeURIComponent(s.tf === "5m" || s.tf === "15m" || s.tf === "30m" ? s.tf : "15m")}&window=3d&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetch(url, { signal: bosRadarAbort.signal });
+    const resp = await fetchTerminal(url, { signal: bosRadarAbort.signal });
     const j = await resp.json();
     if (j?.ok) {
       useTerminalStore.setState({ bosRadar: j });
@@ -1299,7 +1334,7 @@ export async function loadSweepTiming() {
       `/api/liq/sweep-timing?sym=${encodeURIComponent(reqSym)}` +
       `&tf=${encodeURIComponent(s.tf)}&window=${encodeURIComponent(s.win)}` +
       `&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetch(url, { signal: controller.signal });
+    const resp = await fetchTerminal(url, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && reqSym === useTerminalStore.getState().sym) {
       useTerminalStore.setState({ sweepTiming: j });
@@ -1322,7 +1357,7 @@ export async function loadSweepRadar() {
     const symsSet = new Set([...(packEntry?.syms || []), s.sym]);
     const symsParam = Array.from(symsSet).slice(0, 20).join(",");
     const url = `/api/liq/sweep-radar?pack=${encodeURIComponent(packId)}&syms=${encodeURIComponent(symsParam)}&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
-    const resp = await fetch(url, { signal: sweepRadarAbort.signal });
+    const resp = await fetchTerminal(url, { signal: sweepRadarAbort.signal });
     const j = await resp.json();
     if (j?.ok) {
       useTerminalStore.setState({ sweepRadar: j, sweepRadarLoading: false });
@@ -1368,15 +1403,22 @@ export async function loadAll(fit = false) {
 
 export async function toggleExecutionSwitch() {
   const cur = useTerminalStore.getState();
-  const next = !Boolean(cur.liveEngine?.execution_enabled);
+  if (typeof cur.liveEngine?.execution_enabled !== "boolean") throw new Error("Engine status is not available");
+  if (cur.liveEngine.execution_control_available === false) throw new Error("Execution controls are disabled in UI-only mode");
+  const next = !cur.liveEngine.execution_enabled;
+  if (next && (cur.engineError || Date.now() - cur.engineLastReceivedAt > 30_000)) {
+    throw new Error("Refresh engine status before enabling execution");
+  }
+  ++engineRevision; // Invalidate polls started before this operator action.
   const csrfTok = document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
-  const resp = await fetch("/api/liq/live-engine/toggle", {
+  const resp = await fetchTerminal("/api/liq/live-engine/toggle", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
     body: JSON.stringify({ enabled: next, actor: "ui" }),
   });
   const j = await resp.json();
   if (!resp.ok || !j.ok) throw new Error(j.error || "Could not update execution mode");
-  useTerminalStore.setState({ liveEngine: j });
+  ++engineRevision;
+  useTerminalStore.setState({ liveEngine: j, engineLastReceivedAt: Date.now(), engineError: null });
   _chartHooks?.onEngineOrPinChanged();
 }

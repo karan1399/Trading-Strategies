@@ -1639,12 +1639,23 @@ def test_step_lock_runner_z96_ema_shelf_and_expanded_universe(tmp_path):
     assert _resolve_mt5_symbol(_StubMt5(), exp["BTCUSDT"]) == "BTCUSD"
 
 
-def test_inhouse_liq_orderflow_overlay_and_tape(monkeypatch):
+def test_inhouse_liq_orderflow_overlay_and_tape(monkeypatch, tmp_path):
     from liquidation_terminal.server import inhouse_liq_engine as eng
 
+    # Explicit fixture, not the developer's untracked data/cg-liq directory or network.
+    monkeypatch.setattr(eng, "PKG_ROOT", tmp_path / "liquidation_terminal")
+    archive = tmp_path / "data" / "cg-liq"
+    archive.mkdir(parents=True)
+    (archive / "BTC.jsonl").write_text(json.dumps({
+        "t": 1_800_000_000_000, "price": 60000, "usd": 120000,
+        "asset": "BTC", "venue": "binance", "side": "long", "qtyBase": 2,
+    }) + "\n")
     monkeypatch.setattr(eng, "_http_get_json", lambda *a, **k: {"data": []})
+    monkeypatch.setattr(eng, "_cg_fetch_decrypted", lambda *a, **k: {})
     tape = eng.fetch_live_liq_tape(sym="ALL", limit=20)
-    assert tape["ok"] is True and isinstance(tape["events"], list) and len(tape["events"]) > 0
+    assert tape["ok"] is True and len(tape["events"]) == 1
+    assert tape["longUsd"] == 120000
+    assert tape["events"][0]["sym"] == "BTC"
 
 
 def test_multi_exchange_liq_tape_and_alert_asset(monkeypatch):

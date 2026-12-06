@@ -168,7 +168,7 @@ export interface TerminalState {
   studioTab: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live";
   commandOpen: boolean;
 
-  wsStatus: "CONNECTING" | "WS LIVE" | "MT5+FX LIVE" | "STALE" | "RECONNECTING" | "REST ONLY";
+  wsStatus: "CONNECTING" | "WS LIVE" | "MT5+FX LIVE" | "SPOT FALLBACK" | "STALE" | "RECONNECTING" | "REST ONLY";
   syncing: boolean;
   chartError: string | null;
   leftEdgePrompt: boolean;
@@ -177,6 +177,8 @@ export interface TerminalState {
   conf: any;
   sigData: any;
   liveEngine: any;
+  engineLastReceivedAt: number;
+  engineError: string | null;
   fpData: {
     fpTick: number;
     baseFpTick?: number;
@@ -390,6 +392,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   conf: null,
   sigData: null,
   liveEngine: null,
+  engineLastReceivedAt: 0,
+  engineError: null,
   fpData: null,
   liveStats: null,
   domSnapshot: null,

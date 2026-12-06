@@ -18,7 +18,10 @@ import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerCha
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
 import { computeSeparateLiqZScores } from "../utils/liqZScore";
 
-declare const LightweightCharts: any;
+import * as chartLibrary from "lightweight-charts";
+
+// The chart controller progressively types its v4 pane/series integration.
+const LightweightCharts: any = chartLibrary;
 
 function bidHeatFill(t: number): string {
   const c = Math.max(0, Math.min(1, t));

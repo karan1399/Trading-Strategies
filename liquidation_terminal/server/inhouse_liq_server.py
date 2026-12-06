@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import re
 import secrets
 import sys
@@ -17,7 +18,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -27,6 +28,7 @@ UI_DIR = PKG_ROOT / "ui"
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from liquidation_terminal.server.cache import TTLCache
 from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     MODEL_SPECS,
     TF_MINUTES,
@@ -219,65 +221,23 @@ SYM_RE = re.compile(r"^[A-Za-z0-9]{1,15}$")
 START_TIME = time.time()
 
 
-class TTLCache:
-    """Thread-safe TTL cache with stale-on-error fallback and single-flight dedupe."""
-
-    def __init__(self, max_items: int = 128) -> None:
-        self._lock = threading.Lock()
-        self._data: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
-        self._inflight: Dict[Tuple[Any, ...], threading.Event] = {}
-        self._max = max_items
-
-    def get_or_build(self, key: Tuple[Any, ...], ttl_s: float, builder) -> Any:
-        now = time.time()
-        with self._lock:
-            entry = self._data.get(key)
-            if entry and (now - entry[0]) < ttl_s:
-                return entry[1]
-            ev = self._inflight.get(key)
-            if ev is None:
-                ev = threading.Event()
-                self._inflight[key] = ev
-                owner = True
-            else:
-                owner = False
-
-        if not owner:
-            ev.wait(timeout=30.0)
-            with self._lock:
-                entry = self._data.get(key)
-                if entry:
-                    return entry[1]
-            return builder()
-
-        try:
-            val = builder()
-            with self._lock:
-                if len(self._data) >= self._max:
-                    oldest = min(self._data.items(), key=lambda kv: kv[1][0])[0]
-                    self._data.pop(oldest, None)
-                self._data[key] = (time.time(), val)
-            return val
-        except Exception:
-            with self._lock:
-                stale = self._data.get(key)
-            if stale:
-                out = dict(stale[1])
-                out["stale"] = True
-                return out
-            raise
-        finally:
-            with self._lock:
-                done_ev = self._inflight.pop(key, None)
-                if done_ev:
-                    done_ev.set()
-
-    def count(self) -> int:
-        with self._lock:
-            return len(self._data)
-
-
 CACHE = TTLCache(max_items=512)
+
+
+def _valid_authority(authority: str) -> bool:
+    """Accept only loopback or Arena preview hosts, never userinfo/prefix matches."""
+    try:
+        parsed = urlparse(f"//{authority}")
+        host = parsed.hostname or ""
+        port = parsed.port  # Validate malformed/out-of-range ports too.
+        return bool(
+            authority and not parsed.username and not parsed.password
+            and not parsed.path and not parsed.query and not parsed.fragment
+            and (port is None or 1 <= port <= 65535)
+            and (host in ("localhost", "127.0.0.1", "::1") or host.endswith(".e2b.app"))
+        )
+    except ValueError:
+        return False
 
 
 class LiqHandler(BaseHTTPRequestHandler):
@@ -286,6 +246,8 @@ class LiqHandler(BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -297,6 +259,9 @@ class LiqHandler(BaseHTTPRequestHandler):
         self._send_bytes(code, "application/json; charset=utf-8", body)
 
     def do_GET(self) -> None:  # noqa: N802
+        if not _valid_authority(str(self.headers.get("Host") or "")):
+            self._send_json(403, {"ok": False, "error": "Disallowed Host header"})
+            return
         parsed = urlparse(self.path)
 
         if parsed.path in ("/", "/index.html"):
@@ -340,6 +305,20 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
         qs = parse_qs(parsed.query)
+        try:
+            if "min_usd" in qs:
+                floor = float(qs["min_usd"][0])
+                if not math.isfinite(floor) or not 0 <= floor <= 1e15:
+                    raise ValueError("min_usd must be a finite non-negative value <= 1e15")
+            for name, lower, upper in (("limit", 1, 300), ("levels", 1, 200)):
+                if name in qs and not lower <= int(qs[name][0]) <= upper:
+                    raise ValueError(f"{name} must be between {lower} and {upper}")
+            for name in ("tick_mult", "imb_ratio"):
+                if name in qs and not math.isfinite(float(qs[name][0])):
+                    raise ValueError(f"{name} must be finite")
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
         sym = qs.get("sym", qs.get("symbol", ["SOL"]))[0].upper().strip()
         if not SYM_RE.match(sym):
             self._send_json(400, {"ok": False, "error": f"Invalid symbol: {sym}"})
@@ -438,6 +417,8 @@ class LiqHandler(BaseHTTPRequestHandler):
                         ttl_s=ttl,
                         builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=model, mode=mode),
                     )
+                    if chart_p.get("stale"):
+                        raise RuntimeError("Chart data is stale; signals refresh withheld")
                     base_candles = chart_p["candles"]
                     h1_c, h4_c = _get_htf_bos_context(sym, tf, base_bar_count=len(base_candles), fetch_external_h1=True, fetch_external_h4=True)
                     return compute_signals_and_study(
@@ -522,7 +503,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/api/liq/live-engine", "/api/live/engine"):
-            self._send_json(200, build_live_engine_payload())
+            self._send_json(200, {**build_live_engine_payload(), "execution_control_available": self.server.execution_control_enabled})
             return
 
         if parsed.path == "/api/liq/tape":
@@ -768,7 +749,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 return
             try:
                 eng_state = build_live_engine_payload()
-                eq = float(eng_state.get("equity_usd") or 0.0) or 4882.70
+                eq = float(eng_state.get("equity_usd") or 0.0)
                 payload = CACHE.get_or_build(
                     ("quant", sym, tf, win),
                     ttl_s=12.0,
@@ -784,37 +765,43 @@ class LiqHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/liq/live-engine/toggle":
-            host_hdr = str(self.headers.get("Host") or "").split(":")[0].lower().strip()
-            allowed_host = host_hdr in ("", "127.0.0.1", "localhost", "[::1]") or host_hdr.endswith(".e2b.app")
-            if not allowed_host:
-                self._send_json(403, {"ok": False, "error": f"Disallowed Host header: {host_hdr}"})
+            if not self.server.execution_control_enabled:
+                self._send_json(403, {"ok": False, "error": "Execution controls are disabled in UI-only mode"})
+                return
+            host_hdr = str(self.headers.get("Host") or "").lower().strip()
+            if not _valid_authority(host_hdr):
+                self._send_json(403, {"ok": False, "error": "Disallowed Host header"})
                 return
             origin_hdr = str(self.headers.get("Origin") or "").strip().lower()
-            allowed_origin = (
-                not origin_hdr
-                or origin_hdr.startswith(("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost"))
-                or (origin_hdr.startswith("https://") and origin_hdr.endswith(".e2b.app"))
-            )
-            if not allowed_origin:
+            # Compare complete authorities, including the port, not hostname prefixes.
+            if origin_hdr and origin_hdr not in (f"http://{host_hdr}", f"https://{host_hdr}"):
                 self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
                 return
             ctype = str(self.headers.get("Content-Type") or "").lower()
-            if not ctype.startswith("application/json"):
+            if ctype.split(";", 1)[0].strip() != "application/json":
                 self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
                 return
             tok_hdr = str(self.headers.get("X-Terminal-Token") or "").strip()
             if not tok_hdr or not hmac.compare_digest(tok_hdr, _SESSION_CSRF_TOKEN):
                 self._send_json(403, {"ok": False, "error": "Invalid or missing X-Terminal-Token"})
                 return
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"})
+                return
             try:
-                clen = int(self.headers.get("Content-Length", "0") or "0")
-                raw = self.rfile.read(min(max(clen, 0), 65536)) if clen > 0 else b"{}"
-                req = json.loads(raw.decode("utf-8") or "{}")
-                if "enabled" not in req:
-                    self._send_json(400, {"ok": False, "error": "Missing 'enabled' boolean"})
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen <= 0:
+                    self._send_json(400, {"ok": False, "error": "A JSON body is required"})
+                    return
+                if clen > 4096:
+                    self._send_json(413, {"ok": False, "error": "Request body exceeds 4096 bytes"})
+                    return
+                req = json.loads(self.rfile.read(clen).decode("utf-8"))
+                if not isinstance(req, dict) or type(req.get("enabled")) is not bool:
+                    self._send_json(400, {"ok": False, "error": "'enabled' must be a JSON boolean"})
                     return
                 res = get_live_store().set_execution_enabled(
-                    bool(req["enabled"]),
+                    req["enabled"],
                     actor=str(req.get("actor", "ui"))[:40],
                 )
                 self._send_json(200, {**res, **build_live_engine_payload()})
@@ -829,6 +816,7 @@ class LiqHandler(BaseHTTPRequestHandler):
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    execution_control_enabled = True
     allow_reuse_address = True
     daemon_threads = True
 
@@ -836,6 +824,7 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         import socket
         try:
             request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            request.settimeout(30.0)
         except Exception:
             pass
         super().finish_request(request, client_address)

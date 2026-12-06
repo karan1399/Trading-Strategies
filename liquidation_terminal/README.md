@@ -57,24 +57,71 @@ liquidation_terminal/
         └── utils/formatters.ts
 ```
 
-## Quick Start (PowerShell, repo root or `liquidation_terminal/`)
+## Install and inspect safely (repo root)
 
-```powershell
-# Launch interactive terminal + P3 worker (initial execution switch resets safely to DRY RUN / OFF)
-python -u liquidation_terminal/start_live_terminal.py --port 3057 --poll-sec 60 --no-browser
+Use Python 3.11+ and Node 22. The terminal has its own Python dependencies;
+the repository root's gs-quant requirements are a separate application.
 
-# Or run a single synchronous dry check
-python liquidation_terminal/start_live_terminal.py --dry-once
+```sh
+python -m venv .venv
+# Activate .venv: Windows .venv\\Scripts\\Activate.ps1; Linux/macOS source .venv/bin/activate
+python -m pip install -r liquidation_terminal/requirements.txt pytest
+npm ci
+npm run terminal:build
 
-# Rebuild the React 19 UI bundle manually after ui/src edits
-node liquidation_terminal/ui/build.mjs
-
-# Run terminal + orderflow synthesizer tests
-python -m pytest liquidation_terminal/tests/ -q
+# Recommended for inspection: no execution worker, no execution-state reset,
+# disabled execution controls, and a separate ledger.
+python -u liquidation_terminal/start_live_terminal.py --ui-only --no-browser --db-path .cache/terminal-preview.db
 ```
 
-## Safety Guarantees
+Open `http://127.0.0.1:3057/`. Market APIs still require outbound exchange
+connectivity; UI-only is **not** an offline data simulator. Missing data must
+remain unavailable, not be substituted with invented prices. Model-derived
+liquidation levels are estimates, not observed exchange liquidations.
+Only load trusted repository model artifacts: Python pickle is executable code.
 
-- Boot switch always resets `execution_mode` to `OFF` (`DRY RUN · LOG ONLY`) on restart in `LiveTradeStore`.
-- Live MT5 (`#5126976`) submission requires both the UI execution toggle `ON` **and** desktop MT5 `terminal_info().trade_allowed == True`.
-- Instance file lock (`.terminal_<port>.lock`) prevents duplicate engine loops from double-sizing orders.
+For the authorized operator on the MT5 host only:
+
+```sh
+# Starts the trading worker; execution switch initially resets to OFF.
+python -u liquidation_terminal/start_live_terminal.py --port 3057 --poll-sec 60 --no-browser
+# Single synchronous engine cycle without order placement:
+python liquidation_terminal/start_live_terminal.py --dry-once
+```
+
+UI-only cannot be combined with `--dry-once`. UI-only is an execution-control
+boundary, not a filesystem read-only mode: its ledger may be initialized and
+analytics may populate caches. Use a separate `--db-path` when inspecting.
+
+## Execution safeguards and deployment boundary
+
+- Normal worker startup resets the execution switch to OFF; UI-only does not
+  change an existing switch and never starts the worker.
+- Live MT5 submission has account/trading interlocks. The browser additionally
+  requires confirmation before enabling execution and refuses to arm from
+  unavailable or outdated engine status. Execution remains solely the authorized
+  operator's responsibility under `desk/AUTHORITY.md`.
+- Worker launches use a ledger-scoped `<database-stem>.engine.lock`, including
+  dry-once launches, so different HTTP ports do not bypass that ledger's lock.
+  Do not delete a lock while its process is alive. This PID-file mechanism is
+  not a distributed lock or an exactly-once order-submission guarantee.
+- Toggle requests require a same-origin JSON request, per-process CSRF token,
+  and a literal JSON boolean. UI-only rejects toggles server-side.
+- This HTTP server has **no user authentication**. Keep it loopback-only by
+  default; a remote preview must be behind a trusted access-controlled proxy.
+  Host/Origin checks and a CSRF token are not remote-user authentication.
+- Stop any older worker before upgrading. The ledger lock filename changed
+  from the old port-scoped lock; an old binary will not honor the new lock.
+
+## Checks
+
+```sh
+npm run terminal:build
+npm run terminal:test:ui
+python -m pytest liquidation_terminal/tests -q
+```
+
+The terminal-specific GitHub Actions workflow runs these checks independently
+of the repository's Next.js application. See
+[`reports/2026-12-06-reliability-review.md`](reports/2026-12-06-reliability-review.md)
+for verified scope, limitations, and remaining review work.

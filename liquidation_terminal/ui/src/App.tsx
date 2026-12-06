@@ -703,6 +703,9 @@ export const App: React.FC = () => {
                 {s.chartError && <button className="shell-button" onClick={() => void loadAll(true)}>Retry chart</button>}
               </div>
             )}
+            {candlesLen > 0 && s.data?.stale && !s.chartError && (
+              <div className="chart-refresh-error" role="status">Cached chart · upstream refresh unavailable{Number.isFinite(s.data.staleAgeSec) ? ` · ${Math.round(s.data.staleAgeSec)}s since fetch` : ""}</div>
+            )}
             {candlesLen > 0 && s.chartError && (
               <div className="chart-refresh-error" role="status">Chart refresh failed · {s.chartError}</div>
             )}

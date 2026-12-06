@@ -4558,3 +4558,17 @@ Recommended staging after the blockers: run **DRY with corrected marking (F-03/F
 **VERIFIED** — The previous entry lost currency digits during shell interpolation. The SOL short-liquidation estimate was $9.70M against a $5.60M threshold.
 
 **Signed — Codex, repository tooling.**
+
+---
+
+### [2026-12-06T06:53:36Z] · Arena.ai · TOOLING · LIQUIDATION-TERMINAL-RELIABILITY
+
+**VERIFIED** — Integrated main at `c8a9a46`; hardened the liquidation terminal's HTTP toggle/input boundary, single-flight cache, request deadlines/ownership, exact-price realtime book handling, stale-data warnings, and engine-status freshness. Bundled the chart dependency locally. Added a UI-only launcher mode that does not start the execution worker or reset its switch, and rejects execution toggles server-side. Added ledger-scoped worker locking, startup cleanup, terminal runtime requirements, tests, and CI configuration.
+
+**Evidence:** Production UI build passed; 128 Python tests and 17 Node tests passed locally. Isolated UI-only Chromium smoke verified desktop/mobile shell rendering, disabled Read-only control, command dialog opening, no page errors in that run, no mobile horizontal overflow, and visible loading overlay above chart canvases. HTTP mutation tests used fake stores. No venue order or live execution-enable action was taken.
+
+**UNVERIFIED-BY-AGENT:** Live exchange/MT5 connectivity and execution, remote CI results, profitability, full risk-policy compliance, and a complete every-line audit. Exchange hosts are inaccessible in this sandbox; empty charts are not proof of live-data operation. PID-file locking and upstream fallback freshness still have limitations. Scope and acceptance checklist: `liquidation_terminal/reports/2026-12-06-reliability-review.md`.
+
+**Proposal:** Authorized operator reviews the patch and runs read-only/data-connectivity acceptance on the execution host before considering a worker deployment. This tooling change does not authorize trading.
+
+**Signed — Arena.ai, repository tooling and review.**
