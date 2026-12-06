@@ -225,4 +225,31 @@ test("computes separate long/short liquidation Z-scores and uses each side respe
   const wrongBreakLong = fixture("long");
   wrongBreakLong.candles[97].close = 98.75; // breaks below spikeLow instead of above spikeHigh
   assert.equal(scan(wrongBreakLong).signals.length, 0);
+
+  // 4. Post-cascade tail resilience: 4 extreme cascades ($350M-$715M) in trailing 96 bars must NOT
+  //    flatten a 21x surge ($31.59M vs ~$1.48M baseline) to Z ≈ 0.00σ or trigger on $100 dust.
+  const cascade = fixture("long");
+  for (let i = 0; i < 96; i++) {
+    cascade.candles[i].synthLongLiqUsd = 1_100_000 + (i % 7) * 200_000;
+    cascade.candles[i].synthShortLiqUsd = 700_000 + (i % 5) * 100_000;
+  }
+  cascade.candles[40].synthLongLiqUsd = 715_000_000;
+  cascade.candles[45].synthLongLiqUsd = 715_000_000;
+  cascade.candles[46].synthLongLiqUsd = 374_000_000;
+  cascade.candles[47].synthLongLiqUsd = 351_000_000;
+  cascade.candles[96].synthLongLiqUsd = 31_590_000;
+  cascade.candles[96].synthShortLiqUsd = 3_600;
+  const casSep = computeSeparateLiqZScores(cascade.candles, 96, 96);
+  assert.ok(casSep);
+  assert.ok(casSep.long.z > 1.2, `expected post-cascade 21x long spike Z > 1.2, got ${casSep.long.z}`);
+  assert.ok(casSep.short.z <= -0.9, `expected quiet short bar Z <= -0.9, got ${casSep.short.z}`);
+
+  // 5. Fallback to sweptLongUsd/sweptShortUsd when synth fields are absent.
+  const sweptOnly = Array.from({ length: 20 }, (_, i) => ({
+    time: firstBar + i * SPIKE_BAR_SECONDS,
+    sweptLongUsd: i === 19 ? 250_000 : 1_500 + (i % 3) * 200,
+    sweptShortUsd: 1_500,
+  }));
+  const swSep = computeSeparateLiqZScores(sweptOnly, 19, 96);
+  assert.ok(swSep && swSep.long.z > 2.0, `expected swept fallback Z > 2.0, got ${swSep?.long.z}`);
 });

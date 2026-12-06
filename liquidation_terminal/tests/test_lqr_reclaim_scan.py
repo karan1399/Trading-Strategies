@@ -254,3 +254,13 @@ def test_separate_long_and_short_z_and_latest_candle_radar():
     assert watch2[0]["side"] == "sell"
     assert watch2[0]["barsElapsed"] == 0
     assert watch2[0]["liqZ"] == watch2[0]["shortLiqZ"] > 2.0
+
+    # Post-cascade tail resilience: prior $715M outliers must NOT mask a $31.6M surge (21x baseline) to Z ~ 0.00.
+    series = [1_200_000.0 + (i % 5) * 150_000.0 for i in range(96)]
+    series[10] = 715_000_000.0
+    series[11] = 374_000_000.0
+    series[12] = 351_000_000.0
+    series.append(31_590_000.0)
+    from liquidation_terminal.server.inhouse_fp_signals import _rolling_liq_z_signed
+    z_arr = _rolling_liq_z_signed(series, len(series) - 1, w=96)
+    assert z_arr[-1] > 1.2, f"expected post-cascade surge Z > 1.2, got {z_arr[-1]}"

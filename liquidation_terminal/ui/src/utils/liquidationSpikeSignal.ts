@@ -231,10 +231,25 @@ export function scanLiquidationSpikeSignals(
       const liquidationUsd = bar[field as keyof LiquidationCandle] as number;
       if (!Number.isFinite(liquidationUsd) || liquidationUsd <= 0 || liquidationUsd < thresholdUsd) continue;
       // Separate per-side Z-score (96-bar rolling window of ONLY this side's liquidations):
-      // Short liquidation Z > 2 watches/breaks lower -> SHORT; Long liquidation Z > 2 watches/breaks higher -> LONG.
-      const meanSide = values.reduce((acc, v) => acc + v, 0) / values.length;
-      const stdSide = Math.sqrt(values.reduce((acc, v) => acc + (v - meanSide) ** 2, 0) / values.length);
-      const sideZ = stdSide > 1e-9 ? (liquidationUsd - meanSide) / stdSide : (liquidationUsd > meanSide ? Infinity : 0);
+      // baseline-scaled log1p with p90 winsorization prevents prior cascade outliers from
+      // crushing subsequent real liquidation spikes down toward Z ≈ 0.
+      const vn = values.length;
+      const vp50 = values[Math.floor(vn / 2)];
+      const vp75 = values[Math.floor(0.75 * (vn - 1))];
+      const vScale = Math.max(vp50 > 0 ? vp50 : vp75, 1000);
+      const yCur = Math.log1p(liquidationUsd / vScale);
+      const yHist = values.map((v) => Math.log1p(v / vScale));
+      const yCap = yHist[Math.floor(0.9 * (vn - 1))];
+      let ySum = 0;
+      for (const y of yHist) ySum += Math.min(y, yCap);
+      const yMu = ySum / vn;
+      let yVar = 0;
+      for (const y of yHist) {
+        const wy = Math.min(y, yCap);
+        yVar += (wy - yMu) ** 2;
+      }
+      const yStd = Math.sqrt(yVar / vn);
+      const sideZ = (yCur - yMu) / Math.max(yStd, 0.06);
       if (!(sideZ > 2.0)) continue;
 
       // Confluence gate: only arm a watch when enough order-flow confirmations

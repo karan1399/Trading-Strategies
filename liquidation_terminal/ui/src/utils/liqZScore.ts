@@ -50,19 +50,53 @@ export function computeSeparateLiqZScores(
   return { long, short };
 }
 
-function candleLiqTotal(c: any): number {
-  return Number(c?.synthLongLiqUsd || 0) + Number(c?.synthShortLiqUsd || 0);
+function sideLiq(c: any, side: "long" | "short"): number {
+  const primary = c?.[side === "long" ? "synthLongLiqUsd" : "synthShortLiqUsd"];
+  if (primary != null && Number.isFinite(Number(primary))) return Math.max(0, Number(primary));
+  const fallback = c?.[side === "long" ? "sweptLongUsd" : "sweptShortUsd"];
+  return fallback != null && Number.isFinite(Number(fallback)) ? Math.max(0, Number(fallback)) : 0;
 }
 
-function sideLiq(c: any, side: "long" | "short"): number {
-  return Number(c?.[side === "long" ? "synthLongLiqUsd" : "synthShortLiqUsd"] || 0);
+function candleLiqTotal(c: any): number {
+  return sideLiq(c, "long") + sideLiq(c, "short");
+}
+
+/**
+ * Heavy-tail resilient Z-score on non-negative USD liquidations.
+ * Standardizing raw linear USD causes a single prior $300M–$700M cascade to
+ * inflate std above $100M, flattening subsequent 20x surges ($31.6M vs $1.5M
+ * median) to Z ≈ +0.00σ. Scaling by baseline (median, or p75 if zero-heavy,
+ * floored at $1k) inside log1p and winsorizing the upper tail at p90 preserves
+ * scale invariance, suppresses sub-$1k dust noise, and keeps both elevated
+ * cascades (>+1σ/+2σ) and quiet regimes (<-1σ) informative.
+ */
+export function robustLogLiqZ(history: readonly number[], cur: number): number {
+  if (history.length < 5) return 0;
+  const sh = history.map((v) => (Number.isFinite(v) ? Math.max(0, v) : 0)).sort((a, b) => a - b);
+  const n = sh.length;
+  const p50 = sh[Math.floor(n / 2)];
+  const p75 = sh[Math.floor(0.75 * (n - 1))];
+  const scale = Math.max(p50 > 0 ? p50 : p75, 1000);
+  const yCur = Math.log1p(Math.max(0, Number.isFinite(cur) ? cur : 0) / scale);
+  const yHist = sh.map((v) => Math.log1p(v / scale));
+  const cap = yHist[Math.floor(0.9 * (n - 1))];
+  let sum = 0;
+  for (const y of yHist) sum += Math.min(y, cap);
+  const mu = sum / n;
+  let varSum = 0;
+  for (const y of yHist) {
+    const wy = Math.min(y, cap);
+    varSum += (wy - mu) ** 2;
+  }
+  const sd = Math.sqrt(varSum / n);
+  return (yCur - mu) / Math.max(sd, 0.06);
 }
 
 /**
  * Compute the signed liquidation Z-score for ONE side (long or short) of the
  * candle at `targetIdx`, standardized against the N candles STRICTLY preceding
  * it. Unlike the total Z-score, this is signed: a NEGATIVE z means liquidation
- * on this side is suppressed (below the rolling mean) — the "quiet liquidation"
+ * on this side is suppressed (below the rolling baseline) — the "quiet liquidation"
  * condition used to gate clean 15m BOS-along-HTF-trend entries.
  */
 export function computeSideLiqZScore(
@@ -78,13 +112,7 @@ export function computeSideLiqZScore(
   const arr: number[] = [];
   for (let i = winStart; i < idx; i++) arr.push(sideLiq(candles[i], side));
   if (arr.length < 5) return { z: 0, cur, window: arr.length };
-  let sum = 0;
-  for (const v of arr) sum += v;
-  const mean = sum / arr.length;
-  let varSum = 0;
-  for (const v of arr) varSum += (v - mean) ** 2;
-  const std = Math.sqrt(varSum / arr.length);
-  const z = std > 1e-9 ? (cur - mean) / std : 0;
+  const z = robustLogLiqZ(arr, cur);
   return { z, cur, window: arr.length };
 }
 
@@ -116,13 +144,7 @@ export function computeLiqZScore(candles: any[] | null | undefined, targetIdx: n
   }
   if (cur <= 0) return { z: 0, cur, window: arr.length };
   if (arr.length < 5) return { z: 0, cur, window: arr.length };
-  let sum = 0;
-  for (const v of arr) sum += v;
-  const mean = sum / arr.length;
-  let varSum = 0;
-  for (const v of arr) varSum += (v - mean) ** 2;
-  const std = Math.sqrt(varSum / arr.length);
-  const z = std > 1e-9 ? (cur - mean) / std : 0;
+  const z = robustLogLiqZ(arr, cur);
   return { z, cur, window: arr.length };
 }
 

@@ -1192,23 +1192,31 @@ def _rolling_liq_z_signed(
 ) -> List[float]:
     """Causal signed W=96 Z-score for a liquidation series (long or short).
 
-    Unlike the spike detector (_rolling_liq_z_profile), this is SIGNED and
-    populated for every bar: a NEGATIVE z means liquidation on this side is
-    suppressed (below the rolling mean). Positive z = spike.
+    Computes baseline-scaled ``log1p(x / S)`` Z-scores with ``p90`` upper-tail
+    winsorization so prior mega-cascades cannot inflate arithmetic ``std`` and
+    mask subsequent 20x liquidation spikes at ``Z ~ 0.0``. Negative values mean
+    liquidations on this side are suppressed below the trailing baseline.
     """
     n = len(arr)
     z_out = [0.0] * n
     if last_closed_idx < w:
         return z_out
+    q90_idx = int(0.90 * (w - 1))
+    q75_idx = int(0.75 * (w - 1))
+    q50_idx = w // 2
     for i in range(w, last_closed_idx + 1):
-        hist = arr[i - w : i]
-        mean = sum(hist) / w
-        var = sum((x - mean) ** 2 for x in hist) / w
-        std = math.sqrt(max(0.0, var))
-        if std <= 1e-9:
-            z_out[i] = 0.0
-        else:
-            z_out[i] = (arr[i] - mean) / std
+        hist = sorted(max(0.0, float(x)) for x in arr[i - w : i])
+        p50 = hist[q50_idx]
+        p75 = hist[q75_idx]
+        scale = max(p50 if p50 > 0.0 else p75, 1000.0)
+        y_cur = math.log1p(max(0.0, float(arr[i])) / scale)
+        y_hist = [math.log1p(x / scale) for x in hist]
+        cap = y_hist[q90_idx]
+        wy = [min(y, cap) for y in y_hist]
+        mean = sum(wy) / w
+        var = sum((v - mean) ** 2 for v in wy) / w
+        std = max(math.sqrt(max(0.0, var)), 0.06)
+        z_out[i] = (y_cur - mean) / std
     return z_out
 
 
