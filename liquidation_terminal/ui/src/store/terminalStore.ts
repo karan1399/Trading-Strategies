@@ -889,7 +889,19 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       for (const r of lad.botRows) if (!seen.has(r.price)) combined.push(r);
     }
     combined.sort((a, b) => b.price - a.price);
-    set({ ladderView: { modeLbl, subtitle, finNote, rows: combined } });
+    const fullSubtitle =
+      lad.pocPrice != null && !subtitle.includes("POC")
+        ? `${subtitle} · POC ${fmtPx(lad.pocPrice)}`
+        : subtitle;
+    set({
+      ladderView: {
+        modeLbl,
+        subtitle: fullSubtitle,
+        finNote,
+        pocPrice: lad.pocPrice ?? null,
+        rows: combined,
+      },
+    });
   },
 }));
 
