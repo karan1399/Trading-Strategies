@@ -826,6 +826,119 @@ def load_hybrid_klines_and_oi(
         except Exception:
             pass
 
+    # 1b. Multi-TF MT5 & 4H footprint parquet fallback for 5m/15m/30m/1h/2h/4h/1d when canonical binance_footprint/<TF> is absent
+    try:
+        from historical_data.paths import BINANCE_DIR as _CANON_BN_DIR, MT5_DIR as _CANON_MT5_DIR
+        from liquidation_terminal.engine.liq_fp_live_engine import _MT5_PARQUET_ALIASES
+        if (not used_pq_k) and Path(HIST_FOOTPRINT_DIR).resolve() == Path(_CANON_BN_DIR).resolve():
+            import duckdb
+            src_tf_folder = "5M" if bar_min <= 5 else ("15M" if bar_min in (15, 30) else ("1H" if bar_min in (60, 120) else "4H"))
+            mt5_sub = Path(_CANON_MT5_DIR) / src_tf_folder
+            mt5_file: Optional[Path] = None
+            base_coin = bsym[:-4] if bsym.endswith("USDT") else bsym
+            cand_stems = list(_MT5_PARQUET_ALIASES.get(bsym, ())) + [
+                f"{base_coin}USD.pi", f"{base_coin}USD.p", f"{base_coin}USD", bsym,
+            ]
+            if mt5_sub.is_dir():
+                for st_name in cand_stems:
+                    pf_c = mt5_sub / f"{st_name}.parquet"
+                    if pf_c.exists():
+                        mt5_file = pf_c
+                        break
+            con_m = duckdb.connect()
+            try:
+                if mt5_file is not None:
+                    lim_bars = max(int(bars) + 16, 260)
+                    rows_mt5 = con_m.execute(
+                        f"""
+                        SELECT bts, o, h, l, c, vb FROM (
+                            SELECT
+                                CAST(FLOOR(CAST(timestamp AS BIGINT) / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
+                                FIRST(open ORDER BY timestamp) AS o,
+                                MAX(high) AS h,
+                                MIN(low) AS l,
+                                LAST(close ORDER BY timestamp) AS c,
+                                SUM(COALESCE(NULLIF(CAST(real_volume AS DOUBLE), 0.0), CAST(tick_volume AS DOUBLE), 1.0)) AS vb
+                            FROM "{mt5_file}"
+                            WHERE CAST(timestamp AS BIGINT) <= ? AND close > 0
+                            GROUP BY 1
+                            ORDER BY 1 DESC
+                            LIMIT {lim_bars}
+                        ) sub ORDER BY bts ASC
+                        """,
+                        [end_sec],
+                    ).fetchall()
+                    for bts_v, o_v, h_v, l_v, c_v, vb_v in rows_mt5:
+                        ts_i = int(bts_v)
+                        cl_f, hi_f, lo_f = float(c_v), float(h_v), float(l_v)
+                        vb_f = float(vb_v or 0.0)
+                        clv_sh = ((cl_f - lo_f) / (hi_f - lo_f)) if hi_f > lo_f else 0.5
+                        tb_sh = 0.35 + 0.30 * max(0.0, min(1.0, clv_sh))
+                        by_ts[ts_i] = {
+                            "ts": ts_i,
+                            "o": float(o_v),
+                            "h": hi_f,
+                            "l": lo_f,
+                            "c": cl_f,
+                            "vol_base": vb_f,
+                            "qvol": vb_f * cl_f,
+                            "taker_buy_qvol": vb_f * cl_f * tb_sh,
+                        }
+                    if rows_mt5:
+                        used_pq_k = True
+                        pq_k_max_sec = max(by_ts.keys())
+                # Also aggregate 1d from binance_footprint/4H if 1d requested and MT5 absent, and project 4H oi_coin onto sub-4H
+                pq_4h_f = orderflow_tf_path(bsym, "4h", base_dir=base_fp)
+                if pq_4h_f.exists():
+                    cols_4h = {str(r[0]) for r in con_m.execute(f'DESCRIBE SELECT * FROM "{pq_4h_f}"').fetchall()}
+                    if (not used_pq_k) and bar_min >= 240 and {"ts", "o", "h", "l", "c", "v"}.issubset(cols_4h):
+                        rows_d = con_m.execute(
+                            f"""
+                            SELECT
+                                CAST(FLOOR(ts / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
+                                FIRST(o ORDER BY ts), MAX(h), MIN(l), LAST(c ORDER BY ts),
+                                SUM(v), SUM(COALESCE(bv, 0.5 * v))
+                            FROM "{pq_4h_f}"
+                            WHERE ts >= ? AND ts <= ?
+                            GROUP BY 1 ORDER BY 1
+                            """,
+                            [start_sec - 5 * 86400, end_sec],
+                        ).fetchall()
+                        for bts_v, o_v, h_v, l_v, c_v, v_v, bv_v in rows_d:
+                            ts_i = int(bts_v)
+                            cl_f = float(c_v)
+                            by_ts[ts_i] = {
+                                "ts": ts_i, "o": float(o_v), "h": float(h_v), "l": float(l_v), "c": cl_f,
+                                "vol_base": float(v_v or 0.0), "qvol": float(v_v or 0.0) * cl_f, "taker_buy_qvol": float(bv_v or 0.0) * cl_f,
+                            }
+                        if rows_d:
+                            used_pq_k = True
+                            pq_k_max_sec = max(by_ts.keys())
+                    if (not oi_map) and "oi_coin" in cols_4h:
+                        min_oi_ts = (min(by_ts.keys()) - 7 * 86400) if by_ts else (start_sec - 7 * 86400)
+                        rows_oi4 = con_m.execute(
+                            f'SELECT CAST(end_ts AS BIGINT), oi_coin FROM "{pq_4h_f}" WHERE ts >= ? AND oi_coin > 0 ORDER BY ts',
+                            [min_oi_ts],
+                        ).fetchall()
+                        if rows_oi4 and by_ts:
+                            sorted_o4 = [(int(r[0]), float(r[1])) for r in rows_oi4]
+                            o_idx = 0
+                            last_oi_v = 0.0
+                            for b_k in sorted(by_ts.keys()):
+                                b_end = b_k + bar_sec
+                                while o_idx < len(sorted_o4) and sorted_o4[o_idx][0] <= b_end:
+                                    last_oi_v = sorted_o4[o_idx][1]
+                                    o_idx += 1
+                                if last_oi_v > 0:
+                                    oi_map[b_k] = last_oi_v
+                            if oi_map:
+                                used_pq_oi = True
+                                pq_oi_max_sec = max(oi_map.keys())
+            finally:
+                con_m.close()
+    except Exception:
+        pass
+
     # 2. Stitch live Binance REST klines from parquet end (graceful fallback on 418/429 backoff if parquet loaded)
     rest_k_start_ms = ((pq_k_max_sec - bar_sec) * 1000) if pq_k_max_sec else start_ms
     rest_k_start_ms = max(start_ms, rest_k_start_ms)

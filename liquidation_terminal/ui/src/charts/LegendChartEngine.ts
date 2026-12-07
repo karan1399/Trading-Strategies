@@ -369,7 +369,8 @@ export function mountLegendCharts(
                     if (isSel) { ctx.globalAlpha = 1.0; ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.6; ctx.stroke(); }
 
                     const inView = x1 >= 18 && x0 <= wallMaxX - 18;
-                    if (inView && (isSel || (detailed && s.chartType === "candles" && (w.is_major || aliveAtReplay)))) {
+                    const showWallPill = isSel || (detailed && s.chartType === "candles" && ((w.is_major && w.status === "ACTIVE") || (s.replayBarIdx >= 0 && aliveAtReplay)));
+                    if (inView && showWallPill) {
                       const overlap = labelYs.some((py) => Math.abs(py - yc) < 18);
                       if (!overlap || isSel) {
                         labelYs.push(yc);
@@ -1733,7 +1734,7 @@ export function mountLegendCharts(
                     }
 
                     // Primary Institutional Trading Signal Sign: [ ▲ BUY · BOS A+ ] / [ ▼ SELL · KRJ ]
-                    const showTag = visCount <= 125 || item.selected;
+                    const showTag = visCount <= 210 || callouts.length <= 8 || item.selected || /^S\d\d/.test(item.tag);
                     const sideLabel = item.isBuy ? "▲ BUY" : "▼ SELL";
                     ctx.save();
                     ctx.font = '800 9.8px "Inter", system-ui, -apple-system, sans-serif';
@@ -1912,7 +1913,7 @@ export function mountLegendCharts(
 
     if (le?.ok) {
       const symKey = `${s.sym}USDT`;
-      const mt5Sym = le.core_universe?.[symKey]?.mt5 || "";
+      const mt5Sym = le.universe?.[symKey]?.mt5 || le.core_universe?.[symKey]?.mt5 || "";
       for (const p of le.open_positions || []) {
         if (p.symbol !== mt5Sym) continue;
         addLine(Number(p.entry), "#22d3ee", 0, `LIVE ${p.side.toUpperCase()} ${p.volume}`);
@@ -1925,9 +1926,21 @@ export function mountLegendCharts(
         if (o.sl) addLine(Number(o.sl), "#fb7185", 2, "LIM SL");
         if (o.tp) addLine(Number(o.tp), "#00e5a8", 2, "LIM TP");
       }
+      const dryActive = (le.db_trades || []).filter(
+        (tr: any) => tr.mode === "DRY" && (tr.status === "DRY_OPEN" || tr.status === "DRY_PENDING") && (tr.sym === symKey || tr.sym === s.sym),
+      );
+      for (const dt of dryActive.slice(0, 2)) {
+        const isPend = dt.status === "DRY_PENDING";
+        const sideLbl = String(dt.side || "").toUpperCase();
+        const stTag = String(dt.setup_type || "PAPER").replace("WT_LIQ_", "WT_").slice(0, 14);
+        addLine(Number(dt.entry_price), isPend ? "#fbbf24" : "#38bdf8", isPend ? 2 : 0, `${isPend ? "PAPER LIM" : "PAPER"} ${sideLbl} · ${stTag}`);
+        const effSl = Number(dt.trail_sl || dt.sl_price || 0);
+        if (effSl > 0) addLine(effSl, "#ff3b6b", 2, dt.trail_phase && dt.trail_phase !== "INIT" ? `PAPER TRAIL (${dt.trail_phase})` : "PAPER SL");
+        if (Number(dt.tp_price) > 0) addLine(Number(dt.tp_price), "#00e5a8", 2, "PAPER TP");
+      }
       const setups = (le.active_setups || []).filter((st: any) => st.sym === symKey && (st.status === "READY_SETUP" || st.status === "SHADOW_OBSERVE") && st.ml_pass === true);
       const tfMatch = setups.find((st: any) => String(st.tf || "").toLowerCase() === s.tf.toLowerCase()) || setups[0];
-      if (tfMatch && !(le.open_positions || []).some((p: any) => p.symbol === mt5Sym) && !(le.pending_orders || []).some((o: any) => o.symbol === mt5Sym)) {
+      if (tfMatch && !dryActive.length && !(le.open_positions || []).some((p: any) => p.symbol === mt5Sym) && !(le.pending_orders || []).some((o: any) => o.symbol === mt5Sym)) {
         const tag = `${tfMatch.setup_type || "WALL"}·${tfMatch.tf || "4H"}`;
         addLine(Number(tfMatch.entry), "#2dd4bf", 2, `ML ${String(tfMatch.side || "").toUpperCase()} ${tag}`);
         addLine(Number(tfMatch.sl), "#ff3b6b", 3, `SL (${tag})`);

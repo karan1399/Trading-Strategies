@@ -1523,3 +1523,19 @@ export async function toggleExecutionSwitch() {
   useTerminalStore.setState({ liveEngine: j, engineLastReceivedAt: Date.now(), engineError: null });
   _chartHooks?.onEngineOrPinChanged();
 }
+
+export async function runDryEngineAction(body: Record<string, any>, timeoutMs = 45_000) {
+  ++engineRevision;
+  const csrfTok = document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
+  const resp = await fetchTerminal("/api/liq/live-engine/dry-action", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
+    body: JSON.stringify({ actor: "ui", ...body }),
+  }, timeoutMs);
+  const j = await resp.json();
+  if (!resp.ok || !j.ok) throw new Error(j.error || "Dry-run action failed");
+  ++engineRevision;
+  useTerminalStore.setState({ liveEngine: j, engineLastReceivedAt: Date.now(), engineError: null });
+  _chartHooks?.onEngineOrPinChanged();
+  return j;
+}

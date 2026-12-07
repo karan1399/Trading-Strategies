@@ -9,7 +9,7 @@ import { fetchTerminal } from "./terminalApi";
 import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll, TRADE_LOG_LIMIT, TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
-const LOG_KEY = "liquidationSpikeTradeLog.v2";
+const LOG_KEY = "liquidationSpikeTradeLog.v3";
 const KISS_LOG_KEY = "kissRejectLog.v1";
 const KISS_LOG_LIMIT = 60;
 const PUMP_MS = 350;
@@ -45,7 +45,8 @@ function hydrateLog() {
     if (!Array.isArray(saved)) return;
     const rows = saved.filter((item) => typeof item?.id === "string" && typeof item.sym === "string" &&
       (item.side === "long" || item.side === "short") && Number.isFinite(item.confirmedAt) &&
-      Object.hasOwn(SPIKE_SOURCES, item.source));
+      Object.hasOwn(SPIKE_SOURCES, item.source) &&
+      Array.isArray(item.confluence) && item.confluence.length >= 2);
     useTerminalStore.setState({ tradeSpikeSignals: rows.slice(0, TRADE_LOG_LIMIT) });
   } catch {}
   try {

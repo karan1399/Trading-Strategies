@@ -115,7 +115,12 @@ def run_engine_loop(eng: LiqFpLiveEngine, poll_sec: int, stop_ev: threading.Even
     interval = max(15, int(poll_sec))
     while not stop_ev.is_set():
         try:
-            st = eng.step_once(dry=None)
+            with srv_mod._DRY_ACTION_LOCK:
+                if eng.store is not None:
+                    exec_live = eng.store.get_execution_enabled()
+                    dry_prof = str(eng.store.get_kv("dry_profile") or "P3_PURE").upper() if hasattr(eng.store, "get_kv") else "P3_PURE"
+                    eng.setup_allowlist = set(P3_PURE_SETUPS) if (exec_live or dry_prof != "ALL_V3") else None
+                st = eng.step_once(dry=None)
             ready = sum(1 for s in st.get("active_setups", []) if s.get("status") == "READY_SETUP")
             mt5_s = st.get("mt5_status") or {}
             print(

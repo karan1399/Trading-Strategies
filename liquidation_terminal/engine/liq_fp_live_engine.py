@@ -968,6 +968,35 @@ def _http_get_json(url: str, timeout: float = 8.0) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+_ORIG_HTTP_GET_JSON = _http_get_json
+_FAPI_UNREACHABLE_UNTIL: float = 0.0
+
+
+_MT5_PARQUET_ALIASES: dict[str, tuple[str, ...]] = {
+    "AAVEUSDT": ("AVEUSD.p", "AAVEUSD.p"),
+    "ADAUSDT": ("ADAUSD.p", "ADAUSD.pi"),
+    "AVAXUSDT": ("AVXUSD.p", "AVAXUSD.p"),
+    "BCHUSDT": ("BCHUSD.p", "BCHUSD.pi"),
+    "BNBUSDT": ("BNBUSD.p", "BNBUSD.pi"),
+    "BTCUSDT": ("BTCUSD.pi", "BTCUSD.p", "BTCUSD"),
+    "CLUSDT": ("USWTI.p", "USOUSD.pi", "UKBRENT.p"),
+    "DOGEUSDT": ("DOGUSD.p", "DOGUSD", "DOGEUSD.p"),
+    "DOTUSDT": ("DOTUSD.pi", "DOTUSD.p"),
+    "ETHUSDT": ("ETHUSD.pi", "ETHUSD.p", "ETHUSD"),
+    "LINKUSDT": ("LNKUSD.p", "LINKUSD.p"),
+    "LTCUSDT": ("LTCUSD.pi", "LTCUSD.p"),
+    "NEARUSDT": ("NERUSD.p", "NEARUSD.p"),
+    "SOLUSDT": ("SOLUSD.p", "SOLUSD.pi"),
+    "UNIUSDT": ("UNIUSD.p", "UNIUSD.pi"),
+    "XAGUSDT": ("XAGUSD.pi", "XAGUSD.p"),
+    "XAUUSDT": ("XAUUSD.pi", "XAUUSD.p"),
+    "XLMUSDT": ("XLMUSD.p", "XLMUSD.pi"),
+    "XMRUSDT": ("XMRUSD.p", "XMRUSD.pi"),
+    "XPTUSDT": ("XPTUSD.pi", "XPTUSD.p"),
+    "XRPUSDT": ("XRPUSD.pi", "XRPUSD.p"),
+}
+
+
 def fetch_closed_tf_bars_and_oi(
     bsym: str,
     tf_sec: int = TF_SEC_4H,
@@ -980,7 +1009,15 @@ def fetch_closed_tf_bars_and_oi(
     itv = BINANCE_ITV_BY_SEC.get(tf_sec, "4h")
     con = duckdb.connect()
     try:
-        from historical_data.paths import agg_tail_path, funding_path, klines_path, metrics_full_path, orderflow_tf_path
+        from historical_data.paths import (
+            BINANCE_DIR,
+            MT5_DIR,
+            agg_tail_path,
+            funding_path,
+            klines_path,
+            metrics_full_path,
+            orderflow_tf_path,
+        )
 
         kf = klines_path(bsym, "1M", base_dir=BINANCE_FP_DIR)
         af = agg_tail_path(bsym, base_dir=BINANCE_FP_DIR)
@@ -988,13 +1025,34 @@ def fetch_closed_tf_bars_and_oi(
         ff = funding_path(bsym, base_dir=BINANCE_FP_DIR)
 
         bars_map: dict[int, dict[str, Any]] = {}
+        oi_map: dict[int, float] = {}
+        oi_min_map: dict[int, float] = {}
+        tls_map: dict[int, float] = {}
+        gls_map: dict[int, float] = {}
+        fr_map: dict[int, float] = {}
+
         tf_tag = {300: "5M", 900: "15M", 3600: "1H", 7200: "2H", 14400: "4H"}.get(tf_sec, "4H")
         cache_fp = orderflow_tf_path(bsym, tf_tag, base_dir=BINANCE_FP_DIR)
+        cache_4h = orderflow_tf_path(bsym, "4H", base_dir=BINANCE_FP_DIR)
+        mt5_pq: Path | None = None
+        if BINANCE_FP_DIR == BINANCE_DIR:
+            u_spec = build_expanded_universe().get(bsym, {})
+            cands_mt5 = list(_MT5_PARQUET_ALIASES.get(bsym, ())) + list(u_spec.get("mt5_candidates") or ())
+            mt5_tf_dir = MT5_DIR / tf_tag
+            if mt5_tf_dir.is_dir():
+                for cand in cands_mt5:
+                    cand_p = mt5_tf_dir / f"{cand}.parquet"
+                    if cand_p.exists():
+                        mt5_pq = cand_p
+                        break
+
         max_t_pq = 0
         if kf.exists():
             max_t_pq = int(con.execute(f'SELECT MAX(bar_1m) FROM "{kf}"').fetchone()[0] or 0)
         elif cache_fp.exists():
             max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{cache_fp}"').fetchone()[0] or 0)
+        elif mt5_pq is not None and mt5_pq.exists():
+            max_t_pq = int(con.execute(f'SELECT MAX(timestamp) FROM "{mt5_pq}"').fetchone()[0] or 0)
         elif mf.exists():
             max_t_pq = int(con.execute(f'SELECT MAX(ts) FROM "{mf}"').fetchone()[0] or 0)
         elif ff.exists():
@@ -1020,16 +1078,37 @@ def fetch_closed_tf_bars_and_oi(
                     "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]),
                     "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
                 }
+        elif kf.exists():
+            rows = con.execute(f"""
+                SELECT CAST(FLOOR(bar_1m / {tf_sec}) * {tf_sec} AS BIGINT) AS ts,
+                       FIRST(open ORDER BY bar_1m), MAX(high), MIN(low), LAST(close ORDER BY bar_1m),
+                       SUM(volume * close), SUM(volume), SUM(taker_buy_vol)
+                FROM "{kf}" WHERE bar_1m >= {min_t} GROUP BY 1 ORDER BY 1
+            """).fetchall()
+            for r in rows:
+                bts = int(r[0])
+                bars_map[bts] = {
+                    "ts": bts, "close_ts": bts + tf_sec, "time": bts,
+                    "o": float(r[1]), "h": float(r[2]), "l": float(r[3]), "c": float(r[4]),
+                    "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]),
+                    "qvol": float(r[5] or 0.0), "vol": float(r[6] or 0.0), "tbv": float(r[7] or 0.0),
+                }
 
-        # Overlay CoinGlass Footprint cached features (4H/2H) cleanly for exact train/live alignment
-        if tf_sec in (7200, 14400) and cache_fp.exists():
+        # Overlay CoinGlass Footprint cached features (4H/2H/1H/15M) cleanly for exact train/live alignment
+        if tf_sec in (900, 3600, 7200, 14400) and cache_fp.exists():
             try:
+                avail_cols = {
+                    str(c_row[0])
+                    for c_row in con.execute(f'DESCRIBE SELECT * FROM "{cache_fp}"').fetchall()
+                }
                 fp_cols = (
                     "poc, zero_top, zero_bot, buy_imb, sell_imb, cg_abs_b, cg_abs_s, cg_div_b, cg_div_s, "
                     "cg_exh_b, cg_exh_s, cg_trap_b, cg_trap_s, cg_sdiv_b, cg_sdiv_s, vpin_rank, vwz48, fund_bp"
                 )
+                extra_oi_cols = [c_n for c_n in ("oi_coin", "top_ls", "global_ls") if c_n in avail_cols]
+                sel_extra = (", " + ", ".join(extra_oi_cols)) if extra_oi_cols else ""
                 crows = con.execute(
-                    f'SELECT ts, end_ts, o, h, l, c, v, bv, {fp_cols} FROM "{cache_fp}" WHERE ts >= {min_t} ORDER BY ts'
+                    f'SELECT ts, end_ts, o, h, l, c, v, bv, {fp_cols}{sel_extra} FROM "{cache_fp}" WHERE ts >= {min_t} ORDER BY ts'
                 ).fetchdf()
                 for r in crows.itertuples(index=False):
                     bt = int(r.ts)
@@ -1051,16 +1130,26 @@ def fetch_closed_tf_bars_and_oi(
                         "vwz48": float(r.vwz48) if r.vwz48 == r.vwz48 else None,
                     })
                     bars_map[bt] = cur
+                    if hasattr(r, "oi_coin") and r.oi_coin == r.oi_coin and float(r.oi_coin or 0.0) > 0.0:
+                        oi_v = float(r.oi_coin)
+                        oi_map[bt] = oi_v
+                        oi_min_map[bt] = oi_v
+                    if hasattr(r, "top_ls") and r.top_ls == r.top_ls and float(r.top_ls or 0.0) > 0.0:
+                        tls_map[bt] = float(r.top_ls)
+                    if hasattr(r, "global_ls") and r.global_ls == r.global_ls and float(r.global_ls or 0.0) > 0.0:
+                        gls_map[bt] = float(r.global_ls)
+                    if hasattr(r, "fund_bp") and r.fund_bp == r.fund_bp:
+                        fr_map[bt] = float(r.fund_bp) / 10000.0
             except Exception:
                 pass
-        elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_fp.exists():
+        elif (not bars_map) and tf_sec >= 28800 and tf_sec % 14400 == 0 and cache_4h.exists():
             # Synthesize HTF (e.g. D1 = 86400s) from tracked 4H footprint cache when 1m parquet is absent
             try:
                 drows = con.execute(f"""
                     SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
                            FIRST(o ORDER BY ts), MAX(h), MIN(l), LAST(c ORDER BY ts),
                            SUM(v * c), SUM(v), SUM(bv)
-                    FROM "{cache_fp}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
+                    FROM "{cache_4h}" WHERE ts >= {min_t} GROUP BY 1 ORDER BY 1
                 """).fetchall()
                 for r in drows:
                     bts = int(r[0])
@@ -1073,11 +1162,52 @@ def fetch_closed_tf_bars_and_oi(
             except Exception:
                 pass
 
-        oi_map: dict[int, float] = {}
-        oi_min_map: dict[int, float] = {}
-        tls_map: dict[int, float] = {}
-        gls_map: dict[int, float] = {}
-        fr_map: dict[int, float] = {}
+        # Fallback to canonical MT5 timeframe parquet (1H/15M/4H) when Binance footprint cache is absent
+        if (not bars_map) and mt5_pq is not None and mt5_pq.exists():
+            try:
+                m_rows = con.execute(f"""
+                    SELECT CAST(FLOOR(timestamp / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
+                           FIRST(open ORDER BY timestamp), MAX(high), MIN(low), LAST(close ORDER BY timestamp),
+                           SUM(COALESCE(NULLIF(real_volume, 0), tick_volume, 1))
+                    FROM "{mt5_pq}" WHERE timestamp >= {min_t} GROUP BY 1 ORDER BY 1
+                """).fetchall()
+                for r in m_rows:
+                    bts = int(r[0])
+                    cl_v = float(r[4])
+                    vol_v = max(1.0, float(r[5] or 1.0))
+                    # Causal CLV-weighted taker-buy proxy when raw aggTrades are unavailable
+                    hi_v, lo_v = float(r[2]), float(r[3])
+                    clv_share = ((cl_v - lo_v) / (hi_v - lo_v)) if hi_v > lo_v else 0.5
+                    tbv_est = vol_v * (0.35 + 0.30 * max(0.0, min(1.0, clv_share)))
+                    bars_map[bts] = {
+                        "ts": bts, "close_ts": bts + tf_sec, "time": bts,
+                        "o": float(r[1]), "h": hi_v, "l": lo_v, "c": cl_v,
+                        "open": float(r[1]), "high": hi_v, "low": lo_v, "close": cl_v,
+                        "qvol": vol_v * cl_v, "vol": vol_v, "tbv": tbv_est,
+                    }
+            except Exception:
+                pass
+
+        # Causally project completed 4H OI/L-S snapshots onto sub-4H bars when 5m metrics parquet is absent
+        if (not oi_map) and tf_sec < 14400 and cache_4h.exists():
+            try:
+                avail_4h = {str(c_r[0]) for c_r in con.execute(f'DESCRIBE SELECT * FROM "{cache_4h}"').fetchall()}
+                if "oi_coin" in avail_4h:
+                    o4_rows = con.execute(
+                        f'SELECT end_ts, oi_coin, top_ls, global_ls FROM "{cache_4h}" WHERE ts >= {min_t - 28800} AND oi_coin > 0 ORDER BY ts'
+                    ).fetchall()
+                    for r4 in o4_rows:
+                        # end_ts is when the 4H snapshot closed; earliest sub-4H bar ending at end_ts is end_ts - tf_sec
+                        known_bt = int(r4[0]) - tf_sec
+                        oi_v4 = float(r4[1])
+                        oi_map[known_bt] = oi_v4
+                        oi_min_map[known_bt] = oi_v4
+                        if r4[2] and float(r4[2]) > 0:
+                            tls_map[known_bt] = float(r4[2])
+                        if r4[3] and float(r4[3]) > 0:
+                            gls_map[known_bt] = float(r4[3])
+            except Exception:
+                pass
         if mf.exists():
             mrows = con.execute(f"""
                 SELECT CAST(FLOOR(ts / {tf_sec}) * {tf_sec} AS BIGINT) AS bts,
@@ -1102,7 +1232,14 @@ def fetch_closed_tf_bars_and_oi(
     finally:
         con.close()
 
-    if use_live_rest:
+    global _FAPI_UNREACHABLE_UNTIL
+    live_rest_allowed = bool(use_live_rest)
+    if live_rest_allowed and (_http_get_json is _ORIG_HTTP_GET_JSON) and (BINANCE_FP_DIR == BINANCE_DIR):
+        if time.monotonic() < _FAPI_UNREACHABLE_UNTIL and bars_map:
+            live_rest_allowed = False
+
+    if live_rest_allowed:
+        rest_ok = True
         try:
             lim = 500 if tf_sec <= 3600 else 360
             kl = _http_get_json(f"{FAPI_BASE}/fapi/v1/klines?symbol={bsym}&interval={itv}&limit={lim}", timeout=8.0)
@@ -1117,13 +1254,17 @@ def fetch_closed_tf_bars_and_oi(
                         "open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4]),
                         "qvol": float(k[7]), "vol": float(k[5]), "tbv": float(k[9]),
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            rest_ok = False
+            if (_http_get_json is _ORIG_HTTP_GET_JSON) and (BINANCE_FP_DIR == BINANCE_DIR) and bars_map:
+                _FAPI_UNREACHABLE_UNTIL = time.monotonic() + 60.0
         for ep, target_mp, key in (
             (f"/futures/data/openInterestHist?symbol={bsym}&period={itv}&limit=200", oi_map, "sumOpenInterest"),
             (f"/futures/data/topLongShortPositionRatio?symbol={bsym}&period={itv}&limit=100", tls_map, "longShortRatio"),
             (f"/futures/data/globalLongShortAccountRatio?symbol={bsym}&period={itv}&limit=100", gls_map, "longShortRatio"),
         ):
+            if not rest_ok and (_http_get_json is _ORIG_HTTP_GET_JSON) and (BINANCE_FP_DIR == BINANCE_DIR) and bars_map:
+                break
             try:
                 rows_j = _http_get_json(f"{FAPI_BASE}{ep}", timeout=6.0)
                 for row in rows_j:
@@ -1216,6 +1357,7 @@ class LiqFpLiveEngine:
         self.max_engine_risk_usd = float(max_engine_risk_usd) if max_engine_risk_usd is not None else (float(env_cap) if env_cap else float(HARD_CAP_USD))
         self.live_shelf_fetch = (mt5_mod is None) if live_shelf_fetch is None else bool(live_shelf_fetch)
         self._last_interlock_msg = ""
+        self._last_drift_msg = ""
         self._mtf_zones_by_sym: dict[str, dict[str, Any]] = {}
         self._mtf_zones_ts: dict[str, float] = {}
         self._v3_fallback_warned = False
@@ -1778,13 +1920,19 @@ class LiqFpLiveEngine:
             pass
         return self._mtf_zones_by_sym.get(bsym)
 
-    def step_once(self, now_ts: int | None = None, dry: bool | None = None) -> dict[str, Any]:
+    def step_once(self, now_ts: int | None = None, dry: bool | None = None, force_log: bool = False) -> dict[str, Any]:
         """Run one closed-candle Multi-TF ML scan + trailing + execution/dry-log cycle across universe."""
+        t_start = time.perf_counter()
         now = int(now_ts if now_ts is not None else time.time())
         exec_enabled = self.store.get_execution_enabled() if self.store is not None else self.live
         is_dry = (not exec_enabled) if dry is None else bool(dry)
         mt5_status = self.probe_mt5_status()
         acc_match = bool(mt5_status["account_match"])
+        paper_equity = (
+            self.store.get_paper_equity_usd(10000.0)
+            if (self.store is not None and hasattr(self.store, "get_paper_equity_usd"))
+            else 10000.0
+        )
 
         verified_equity = 0.0
         try:
@@ -1796,6 +1944,7 @@ class LiqFpLiveEngine:
             book_risk = 0.0
             equity = 0.0
             pos_out, ord_out = [], []
+        sizing_equity = equity if equity > 0.0 else paper_equity
 
         if self.store is not None and dry is None and hasattr(self.store, "check_and_enforce_breakers"):
             exec_enabled, _breaker_reason = self.store.check_and_enforce_breakers(verified_equity, now_ts=now)
@@ -1901,28 +2050,29 @@ class LiqFpLiveEngine:
                 if evaluate_closed_multi_tf_setup is not _ORIG_EVALUATE_MTF:
                     cands = [evaluate_closed_multi_tf_setup(
                         bsym, tf_sec, bars, oi_vals,
-                        now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=equity or 2466.0,
+                        now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=sizing_equity,
                     )]
                 elif is_v3 or (mdl is None and is_pure_mode):
                     cands = evaluate_closed_candidates_v3(
                         bsym, tf_sec, bars, oi_vals,
                         now_ts=now, sp_bps=sp_bps, htf_bars=htf,
                         btc_ref=(None if bsym == "BTCUSDT" else btc_ref),
-                        bundle=mdl, equity_usd=equity or 2500.0,
+                        bundle=mdl, equity_usd=sizing_equity,
                         runner_mode=self.runner_mode,
                         universe_map=self.universe,
                     )
                 else:
                     cands = evaluate_closed_candidates_multi_tf(
                         bsym, tf_sec, bars, oi_vals,
-                        now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=equity or 2466.0,
+                        now_ts=now, sp_bps=sp_bps, htf_bars=htf, bundle=mdl, equity_usd=sizing_equity,
                     )
+                is_commodity = str(spec.get("sector", "")) == "COMMODITY" or bsym in ("XAUUSDT", "XAGUSDT", "XPTUSDT", "CLUSDT")
                 for res in cands:
                     res["mt5_symbol"] = msym
                     if tf_sec == 14400 or msym not in regimes:
                         if "regime" in res:
                             regimes[msym] = res["regime"]
-                    if float(res.get("oi_fallback_rate") or 0.0) > 0.02:
+                    if (not is_commodity) and float(res.get("oi_fallback_rate") or 0.0) > 0.02:
                         oi_drift_alerts.append(f"{bsym}:{tf_name}={float(res['oi_fallback_rate'])*100:.1f}%")
                     styp = str(res.get("setup_type", "WALL_LIM"))
                     if res.get("status") in ("READY_SETUP", "SHADOW_OBSERVE") and self.setup_allowlist is not None and styp not in self.setup_allowlist:
@@ -1968,10 +2118,31 @@ class LiqFpLiveEngine:
                             r4 = recent_4h_dirs.get(bsym)
                             if r4 and int(r4[0]) > 0 and (bts - int(r4[0])) <= 4 * 3600 and str(r4[1]).lower() == str(res["side"]).lower():
                                 actions.append({"sym": bsym, "tf": tf_name, "setup_type": styp, "ok": False, "msg": "Q6_4H_COOLDOWN_SKIP", "bar_ts": bts})
+                                if self.store is not None and int(last_bars.get(lb_key, 0) or 0) < bts:
+                                    self.store.append_log(
+                                        "INFO", "DRY" if is_dry else "LIVE", "COOLDOWN",
+                                        f"Q6 COOLDOWN {bsym} {tf_name} {res['side'].upper()} {styp}: skipped due to correlated 4H entry within 4h",
+                                        sym=bsym, tf=tf_name, setup_type=styp, ts=now,
+                                    )
                                 last_bars[lb_key] = bts
                                 continue
                             if str(res["side"]).lower() in open_4h_side_set and res.get("target_risk_usd") is not None:
                                 res["target_risk_usd"] = round(float(res["target_risk_usd"]) * 0.5, 2)
+
+                        if not res.get("ml_pass", True):
+                            ml_key = f"{lb_key}:ml_filter"
+                            if self.store is not None and int(last_bars.get(ml_key, 0) or 0) < bts:
+                                er_v = float(res.get("expected_r") or res.get("ml_prob") or 0.0)
+                                thr_v = float(res.get("er_thr") or res.get("ml_thr") or 0.0)
+                                self.store.append_log(
+                                    "INFO", "DRY" if is_dry else "LIVE", "ML_FILTER",
+                                    f"ML FILTER {bsym} {tf_name} {res['side'].upper()} {styp} @ {res['entry']:.6g}: E[R]={er_v:+.3f} < thr={thr_v:+.3f}",
+                                    sym=bsym, tf=tf_name, setup_type=styp,
+                                    payload={"entry": res["entry"], "expected_r": er_v, "threshold": thr_v},
+                                    ts=now,
+                                )
+                                last_bars[ml_key] = bts
+                            continue
 
                         if res.get("ml_pass", True) and int(last_bars.get(lb_key, 0) or 0) < bts:
                             self._refresh_mtf_zones(bsym, now)
@@ -1989,8 +2160,22 @@ class LiqFpLiveEngine:
                                     except Exception:
                                         pass
                                 actions.append({"sym": bsym, "tf": tf_name, "setup_type": styp, "ok": ok, "msg": msg, "bar_ts": bts, "expected_r": res.get("expected_r", res.get("ml_prob"))})
+                                # Enforce paper portfolio & per-symbol risk gates even when MT5 is offline
+                                paper_block_msg = ""
+                                if self.store is not None and msg.startswith("MT5_DRY_OFFLINE:"):
+                                    snap_dry = self.store.get_trades(limit=120, mode="DRY")
+                                    active_dry = [t for t in snap_dry if t.get("status") in ("DRY_OPEN", "DRY_PENDING")]
+                                    sym_dry = [t for t in active_dry if t.get("sym") == bsym]
+                                    dry_committed = sum(float(t.get("risk_usd") or 0.0) for t in active_dry)
+                                    dry_cap = max(float(self.max_engine_risk_usd), round(paper_equity * 0.03, 2))
+                                    if len(sym_dry) >= 2:
+                                        paper_block_msg = f"PAPER_MAX_PER_SYM_REACHED_{bsym}"
+                                    elif any(str(t.get("setup_type") or "") == styp for t in sym_dry):
+                                        paper_block_msg = f"PAPER_DUPLICATE_SETUP_FAMILY_{bsym}_{styp}"
+                                    elif dry_committed + risk_d > dry_cap:
+                                        paper_block_msg = f"PAPER_BOOK_RISK_CAP(${dry_committed + risk_d:.2f}>${dry_cap:.2f})"
                                 # Record DRY paper trade when risk check passed OR MT5 account simply offline/switched
-                                if self.store is not None and (ok or msg.startswith("MT5_DRY_OFFLINE:")):
+                                if self.store is not None and (ok or (msg.startswith("MT5_DRY_OFFLINE:") and not paper_block_msg)):
                                     self.store.record_trade_entry(
                                         trade_key=f"DRY:{bsym}:{tf_name}:{styp}:{bts}",
                                         mode="DRY", sym=bsym, mt5_symbol=msym, tf=tf_name,
@@ -2008,7 +2193,19 @@ class LiqFpLiveEngine:
                                     self.store.append_log(
                                         "TRADE", "DRY", "DRY_SIGNAL",
                                         f"DRY LOG {bsym} {tf_name} {res['side'].upper()} {styp} @ {res['entry']:.4g} SL={res['sl']:.4g} TP={res['tp']:.4g} (risk=${risk_d:.2f})",
-                                        sym=bsym, tf=tf_name, setup_type=styp, ts=now,
+                                        sym=bsym, tf=tf_name, setup_type=styp,
+                                        payload={"entry": res["entry"], "sl": res["sl"], "tp": res["tp"], "risk_usd": risk_d, "order_type": res.get("order_type", "MARKET")},
+                                        ts=now,
+                                    )
+                                    last_bars[lb_key] = bts
+                                elif self.store is not None and ((not ok) or paper_block_msg):
+                                    blk_reason = paper_block_msg or msg
+                                    self.store.append_log(
+                                        "WARN", "DRY", "BLOCK",
+                                        f"DRY GATE BLOCK {bsym} {tf_name} {res['side'].upper()} {styp}: {blk_reason}",
+                                        sym=bsym, tf=tf_name, setup_type=styp,
+                                        payload={"entry": res["entry"], "sl": res["sl"], "reason": blk_reason},
+                                        ts=now,
                                     )
                                     last_bars[lb_key] = bts
                                 elif ok:
@@ -2065,12 +2262,16 @@ class LiqFpLiveEngine:
                     f"TRAIL SL {te['symbol']} ticket={te['ticket']} {te['old_sl']}->{te['new_sl']} ({te['max_r']:+.2f}R {te['phase']})",
                     sym=str(te.get("symbol", "")), payload=te, ts=now,
                 )
-            if oi_drift_alerts:
+            drift_msg = f"OI fallback rate > 2%: {', '.join(oi_drift_alerts)}" if oi_drift_alerts else ""
+            if drift_msg and drift_msg != self._last_drift_msg:
+                self._last_drift_msg = drift_msg
                 self.store.append_log(
                     "WARN", "DRY" if is_dry else "LIVE", "DRIFT",
-                    f"OI fallback rate > 2%: {', '.join(oi_drift_alerts)}",
+                    drift_msg,
                     ts=now,
                 )
+            elif not drift_msg:
+                self._last_drift_msg = ""
         pruned = self.prune_stale_orders(regimes, now_ts=now) if (not is_dry and acc_match) else 0
         mt5_deals: list[Any] = []
         try:
@@ -2128,6 +2329,24 @@ class LiqFpLiveEngine:
         except Exception:
             sleeve_snap = {}
 
+        scan_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+        latest_cts = max((int(q.get("bar_close_ts") or 0) for q in tf_quotes.values()), default=0)
+        prev_scan_cts = int((self.state.get("scan_summary") or {}).get("latest_bar_close_ts") or 0)
+        scan_summary = {
+            "total_slots": len(setups),
+            "symbols_scanned": len(self.universe),
+            "ready_setups": sum(1 for x in setups if x.get("status") == "READY_SETUP"),
+            "ml_pass_setups": sum(1 for x in setups if x.get("status") == "READY_SETUP" and x.get("ml_pass", True)),
+            "ml_filtered": sum(1 for x in setups if x.get("status") == "READY_SETUP" and not x.get("ml_pass", True)),
+            "shadow_observe": sum(1 for x in setups if x.get("status") == "SHADOW_OBSERVE"),
+            "profile_excluded": sum(1 for x in setups if x.get("status") == "PROFILE_EXCLUDED"),
+            "no_wall_match": sum(1 for x in setups if x.get("status") == "NO_WALL_MATCH"),
+            "insufficient_bars": sum(1 for x in setups if x.get("status") == "INSUFFICIENT_BARS"),
+            "latest_bar_close_ts": latest_cts,
+            "latest_bar_close_utc": datetime.fromtimestamp(latest_cts, tz=timezone.utc).isoformat() if latest_cts > 0 else "",
+            "scan_ms": scan_ms,
+        }
+
         self.state.update({
             "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
             "mode": "DRY" if is_dry else "LIVE",
@@ -2136,14 +2355,19 @@ class LiqFpLiveEngine:
             "last_bar_ts": last_bars,
             "model_info": model_info,
             "asset_tfs": {k: [t[0] for t in tf_map.get(k, [("4H", 14400)])] for k in self.universe},
+            "universe": {k: {"mt5": v.get("mt5"), "sector": v.get("sector", ""), "default_sp_bps": v.get("default_sp_bps")} for k, v in self.universe.items()},
             "active_setups": setups,
+            "scan_summary": scan_summary,
             "closed_signals": sorted(closed_sigs, key=lambda x: int(x.get("bar_ts", 0)))[-120:],
             "strategy_sleeves": sleeve_snap,
             "recent_actions": actions,
             "trail_edits": trail_edits,
             "pruned_stale": pruned,
             "book_risk_usd": book_risk,
+            "max_book_risk_usd": round(float(self.max_engine_risk_usd), 2),
             "equity_usd": equity,
+            "sizing_equity_usd": round(sizing_equity, 2),
+            "paper_equity_usd": round(paper_equity, 2),
             "open_positions": pos_out,
             "pending_orders": ord_out,
         })
@@ -2151,10 +2375,15 @@ class LiqFpLiveEngine:
             self.store.set_kv("last_bar_ts", last_bars)
             self.store.set_kv("pos_trail", self.state.get("pos_trail", {}))
             self.store.set_kv("latest_snapshot", {k: v for k, v in self.state.items() if k != "pos_trail"})
-            if actions or trail_edits or pruned:
+            if force_log or (latest_cts > prev_scan_cts) or actions or trail_edits or pruned:
                 self.store.append_log(
                     "INFO", "DRY" if is_dry else "LIVE", "SCAN",
-                    f"Cycle complete ({profile_lbl}): actions={len(actions)} trails={len(trail_edits)} pruned={pruned} eq=${equity:.2f} risk=${book_risk:.2f}",
+                    (
+                        f"Scan ({profile_lbl}): {scan_summary['total_slots']} slots ({scan_summary['symbols_scanned']} syms) · "
+                        f"ready={scan_summary['ml_pass_setups']} ml_flt={scan_summary['ml_filtered']} "
+                        f"excl={scan_summary['profile_excluded']} actions={len(actions)} ({scan_ms:.0f}ms)"
+                    ),
+                    payload=scan_summary,
                     ts=now,
                 )
         self.save_state()
@@ -2424,6 +2653,205 @@ def simulate_replay(
     }
     _atomic_write_json(Path(state_path), payload)
     return {"ok": True, "bars_processed": total_bars, **payload["replay_stats"]}
+
+
+def run_dry_replay_to_store(
+    store: Any,
+    state_path: Path | str = DEFAULT_STATE_PATH,
+    days: int = 14,
+    allowlist: set[str] | None = None,
+    clear_first: bool = False,
+) -> dict[str, Any]:
+    """Causally replay closed historical bars through LiveTradeStore (DRY mode) with bar-by-bar trailing & logs."""
+    days_clamped = max(3, min(60, int(days)))
+    if clear_first and hasattr(store, "clear_dry_ledger"):
+        store.clear_dry_ledger()
+
+    universe = build_expanded_universe()
+    mdl_v3 = load_ensemble_v3()
+    mdl = mdl_v3 if mdl_v3 is not None else load_ensemble()
+    is_v3 = bool(mdl is not None and mdl.get("version") == "liq_fp_ensemble_v3")
+    paper_eq = store.get_paper_equity_usd(10000.0) if hasattr(store, "get_paper_equity_usd") else 10000.0
+
+    # Anchor cutoff to latest available historical bar timestamp across universe
+    anchor_ts = int(time.time())
+    tf_map = {
+        s_k: ([("4H", 14400)] if s_k in ("XAUUSDT", "XAGUSDT", "XPTUSDT", "CLUSDT") else [("4H", 14400), ("1H", 3600)])
+        for s_k in universe
+    }
+    series_cache: dict[tuple[str, str, int], tuple[list[dict[str, Any]], list[float]]] = {}
+    max_bar_cts = 0
+    for bsym, meta in universe.items():
+        tfs = tf_map.get(bsym, [("4H", 14400)])
+        for tf_name, tf_sec in tfs:
+            lookback_d = max(days_clamped + 48, 72) if tf_sec >= 14400 else max(days_clamped + 18, 35)
+            bars, oi = fetch_closed_tf_bars_and_oi(bsym, tf_sec=tf_sec, days=lookback_d, use_live_rest=True, now_ts=anchor_ts)
+            if len(bars) >= 245:
+                series_cache[(bsym, tf_name, tf_sec)] = (bars, oi)
+                max_bar_cts = max(max_bar_cts, int(bars[-1]["close_ts"]))
+
+    if max_bar_cts <= 0:
+        return {"ok": False, "error": "NO_HISTORICAL_BARS", "staged": 0, "closed": 0}
+
+    btc_ref = None
+    if ("BTCUSDT", "4H", 14400) in series_cache:
+        b_bars, _ = series_cache[("BTCUSDT", "4H", 14400)]
+        bcl = np.array([float(b["c"]) for b in b_bars], dtype=np.float64)
+        be2 = ema_series(bcl, 233)
+        btc_ref = {"end_ts": np.array([int(b["close_ts"]) for b in b_bars], dtype=np.int64), "dist233": (bcl - be2) / np.maximum(be2, 1e-9) * 100.0}
+
+    start_cts = max_bar_cts - days_clamped * 86400
+    events_by_cts: dict[int, list[tuple[str, str, int, int]]] = {}
+    arr_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
+    synth_cache: dict[tuple[str, str, int], Any] = {}
+    htf_cache: dict[str, tuple[list[dict[str, Any]], Any, Any]] = {}
+
+    for (bsym, tf_name, tf_sec), (bars, oi) in series_cache.items():
+        arr = compute_unified_arrays(bars, oi, btc_ref=(None if bsym == "BTCUSDT" else btc_ref), tf_sec=tf_sec) if is_v3 else compute_tf_arrays(bars, oi)
+        arr_cache[(bsym, tf_name, tf_sec)] = arr
+        if is_v3:
+            synth_cache[(bsym, tf_name, tf_sec)] = predict_tf_direct_liquidations(bars, oi, tf_sec=tf_sec, oi_is_coin=True)
+        if tf_sec == 14400:
+            htf_cl = np.array([float(b["c"]) for b in bars], dtype=np.float64)
+            htf_cache[bsym] = (bars, htf_cl, ema_series(htf_cl, 233))
+        for idx in range(240, len(bars)):
+            cts = int(bars[idx]["close_ts"])
+            if cts >= start_cts:
+                events_by_cts.setdefault(cts, []).append((bsym, tf_name, tf_sec, idx))
+
+    staged_cnt = 0
+    closed_cnt = 0
+    blocked_cnt = 0
+
+    for cts in sorted(events_by_cts.keys()):
+        quotes_step: dict[str, dict[str, float]] = {}
+        tf_quotes_step: dict[tuple[str, str], dict[str, Any]] = {}
+        step_items = events_by_cts[cts]
+
+        for bsym, tf_name, tf_sec, idx in step_items:
+            bars, _ = series_cache[(bsym, tf_name, tf_sec)]
+            arr = arr_cache[(bsym, tf_name, tf_sec)]
+            b_cur = bars[idx]
+            prev_q = quotes_step.get(bsym)
+            hi_v, lo_v, cl_v = float(b_cur["h"]), float(b_cur["l"]), float(b_cur["c"])
+            atr_v = float(arr["atr14"][idx])
+            if prev_q is None:
+                quotes_step[bsym] = {"price": cl_v, "high": hi_v, "low": lo_v, "atr14": atr_v, "bar_close_ts": cts}
+            else:
+                quotes_step[bsym] = {"price": cl_v, "high": max(prev_q["high"], hi_v), "low": min(prev_q["low"], lo_v), "atr14": atr_v, "bar_close_ts": cts}
+            tf_quotes_step[(bsym, tf_name)] = {
+                "price": cl_v, "high": hi_v, "low": lo_v,
+                "atr14": atr_v,
+                "bar_close_ts": cts,
+            }
+
+        closed_ev = store.update_open_marks(quotes_step, now_ts=cts, tf_quotes=tf_quotes_step)
+        closed_cnt += len(closed_ev)
+
+        for bsym, tf_name, tf_sec, idx in step_items:
+            meta = universe[bsym]
+            bars, _ = series_cache[(bsym, tf_name, tf_sec)]
+            arr = arr_cache[(bsym, tf_name, tf_sec)]
+            sp_frac = float(meta["default_sp_bps"]) / 10000.0
+            htf_dir_i: int | None = None
+            if tf_sec < 14400 and bsym in htf_cache:
+                h_bars, h_cl, h_e233 = htf_cache[bsym]
+                h_idx = -1
+                for hk in range(len(h_bars) - 1, -1, -1):
+                    if int(h_bars[hk]["close_ts"]) <= cts:
+                        h_idx = hk
+                        break
+                if h_idx >= 233:
+                    htf_dir_i = 1 if h_cl[h_idx] > h_e233[h_idx] else (-1 if h_cl[h_idx] < h_e233[h_idx] else 0)
+
+            cands_step: list[dict[str, Any]] = []
+            if is_v3:
+                d_v, reg_v, _, raw_v3 = _extract_v3_setups_at(bsym, tf_name, tf_sec, bars, arr, idx, sp_frac)
+                for f_st, sp_p, w_obj, ent_v, ord_m, ttl_v in raw_v3:
+                    cand_d = 1 if reg_v == "long" else -1
+                    mtf_s = 0.0 if htf_dir_i is None else (1.0 if ((cand_d > 0 and htf_dir_i > 0) or (cand_d < 0 and htf_dir_i < 0)) else -1.0)
+                    vec36, seq16 = extract_unified_features_at(arr, idx, cand_d, w_obj, sp_p, sp_frac, mtf_stack=mtf_s)
+                    sc = score_setup_v3(vec36, seq16, mdl, setup_type=f_st)
+                    rm_v = 3.0 if f_st != "FP_TRAP_SCALP" else 2.5
+                    sl_v = ent_v * (1.0 - cand_d * sp_p)
+                    tp_v = ent_v * (1.0 + cand_d * rm_v * sp_p)
+                    tgt_u, _, _ = compute_er_target_risk_usd(paper_eq, sc["expected_r"], sc["er_thr"], 0.0)
+                    cands_step.append({
+                        "setup_type": f_st, "side": reg_v, "order_type": ord_m,
+                        "entry": ent_v, "sl": sl_v, "tp": tp_v, "r_mult": rm_v,
+                        "expected_r": sc["expected_r"], "er_thr": sc["er_thr"], "ml_pass": sc["ml_pass"],
+                        "target_risk_usd": tgt_u, "trail_rule": "CHANDELIER_30",
+                    })
+                swt = synth_cache.get((bsym, tf_name, tf_sec))
+                if swt is not None:
+                    for wc in extract_wt_liq_cont_setups_at(bsym, tf_name, tf_sec, bars, swt, idx, sp_frac, htf_dir=htf_dir_i):
+                        tgt_u, _, _ = compute_er_target_risk_usd(paper_eq, float(wc["expected_r"]), float(wc["er_thr"]), 0.0)
+                        cands_step.append({**wc, "target_risk_usd": tgt_u})
+
+            for cand in cands_step:
+                styp = str(cand["setup_type"])
+                if allowlist is not None and styp not in allowlist:
+                    continue
+                if not cand.get("ml_pass", True):
+                    continue
+                if hasattr(store, "has_symbol_loss_cooldown") and store.has_symbol_loss_cooldown(bsym, cts):
+                    blocked_cnt += 1
+                    continue
+                snap_dry = store.get_trades(limit=120, mode="DRY")
+                active_dry = [t for t in snap_dry if t.get("status") in ("DRY_OPEN", "DRY_PENDING")]
+                sym_dry = [t for t in active_dry if t.get("sym") == bsym]
+                risk_d = round(min(float(cand.get("target_risk_usd") or 12.0), float(HARD_CAP_USD)), 2)
+                dry_committed = sum(float(t.get("risk_usd") or 0.0) for t in active_dry)
+                dry_cap = max(75.0, round(paper_eq * 0.03, 2))
+                if len(sym_dry) >= 2 or any(str(t.get("setup_type") or "") == styp for t in sym_dry) or (dry_committed + risk_d > dry_cap):
+                    blocked_cnt += 1
+                    continue
+                bts_i = int(bars[idx]["ts"])
+                t_key = f"DRY:{bsym}:{tf_name}:{styp}:{bts_i}"
+                store.record_trade_entry(
+                    trade_key=t_key,
+                    mode="DRY", sym=bsym, mt5_symbol=str(meta["mt5"]), tf=tf_name,
+                    setup_type=styp, side=str(cand["side"]), lots=0.01,
+                    entry_price=float(cand["entry"]), sl_price=float(cand["sl"]),
+                    tp_price=float(cand["tp"]), risk_usd=risk_d,
+                    expected_r=float(cand.get("expected_r") or 0.0), opened_ts=cts,
+                    order_type=str(cand.get("order_type", "MARKET")),
+                    trail_rule=str(cand.get("trail_rule", "CHANDELIER_35")),
+                    notes=f"DRY_SIM_REPLAY({days_clamped}d)",
+                    closed_atr=float(arr["atr14"][idx]),
+                    opened_bar_cts=cts,
+                )
+                store.append_log(
+                    "TRADE", "DRY", "DRY_SIGNAL",
+                    f"DRY REPLAY {bsym} {tf_name} {str(cand['side']).upper()} {styp} @ {float(cand['entry']):.4g} SL={float(cand['sl']):.4g} TP={float(cand['tp']):.4g} (risk=${risk_d:.2f})",
+                    sym=bsym, tf=tf_name, setup_type=styp,
+                    payload={"entry": cand["entry"], "sl": cand["sl"], "tp": cand["tp"], "risk_usd": risk_d, "replay_days": days_clamped},
+                    ts=cts,
+                )
+                staged_cnt += 1
+
+    # Sync state file at latest historical bar timestamp
+    eng = LiqFpLiveEngine(
+        state_path=Path(state_path),
+        live=False,
+        universe=universe,
+        store=store,
+        setup_allowlist=allowlist,
+        runner_mode=True,
+        live_shelf_fetch=False,
+    )
+    st = eng.step_once(now_ts=max_bar_cts, dry=True, force_log=True)
+    snap_end = store.get_dashboard_snapshot()
+    return {
+        "ok": True,
+        "days": days_clamped,
+        "anchor_utc": datetime.fromtimestamp(max_bar_cts, tz=timezone.utc).isoformat(),
+        "staged": staged_cnt,
+        "closed_events": closed_cnt,
+        "blocked": blocked_cnt,
+        "pnl_summary": snap_end["pnl_summary"],
+        "scan_summary": st.get("scan_summary", {}),
+    }
 
 
 def main() -> int:

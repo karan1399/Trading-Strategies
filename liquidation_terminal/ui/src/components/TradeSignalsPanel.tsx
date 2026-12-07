@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Activity, Bell, BellOff, ChevronRight, Clock3, Gauge, HelpCircle, Layers, Volume2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
+import { runDryEngineAction } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal, spikePolarity } from "../utils/liquidationSpikeSignal";
@@ -68,7 +69,25 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const [setupTab, setSetupTab] = useState<"all" | "krj" | "bos" | "spikes" | "sleeves">("all");
   const [sleeveView, setSleeveView] = useState<"signals" | "baskets" | "gates">("signals");
   const [sideFilter, setSideFilter] = useState<"all" | "buy" | "sell">("all");
+  const [spikeWindow, setSpikeWindow] = useState<"24h" | "7d">("24h");
+  const [stagedKeys, setStagedKeys] = useState<Record<string, "busy" | "ok" | "err">>({});
   const [showRules, setShowRules] = useState(false);
+
+  const stagePaperFromCard = async (
+    e: React.MouseEvent,
+    key: string,
+    payload: { sym: string; tf: string; side: string; entry: number; sl: number; tp: number; setup_type: string; order_type?: string },
+  ) => {
+    e.stopPropagation();
+    if (stagedKeys[key] === "busy") return;
+    setStagedKeys((prev) => ({ ...prev, [key]: "busy" }));
+    try {
+      await runDryEngineAction({ action: "stage_paper", ...payload });
+      setStagedKeys((prev) => ({ ...prev, [key]: "ok" }));
+    } catch {
+      setStagedKeys((prev) => ({ ...prev, [key]: "err" }));
+    }
+  };
 
   const SoundIcon = sound ? Bell : BellOff;
   const fxOnlySelected = marketOnly && isFxSym(sym);
@@ -121,10 +140,15 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const matchSide = (side: "buy" | "sell" | "long" | "short") =>
     sideFilter === "all" || (sideFilter === "buy" ? (side === "buy" || side === "long") : (side === "sell" || side === "short"));
 
+  const latestSpikeTs = signals.reduce((mx, r) => Math.max(mx, Number(r.confirmedAt || 0)), 0);
+  const spikeCutoffSec = spikeWindow === "24h" && latestSpikeTs > 0 ? latestSpikeTs - 86400 : 0;
+
   const scopedWatches = allWatches.filter((w) => matchScope(w.sym) && matchSide(w.side));
   const scopedConfirmed = allConfirmed.filter((s) => matchScope(s.sym) && matchSide(s.side));
   const scopedSpikeWatches = watches.filter((w) => matchScope(w.sym) && matchSide(w.side));
-  const scopedSpikeRows = signals.filter((s) => matchScope(s.sym) && matchSide(s.side));
+  const scopedSpikeRows = signals.filter(
+    (s) => matchScope(s.sym) && matchSide(s.side) && (spikeCutoffSec === 0 || Number(s.confirmedAt || 0) >= spikeCutoffSec),
+  );
 
   const replayBarIdx = useTerminalStore((st) => st.replayBarIdx);
   const hoverIdx = useTerminalStore((st) => st.hoverIdx);
@@ -207,6 +231,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               title="Cycle direction filter: All → Short → Long"
             >
               {sideFilter === "all" ? "L+S" : sideFilter === "sell" ? "Short" : "Long"}
+            </button>
+            <button
+              type="button"
+              className={`sig-mini-pill ${spikeWindow === "24h" ? "is-on" : ""}`}
+              onClick={() => setSpikeWindow((w) => (w === "24h" ? "7d" : "24h"))}
+              title="Toggle Spike log lookback window (24h fresh vs 7d full history)"
+            >
+              {spikeWindow}
             </button>
             <button
               type="button"
@@ -451,6 +483,30 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     <div className="sig-swap-foot">
                       <div className="sig-foot-rest">
                         <span>{sg.strategyName} · {sg.exitRule}</span>
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => void stagePaperFromCard(e, `slv:${sg.id}`, {
+                            sym: sg.sym,
+                            tf: sg.tf.toUpperCase(),
+                            side: sg.side,
+                            entry: Number(sg.entryPrice),
+                            sl: Number(sg.sl),
+                            tp: Number(sg.tp2r || sg.tp1),
+                            setup_type: `${sg.shortCode}_${sg.strategyName.toUpperCase().replace(/[^A-Z0-9]+/g, "_").slice(0, 22)}`,
+                            order_type: "MARKET",
+                          })}
+                          className={`ml-auto px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                            stagedKeys[`slv:${sg.id}`] === "ok"
+                              ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
+                              : stagedKeys[`slv:${sg.id}`] === "err"
+                              ? "bg-rose-500/20 text-rose-200 border-rose-400/40"
+                              : "bg-sky-500/15 hover:bg-sky-500/30 text-sky-200 border-sky-400/35"
+                          }`}
+                          title="Stage into Dry-Run Paper Blotter"
+                        >
+                          {stagedKeys[`slv:${sg.id}`] === "ok" ? "Paper ✓" : stagedKeys[`slv:${sg.id}`] === "busy" ? "…" : "+ Paper"}
+                        </span>
                       </div>
                       <div className="sig-foot-hover">
                         <span>{sg.confirmUtc}</span>
@@ -690,6 +746,35 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                       <span className="sig-ev-chip">
                         P{(Number(sig.probability || 0) * 100).toFixed(0)}% · EV +{Number(sig.expectedR || 0).toFixed(2)}R
                       </span>
+                      {Number(sig.retestEntry) > 0 && Number(sig.sl) > 0 && Number(sig.tp2r) > 0 && (() => {
+                        const pk = `bos:${sig.t}:${sig.sym}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
+                        return (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => void stagePaperFromCard(e, pk, {
+                              sym: sig.sym,
+                              tf: String(sig.signalTf || "15m").toUpperCase(),
+                              side: sig.side,
+                              entry: Number(sig.retestEntry),
+                              sl: Number(sig.sl),
+                              tp: Number(sig.tp2r),
+                              setup_type: String(sig.setupMode || sig.t || "BOS").toUpperCase(),
+                              order_type: "LIMIT",
+                            })}
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                              stagedKeys[pk] === "ok"
+                                ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
+                                : stagedKeys[pk] === "err"
+                                ? "bg-rose-500/20 text-rose-200 border-rose-400/40"
+                                : "bg-sky-500/15 hover:bg-sky-500/30 text-sky-200 border-sky-400/35"
+                            }`}
+                            title="Stage into Dry-Run Paper Blotter"
+                          >
+                            {stagedKeys[pk] === "ok" ? "Paper ✓" : stagedKeys[pk] === "busy" ? "…" : "+ Paper"}
+                          </span>
+                        );
+                      })()}
                       {!isNonLiq && sig.t !== "lqr" && sig.setupMode !== "TREND_LIQ_1H" && (() => {
                         const gateZ = sig.setupMode === "TREND_SQZ_15M"
                           ? (sig.side === "buy" ? Number(sig.longLiqZNeg || 0) : Number(sig.shortLiqZNeg || 0))

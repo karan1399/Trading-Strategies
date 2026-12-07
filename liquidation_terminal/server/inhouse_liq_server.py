@@ -57,11 +57,19 @@ from liquidation_terminal.server.inhouse_strategy_sleeves import (  # noqa: E402
     scan_profitable_strategy_sleeves,
     warm_strategy_sleeves_async,
 )
-from liquidation_terminal.engine.liq_fp_live_engine import CORE_UNIVERSE, DEFAULT_STATE_PATH  # noqa: E402
+from liquidation_terminal.engine.liq_fp_live_engine import (  # noqa: E402
+    CORE_UNIVERSE,
+    DEFAULT_STATE_PATH,
+    HARD_CAP_USD,
+    LiqFpLiveEngine,
+    build_expanded_universe,
+    run_dry_replay_to_store,
+)
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 
 _LIVE_STORE: LiveTradeStore | None = None
 _STORE_LOCK = threading.Lock()
+_DRY_ACTION_LOCK = threading.Lock()
 _SPIKE_FEED_SEM = threading.Semaphore(8)
 _SESSION_CSRF_TOKEN: str = secrets.token_urlsafe(24)
 
@@ -226,7 +234,7 @@ def get_live_store() -> LiveTradeStore:
 def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, Any]:
     """Serve live/dry closed-candle P3 setups, SQLite persistent PnL, trades, toggle switch & logs."""
     st_store = store or get_live_store()
-    db_snap = st_store.get_dashboard_snapshot(log_limit=120, trade_limit=120)
+    db_snap = st_store.get_dashboard_snapshot(log_limit=250, trade_limit=200)
     state: Dict[str, Any] = dict(db_snap.get("latest_snapshot") or {})
     if not state:
         companion_state = st_store.db_path.with_suffix(".state.json")
@@ -244,11 +252,12 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
     except (TypeError, ValueError):
         raw_eq = 0.0
     raw_eq = raw_eq if math.isfinite(raw_eq) and raw_eq > 0 else 0.0
+    paper_eq = float(db_snap.get("paper_equity_usd") or state.get("paper_equity_usd") or 10000.0)
     try:
-        sizing_eq = float(state.get("sizing_equity_usd") or raw_eq)
+        sizing_eq = float(state.get("sizing_equity_usd") or (raw_eq if raw_eq > 0 else paper_eq))
     except (TypeError, ValueError):
-        sizing_eq = raw_eq
-    sizing_eq = sizing_eq if math.isfinite(sizing_eq) and sizing_eq > 0 else 0.0
+        sizing_eq = raw_eq if raw_eq > 0 else paper_eq
+    sizing_eq = sizing_eq if math.isfinite(sizing_eq) and sizing_eq > 0 else paper_eq
     scan_mode = str(state.get("mode") or "DRY")
     equity_verified = bool(
         mt5_st.get("connected")
@@ -256,6 +265,8 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         and scan_mode != "SIMULATE_REPLAY"
     )
     verified_eq = raw_eq if equity_verified else 0.0
+    exp_univ = build_expanded_universe()
+    dry_profile = str(st_store.get_kv("dry_profile") or "P3_PURE") if hasattr(st_store, "get_kv") else "P3_PURE"
     return {
         "ok": True,
         "v3_active": bool(mi.get("version") == "liq_fp_ensemble_v3"),
@@ -265,16 +276,23 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "breaker_state": db_snap.get("breaker_state", {}),
         "mode": "LIVE" if exec_on else "DRY",
         "last_scan_mode": scan_mode,
+        "dry_profile": dry_profile,
         "strategy_profile": state.get("strategy_profile", "P3_PURE (4H WT_LIQ_TREND_CONT + 1H WT_LIQ_1H_CONT)"),
         "mt5_status": mt5_st,
         "updated_at": state.get("updated_at", ""),
         "equity_usd": verified_eq,
         "sizing_equity_usd": sizing_eq,
+        "paper_equity_usd": paper_eq,
+        "paper_net_equity_usd": db_snap.get("paper_net_equity_usd", paper_eq),
         "equity_verified": equity_verified,
         "book_risk_usd": state.get("book_risk_usd", 0.0),
+        "dry_book_risk_usd": db_snap.get("dry_book_risk_usd", 0.0),
+        "max_book_risk_usd": max(float(HARD_CAP_USD), round(paper_eq * 0.03, 2)),
         "core_universe": CORE_UNIVERSE,
+        "universe": exp_univ,
         "asset_tfs": state.get("asset_tfs", {}),
         "model_info": mi,
+        "scan_summary": state.get("scan_summary") or {},
         "active_setups": state.get("active_setups", []),
         "closed_signals": state.get("closed_signals", []),
         "recent_actions": state.get("recent_actions", []),
@@ -284,6 +302,8 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "trades": state.get("trades", []),
         "db_trades": db_snap.get("db_trades", []),
         "pnl_summary": db_snap.get("pnl_summary", {}),
+        "strategy_breakdown": db_snap.get("strategy_breakdown", []),
+        "log_counts": db_snap.get("log_counts", {}),
         "trading_logs": db_snap.get("trading_logs", []),
         "replay_stats": state.get("replay_stats", {}),
         "strategy_sleeves": peek_strategy_sleeves_summary() or state.get("strategy_sleeves") or {},
@@ -998,49 +1018,237 @@ class LiqHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"ok": False, "error": "Not found"})
 
+    def _read_protected_post_json(self, max_bytes: int = 4096) -> Dict[str, Any] | None:
+        host_hdr = str(self.headers.get("Host") or "").lower().strip()
+        if not _valid_authority(host_hdr):
+            self._send_json(403, {"ok": False, "error": "Disallowed Host header"})
+            return None
+        origin_hdr = str(self.headers.get("Origin") or "").strip().lower()
+        # Compare complete authorities, including the port, not hostname prefixes.
+        if origin_hdr and origin_hdr not in (f"http://{host_hdr}", f"https://{host_hdr}"):
+            self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
+            return None
+        ctype = str(self.headers.get("Content-Type") or "").lower()
+        if ctype.split(";", 1)[0].strip() != "application/json":
+            self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return None
+        tok_hdr = str(self.headers.get("X-Terminal-Token") or "").strip()
+        if not tok_hdr or not hmac.compare_digest(tok_hdr, _SESSION_CSRF_TOKEN):
+            self._send_json(403, {"ok": False, "error": "Invalid or missing X-Terminal-Token"})
+            return None
+        if self.headers.get("Transfer-Encoding"):
+            self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"})
+            return None
+        try:
+            clen = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+            return None
+        if clen <= 0:
+            self._send_json(400, {"ok": False, "error": "A JSON body is required"})
+            return None
+        if clen > max_bytes:
+            self._send_json(413, {"ok": False, "error": f"Request body exceeds {max_bytes} bytes"})
+            return None
+        try:
+            req = json.loads(self.rfile.read(clen).decode("utf-8"))
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"Invalid JSON body: {exc}"})
+            return None
+        if not isinstance(req, dict):
+            self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+            return None
+        return req
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/api/liq/live-engine/toggle":
             if not self.server.execution_control_enabled:
                 self._send_json(403, {"ok": False, "error": "Execution controls are disabled in UI-only mode"})
                 return
-            host_hdr = str(self.headers.get("Host") or "").lower().strip()
-            if not _valid_authority(host_hdr):
-                self._send_json(403, {"ok": False, "error": "Disallowed Host header"})
-                return
-            origin_hdr = str(self.headers.get("Origin") or "").strip().lower()
-            # Compare complete authorities, including the port, not hostname prefixes.
-            if origin_hdr and origin_hdr not in (f"http://{host_hdr}", f"https://{host_hdr}"):
-                self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
-                return
-            ctype = str(self.headers.get("Content-Type") or "").lower()
-            if ctype.split(";", 1)[0].strip() != "application/json":
-                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
-                return
-            tok_hdr = str(self.headers.get("X-Terminal-Token") or "").strip()
-            if not tok_hdr or not hmac.compare_digest(tok_hdr, _SESSION_CSRF_TOKEN):
-                self._send_json(403, {"ok": False, "error": "Invalid or missing X-Terminal-Token"})
-                return
-            if self.headers.get("Transfer-Encoding"):
-                self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"})
+            req = self._read_protected_post_json(max_bytes=4096)
+            if req is None:
                 return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
-                if clen <= 0:
-                    self._send_json(400, {"ok": False, "error": "A JSON body is required"})
-                    return
-                if clen > 4096:
-                    self._send_json(413, {"ok": False, "error": "Request body exceeds 4096 bytes"})
-                    return
-                req = json.loads(self.rfile.read(clen).decode("utf-8"))
-                if not isinstance(req, dict) or type(req.get("enabled")) is not bool:
+                if type(req.get("enabled")) is not bool:
                     self._send_json(400, {"ok": False, "error": "'enabled' must be a JSON boolean"})
                     return
                 res = get_live_store().set_execution_enabled(
                     req["enabled"],
                     actor=str(req.get("actor", "ui"))[:40],
                 )
-                self._send_json(200, {**res, **build_live_engine_payload()})
+                self._send_json(200, {**res, **build_live_engine_payload(), "execution_control_available": bool(self.server.execution_control_enabled)})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/live-engine/dry-action":
+            req = self._read_protected_post_json(max_bytes=8192)
+            if req is None:
+                return
+            action = str(req.get("action") or "").strip().lower()
+            actor = str(req.get("actor") or "ui")[:40]
+            store = get_live_store()
+            pure_allow = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT", "EMA_SHELF_LIQ_BOUNCE"}
+
+            try:
+                if action == "scan":
+                    prof = str(req.get("profile") or (store.get_kv("dry_profile") if hasattr(store, "get_kv") else "") or "P3_PURE").strip().upper()
+                    if prof not in ("P3_PURE", "ALL_V3"):
+                        self._send_json(400, {"ok": False, "error": "profile must be P3_PURE or ALL_V3"})
+                        return
+                    if hasattr(store, "set_kv"):
+                        store.set_kv("dry_profile", prof)
+                    allow = pure_allow if prof == "P3_PURE" else None
+                    with _DRY_ACTION_LOCK:
+                        eng = LiqFpLiveEngine(
+                            state_path=DEFAULT_STATE_PATH,
+                            live=False,
+                            universe=build_expanded_universe(),
+                            store=store,
+                            setup_allowlist=allow,
+                            runner_mode=True,
+                            live_shelf_fetch=False,
+                        )
+                        eng.step_once(dry=True, force_log=True)
+                    payload = build_live_engine_payload(store)
+                    payload["execution_control_available"] = bool(self.server.execution_control_enabled)
+                    self._send_json(200, payload)
+                    return
+
+                if action == "replay_sim":
+                    prof = str(req.get("profile") or "ALL_V3").strip().upper()
+                    if prof not in ("P3_PURE", "ALL_V3"):
+                        self._send_json(400, {"ok": False, "error": "profile must be P3_PURE or ALL_V3"})
+                        return
+                    days = int(req.get("days") or 14)
+                    if not (3 <= days <= 60):
+                        self._send_json(400, {"ok": False, "error": "days must be between 3 and 60"})
+                        return
+                    clear_first = bool(req.get("clear_first", False))
+                    if hasattr(store, "set_kv"):
+                        store.set_kv("dry_profile", prof)
+                    allow = pure_allow if prof == "P3_PURE" else None
+                    with _DRY_ACTION_LOCK:
+                        rep = run_dry_replay_to_store(
+                            store,
+                            state_path=DEFAULT_STATE_PATH,
+                            days=days,
+                            allowlist=allow,
+                            clear_first=clear_first,
+                        )
+                    payload = build_live_engine_payload(store)
+                    payload["execution_control_available"] = bool(self.server.execution_control_enabled)
+                    payload["replay_result"] = rep
+                    self._send_json(200, payload)
+                    return
+
+                if action == "set_paper_equity":
+                    eq_val = float(req.get("paper_equity_usd") or 0.0)
+                    res_eq = store.set_paper_equity_usd(eq_val, actor=actor)
+                    payload = build_live_engine_payload(store)
+                    payload["execution_control_available"] = bool(self.server.execution_control_enabled)
+                    self._send_json(200, {**res_eq, **payload})
+                    return
+
+                if action == "close_trade":
+                    tid = int(req.get("trade_id") or 0)
+                    if tid <= 0:
+                        self._send_json(400, {"ok": False, "error": "trade_id must be a positive integer"})
+                        return
+                    ex_px_raw = req.get("exit_price")
+                    ex_px = float(ex_px_raw) if ex_px_raw is not None else None
+                    res_cl = store.manual_close_dry_trade(tid, exit_price=ex_px, actor=actor)
+                    payload = build_live_engine_payload(store)
+                    payload["execution_control_available"] = bool(self.server.execution_control_enabled)
+                    self._send_json(200, {**res_cl, **payload})
+                    return
+
+                if action == "clear_dry_trades":
+                    res_clr = store.clear_dry_ledger(actor=actor)
+                    payload = build_live_engine_payload(store)
+                    payload["execution_control_available"] = bool(self.server.execution_control_enabled)
+                    self._send_json(200, {**res_clr, **payload})
+                    return
+
+                if action == "stage_paper":
+                    raw_sym = str(req.get("sym") or "").strip().upper()
+                    if not raw_sym or not SYM_RE.match(raw_sym):
+                        self._send_json(400, {"ok": False, "error": "Invalid symbol"})
+                        return
+                    exp_u = build_expanded_universe()
+                    bsym = raw_sym if raw_sym in exp_u else (f"{raw_sym}USDT" if f"{raw_sym}USDT" in exp_u else raw_sym)
+                    mt5_sym = str((exp_u.get(bsym) or {}).get("mt5") or bsym)
+                    tf_s = str(req.get("tf") or "1H").strip().upper()
+                    side_s = str(req.get("side") or "").strip().lower()
+                    if side_s in ("buy", "bull"):
+                        side_s = "long"
+                    elif side_s in ("sell", "bear"):
+                        side_s = "short"
+                    if side_s not in ("long", "short"):
+                        self._send_json(400, {"ok": False, "error": "side must be long/short or buy/sell"})
+                        return
+                    entry_v = float(req.get("entry") or 0.0)
+                    sl_v = float(req.get("sl") or 0.0)
+                    tp_v = float(req.get("tp") or 0.0)
+                    if not (math.isfinite(entry_v) and math.isfinite(sl_v) and math.isfinite(tp_v) and entry_v > 0 and sl_v > 0 and tp_v > 0):
+                        self._send_json(400, {"ok": False, "error": "entry, sl, and tp must be positive numbers"})
+                        return
+                    if side_s == "long" and not (sl_v < entry_v < tp_v):
+                        self._send_json(400, {"ok": False, "error": "Long bracket requires sl < entry < tp"})
+                        return
+                    if side_s == "short" and not (tp_v < entry_v < sl_v):
+                        self._send_json(400, {"ok": False, "error": "Short bracket requires tp < entry < sl"})
+                        return
+                    styp_s = str(req.get("setup_type") or "MANUAL_PAPER").strip()[:48]
+                    ord_s = str(req.get("order_type") or "MARKET").strip().upper()
+                    if ord_s not in ("MARKET", "LIMIT"):
+                        ord_s = "MARKET"
+                    paper_eq = store.get_paper_equity_usd(10000.0) if hasattr(store, "get_paper_equity_usd") else 10000.0
+                    risk_req = float(req.get("risk_usd") or max(10.0, round(paper_eq * 0.005, 2)))
+                    risk_v = round(max(1.0, min(risk_req, float(HARD_CAP_USD) * 2.0)), 2)
+                    rr_est = round(abs(tp_v - entry_v) / max(abs(entry_v - sl_v), 1e-9), 2)
+                    now_i = int(time.time())
+                    t_key = f"DRY_MANUAL:{bsym}:{tf_s}:{styp_s}:{now_i}"
+                    tid_new = store.record_trade_entry(
+                        trade_key=t_key,
+                        mode="DRY",
+                        sym=bsym,
+                        mt5_symbol=mt5_sym,
+                        tf=tf_s,
+                        setup_type=styp_s,
+                        side=side_s,
+                        lots=0.01,
+                        entry_price=entry_v,
+                        sl_price=sl_v,
+                        tp_price=tp_v,
+                        risk_usd=risk_v,
+                        expected_r=rr_est,
+                        opened_ts=now_i,
+                        order_type=ord_s,
+                        trail_rule=str(req.get("trail_rule") or "CHANDELIER_35")[:32],
+                        notes=f"PAPER_STAGED_BY_{actor.upper()}",
+                        closed_atr=abs(entry_v - sl_v) * 0.35,
+                        opened_bar_cts=now_i,
+                    )
+                    store.append_log(
+                        "TRADE",
+                        "DRY",
+                        "DRY_STAGE",
+                        f"PAPER STAGED #{tid_new} {bsym} {tf_s} {side_s.upper()} {styp_s} ({ord_s}) @ {entry_v:.6g} SL={sl_v:.6g} TP={tp_v:.6g} (R:R {rr_est:.2f} · risk=${risk_v:.2f})",
+                        sym=bsym,
+                        tf=tf_s,
+                        setup_type=styp_s,
+                        payload={"id": tid_new, "entry": entry_v, "sl": sl_v, "tp": tp_v, "risk_usd": risk_v, "rr": rr_est, "actor": actor},
+                        ts=now_i,
+                    )
+                    payload = build_live_engine_payload(store)
+                    payload["execution_control_available"] = bool(self.server.execution_control_enabled)
+                    payload["staged_trade_id"] = tid_new
+                    self._send_json(200, payload)
+                    return
+
+                self._send_json(400, {"ok": False, "error": f"Unsupported dry action: {action}"})
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
