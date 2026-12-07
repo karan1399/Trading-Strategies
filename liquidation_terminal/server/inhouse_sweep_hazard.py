@@ -740,12 +740,21 @@ def fetch_multi_asset_sweep_radar(
             return s_code, str(exc), None
 
     items: List[Dict[str, Any]] = []
+    from liquidation_terminal.server.client_bridge_cache import has_recent_bridge_activity
+    from liquidation_terminal.server.inhouse_liq_engine import _YAHOO_ONLY_ETFS, is_outbound_exchange_reachable
+    bridge_mode = (not is_outbound_exchange_reachable()) and has_recent_bridge_activity()
+    unlisted_bridge_syms: Dict[str, str] = {}
     # Bound concurrent radar fetches for speed without triggering Binance FAPI 429 cooldowns
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(target_syms)))) as pool:
         for s_code, err, res_item in pool.map(_scan_one, target_syms):
+            if err is not None and bridge_mode and s_code in _YAHOO_ONLY_ETFS:
+                unlisted_bridge_syms[s_code] = err
+                continue
             sources[s_code] = err
             if res_item is not None:
                 items.append(res_item)
+    if not sources and unlisted_bridge_syms:
+        sources.update(unlisted_bridge_syms)
 
     items.sort(key=lambda r: (r["hottest_zone"]["eta_countdown_sec"], -r["hottest_zone"]["urgency_score"]))
     return {

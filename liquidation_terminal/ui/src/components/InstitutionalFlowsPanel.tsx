@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { fetchTerminal, reportApiHealth } from "../services/terminalApi";
+import { ensureInstitutionalBridged } from "../services/clientLiveBridge";
 
 interface Evidence { publisher: string; url: string; publishedAt: string | null; reviewedAt: string; claim: string }
 interface Entry { id: string; entity: string; chain: string; address: string; role: string; attribution: string; monitor: boolean; coverage: string; evidence: Evidence[]; explorerUrl: string }
@@ -41,6 +42,9 @@ export function InstitutionalFlowsPanel() {
       if (busy) return;
       busy = true; setLoading(true);
       try {
+        if (entry.chain === "bitcoin" && entry.address) {
+          await ensureInstitutionalBridged(entry.id, entry.address);
+        }
         const response = await fetchTerminal(`/api/liq/institutional-flows?id=${encodeURIComponent(entry.id)}`, { signal: controller.signal }, 22_000);
         const data = await response.json();
         if (data.id !== entry.id || !Array.isArray(data.events) || !Number.isSafeInteger(data.confirmedBalanceSats) || !Number.isFinite(data.observedAt)) throw new Error("Invalid institutional chain snapshot");

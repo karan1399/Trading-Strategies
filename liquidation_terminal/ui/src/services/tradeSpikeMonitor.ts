@@ -6,6 +6,7 @@ import {
 } from "../utils/liquidationSpikeSignal";
 import { scanKissRejectLive } from "../utils/kissRejectSignal";
 import { fetchTerminal } from "./terminalApi";
+import { ensureSpikeFeedBridged, probeAndDetectClientBridge, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll, TRADE_LOG_LIMIT, TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
@@ -138,6 +139,16 @@ export function monitorTradeSpikes() {
     inFlight++;
     market.inFlight = true;
     try {
+      const bridged = await probeAndDetectClientBridge();
+      if (bridged) {
+        await waitInitialBridgeIfActive();
+        if (["SPY", "QQQ", "IWM", "GDX", "IBIT"].includes(sym)) {
+          market.status = "unavailable";
+          market.dueAt = now + 3600;
+          publish();
+          return;
+        }
+      }
       const workspaceFeed = readFreshWorkspaceFeed(sym, now);
       let feed: ChartFeed<LiquidationCandle>;
       let trend: PriceCandle[];
@@ -145,6 +156,7 @@ export function monitorTradeSpikes() {
         feed = workspaceFeed;
         trend = market.trend.candles;
       } else {
+        if (bridged) await ensureSpikeFeedBridged(sym);
         const reqSignal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(45_000)]);
         feed = await fetchSpikeFeed(sym, reqSignal);
         trend = cacheTrend(market, feed.trendCandles || [], feed.generatedAt, now);

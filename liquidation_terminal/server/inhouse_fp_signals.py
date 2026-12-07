@@ -319,15 +319,33 @@ def _fp_http_get_json(url: str, timeout: float = 5.0) -> Any:
         req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    from liquidation_terminal.server.inhouse_liq_engine import (
+        _record_transport_failure,
+        _record_transport_success,
+        is_outbound_exchange_reachable,
+    )
+    if not is_outbound_exchange_reachable():
+        raise OSError("Outbound exchange network unreachable from container")
+    eff_to = min(timeout, 3.5)
     sess = _fp_get_session()
-    if sess is None:
-        req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    resp = sess.get(url, timeout=timeout)
-    if resp.status_code >= 400:
-        raise urllib.error.HTTPError(url, resp.status_code, resp.reason or "", resp.headers, None)
-    return resp.json()
+    try:
+        if sess is None:
+            req = urllib.request.Request(url, headers={"User-Agent": "TradingStrategies-InHouseFP/1.0"})
+            with urllib.request.urlopen(req, timeout=eff_to) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            _record_transport_success()
+            return data
+        resp = sess.get(url, timeout=eff_to)
+        if resp.status_code >= 400:
+            _record_transport_success()
+            raise urllib.error.HTTPError(url, resp.status_code, resp.reason or "", resp.headers, None)
+        _record_transport_success()
+        return resp.json()
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        _record_transport_failure(url)
+        raise
 
 
 _PQ_FP_CACHE: Dict[Tuple[str, int, int, int, float, float], Tuple[float, Dict[int, Dict[float, Tuple[float, float]]], Dict[int, Tuple[float, float]], int]] = {}

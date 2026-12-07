@@ -359,6 +359,11 @@ class LiqHandler(BaseHTTPRequestHandler):
         if code == 200 and isinstance(obj, dict) and obj.get("available") is False and "sourceHealth" in obj:
             code = 502
             obj = {**obj, "ok": False, "error": obj.get("reason") or "Market feed unavailable"}
+        # Arena's *.e2b.app proxy intercepts HTTP 502 and replaces JSON bodies with an HTML error page.
+        host_only = str(getattr(self, "headers", {}).get("Host") or "").lower().split(":", 1)[0].strip()
+        if code == 502 and host_only.endswith(".e2b.app") and isinstance(obj, dict):
+            code = 200
+            obj = {**obj, "ok": False, "upstreamStatus": 502}
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self._send_bytes(code, "application/json; charset=utf-8", body)
 
@@ -398,6 +403,17 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/health":
+            from liquidation_terminal.server.inhouse_whale_tracker import DEFAULT_LB_CACHE_PATH, KNOWN_WALLET_SEEDS
+            whale_addrs = list(KNOWN_WALLET_SEEDS.keys())
+            try:
+                if DEFAULT_LB_CACHE_PATH.is_file():
+                    lb_disk = json.loads(DEFAULT_LB_CACHE_PATH.read_text(encoding="utf-8"))
+                    for w in (lb_disk.get("wallets") or [])[:14]:
+                        addr_w = str(w.get("address") or "").strip().lower()
+                        if addr_w and addr_w not in whale_addrs:
+                            whale_addrs.append(addr_w)
+            except Exception:
+                pass
             self._send_json(
                 200,
                 {
@@ -405,6 +421,8 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "service": "inhouse-liq-legend-pro",
                     "uptime_s": round(time.time() - START_TIME, 1),
                     "cache_entries": CACHE.count(),
+                    "outbound_exchange_reachable": _liq_engine_mod.is_outbound_exchange_reachable(),
+                    "whale_seed_addresses": whale_addrs[:12],
                 },
             )
             return
@@ -1253,6 +1271,31 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/client-bridge":
+            req = self._read_protected_post_json(max_bytes=2_500_000)
+            if req is None:
+                return
+            try:
+                from liquidation_terminal.server.client_bridge_cache import store_bridge_payload
+                res_b = store_bridge_payload(req)
+                dropped = CACHE.invalidate_degraded()
+                if res_b.get("accepted", {}).get("klines"):
+                    try:
+                        from liquidation_terminal.server import inhouse_strategy_sleeves as _slv
+                        with _slv._PANEL_LOCK:
+                            _slv._PANEL_CACHE["built_at"] = 0.0
+                    except Exception:
+                        pass
+                if res_b.get("accepted", {}).get("institutional"):
+                    try:
+                        institutional_flows._PROBES._data.clear()
+                    except Exception:
+                        pass
+                self._send_json(200, {"ok": True, **res_b, "invalidatedCacheEntries": dropped})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -1263,6 +1306,7 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     execution_control_enabled = True
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

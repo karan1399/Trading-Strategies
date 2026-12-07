@@ -1,4 +1,5 @@
 import { fetchTerminal, sameChartQuery } from "./terminalApi";
+import { hydrateBridgeBosSyms, hydrateBridgeForSelection, hydrateBridgeRadarPack, stopClientBridgeLoops, waitCompanionBridgeIfActive, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, FpBarEntry, FpSignal, isFxSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
@@ -894,6 +895,8 @@ export async function loadConfluence() {
   const controller = new AbortController();
   confAbort = controller;
   try {
+    await waitCompanionBridgeIfActive();
+    if (confAbort !== controller) return;
     const resp = await fetchTerminal(`/api/liq/confluence?sym=${encodeURIComponent(reqSym)}&model=${s.model}&mode=${s.mode}`, { signal: controller.signal }, 25_000);
     const conf = await resp.json();
     const cur = useTerminalStore.getState();
@@ -939,6 +942,8 @@ export async function refreshLiveStats() {
   liveStatsRequest = { sym: reqSym, controller };
   const timeout = window.setTimeout(() => controller.abort(), 10_000);
   try {
+    await waitInitialBridgeIfActive();
+    if (liveStatsRequest?.controller !== controller) return;
     const resp = await fetchTerminal(`/api/liq/live?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
     const j = await resp.json();
     const cur = useTerminalStore.getState();
@@ -969,6 +974,7 @@ export async function loadLiqTape() {
   const prevTopTs = s.liqTapeRows[0]?.t || 0;
   const minUsd = Math.max(0, Number(s.bigLiqThreshUsd || 0));
   try {
+    await waitInitialBridgeIfActive();
     const qSym = s.liqTapeScope === "sym" ? s.sym : "ALL";
     const urls = [`/api/liq/tape?sym=${encodeURIComponent(qSym)}&limit=120&min_usd=${minUsd}`];
     if (qSym === "ALL" && s.sym && !isFxSym(s.sym)) {
@@ -1007,6 +1013,8 @@ export async function loadIcebergs() {
   const controller = new AbortController();
   iceReq = { key: reqKey, controller };
   try {
+    await waitInitialBridgeIfActive();
+    if (iceReq?.controller !== controller) return;
     const resp = await fetchTerminal(`/api/liq/icebergs?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && iceReq?.controller === controller && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
@@ -1029,6 +1037,8 @@ export async function loadDeepTrades() {
   const controller = new AbortController();
   deepReq = { key: reqKey, controller };
   try {
+    await waitInitialBridgeIfActive();
+    if (deepReq?.controller !== controller) return;
     const resp = await fetchTerminal(`/api/liq/deep-trades?sym=${encodeURIComponent(reqSym)}&limit=100&min_usd=${minUsd}`, { signal: controller.signal });
     const j = await resp.json();
     if (j?.ok && deepReq?.controller === controller && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
@@ -1080,6 +1090,8 @@ export async function loadDomSnapshot() {
   const controller = new AbortController();
   domReq = { key: reqSym, controller };
   try {
+    await waitInitialBridgeIfActive();
+    if (domReq?.controller !== controller) return;
     const resp = await fetchTerminal(`/api/liq/dom?sym=${encodeURIComponent(reqSym)}&levels=20`, { signal: controller.signal });
     const j = await resp.json();
     if (domReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
@@ -1106,6 +1118,8 @@ export async function loadWhales() {
   whalesReq = { key: reqKey, controller };
   useTerminalStore.setState({ whalesLoading: true });
   try {
+    await waitCompanionBridgeIfActive();
+    if (whalesReq?.controller !== controller) return;
     const url =
       `/api/liq/whales?sym=${encodeURIComponent(reqSym)}` +
       `&scope=${encodeURIComponent(scope)}` +
@@ -1143,6 +1157,8 @@ export async function loadGexLevels() {
   const controller = new AbortController();
   gexReq = { key: reqSym, controller };
   try {
+    await waitCompanionBridgeIfActive();
+    if (gexReq?.controller !== controller) return;
     const resp = await fetchTerminal(`/api/liq/gex?sym=${encodeURIComponent(reqSym)}`, { signal: controller.signal });
     const j = await resp.json();
     if (gexReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
@@ -1296,8 +1312,12 @@ export async function loadBosRadar() {
   const controller = new AbortController();
   bosRadarAbort = controller;
   try {
-    const syms = Array.from(new Set(["BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA", ...(isFxSym(s.sym) ? [] : [s.sym])])).slice(0, 14).join(",");
-    const url = `/api/liq/bos-radar?syms=${encodeURIComponent(syms)}&tf=${encodeURIComponent(s.tf === "5m" || s.tf === "15m" || s.tf === "30m" ? s.tf : "15m")}&window=3d&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
+    const bosTf = s.tf === "5m" || s.tf === "15m" || s.tf === "30m" ? s.tf : "15m";
+    const extraSym = !isFxSym(s.sym) && !["SPY", "QQQ", "IWM", "GDX", "IBIT"].includes(s.sym) ? [s.sym] : [];
+    const symsList = Array.from(new Set(["BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA", ...extraSym])).slice(0, 14);
+    await hydrateBridgeBosSyms(symsList, bosTf);
+    if (bosRadarAbort !== controller) return;
+    const url = `/api/liq/bos-radar?syms=${encodeURIComponent(symsList.join(","))}&tf=${encodeURIComponent(bosTf)}&window=3d&model=${s.model}&mode=${encodeURIComponent(s.mode)}`;
     const resp = await fetchTerminal(url, { signal: controller.signal }, 30_000);
     const j = await resp.json();
     if (bosRadarAbort === controller && j?.ok) {
@@ -1405,6 +1425,9 @@ export async function loadSweepRadar() {
   useTerminalStore.setState({ sweepRadarLoading: true });
   try {
     const packId = s.sweepRadarPack || "core";
+    await waitCompanionBridgeIfActive();
+    await hydrateBridgeRadarPack(packId);
+    if (sweepRadarAbort !== controller) return;
     const packEntry = RADAR_PACK_OPTIONS.find((p) => p.id === packId) || RADAR_PACK_OPTIONS[0];
     const symsSet = new Set([...(packEntry?.syms || []), s.sym]);
     const symsParam = Array.from(symsSet).slice(0, 20).join(",");
@@ -1426,6 +1449,7 @@ export async function loadSweepRadar() {
 }
 
 export function disconnectAllWs() {
+  stopClientBridgeLoops();
   if (ws) {
     ws._intentional = true;
     try { ws.close(); } catch {}
@@ -1439,7 +1463,7 @@ export function disconnectAllWs() {
   if (okxWs) { try { okxWs.close(); } catch {} okxWs = null; }
   chartAbort?.abort(); chartAbort = null;
   sigAbort?.abort(); sigAbort = null;
-  fpAbort?.abort(); fpAbort = null; fpFullInFlight = false;
+  fpAbort?.abort(); fpFullInFlight = false; fpAbort = null;
   confAbort?.abort(); confAbort = null;
   bosRadarAbort?.abort(); bosRadarAbort = null;
   strategySleevesAbort?.abort(); strategySleevesAbort = null;
@@ -1471,11 +1495,13 @@ export async function loadAll(fit = false) {
   lastFpSpanKey = "";
   connectWs();
   connectMultiLiqWs();
+  await hydrateBridgeForSelection(s.sym, s.tf);
   // Stage 1: warm the primary chart cache + lightweight status/DOM/tape inside Chrome's 6-socket cap.
   const chartReady = loadChart(fit);
   const wave1 = Promise.all([
     chartReady,
     loadLiveEngine(),
+    refreshLiveStats(),
     loadDomSnapshot(),
     loadLiqTape(),
   ]);

@@ -243,35 +243,68 @@ def parse_custom_wallets(raw: str) -> List[Dict[str, str]]:
 
 
 def _http_get_json(url: str, timeout: float = 20.0) -> Any:
-    resp = _SESSION.get(url, timeout=timeout)
-    resp.raise_for_status()
-    return resp.json()
+    from liquidation_terminal.server.inhouse_liq_engine import (
+        _ORIG_ENG_URLOPEN,
+        _record_transport_failure,
+        _record_transport_success,
+        is_outbound_exchange_reachable,
+    )
+    import urllib.request
+    if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        raise OSError("Outbound Hyperliquid leaderboard unreachable from container")
+    try:
+        resp = _SESSION.get(url, timeout=min(timeout, 4.0) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout)
+        resp.raise_for_status()
+        _record_transport_success()
+        return resp.json()
+    except requests.HTTPError:
+        _record_transport_success()
+        raise
+    except Exception:
+        _record_transport_failure(url)
+        raise
 
 
 _HL_POST_SEM = threading.Semaphore(4)
 
 
 def _http_post_info(payload: Dict[str, Any], timeout: float = 7.0) -> Any:
+    from liquidation_terminal.server.inhouse_liq_engine import (
+        _ORIG_ENG_URLOPEN,
+        _record_transport_failure,
+        _record_transport_success,
+        is_outbound_exchange_reachable,
+    )
+    import urllib.request
+    if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        raise OSError("Outbound Hyperliquid API unreachable from container")
     last_exc: Optional[Exception] = None
-    for attempt in range(3):
+    max_att = 2 if urllib.request.urlopen is _ORIG_ENG_URLOPEN else 3
+    eff_to = min(timeout, 3.5) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout
+    for attempt in range(max_att):
+        if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+            raise OSError("Outbound Hyperliquid API unreachable from container")
         try:
             with _HL_POST_SEM:
-                resp = _SESSION.post(HL_INFO_URL, json=payload, timeout=timeout)
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                resp = _SESSION.post(HL_INFO_URL, json=payload, timeout=eff_to)
+            if resp.status_code in (429, 502, 503, 504) and attempt < (max_att - 1):
                 time.sleep(0.25 * (attempt + 1))
                 continue
             resp.raise_for_status()
+            _record_transport_success()
             return resp.json()
         except requests.HTTPError as hexc:
+            _record_transport_success()
             last_exc = hexc
             code = getattr(hexc.response, "status_code", 0)
-            if code in (429, 502, 503, 504) and attempt < 2:
+            if code in (429, 502, 503, 504) and attempt < (max_att - 1):
                 time.sleep(0.25 * (attempt + 1))
                 continue
             raise
         except requests.RequestException as rexc:
+            _record_transport_failure(HL_INFO_URL)
             last_exc = rexc
-            if attempt < 1:
+            if attempt < (max_att - 1) and is_outbound_exchange_reachable():
                 time.sleep(0.2)
                 continue
             raise
@@ -533,6 +566,13 @@ def _fetch_dex_mids(dex_q: str, ttl_s: float = 3.0) -> Dict[str, float]:
                 except (TypeError, ValueError):
                     pass
     except Exception:
+        if _http_post_info.__module__ == __name__:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_whales_raw
+            bw = get_bridge_whales_raw()
+            if bw:
+                m_src = bw.get("xyzMids") if dex_q == "xyz" else bw.get("mids")
+                if isinstance(m_src, dict) and m_src:
+                    return dict(m_src)
         return {}
     if out:
         with _STATE_CACHE_LOCK:
@@ -555,8 +595,20 @@ def _fetch_wallet_dex_state(addr: str, dex: str, state_ttl_s: float = 20.0) -> T
         req_state["dex"] = "xyz"
     # If either request fails we cannot certify this wallet's orders/positions.
     # Do not cache a partial failure as an empty, healthy wallet snapshot.
-    orders_raw = _http_post_info(req_orders, timeout=6.0)
-    state_raw = _http_post_info(req_state, timeout=6.0)
+    try:
+        orders_raw = _http_post_info(req_orders, timeout=6.0)
+        state_raw = _http_post_info(req_state, timeout=6.0)
+    except Exception:
+        if _http_post_info.__module__ == __name__:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_whales_raw
+            bw = get_bridge_whales_raw()
+            w_map = (bw or {}).get("wallets") or {}
+            hit_w = w_map.get((addr.lower(), dex))
+            if hit_w is not None:
+                orders_b, state_b = hit_w
+                if isinstance(orders_b, list) and isinstance(state_b, dict) and "marginSummary" in state_b:
+                    return list(orders_b), dict(state_b)
+        raise
     if not isinstance(orders_raw, list) or not isinstance(state_raw, dict) or "marginSummary" not in state_raw:
         raise ValueError("Invalid Hyperliquid wallet response")
     orders, state = orders_raw, state_raw
@@ -679,11 +731,56 @@ def fetch_live_whale_orders(
         }
 
     query_dexes = ["xyz"] if (scope_norm == "sym" and dex == "xyz") else (["main", "xyz"] if scope_norm == "all" else ["main"])
+    if _http_post_info.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_whales_raw
+        from liquidation_terminal.server.inhouse_liq_engine import is_outbound_exchange_reachable
+        if not is_outbound_exchange_reachable():
+            bw = get_bridge_whales_raw()
+            bw_wallets = (bw or {}).get("wallets") or {}
+            if bw_wallets:
+                bridged_addrs = {a for (a, _d) in bw_wallets.keys()}
+                filtered_w = [w for w in wallets if str(w.get("address", "")).lower() in bridged_addrs]
+                seen_fw = {str(w.get("address", "")).lower() for w in filtered_w}
+                for b_addr in sorted(bridged_addrs - seen_fw):
+                    seed_m = KNOWN_WALLET_SEEDS.get(b_addr)
+                    sm_flag, sm_tier = classify_whale_tier(
+                        float((seed_m or {}).get("accountValueUsd") or 0.0),
+                        float((seed_m or {}).get("allTimePnlUsd") or 0.0),
+                        0.0,
+                    )
+                    filtered_w.append({
+                        "address": b_addr,
+                        "displayName": seed_m["name"] if seed_m else "",
+                        "hasName": bool(seed_m),
+                        "nameSource": str((seed_m or {}).get("source") or "verified_seed") if seed_m else "wallet",
+                        "accountValueUsd": float((seed_m or {}).get("accountValueUsd") or 0.0),
+                        "dayVlmUsd": float((seed_m or {}).get("dayVlmUsd") or 0.0),
+                        "dayPnlUsd": 0.0,
+                        "monthPnlUsd": 0.0,
+                        "monthVlmUsd": 0.0,
+                        "allTimePnlUsd": float((seed_m or {}).get("allTimePnlUsd") or 0.0),
+                        "isSmartMoney": sm_flag,
+                        "tierTag": sm_tier,
+                    })
+                if filtered_w:
+                    wallets = filtered_w
+
     jobs: List[Tuple[Dict[str, Any], str]] = []
     for w in wallets:
         jobs.append((w, query_dexes[0]))
         if len(query_dexes) > 1 and (w.get("isCustom") or w.get("accountValueUsd", 0.0) >= 2_000_000.0):
             jobs.append((w, "xyz"))
+
+    if _http_post_info.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_whales_raw
+        from liquidation_terminal.server.inhouse_liq_engine import is_outbound_exchange_reachable
+        if not is_outbound_exchange_reachable():
+            bw = get_bridge_whales_raw()
+            bw_wallets = (bw or {}).get("wallets") or {}
+            if bw_wallets:
+                bridged_jobs = [(w, d) for (w, d) in jobs if (str(w.get("address", "")).lower(), d) in bw_wallets]
+                if bridged_jobs:
+                    jobs = bridged_jobs
 
     sources: Dict[str, Optional[str]] = {}
     sources_lock = threading.Lock()

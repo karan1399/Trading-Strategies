@@ -140,6 +140,40 @@ MODEL_SPECS: Dict[int, Dict[str, Any]] = {
 
 _FAPI_BACKOFF_UNTIL: float = 0.0
 _FAPI_DATA_BACKOFF_UNTIL: float = 0.0
+_OUTBOUND_FAILED_HOSTS: Dict[str, float] = {}
+_OUTBOUND_FIREWALLED_UNTIL: float = 0.0
+
+
+def is_outbound_exchange_reachable() -> bool:
+    return time.time() >= _OUTBOUND_FIREWALLED_UNTIL
+
+
+def _record_transport_success() -> None:
+    global _OUTBOUND_FIREWALLED_UNTIL
+    if _OUTBOUND_FIREWALLED_UNTIL > 0 or _OUTBOUND_FAILED_HOSTS:
+        with _HTTP_LOCK:
+            _OUTBOUND_FAILED_HOSTS.clear()
+            _OUTBOUND_FIREWALLED_UNTIL = 0.0
+
+
+def _record_transport_failure(url: str) -> None:
+    global _OUTBOUND_FIREWALLED_UNTIL
+    if urllib.request.urlopen is not _ORIG_ENG_URLOPEN:
+        return
+    try:
+        host = urllib.request.urlparse(url).hostname or ""
+    except Exception:
+        host = ""
+    if not host or host in ("127.0.0.1", "localhost", "::1"):
+        return
+    now = time.time()
+    with _HTTP_LOCK:
+        stale_h = [h for h, ts_h in _OUTBOUND_FAILED_HOSTS.items() if (now - ts_h) > 15.0]
+        for h in stale_h:
+            _OUTBOUND_FAILED_HOSTS.pop(h, None)
+        _OUTBOUND_FAILED_HOSTS[host] = now
+        if len(_OUTBOUND_FAILED_HOSTS) >= 3:
+            _OUTBOUND_FIREWALLED_UNTIL = max(_OUTBOUND_FIREWALLED_UNTIL, now + 45.0)
 
 
 def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
@@ -153,13 +187,19 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
         backoff_until = _FAPI_DATA_BACKOFF_UNTIL if is_fapi_data else (_FAPI_BACKOFF_UNTIL if "fapi.binance.com" in url else 0.0)
         if backoff_until and now < backoff_until:
             raise urllib.error.HTTPError(url, 429, "Circuit-breaker cooldown active", {}, None)
+        if urllib.request.urlopen is _ORIG_ENG_URLOPEN and _OUTBOUND_FIREWALLED_UNTIL > now:
+            raise OSError("Outbound exchange network unreachable from container")
     last_err: Optional[Exception] = None
     urls_to_try = [url]
     if "://www.okx.com/" in url:
         urls_to_try.append(url.replace("://www.okx.com/", "://aws.okx.com/", 1))
     sem = _FAPI_SEM if "fapi.binance.com" in url else _HTTP_SEM
+    eff_timeout = min(timeout, 4.0) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout
     for candidate_url in urls_to_try:
-        for attempt in range(3 if len(urls_to_try) > 1 else 4):
+        max_attempts = 2 if urllib.request.urlopen is _ORIG_ENG_URLOPEN else (3 if len(urls_to_try) > 1 else 4)
+        for attempt in range(max_attempts):
+            if urllib.request.urlopen is _ORIG_ENG_URLOPEN and _OUTBOUND_FIREWALLED_UNTIL > time.time():
+                raise OSError("Outbound exchange network unreachable from container")
             try:
                 with sem:
                     if urllib.request.urlopen is not _ORIG_ENG_URLOPEN:
@@ -170,15 +210,16 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                         sess = _eng_get_session()
                         if sess is None:
                             req = urllib.request.Request(candidate_url, headers={"User-Agent": "TradingStrategies-InHouseLiq/1.0"})
-                            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
                                 data = json.loads(resp.read().decode("utf-8"))
                         else:
-                            resp = sess.get(candidate_url, timeout=timeout)
+                            resp = sess.get(candidate_url, timeout=eff_timeout)
                             if resp.status_code >= 400:
                                 raise urllib.error.HTTPError(
                                     candidate_url, resp.status_code, resp.reason or "", resp.headers, None,
                                 )
                             data = resp.json()
+                _record_transport_success()
                 with _HTTP_LOCK:
                     if len(_HTTP_CACHE) > 512:
                         oldest = min(_HTTP_CACHE.items(), key=lambda kv: kv[1][0])[0]
@@ -186,6 +227,7 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                     _HTTP_CACHE[url] = (time.time(), data)
                 return data
             except urllib.error.HTTPError as err:
+                _record_transport_success()
                 last_err = err
                 if err.code in (418, 429):
                     if "fapi.binance.com" in candidate_url:
@@ -203,9 +245,10 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                     continue
                 break
             except Exception as err:
+                _record_transport_failure(candidate_url)
                 last_err = err
-                if attempt < 1:
-                    time.sleep(0.35 * (attempt + 1))
+                if attempt < (max_attempts - 1) and is_outbound_exchange_reachable():
+                    time.sleep(0.25 * (attempt + 1))
                     continue
                 break
     if last_err is not None:
@@ -253,8 +296,20 @@ def _okx_inst_id(bsym: str) -> str:
 
 _NON_BINANCE_PERP_BASES = {
     "XPT", "PLATINUM", "XPD", "PALLADIUM", "CL", "USO", "WTI", "UKO", "BZ", "BRENT",
-    "NATGAS", "NG", "COPPER", "HG", "SPX500", "SP500", "NDX100", "JP225",
+    "NATGAS", "NG", "COPPER", "HG", "SPX500", "SP500", "NDX100", "XYZ100", "JP225", "HYPE",
+    "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
+    "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
+    "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
+    "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
 }
+
+_YAHOO_FALLBACK_TICKERS = {
+    "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
+    "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
+    "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
+    "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
+}
+_YAHOO_ONLY_ETFS = {"SPY", "QQQ", "IWM", "GDX", "IBIT"}
 
 
 def _fetch_okx_klines_fallback(
@@ -336,15 +391,25 @@ def _fetch_hl_klines_fallback(
         else:
             rows = None
     if rows is None:
-        with _HTTP_SEM:
-            req = urllib.request.Request(
-                HL_INFO_URL,
-                data=body,
-                headers={"Content-Type": "application/json", "User-Agent": "TradingStrategies-InHouseLiq/1.0"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
-                rows = json.loads(resp.read().decode("utf-8"))
+        if urllib.request.urlopen is _ORIG_ENG_URLOPEN and _OUTBOUND_FIREWALLED_UNTIL > time.time():
+            raise OSError("Outbound exchange network unreachable from container")
+        try:
+            with _HTTP_SEM:
+                req = urllib.request.Request(
+                    HL_INFO_URL,
+                    data=body,
+                    headers={"Content-Type": "application/json", "User-Agent": "TradingStrategies-InHouseLiq/1.0"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=4.0 if urllib.request.urlopen is _ORIG_ENG_URLOPEN else 6.0) as resp:
+                    rows = json.loads(resp.read().decode("utf-8"))
+            _record_transport_success()
+        except urllib.error.HTTPError:
+            _record_transport_success()
+            raise
+        except Exception:
+            _record_transport_failure(HL_INFO_URL)
+            raise
         with _HTTP_LOCK:
             _HTTP_CACHE[cache_key] = (time.time(), rows)
     if not isinstance(rows, list) or not rows:
@@ -390,12 +455,44 @@ def fetch_binance_klines(
     out: List[Dict[str, float]] = []
 
     if base_u in _NON_BINANCE_PERP_BASES:
-        try:
-            out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
-        except Exception:
-            out = []
-        if not out:
-            out = _fetch_okx_klines_fallback(bsym, interval, limit, start_ms=orig_start, end_ms=orig_end)
+        if base_u not in _YAHOO_ONLY_ETFS:
+            try:
+                out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
+            except Exception:
+                out = []
+        if not out and base_u in _YAHOO_FALLBACK_TICKERS and _http_get_json.__module__ == __name__:
+            try:
+                from liquidation_terminal.server.inhouse_fx_engine import fetch_yahoo_series
+                yh_iv = interval if interval in ("5m", "15m", "30m", "1h", "1d") else "1h"
+                bar_m = TF_MINUTES.get(interval, 15)
+                yh_rng = "60d" if bar_m >= 60 else ("30d" if bar_m >= 15 else "5d")
+                yh_rows = fetch_yahoo_series(base_u, interval=yh_iv, rng=yh_rng)
+                for r in yh_rows:
+                    c_px = float(r["c"])
+                    vb = float(r.get("vol") or 0.0)
+                    qv = vb * c_px
+                    rng_px = max(float(r["h"]) - float(r["l"]), 1e-12)
+                    tb_sh = min(0.85, max(0.15, 0.5 + 0.35 * ((c_px - float(r["o"])) / rng_px)))
+                    out.append({
+                        "ts": int(r["ts"]),
+                        "o": float(r["o"]),
+                        "h": float(r["h"]),
+                        "l": float(r["l"]),
+                        "c": c_px,
+                        "vol_base": vb,
+                        "qvol": qv,
+                        "taker_buy_qvol": qv * tb_sh,
+                    })
+            except Exception:
+                out = []
+        if not out and base_u not in _YAHOO_FALLBACK_TICKERS:
+            try:
+                out = _fetch_okx_klines_fallback(bsym, interval, limit, start_ms=orig_start, end_ms=orig_end)
+            except Exception:
+                out = []
+        if not out and _http_get_json.__module__ == __name__:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_klines
+            out = get_bridge_klines(base_u, interval)
         if not out:
             raise RuntimeError(f"No live kline venue available for {symbol}")
     else:
@@ -468,6 +565,9 @@ def fetch_binance_klines(
                 out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
             except Exception:
                 out = []
+        if not out and _http_get_json.__module__ == __name__:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_klines
+            out = get_bridge_klines(base_u, interval)
         if not out:
             if primary_err is not None:
                 raise primary_err
@@ -498,47 +598,60 @@ def fetch_binance_oi(
     rem = limit + 16
     use_okx = _is_fapi_geo_blocked()
     okx_period_map = {"5m": "5m", "15m": "15m", "30m": "1H", "1h": "1H", "2h": "1H", "4h": "4H", "12h": "4H", "1d": "1D"}
-    while rem > 0:
-        if not use_okx:
-            batch = min(500, rem)
-            q = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={bsym}&period={period}&limit={batch}"
-            if cur_end is not None:
-                q += f"&endTime={cur_end}"
-            try:
-                rows = _http_get_json(q)
-            except urllib.error.HTTPError as herr:
-                if herr.code in (451, 403):
-                    _mark_fapi_geo_blocked()
-                    use_okx = True
-                    continue
-                raise
-            if not rows:
-                break
-            for r in rows:
-                raw[int(r["timestamp"]) // 1000] = float(r["sumOpenInterest"])
-            rem -= len(rows)
-            min_ms = min(int(r["timestamp"]) for r in rows)
-            if len(rows) < batch or (start_ms is not None and min_ms <= start_ms):
-                break
-            cur_end = min_ms - 1
-        else:
-            inst_id = _okx_inst_id(bsym)
-            okx_p = okx_period_map.get(period, "15m")
-            q = f"https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId={inst_id}&period={okx_p}&limit=100"
-            if cur_end is not None:
-                q += f"&end={cur_end}"
-            resp_j = _http_get_json(q, ttl_s=15.0, timeout=4.0)
-            rows = resp_j.get("data", []) if isinstance(resp_j, dict) else []
-            if not rows:
-                break
-            for r in rows:
-                if len(r) >= 3:
-                    raw[int(r[0]) // 1000] = float(r[2])
-            rem -= len(rows)
-            min_ms = min(int(r[0]) for r in rows)
-            if len(rows) < 95 or (start_ms is not None and min_ms <= start_ms):
-                break
-            cur_end = min_ms - 1
+    try:
+        while rem > 0:
+            if not use_okx:
+                batch = min(500, rem)
+                q = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={bsym}&period={period}&limit={batch}"
+                if cur_end is not None:
+                    q += f"&endTime={cur_end}"
+                try:
+                    rows = _http_get_json(q)
+                except urllib.error.HTTPError as herr:
+                    if herr.code in (451, 403):
+                        _mark_fapi_geo_blocked()
+                        use_okx = True
+                        continue
+                    raise
+                if not rows:
+                    break
+                for r in rows:
+                    raw[int(r["timestamp"]) // 1000] = float(r["sumOpenInterest"])
+                rem -= len(rows)
+                min_ms = min(int(r["timestamp"]) for r in rows)
+                if len(rows) < batch or (start_ms is not None and min_ms <= start_ms):
+                    break
+                cur_end = min_ms - 1
+            else:
+                inst_id = _okx_inst_id(bsym)
+                okx_p = okx_period_map.get(period, "15m")
+                q = f"https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-history?instId={inst_id}&period={okx_p}&limit=100"
+                if cur_end is not None:
+                    q += f"&end={cur_end}"
+                resp_j = _http_get_json(q, ttl_s=15.0, timeout=4.0)
+                rows = resp_j.get("data", []) if isinstance(resp_j, dict) else []
+                if not rows:
+                    break
+                for r in rows:
+                    if len(r) >= 3:
+                        raw[int(r[0]) // 1000] = float(r[2])
+                rem -= len(rows)
+                min_ms = min(int(r[0]) for r in rows)
+                if len(rows) < 95 or (start_ms is not None and min_ms <= start_ms):
+                    break
+                cur_end = min_ms - 1
+    except Exception:
+        if not raw and _http_get_json.__module__ == __name__:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_oi
+            b_oi = get_bridge_oi(bsym, period)
+            if b_oi:
+                return b_oi
+        raise
+    if not raw and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_oi
+        b_oi = get_bridge_oi(bsym, period)
+        if b_oi:
+            return b_oi
     return raw
 
 
@@ -627,6 +740,12 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
             f0 = okx_fr["data"][0]
             out["fundingRatePct"] = round(float(f0.get("fundingRate", 0.0) or 0.0) * 100.0, 4)
             out["nextFundingTimeMs"] = int(f0.get("fundingTime", 0) or 0) or None
+
+    if out["lastPrice"] is None and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_live_stats
+        b_st = get_bridge_live_stats(bsym)
+        if b_st and b_st.get("lastPrice"):
+            out.update({k: v for k, v in b_st.items() if v is not None})
 
     ref_px = out["lastPrice"] or out["markPrice"] or 0.0
     if out["liveOiCoin"] and ref_px > 0 and not out["liveOiUsd"]:
@@ -1629,6 +1748,8 @@ _CG_CLIENT_LOCK = threading.Lock()
 def _cg_fetch_decrypted(url: str, ttl_s: float = 4.0) -> Any:
     """Fetch and decrypt a capi.coinglass.com payload using scripts/cg_client.py with short TTL cache."""
     now = time.time()
+    if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        return None
     cache_key = f"cg_dec:{url}"
     with _HTTP_LOCK:
         hit = _HTTP_CACHE.get(cache_key)
@@ -1892,6 +2013,15 @@ def fetch_live_liq_tape(sym: str = "ALL", limit: int = 120, min_usd: float = 0.0
 
     supported = True
     unsupported_reason: Optional[str] = None
+    if not any(v is None for v in sources.values()) and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_liq_tape
+        b_tape = get_bridge_liq_tape()
+        if b_tape is not None:
+            sources = {"browser_multi_venue_tape": None}
+            for ev in b_tape:
+                if sym_u == "ALL" or ev.get("sym") == sym_u:
+                    events.append(ev)
+
     if not any(v is None for v in sources.values()):
         if sym_u != "ALL" and not sources and (ctvals or qmap):
             supported = False
@@ -2280,6 +2410,28 @@ def _fetch_multi_venue_market_data(
             # Incomplete/corrupt venues cannot contaminate detector inputs.
             venue_trades[venue] = []
             raw_books[venue] = {"buy": [], "sell": []}
+
+    if not usable_venues and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_venue_market
+        b_vm = get_bridge_venue_market(sym_u)
+        if b_vm:
+            b_sources: Dict[str, Optional[str]] = {}
+            for vn, vdata in b_vm.items():
+                slot = "bybit" if vn in ("hyperliquid", "kraken") and not b_vm.get("bybit") else vn
+                if slot not in ("binance", "okx", "bybit", "gate"):
+                    continue
+                b_bids = [(float(p), float(q), float(p) * float(q)) for p, q in (vdata.get("bids") or []) if float(p) > 0 and float(q) > 0]
+                b_asks = [(float(p), float(q), float(p) * float(q)) for p, q in (vdata.get("asks") or []) if float(p) > 0 and float(q) > 0]
+                b_trs = list(vdata.get("trades") or [])
+                depth_ok = (not need_depth) or (bool(b_bids) and bool(b_asks) and max(r[0] for r in b_bids) < min(r[0] for r in b_asks))
+                trades_ok = (not need_trades) or isinstance(vdata.get("trades"), list)
+                if depth_ok and trades_ok:
+                    raw_books[slot] = {"buy": b_bids, "sell": b_asks}
+                    venue_trades[slot] = b_trs
+                    usable_venues.append(slot)
+                    b_sources[f"bridge:{vn}"] = None
+            if usable_venues:
+                sources = b_sources
 
     ref_prices = [row[0] for book in raw_books.values() for rows in book.values() for row in rows]
     ref_prices.extend(trade["price"] for trades in venue_trades.values() for trade in trades)
@@ -2735,6 +2887,19 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
                 sources_health[k] = None if byb_ok else "Invalid Bybit options response"
 
     health_summary = summarize_feed_health(sources_health)
+    if not health_summary["available"] and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_gex_raw
+        b_gex = get_bridge_gex_raw(sym_u)
+        if b_gex:
+            b_sh: Dict[str, Optional[str]] = {}
+            for gk in ("deribit", "bybit"):
+                if gk in b_gex:
+                    raw[gk] = b_gex[gk]
+                    b_sh[f"bridge:{gk}"] = None
+            if b_sh:
+                sources_health = b_sh
+                health_summary = summarize_feed_health(sources_health)
+
     if not health_summary["available"]:
         return {
             "ok": True,

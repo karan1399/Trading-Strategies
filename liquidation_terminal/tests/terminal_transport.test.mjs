@@ -150,3 +150,20 @@ test("layout persistence rejects corrupt, non-finite, and out-of-enum localStora
   assert.equal(resolveLayoutDefault(0, "fpTickMult", { fpTickMult: 2 }), 2);
 });
 
+test("preview proxy wrapped 200 JSON with upstreamStatus=502 surfaces structured backend error instead of HTML 502", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ ok: false, upstreamStatus: 502, error: "All order-book venues failed for SOL" }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
+  await assert.rejects(fetchTerminal("/api/liq/dom?sym=SOL"), /All order-book venues failed for SOL/);
+
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ ok: false, upstreamStatus: 502 }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
+  await assert.rejects(fetchTerminal("/api/liq/dom?sym=SOL"), /Terminal request failed \(HTTP 502\)/);
+});
+
+
