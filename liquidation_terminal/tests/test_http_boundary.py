@@ -193,3 +193,74 @@ def test_signals_endpoint_parallel_cache_build_handles_force_kwarg(terminal_http
     payload = json.loads(raw)
     assert payload["ok"] is True
     assert payload["sym"] == "BTC"
+
+
+def test_origin_may_match_forwarded_host_from_preview_proxy(terminal_http):
+    """Arena preview proxy rewrites Host to loopback but the browser Origin stays
+    on the *.e2b.app target (carried in X-Forwarded-Host) — must not be rejected."""
+    request, writes, _ = terminal_http
+    status, _, _ = request(
+        body={"enabled": False},
+        headers={
+            "Origin": "https://3057-preview.e2b.app",
+            "X-Forwarded-Host": "3057-preview.e2b.app",
+        },
+    )
+    assert status == 200
+    assert writes == [(False, "ui")]
+
+
+def test_origin_still_rejected_when_forwarded_host_mismatches(terminal_http):
+    request, writes, _ = terminal_http
+    status, _, _ = request(
+        body={"enabled": False},
+        headers={
+            "Origin": "https://evil.example",
+            "X-Forwarded-Host": "3057-preview.e2b.app",
+        },
+    )
+    assert status == 403
+    status, _, _ = request(
+        body={"enabled": False},
+        headers={
+            "Origin": "https://evil.example",
+            "X-Forwarded-Host": "evil.example",
+        },
+    )
+    # evil.example is not a valid authority (not loopback / *.e2b.app), so the
+    # forwarded host cannot be used to legitimise the origin.
+    assert status == 403
+    assert writes == []
+
+
+def test_forwarded_host_cannot_bypass_dns_rebinding_guard(terminal_http):
+    request, _, _ = terminal_http
+    status, _, _ = request(
+        path="/",
+        method="GET",
+        headers={"Host": "evil.test", "X-Forwarded-Host": "3057-preview.e2b.app"},
+    )
+    assert status == 403
+
+
+def test_csrf_token_persists_across_process_restarts(tmp_path):
+    from liquidation_terminal.server.inhouse_liq_server import _load_or_create_csrf_token
+
+    path = tmp_path / "session_csrf.token"
+    first = _load_or_create_csrf_token(path)
+    assert path.is_file()
+    second = _load_or_create_csrf_token(path)
+    assert second == first
+    # Corrupt/invalid file content falls back to a fresh token without crashing.
+    path.write_text("x", encoding="utf-8")
+    third = _load_or_create_csrf_token(path)
+    assert len(third) >= 16 and third != "x"
+
+
+def test_health_exposes_bridge_recent_flag(terminal_http):
+    request, _, _ = terminal_http
+    status, raw, _ = request(path="/health", method="GET")
+    assert status == 200
+    payload = json.loads(raw)
+    assert payload["ok"] is True
+    assert isinstance(payload.get("bridge_recent"), bool)

@@ -70,6 +70,7 @@ const TF_MIN: Record<string, number> = {
 
 let _bridgeActive = false;
 let _probePromise: Promise<boolean> | null = null;
+let _probeFailedAt = 0;
 let _initialHydrationPromise: Promise<void> | null = null;
 let _whaleSeedAddrs: string[] = [
   "0x76987ceada087975a0cedef7753f25bf86234480",
@@ -89,6 +90,31 @@ export function isClientBridgeActive(): boolean {
 function getCsrfToken(): string {
   if (typeof document === "undefined") return "";
   return document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
+}
+
+// The server rotates its CSRF token whenever the process restarts. An already-open
+// page keeps the old meta token and every bridge push would 403 until a manual
+// reload — refresh the meta from a fresh "/" and retry instead.
+async function refreshCsrfToken(): Promise<string> {
+  if (typeof document === "undefined") return "";
+  try {
+    const resp = await fetch("/", { cache: "no-store" });
+    if (resp.ok) {
+      const html = await resp.text();
+      const m = html.match(/<meta\s+name="terminal-csrf"\s+content="([^"]+)"/);
+      if (m?.[1]) {
+        let meta = document.querySelector('meta[name="terminal-csrf"]');
+        if (!meta) {
+          meta = document.createElement("meta");
+          meta.setAttribute("name", "terminal-csrf");
+          document.head.appendChild(meta);
+        }
+        meta.setAttribute("content", m[1]);
+        return m[1];
+      }
+    }
+  } catch {}
+  return getCsrfToken();
 }
 
 async function fetchJsonWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 4500): Promise<any> {
@@ -117,27 +143,39 @@ async function postHlInfo(body: Record<string, any>, timeoutMs = 4500): Promise<
 
 async function pushBridgePayload(payload: Record<string, any>): Promise<boolean> {
   if (typeof window === "undefined") return false;
-  const tok = getCsrfToken();
+  let tok = getCsrfToken();
+  if (!tok) tok = await refreshCsrfToken();
   if (!tok) return false;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+  const attempt = async (token: string): Promise<{ ok: boolean; retryable: boolean }> => {
     try {
-      const resp = await fetch("/api/liq/client-bridge", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Terminal-Token": tok },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      if (!resp.ok) return false;
-      const j = await resp.json();
-      return Boolean(j?.ok);
-    } finally {
-      clearTimeout(timer);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch("/api/liq/client-bridge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Terminal-Token": token },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const j = await resp.json();
+          return { ok: Boolean(j?.ok), retryable: false };
+        }
+        return { ok: false, retryable: resp.status === 401 || resp.status === 403 };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return { ok: false, retryable: false };
     }
-  } catch {
-    return false;
-  }
+  };
+  const first = await attempt(tok);
+  if (first.ok) return true;
+  if (!first.retryable) return false;
+  const fresh = await refreshCsrfToken();
+  if (!fresh || fresh === tok) return false;
+  const second = await attempt(fresh);
+  return second.ok;
 }
 
 function normBaseSym(sym: string): string {
@@ -769,8 +807,12 @@ async function fetchBrowserWhalesRaw(): Promise<Record<string, any> | null> {
 
 export async function probeAndDetectClientBridge(): Promise<boolean> {
   if (typeof window === "undefined") return false;
+  if (_bridgeActive) return true;
   if (_probePromise) return _probePromise;
-  _probePromise = (async () => {
+  // Cooldown after a failed probe: never cache the failure (a server restart or
+  // transient /health error must not disable the bridge for the page's lifetime).
+  if (_probeFailedAt && Date.now() - _probeFailedAt < 10_000) return false;
+  const probe = (async () => {
     const isPreviewHost = window.location.hostname.endsWith(".e2b.app");
     try {
       const resp = await fetch("/health", { cache: "no-store" });
@@ -793,7 +835,17 @@ export async function probeAndDetectClientBridge(): Promise<boolean> {
     }
     return false;
   })();
-  return _probePromise;
+  _probePromise = probe;
+  try {
+    const ok = await probe;
+    if (!ok) _probeFailedAt = Date.now();
+    return ok;
+  } finally {
+    // Keep a successful activation cached via _bridgeActive; always release the
+    // in-flight slot so a failed probe can be retried after the cooldown. Only
+    // clear if we still own the slot (a newer probe may have replaced it).
+    if (!_bridgeActive && _probePromise === probe) _probePromise = null;
+  }
 }
 
 export async function waitInitialBridgeIfActive(): Promise<void> {
