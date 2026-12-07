@@ -12,6 +12,7 @@ import concurrent.futures
 import hmac
 import json
 import math
+import os
 import re
 import secrets
 import sys
@@ -1508,8 +1509,11 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Production Localhost In-House Liquidation Legend Server")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap = argparse.ArgumentParser(description="In-House Liquidation Legend Server")
+    # Default 0.0.0.0 so sandbox/preview proxies (and LAN desk clients) can reach the
+    # terminal; request-level _valid_authority() still restricts accepted Host headers
+    # to loopback and Arena preview hosts. Pass --host 127.0.0.1 for a locked-down run.
+    ap.add_argument("--host", default=os.environ.get("LIQ_BIND_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=3057)
     args = ap.parse_args()
     srv = ReusableThreadingHTTPServer((args.host, args.port), LiqHandler)
