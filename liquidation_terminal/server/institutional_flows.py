@@ -11,6 +11,8 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
+import socket
+import threading
 import time
 from urllib import request
 
@@ -26,10 +28,62 @@ ESPLORA_APIS = (
 MAX_MONEY = 21_000_000 * 100_000_000
 _SUCCESS = TTLCache(max_items=8, wait_timeout_s=22)
 _PROBES = TTLCache(max_items=8, wait_timeout_s=20)
+_ORIG_INST_URLOPEN = request.urlopen
+_BASE_LOCK = threading.Lock()
+_BASE_COOLDOWN: dict[str, float] = {}
 
 
 def registry() -> dict:
     return {"ok": True, **json.loads(REGISTRY_PATH.read_text())}
+
+
+def _fast_open(url: str, timeout: float = 3.0) -> bytes:
+    """Bounded Esplora HTTP fetch capping IPv4/multi-address connect retries so stalled mirrors fail fast."""
+    from urllib.parse import urlparse
+    import http.client
+    import ssl
+
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    if not infos:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    sock = None
+    last_exc: Exception | None = None
+    for family, stype, proto, _, addr in infos[:2]:
+        try:
+            s = socket.socket(family, stype, proto)
+            s.settimeout(timeout)
+            s.connect(addr)
+            sock = s
+            break
+        except Exception as exc:
+            last_exc = exc
+            try:
+                s.close()
+            except Exception:
+                pass
+    if sock is None:
+        raise last_exc or OSError(f"Unable to connect to {host}")
+    ctx = ssl.create_default_context()
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    conn.sock = ctx.wrap_socket(sock, server_hostname=host)
+    try:
+        conn.request("GET", req_path, headers={"User-Agent": "TradingStrategies-ReadOnly/1.0", "Accept": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            raise OSError(f"HTTP {resp.status} from {host}")
+        raw = resp.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError("Chain response exceeds size limit")
+        return raw
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _json(path: str):
@@ -37,19 +91,33 @@ def _json(path: str):
     if request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
         raise OSError("Outbound chain API unreachable from container")
     last_err: Exception | None = None
-    bases = (API, *[b for b in ESPLORA_APIS if b != API])
+    all_bases = (API, *[b for b in ESPLORA_APIS if b != API])
+    now = time.time()
+    if request.urlopen is not _ORIG_INST_URLOPEN:
+        bases = list(all_bases)
+    else:
+        with _BASE_LOCK:
+            ready = [b for b in all_bases if now >= _BASE_COOLDOWN.get(b, 0.0)]
+            cooled = [b for b in all_bases if now < _BASE_COOLDOWN.get(b, 0.0)]
+        bases = ready + cooled
     for base in bases:
-        req = request.Request(
-            base + path,
-            headers={"User-Agent": "TradingStrategies-ReadOnly/1.0", "Accept": "application/json"},
-        )
         try:
+            if request.urlopen is _ORIG_INST_URLOPEN:
+                raw = _fast_open(base + path, timeout=3.0)
+                return json.loads(raw)
+            req = request.Request(
+                base + path,
+                headers={"User-Agent": "TradingStrategies-ReadOnly/1.0", "Accept": "application/json"},
+            )
             with request.urlopen(req, timeout=5) as response:
                 raw = response.read(2_000_001)
                 if len(raw) > 2_000_000:
                     raise ValueError("Chain response exceeds size limit")
                 return json.loads(raw)
         except Exception as err:
+            if request.urlopen is _ORIG_INST_URLOPEN:
+                with _BASE_LOCK:
+                    _BASE_COOLDOWN[base] = time.time() + 180.0
             last_err = err
             continue
     assert last_err is not None

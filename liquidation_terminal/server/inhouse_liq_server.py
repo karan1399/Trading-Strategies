@@ -355,8 +355,8 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
     def _send_json(self, code: int, obj: Any) -> None:
-        # Explicit source coverage is distinct from a legitimate zero-event feed.
-        if code == 200 and isinstance(obj, dict) and obj.get("available") is False and "sourceHealth" in obj:
+        # Explicit source coverage is distinct from a legitimate zero-event feed or unsupported asset class.
+        if code == 200 and isinstance(obj, dict) and obj.get("available") is False and obj.get("supported") is not False and "sourceHealth" in obj:
             code = 502
             obj = {**obj, "ok": False, "error": obj.get("reason") or "Market feed unavailable"}
         # Arena's *.e2b.app proxy intercepts HTTP 502 and replaces JSON bodies with an HTML error page.
@@ -992,7 +992,16 @@ class LiqHandler(BaseHTTPRequestHandler):
                 )
                 eq = float(eng_state.get("equity_usd") or 0.0) if eq_verified else 0.0
                 eq = eq if math.isfinite(eq) and eq > 0 else 0.0
-                warm_chart = None if refresh else CACHE.peek(("chart", sym, tf, win, 1, "coin"), ttl_s=12.0)
+                warm_chart = None if refresh else CACHE.peek(("chart", sym, tf, win, 1, "coin"), ttl_s=35.0)
+                if warm_chart is None and not refresh:
+                    try:
+                        warm_chart = CACHE.get_or_build(
+                            ("chart", sym, tf, win, 1, "coin"),
+                            ttl_s=20.0,
+                            builder=lambda: build_chart_payload(sym, tf=tf, window=win, model_id=1, mode="coin"),
+                        )
+                    except Exception:
+                        warm_chart = None
 
                 def _build_q():
                     try:

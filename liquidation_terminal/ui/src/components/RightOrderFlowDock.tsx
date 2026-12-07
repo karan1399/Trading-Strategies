@@ -992,6 +992,11 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             <div className="py-8 text-center text-[#64789c] font-sans text-[11px]">{issueFor("dom") ? "DOM unavailable — check feed diagnostics above." : "Loading L2 consolidated DOM..."}</div>
           ) : (
             <>
+              {dom.supported === false && dom.bids.length === 0 && dom.asks.length === 0 && (
+                <div className="mb-1.5 px-2.5 py-2 rounded-lg bg-[#0f172a]/70 border border-sky-400/15 text-[10px] font-sans text-[#9db0d1]">
+                  {dom.reason || `${s.sym} has no centralized CLOB L2 depth; displaying live broker BBO below.`}
+                </div>
+              )}
               {dom.asks.slice(-14).map((lvl) => (
                 <div
                   key={`a-${lvl.price}`}

@@ -673,13 +673,13 @@ def fetch_live_sweep_timing(
 
     def _safe_btc() -> Optional[List[Dict[str, float]]]:
         try:
-            bc, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d")
+            bc, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d", include_live_stats=False)
             return bc
         except Exception:
             return None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3 if need_btc else 2) as pool:
-        fut_kl = pool.submit(load_hybrid_klines_and_oi, sym, "15m", "3d")
+        fut_kl = pool.submit(load_hybrid_klines_and_oi, sym, "15m", "3d", False)
         fut_px = pool.submit(_safe_stats)
         fut_btc = pool.submit(_safe_btc) if need_btc else None
         candles, oi_map, src_meta = fut_kl.result()
@@ -714,7 +714,7 @@ def fetch_multi_asset_sweep_radar(
     target_syms = [s.upper().strip() for s in (syms or list(DEFAULT_RADAR_SYMS)) if s.strip()][:20]
     btc_candles = None
     try:
-        btc_candles, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d")
+        btc_candles, _, _ = load_hybrid_klines_and_oi("BTCUSDT", "15m", "1d", include_live_stats=False)
     except Exception:
         btc_candles = None
 
@@ -745,7 +745,7 @@ def fetch_multi_asset_sweep_radar(
     bridge_mode = (not is_outbound_exchange_reachable()) and has_recent_bridge_activity()
     unlisted_bridge_syms: Dict[str, str] = {}
     # Bound concurrent radar fetches for speed without triggering Binance FAPI 429 cooldowns
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(target_syms)))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(target_syms)))) as pool:
         for s_code, err, res_item in pool.map(_scan_one, target_syms):
             if err is not None and bridge_mode and s_code in _YAHOO_ONLY_ETFS:
                 unlisted_bridge_syms[s_code] = err

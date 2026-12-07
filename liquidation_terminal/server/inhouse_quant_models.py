@@ -456,9 +456,15 @@ def _rolling_macro_betas(candles: List[Dict[str, float]], decimals: int = 4) -> 
         b = float(np.cov(ys, xs)[0, 1] / np.var(xs))
         return round(b, 3), len(xs)
 
-    res_dxy = _beta_vs("DX-Y.NYB")
-    res_tnx = _beta_vs("^TNX")
-    res_vix = _beta_vs("^VIX")
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as macro_pool:
+        fut_dxy = macro_pool.submit(_beta_vs, "DX-Y.NYB")
+        fut_tnx = macro_pool.submit(_beta_vs, "^TNX")
+        fut_vix = macro_pool.submit(_beta_vs, "^VIX")
+        res_dxy = fut_dxy.result()
+        res_tnx = fut_tnx.result()
+        res_vix = fut_vix.result()
     if res_dxy:
         out["betaDxy"], out["sampleBars"] = res_dxy
     if res_tnx:
@@ -505,15 +511,55 @@ def build_quant_telemetry(
     fx_spec = get_fx_spec(sym) if is_fx else None
     decimals = fx_spec["decimals"] if fx_spec else 4
 
-    kl, _oi, src_meta = load_hybrid_klines_and_oi(sym, tf_k, win_k)
+    has_full_preloaded = (
+        isinstance(preloaded_chart, dict)
+        and isinstance(preloaded_chart.get("candles"), list)
+        and len(preloaded_chart.get("candles") or []) >= 12
+        and bool(preloaded_chart.get("keyLevels"))
+    )
+    if has_full_preloaded:
+        chart_data = preloaded_chart
+        kl = [
+            {
+                "ts": int(r.get("ts", r.get("time", 0))),
+                "o": float(r.get("o", r.get("open", 0.0))),
+                "h": float(r.get("h", r.get("high", 0.0))),
+                "l": float(r.get("l", r.get("low", 0.0))),
+                "c": float(r.get("c", r.get("close", 0.0))),
+                "qvol": float(r.get("qvol") or 0.0),
+                "taker_buy_qvol": float(r.get("taker_buy_qvol", r.get("takerBuyQvol", 0.0)) or 0.0),
+            }
+            for r in preloaded_chart["candles"]
+        ]
+        src_meta = {
+            "liveStats": preloaded_chart.get("liveStats") or {},
+            **(preloaded_chart.get("sources") or {}),
+        }
+    else:
+        kl, _oi, src_meta = load_hybrid_klines_and_oi(sym, tf_k, win_k)
     if len(kl) < 12:
         raise ValueError(f"Insufficient candles for quant analysis on {sym}")
 
-    chart_data = (
-        preloaded_chart
-        if isinstance(preloaded_chart, dict) and preloaded_chart.get("keyLevels")
-        else build_chart_payload(sym, tf=tf_k, window=win_k, model_id=1, mode="coin")
-    )
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _safe_dom() -> Optional[Dict[str, Any]]:
+        try:
+            return fetch_live_dom_snapshot(sym, levels=16)
+        except Exception:
+            return None
+
+    need_chart = not (isinstance(preloaded_chart, dict) and preloaded_chart.get("keyLevels"))
+    with ThreadPoolExecutor(max_workers=3) as q_pool:
+        fut_chart = (
+            q_pool.submit(build_chart_payload, sym, tf=tf_k, window=win_k, model_id=1, mode="coin")
+            if need_chart
+            else None
+        )
+        fut_dom = q_pool.submit(_safe_dom)
+        fut_betas = q_pool.submit(_rolling_macro_betas, kl, decimals)
+        chart_data = fut_chart.result() if fut_chart is not None else preloaded_chart
+        dom = fut_dom.result()
+        betas = fut_betas.result()
     last_px = float(chart_data.get("lastPrice") or kl[-1]["c"])
     if not is_fx:
         decimals = 1 if last_px >= 1000 else (2 if last_px >= 20 else (4 if last_px >= 1 else 6))
@@ -550,17 +596,13 @@ def build_quant_telemetry(
     spread_bps = float((src_meta.get("liveStats") or {}).get("spreadBps") or 0.8)
     imb_pct = 0.0
     kappa_book = None
-    try:
-        dom = fetch_live_dom_snapshot(sym, levels=16)
-        if dom and dom.get("ok"):
-            if dom.get("spreadBps") and dom["spreadBps"] > 0:
-                spread_bps = float(dom["spreadBps"])
-            imb_pct = float(dom.get("imbalancePct") or 0.0)
-            tot_depth = float(dom.get("bidTotalUsd", 0.0)) + float(dom.get("askTotalUsd", 0.0))
-            if tot_depth > 0:
-                kappa_book = float(np.clip(math.log10(max(tot_depth, 100.0)) * 8.0, 4.0, 120.0))
-    except Exception:
-        pass
+    if dom and dom.get("ok"):
+        if dom.get("spreadBps") and dom["spreadBps"] > 0:
+            spread_bps = float(dom["spreadBps"])
+        imb_pct = float(dom.get("imbalancePct") or 0.0)
+        tot_depth = float(dom.get("bidTotalUsd", 0.0)) + float(dom.get("askTotalUsd", 0.0))
+        if tot_depth > 0:
+            kappa_book = float(np.clip(math.log10(max(tot_depth, 100.0)) * 8.0, 4.0, 120.0))
 
     eff_vol_bar = max(vol_suite["effBarVolPct"] / 100.0, 1e-5)
     micro = compute_microstructure_metrics(
@@ -618,25 +660,31 @@ def build_quant_telemetry(
         risk_cap = min(6.0, max_book_risk_usd * 0.5, equity_usd * 0.01)
         rec_risk_usd = math.floor(min(risk_cap, max(2.50, raw_risk_usd)) * 100) / 100.0
 
-    betas = _rolling_macro_betas(kl, decimals=decimals)
-
     fx_macro: Dict[str, Any] = {"supported": is_fx, "betas": betas}
     if is_fx and fx_spec:
-        bis = fetch_bis_policy_rates()
+        with ThreadPoolExecutor(max_workers=4) as fx_pool:
+            f_bis = fx_pool.submit(fetch_bis_policy_rates)
+            f_snap = fx_pool.submit(fetch_mt5_fx_snapshot, fx_spec["pair"])
+            f_cot = fx_pool.submit(fetch_fx_cot_positioning, fx_spec["pair"])
+            f_fut = (
+                fx_pool.submit(fetch_yahoo_series, fx_spec["cme_fut"], "15m", "1d")
+                if fx_spec.get("cme_fut")
+                else None
+            )
+            bis = f_bis.result()
+            mt5_snap = f_snap.result()
+            cot = f_cot.result()
+            fut_rows = f_fut.result() if f_fut is not None else None
         b_rate = bis.get(fx_spec["bis"][0], {}).get("rate")
         q_rate = bis.get(fx_spec["bis"][1], {}).get("rate")
         policy_diff = round(float(b_rate) - float(q_rate), 3) if (b_rate is not None and q_rate is not None) else None
         carry_to_vol = round(policy_diff / max(vol_suite["annVolPct"], 0.1), 3) if policy_diff is not None else None
-        mt5_snap = fetch_mt5_fx_snapshot(fx_spec["pair"])
-        cot = fetch_fx_cot_positioning(fx_spec["pair"])
 
         # CME futures spot basis in bps
         cme_basis_bps = None
-        if fx_spec.get("cme_fut"):
-            fut_rows = fetch_yahoo_series(fx_spec["cme_fut"], interval="15m", rng="1d")
-            if fut_rows and last_px > 0:
-                fut_px = (1.0 / fut_rows[-1]["c"]) if (fx_spec.get("cme_inv") and fut_rows[-1]["c"] > 0) else fut_rows[-1]["c"]
-                cme_basis_bps = round((fut_px / last_px - 1.0) * 10000.0, 2)
+        if fut_rows and last_px > 0:
+            fut_px = (1.0 / fut_rows[-1]["c"]) if (fx_spec.get("cme_inv") and fut_rows[-1]["c"] > 0) else fut_rows[-1]["c"]
+            cme_basis_bps = round((fut_px / last_px - 1.0) * 10000.0, 2)
 
         # Triangular consistency check for EURUSD/USDJPY/EURJPY
         tri_res_bps = None

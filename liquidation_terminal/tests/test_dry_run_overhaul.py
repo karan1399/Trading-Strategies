@@ -111,7 +111,14 @@ def test_historical_mt5_1h_and_4h_oi_parquet_resolution(tmp_path: Path) -> None:
     )
     st = eng.step_once(now_ts=1_796_428_800, dry=True, force_log=True)
     assert st["scan_summary"]["insufficient_bars"] == 0
-    assert st["scan_summary"]["total_slots"] == 7  # 3 crypto * 2 TFs + XAU 4H
+    scanned_tfs = {(x.get("sym"), x.get("tf")) for x in st["active_setups"]}
+    assert scanned_tfs == {
+        ("BTCUSDT", "4H"), ("BTCUSDT", "1H"),
+        ("DOTUSDT", "4H"), ("DOTUSDT", "1H"),
+        ("LINKUSDT", "4H"), ("LINKUSDT", "1H"),
+        ("XAUUSDT", "4H"),
+    }
+    assert st["scan_summary"]["total_slots"] >= 7  # 3 crypto * 2 TFs + XAU 4H (may evaluate >1 candidate per bar)
     snap = store.get_dashboard_snapshot()
     assert not [lg for lg in snap["trading_logs"] if lg["event_type"] == "DRIFT"]
     assert any(lg["event_type"] == "SCAN" for lg in snap["trading_logs"])

@@ -646,14 +646,15 @@ def fetch_mt5_fx_ticks(pair: str, hours_back: int = 8, max_ticks: int = 45000) -
 
 def fetch_yahoo_series(ticker: str, interval: str = "15m", rng: str = "5d") -> List[Dict[str, Any]]:
     """Fetch real Yahoo v8 OHLCV series (handles CME FX futures `6E=F`, `^TNX`, `DX-Y.NYB`, `EURUSD=X`)."""
+    macro_ttl = 180.0 if ticker in ("DX-Y.NYB", "^TNX", "^VIX", "^IRX", "^FVX") else 35.0
     ck = f"yh:{ticker}:{interval}:{rng}"
-    hit = _cache_get(ck, ttl_s=35.0)
+    hit = _cache_get(ck, ttl_s=macro_ttl)
     if hit is not None:
         return hit
     qsym = urllib.parse.quote(ticker)
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         try:
-            j = _http_get_json(f"https://{host}/v8/finance/chart/{qsym}?interval={interval}&range={rng}", timeout=6.0, ttl_s=35.0)
+            j = _http_get_json(f"https://{host}/v8/finance/chart/{qsym}?interval={interval}&range={rng}", timeout=6.0, ttl_s=macro_ttl)
             res = (j.get("chart") or {}).get("result") or []
             if not res:
                 continue
@@ -882,10 +883,20 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
 
     ref_prices = [row[0] for book in raw_books.values() for rows in book.values() for row in rows]
     ref_prices.extend(trade["price"] for trades in venue_trades.values() for trade in trades)
+    snap: Optional[Dict[str, Any]] = None
     if not ref_prices:
         snap = fetch_mt5_fx_snapshot(pair)
         if snap and snap.get("mid"):
             ref_prices.append(float(snap["mid"]))
+    if not ref_prices and not kpair and not hl_coin and _http_get_json.__module__ == __name__:
+        try:
+            from liquidation_terminal.server.inhouse_liq_engine import is_outbound_exchange_reachable
+            if is_outbound_exchange_reachable():
+                yh_tail = fetch_yahoo_series(f"{pair}=X", interval="15m", rng="1d")
+                if yh_tail and float(yh_tail[-1].get("c") or 0.0) > 0:
+                    ref_prices.append(float(yh_tail[-1]["c"]))
+        except Exception:
+            pass
     mid_px = float(np.median(ref_prices)) if ref_prices else 0.0
     bin_step = round(spec["pip"] * 2.0, spec["decimals"])  # clean 2-pip buckets for FX DOM/Icebergs
     depth_maps: Dict[str, Dict[Tuple[str, float], float]] = {"kraken": {}, "hyperliquid": {}, "mt5": {}}
@@ -895,8 +906,29 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
                 for px, _qty, usd in bmap[sk]:
                     bpx = round(math.floor(px / bin_step + 0.5 + 1e-12) * bin_step, 8)
                     depth_maps[v][(sk, bpx)] = depth_maps[v].get((sk, bpx), 0.0) + usd
+    if not usable_venues and not kpair and not hl_coin:
+        best_bid = float(snap["bid"]) if (snap and snap.get("bid")) else 0.0
+        best_ask = float(snap["ask"]) if (snap and snap.get("ask")) else 0.0
+        spread_bps = float(snap["spreadBps"]) if (snap and snap.get("spreadBps") is not None) else 0.0
+        return {
+            "available": False,
+            "supported": False,
+            "degraded": False,
+            "reason": f"{pair} is OTC spot FX without centralized CLOB depth/trade venues (CLOB available on EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, USDCHF)",
+            "midPrice": mid_px,
+            "bestBid": best_bid,
+            "bestAsk": best_ask,
+            "spreadBps": spread_bps,
+            "binStep": bin_step,
+            "venueTrades": venue_trades,
+            "rawBooks": raw_books,
+            "depthMaps": depth_maps,
+            "isFx": True,
+            "sources": ["mt5"],
+        }
     return {
         **summarize_feed_health(sources, usable=bool(usable_venues)),
+        "supported": True,
         "midPrice": mid_px,
         "binStep": bin_step,
         "venueTrades": venue_trades,

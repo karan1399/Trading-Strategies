@@ -311,3 +311,93 @@ def test_unlisted_altcoin_on_secondary_venue_is_not_flagged_degraded(monkeypatch
     assert wh["degraded"] is False
 
 
+def test_yahoo_cash_session_preserves_enough_bars_over_weekend_for_sweep_radar(monkeypatch, tmp_path):
+    """Yahoo 30d cash-session ETF feeds must not truncate below 64 bars when 3d calendar span falls on a weekend."""
+    from liquidation_terminal.server import inhouse_fx_engine as fx, inhouse_sweep_hazard as hazard
+
+    monkeypatch.setattr(engine, "PKG_ROOT", tmp_path / "terminal")
+    monkeypatch.setattr(engine, "HIST_FOOTPRINT_DIR", str(tmp_path / "no_fp"))
+    monkeypatch.setattr(engine, "_OUTBOUND_FIREWALLED_UNTIL", 0.0)
+    monkeypatch.setattr(engine, "_FAPI_GEO_BLOCKED_UNTIL", time.time() + 600.0)
+    engine._HTTP_CACHE.clear()
+
+    now_s = int(time.time())
+    # 90 bars spanning ~12 days back (only 24 bars in last 72h, rest older)
+    yh_bars = []
+    for idx in range(90):
+        ts = now_s - 72 * 3600 - (66 - idx) * 900 if idx < 66 else now_s - (90 - idx) * 900
+        px = 720.0 + (idx % 7) * 0.25
+        yh_bars.append({"ts": ts, "o": px, "h": px + 0.5, "l": px - 0.4, "c": px + 0.1, "vol": 150_000.0})
+
+    monkeypatch.setattr(fx, "fetch_yahoo_series", lambda *a, **kw: list(yh_bars))
+    monkeypatch.setattr(engine, "fetch_binance_oi", lambda *a, **kw: {})
+    monkeypatch.setattr(engine, "fetch_binance_live_stats", lambda *a, **kw: {"lastPrice": yh_bars[-1]["c"], "markPrice": yh_bars[-1]["c"]})
+
+    kl, _oi, _meta = engine.load_hybrid_klines_and_oi("SPY", "15m", "3d", include_live_stats=False)
+    assert len(kl) >= 64
+
+    res = hazard.compute_causal_sweep_timing("SPY", kl, oi_series={}, btc_candles=None, now_ms=now_s * 1000)
+    assert res["ok"] is True
+
+
+def test_otc_fx_cross_returns_clean_200_unsupported_on_dom_icebergs_and_deep_trades(monkeypatch):
+    """OTC crosses without Kraken/HL venues (e.g. EURJPY) must return supported=False HTTP 200 rather than 502."""
+    import http.client
+    import json
+    import threading
+    from liquidation_terminal.server import inhouse_fx_engine as fx, inhouse_liq_server as server
+
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(fx, "fetch_mt5_fx_snapshot", lambda pair: {"ok": True, "bid": 174.12, "ask": 174.15, "mid": 174.135, "spreadBps": 1.72})
+
+    dom = engine.fetch_live_dom_snapshot("EURJPY")
+    assert dom["ok"] is True and dom["supported"] is False and dom["available"] is False and dom["degraded"] is False
+    assert "sourceHealth" not in dom
+    assert dom["midPrice"] == pytest.approx(174.135)
+
+    srv = server.ReusableThreadingHTTPServer(("127.0.0.1", 0), server.LiqHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        for path in ("/api/liq/dom?sym=EURJPY&levels=20", "/api/liq/icebergs?sym=EURJPY", "/api/liq/deep-trades?sym=EURJPY"):
+            conn.request("GET", path, headers={"Host": "127.0.0.1"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200, f"{path} returned {resp.status}: {body}"
+            assert body["ok"] is True and body["supported"] is False
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_quant_telemetry_reuses_full_preloaded_chart_without_duplicate_loads(monkeypatch):
+    """Passing a warm preloaded_chart with candles and keyLevels must bypass duplicate kline & chart builds."""
+    from liquidation_terminal.server import inhouse_quant_models as qm
+
+    now_s = int(time.time())
+    chart_candles = [
+        {"time": now_s - (80 - i) * 900, "open": 60.0 + i * 0.02, "high": 60.3 + i * 0.02, "low": 59.8 + i * 0.02, "close": 60.1 + i * 0.02, "qvol": 1_000_000.0, "takerBuyQvol": 520_000.0}
+        for i in range(80)
+    ]
+    pre_chart = {
+        "ok": True,
+        "lastPrice": chart_candles[-1]["close"],
+        "candles": chart_candles,
+        "liveStats": {"spreadBps": 1.2},
+        "sources": {"klineSource": "live-binance-rest"},
+        "keyLevels": {
+            "above": [{"price": chart_candles[-1]["close"] + 1.5, "usd": 900_000.0}],
+            "below": [{"price": chart_candles[-1]["close"] - 1.5, "usd": 850_000.0}],
+        },
+    }
+    monkeypatch.setattr(engine, "load_hybrid_klines_and_oi", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should reuse preloaded_chart")))
+    monkeypatch.setattr(engine, "build_chart_payload", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not rebuild chart")))
+    monkeypatch.setattr(engine, "fetch_live_dom_snapshot", lambda *a, **kw: {"ok": True, "spreadBps": 1.1, "imbalancePct": 5.0, "bidTotalUsd": 250_000.0, "askTotalUsd": 220_000.0})
+    monkeypatch.setattr(qm, "_rolling_macro_betas", lambda *a, **kw: {"betaDxy": -0.5, "betaUs10y": 0.1, "betaVix": -0.2, "sampleBars": 40})
+
+    res = qm.build_quant_telemetry("SOL", tf="15m", window="7d", equity_usd=2500.0, preloaded_chart=pre_chart)
+    assert res["ok"] is True
+    assert res["sym"] == "SOL"
+

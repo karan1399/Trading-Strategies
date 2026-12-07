@@ -301,13 +301,22 @@ _NON_BINANCE_PERP_BASES = {
     "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
     "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
+    "SNDK", "CRCL", "CRWV", "NBIS", "SPCX", "ANT",
 }
+
+_INDEX_CFD_ONLY_BASES = {
+    "SPX500", "SP500", "NDX100", "XYZ100", "JP225", "UKO",
+    "SPCX", "OPENAI", "ANT", "JPM", "GS", "XOM",
+}
+_NO_OI_SYMS_LOCK = threading.Lock()
+_NO_OI_SYMS_UNTIL: Dict[str, float] = {}
 
 _YAHOO_FALLBACK_TICKERS = {
     "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
     "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
     "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
+    "JPM", "GS", "XOM", "SNDK", "CRCL",
 }
 _YAHOO_ONLY_ETFS = {"SPY", "QQQ", "IWM", "GDX", "IBIT"}
 
@@ -455,7 +464,57 @@ def fetch_binance_klines(
     out: List[Dict[str, float]] = []
 
     if base_u in _NON_BINANCE_PERP_BASES:
-        if base_u not in _YAHOO_ONLY_ETFS:
+        if (
+            base_u not in _INDEX_CFD_ONLY_BASES
+            and _http_get_json.__module__ == __name__
+            and is_outbound_exchange_reachable()
+            and not _is_fapi_geo_blocked()
+        ):
+            cur_start_nb, cur_end_nb = orig_start, orig_end
+            rem_nb = limit
+            while rem_nb > 0:
+                batch = min(1000, rem_nb)
+                q_nb = f"https://fapi.binance.com/fapi/v1/klines?symbol={bsym}&interval={interval}&limit={batch}"
+                if cur_start_nb is not None and cur_end_nb is None:
+                    q_nb += f"&startTime={cur_start_nb}"
+                if cur_end_nb is not None:
+                    q_nb += f"&endTime={cur_end_nb}"
+                try:
+                    rows_nb = _http_get_json(q_nb, timeout=4.0)
+                except urllib.error.HTTPError as herr:
+                    if herr.code in (451, 403):
+                        _mark_fapi_geo_blocked()
+                    out = []
+                    break
+                except Exception:
+                    out = []
+                    break
+                if not rows_nb:
+                    break
+                parsed_nb = [
+                    {
+                        "ts": int(r[0]) // 1000,
+                        "o": float(r[1]),
+                        "h": float(r[2]),
+                        "l": float(r[3]),
+                        "c": float(r[4]),
+                        "vol_base": float(r[5]),
+                        "qvol": float(r[7]),
+                        "taker_buy_qvol": float(r[10]),
+                    }
+                    for r in rows_nb
+                ]
+                out = parsed_nb + out if cur_end_nb is not None else out + parsed_nb
+                rem_nb -= len(rows_nb)
+                if len(rows_nb) < batch:
+                    break
+                if cur_end_nb is not None:
+                    cur_end_nb = int(rows_nb[0][0]) - 1
+                    if cur_start_nb is not None and cur_end_nb < cur_start_nb:
+                        break
+                else:
+                    cur_start_nb = int(rows_nb[-1][0]) + 1
+        if not out and base_u not in _YAHOO_ONLY_ETFS:
             try:
                 out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
             except Exception:
@@ -575,12 +634,16 @@ def fetch_binance_klines(
 
     by_ts = {c["ts"]: c for c in out}
     keys = sorted(by_ts.keys())
-    if orig_start is not None:
-        s_sec = orig_start // 1000
-        keys = [k for k in keys if k >= s_sec]
     if orig_end is not None:
         e_sec = orig_end // 1000
         keys = [k for k in keys if k <= e_sec]
+    if orig_start is not None:
+        s_sec = orig_start // 1000
+        filtered_k = [k for k in keys if k >= s_sec]
+        # Cash-session equities/ETFs (Yahoo ~26 bars/day, 0 on weekends) can have <32 bars in a 3d
+        # calendar cutoff; keep latest real session bars up to `limit` when calendar truncation starves history.
+        if len(filtered_k) >= min(limit, 64) or base_u not in _YAHOO_FALLBACK_TICKERS:
+            keys = filtered_k
     return [by_ts[k] for k in keys[-limit:]]
 
 
@@ -593,6 +656,17 @@ def fetch_binance_oi(
 ) -> Dict[int, float]:
     """Fetch Binance openInterestHist keyed by open candle ts (sec), falling back to OKX SWAP OI on HTTP 451."""
     bsym = _binance_symbol(symbol)
+    base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
+    now_s = time.time()
+    with _NO_OI_SYMS_LOCK:
+        no_oi_until = _NO_OI_SYMS_UNTIL.get(bsym, 0.0)
+    if base_u in _INDEX_CFD_ONLY_BASES or (no_oi_until > now_s and _http_get_json.__module__ == __name__):
+        if _http_get_json.__module__ == __name__:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_oi
+            b_oi = get_bridge_oi(bsym, period)
+            if b_oi:
+                return b_oi
+        return {}
     raw: Dict[int, float] = {}
     cur_end = end_ms
     rem = limit + 16
@@ -608,6 +682,10 @@ def fetch_binance_oi(
                 try:
                     rows = _http_get_json(q)
                 except urllib.error.HTTPError as herr:
+                    if herr.code == 400 and not raw:
+                        with _NO_OI_SYMS_LOCK:
+                            _NO_OI_SYMS_UNTIL[bsym] = time.time() + 1800.0
+                        break
                     if herr.code in (451, 403):
                         _mark_fapi_geo_blocked()
                         use_okx = True
@@ -740,6 +818,33 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
             f0 = okx_fr["data"][0]
             out["fundingRatePct"] = round(float(f0.get("fundingRate", 0.0) or 0.0) * 100.0, 4)
             out["nextFundingTimeMs"] = int(f0.get("fundingTime", 0) or 0) or None
+
+    if out["lastPrice"] is None and _http_get_json.__module__ == __name__ and is_outbound_exchange_reachable():
+        base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
+        if base_u in _NON_BINANCE_PERP_BASES:
+            try:
+                from liquidation_terminal.server.inhouse_fx_engine import fetch_hl_fx_context, fetch_yahoo_series
+                from liquidation_terminal.server.inhouse_whale_tracker import resolve_hl_coin
+
+                hl_coin, dex = resolve_hl_coin(base_u)
+                if dex == "xyz" and hl_coin:
+                    ctx = fetch_hl_fx_context(hl_coin)
+                    if ctx and float(ctx.get("markPx") or 0.0) > 0:
+                        out["lastPrice"] = float(ctx["markPx"])
+                        out["markPrice"] = float(ctx["markPx"])
+                        out["vol24hUsd"] = round(float(ctx.get("dayNtlVlm") or 0.0), 2) or None
+                        out["liveOiCoin"] = float(ctx.get("oiCoin") or 0.0) or None
+                        out["liveOiUsd"] = round(float(ctx.get("oiUsd") or 0.0), 2) or None
+                        out["fundingRatePct"] = round(float(ctx.get("fundingPct1h") or 0.0), 4)
+                if out["lastPrice"] is None:
+                    yh_sym = {"SPX500": "^GSPC", "SP500": "^GSPC", "NDX100": "^NDX", "XYZ100": "^NDX", "JP225": "^N225", "UKO": "BZ=F"}.get(base_u)
+                    if yh_sym:
+                        yr = fetch_yahoo_series(yh_sym, interval="15m", rng="5d")
+                        if yr and float(yr[-1].get("c") or 0.0) > 0:
+                            out["lastPrice"] = float(yr[-1]["c"])
+                            out["markPrice"] = out["lastPrice"]
+            except Exception:
+                pass
 
     if out["lastPrice"] is None and _http_get_json.__module__ == __name__:
         from liquidation_terminal.server.client_bridge_cache import get_bridge_live_stats
@@ -1074,20 +1179,22 @@ def load_hybrid_klines_and_oi(
         live_k_failed = True
         live_k_err = str(exc)
 
+    base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
     candles = [by_ts[k] for k in sorted(by_ts.keys()) if k >= start_sec][-bars:]
-    if not candles and by_ts:
+    if (len(candles) < min(bars, 64) and base_u in _YAHOO_FALLBACK_TICKERS and by_ts) or (not candles and by_ts):
         candles = [by_ts[k] for k in sorted(by_ts.keys())][-bars:]
 
     # 3. Stitch live Binance REST OI + live forming openInterest tick (graceful fallback if backed off)
-    rest_oi_floor_ms = end_ms - 29 * 86_400 * 1000
-    rest_oi_start_ms = ((pq_oi_max_sec - 2 * bar_sec) * 1000) if pq_oi_max_sec else max(start_ms - bar_ms, rest_oi_floor_ms)
-    rest_oi_start_ms = max(rest_oi_start_ms, rest_oi_floor_ms)
-    need_oi_bars = max(48, min(2000, int(math.ceil((end_ms - rest_oi_start_ms) / bar_ms)) + 24))
-    try:
-        oi_rest = fetch_binance_oi(sym, tf_k, need_oi_bars, start_ms=rest_oi_start_ms, end_ms=end_ms)
-        oi_map.update(oi_rest)
-    except Exception:
-        pass
+    if base_u not in _INDEX_CFD_ONLY_BASES:
+        rest_oi_floor_ms = end_ms - 29 * 86_400 * 1000
+        rest_oi_start_ms = ((pq_oi_max_sec - 2 * bar_sec) * 1000) if pq_oi_max_sec else max(start_ms - bar_ms, rest_oi_floor_ms)
+        rest_oi_start_ms = max(rest_oi_start_ms, rest_oi_floor_ms)
+        need_oi_bars = max(48, min(2000, int(math.ceil((end_ms - rest_oi_start_ms) / bar_ms)) + 24))
+        try:
+            oi_rest = fetch_binance_oi(sym, tf_k, need_oi_bars, start_ms=rest_oi_start_ms, end_ms=end_ms)
+            oi_map.update(oi_rest)
+        except Exception:
+            pass
 
     live_stats: Dict[str, Any] = {"lastPrice": candles[-1]["c"] if candles else 0.0}
     if include_live_stats:
@@ -1590,6 +1697,8 @@ def build_liq_heatmap(
 
 _OF_BUNDLE_CACHE: Dict[str, Any] = {}
 _OF_BUNDLE_LOCK = threading.Lock()
+_OF_OVERLAY_CACHE: Dict[Tuple[Any, ...], Tuple[float, Tuple[List[Optional[float]], List[Optional[float]], List[str]]]] = {}
+_OF_OVERLAY_LOCK = threading.Lock()
 _OKX_CTVAL_CACHE: Dict[str, float] = {}
 _OKX_CTVAL_TS: float = 0.0
 _GATE_QUANTO_CACHE: Dict[str, float] = {}
@@ -1621,6 +1730,13 @@ def _lookup_orderflow_liq_overlay(
     tf_duck_map = {"5m": "m5", "15m": "m15", "1h": "h1", "4h": "h4", "1d": "d1"}
     tf_duck = tf_duck_map.get(tf_k)
     ts_list = [int(c["ts"]) for c in kl]
+    ov_key = (sym_clean, tf_k, n, ts_list[0], ts_list[-1], bool(oi_map))
+    if Path(HIST_FOOTPRINT_DIR) == (PKG_ROOT.parent / "historical_data" / "binance_footprint"):
+        with _OF_OVERLAY_LOCK:
+            hit_ov = _OF_OVERLAY_CACHE.get(ov_key)
+            if hit_ov and (time.time() - hit_ov[0]) < 20.0:
+                c_l, c_s, c_src = hit_ov[1]
+                return list(c_l), list(c_s), list(c_src)
     ts_to_idx = {ts: idx for idx, ts in enumerate(ts_list)}
 
     duck_path = PKG_ROOT.parent / "data" / "orderflow_liq.duckdb"
@@ -1697,6 +1813,12 @@ def _lookup_orderflow_liq_overlay(
         except Exception:
             pass
 
+    if Path(HIST_FOOTPRINT_DIR) == (PKG_ROOT.parent / "historical_data" / "binance_footprint"):
+        with _OF_OVERLAY_LOCK:
+            if len(_OF_OVERLAY_CACHE) >= 64:
+                oldest_k = min(_OF_OVERLAY_CACHE, key=lambda k: _OF_OVERLAY_CACHE[k][0])
+                _OF_OVERLAY_CACHE.pop(oldest_k, None)
+            _OF_OVERLAY_CACHE[ov_key] = (time.time(), (list(out_l), list(out_s), list(src_l)))
     return out_l, out_s, src_l
 
 
@@ -2215,8 +2337,14 @@ def _fetch_multi_venue_market_data(
     if is_fx_symbol(sym_u):
         return fetch_fx_venue_market_data(sym_u, need_trades=need_trades, need_depth=need_depth)
 
-    ctvals = _get_okx_swap_ctvals()
-    qmap = _get_gate_quanto_multipliers()
+    if sym_u == "UKO":
+        sym_u = "BZ"
+
+    with ThreadPoolExecutor(max_workers=2) as prep_pool:
+        fut_ct = prep_pool.submit(_get_okx_swap_ctvals)
+        fut_qm = prep_pool.submit(_get_gate_quanto_multipliers)
+        ctvals = fut_ct.result()
+        qmap = fut_qm.result()
     okx_defaults = {"BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "DOGE": 1000.0, "ADA": 100.0, "XAU": 0.001, "SUI": 1.0, "INJ": 1.0, "AVAX": 1.0}
     gate_defaults = {"BTC_USDT": 0.0001, "ETH_USDT": 0.01, "SOL_USDT": 1.0, "XRP_USDT": 10.0, "XAU_USDT": 0.0001, "DOGE_USDT": 10.0, "INJ_USDT": 0.1, "SUI_USDT": 1.0}
 
@@ -2499,7 +2627,7 @@ def fetch_live_icebergs(sym: str = "SOL", limit: int = 100, min_usd: float = 500
 
     return {
         "ok": True,
-        **{k: mdata[k] for k in ("available", "degraded", "sourceHealth", "reason") if k in mdata},
+        **{k: mdata[k] for k in ("available", "supported", "degraded", "sourceHealth", "reason") if k in mdata},
         "sym": sym_u,
         "binStep": bin_step,
         "count": len(all_events),
@@ -2618,12 +2746,21 @@ def fetch_live_dom_snapshot(sym: str = "SOL", levels: int = 24) -> Dict[str, Any
         r["cumUsd"] = round(cum_a, 2)
         r["pct"] = round((r["totalUsd"] / max_usd) * 100.0, 1)
 
+    if best_bid == 0.0 and float(mdata.get("bestBid") or 0.0) > 0:
+        best_bid = float(mdata["bestBid"])
+        best_ask = float(mdata.get("bestAsk") or 0.0)
+        mid = (best_bid + best_ask) / 2.0 if best_ask > best_bid else float(mdata.get("midPrice") or mid)
+        if best_bid > 0 and best_ask > best_bid and mid > 0:
+            spread_bps = round(((best_ask - best_bid) / mid) * 10000.0, 2)
+    elif spread_bps == 0.0 and float(mdata.get("spreadBps") or 0.0) > 0:
+        spread_bps = float(mdata["spreadBps"])
+
     tot_bid = round(sum(r["totalUsd"] for r in bid_rows), 2)
     tot_ask = round(sum(r["totalUsd"] for r in ask_rows), 2)
     imb_pct = round(((tot_bid - tot_ask) / max(tot_bid + tot_ask, 1.0)) * 100.0, 2)
     return {
         "ok": True,
-        **{k: mdata[k] for k in ("available", "degraded", "sourceHealth", "reason") if k in mdata},
+        **{k: mdata[k] for k in ("available", "supported", "degraded", "sourceHealth", "reason") if k in mdata},
         "sym": sym_u,
         "binStep": bin_step,
         "bestBid": best_bid,
@@ -2798,7 +2935,7 @@ def fetch_live_deep_trades(sym: str = "SOL", limit: int = 100, min_usd: float = 
         venues[v] = venues.get(v, 0) + 1
     return {
         "ok": True,
-        **{k: mdata[k] for k in ("available", "degraded", "sourceHealth", "reason") if k in mdata},
+        **{k: mdata[k] for k in ("available", "supported", "degraded", "sourceHealth", "reason") if k in mdata},
         "sym": sym_u,
         "count": len(all_prints),
         "buyUsd": buy_usd,

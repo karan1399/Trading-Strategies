@@ -493,6 +493,10 @@ export interface DomLevelRow {
 
 export interface DomSnapshot {
   ok: boolean;
+  available?: boolean;
+  supported?: boolean;
+  degraded?: boolean;
+  reason?: string;
   sym: string;
   binStep: number;
   bestBid: number;

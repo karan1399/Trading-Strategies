@@ -106,7 +106,9 @@ def test_mt5_aliases_and_non_binance_routing_tables():
         assert etf in inhouse_liq_engine._YAHOO_FALLBACK_TICKERS
 
 
-def test_fx_mt5_parquet_offline_fallback_and_bridge_upgrade():
+def test_fx_mt5_parquet_offline_fallback_and_bridge_upgrade(monkeypatch):
+    monkeypatch.setattr(inhouse_fx_engine, "fetch_mt5_fx_bars", lambda *a, **kw: ([], None))
+    monkeypatch.setattr(inhouse_fx_engine, "fetch_mt5_fx_snapshot", lambda *a, **kw: None)
     klines, _sess, ctx = inhouse_fx_engine.load_fx_klines_and_context("EURUSD", "15m", 7)
     assert len(klines) >= 100
     assert ctx["stale"] is True
