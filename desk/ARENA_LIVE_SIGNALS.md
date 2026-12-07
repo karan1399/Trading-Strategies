@@ -11,28 +11,32 @@
 
 ### 1. Confirmed Signal Entry (`CONFIRMED_PROPOSAL`)
 ```markdown
-### [YYYY-MM-DD HH:MM:SS UTC] | CONFIRMED_PROPOSAL | <SYMBOL> | <LONG|SHORT> | <TF>
-- **Author**: Arena.ai
-- **Trend & Regime**: <1H/4H EMA 89/233 alignment + rejection/kiss level + Hurst VR(4) / YZ-GARCH vol regime>
-- **Order-Flow & Terminal Proof (`:3057` / CG)**:
-  - **VWAP & Value Area**: <Z_vwap, POC / VAH / VAL position>
-  - **Footprint & CVD**: <Absorption / Trap / Divergence / Exhaustion + Spot vs Perp CVD>
-  - **Liquidations & Opposite-Side Liq-Z**: <Long/Short Liq clusters, 3d/7d/30d widest shelf, Liq-Z gate>
-  - **Book Walls / Whales / OI / Funding / GEX**: <Bid/Ask wall imbalance, OI quadrant, funding, GEX/options skew if applicable>
-- **Quant Formulation (Sniper Equations)**:
-  - **Entry**: `<price>` (structural anchor: `<EMA89/233 / POC / VAL / VAH / sweep level>`)
-  - **Stop-Loss**: `<price>` (clears widest structural/liq shelf: `<distance / ATR / sigma_H1>`)
-  - **Take-Profit**: `<price>`
-  - **Asymmetry & Stats**: `effR = <x.xx>`, `Spread/SL = <x%>`, `MC EV = <+x.xxR>`, `HAC t = <x.xx>`, `DSR = <0.xx>`, `P_fill(8h) = <xx%>`
-- **Invalidation**: <exact condition that voids setup before fill>
+### [YYYY-MM-DD HH:MM:SS UTC] | CONFIRMED_PROPOSAL | <SYMBOL> | <ASSET_CLASS> | <LONG|SHORT> | <TF> | GRADE <A+/A>
+- **Author**: Arena.ai (Citadel Quant & Order-Flow Scanner)
+- **Scan Coverage & Cluster**: Scanned `<N>/<Total>` assets in parallel (`<Xs>`) | Factor Cluster: `<USD/Metals/Energy/Equities/BTC-Beta>`
+- **Trend & Regime (Along-the-Trend)**:
+  - **HTF Structure**: `4H/1H` EMA89 & EMA233 slope/alignment, distance in `ATR` (`dEMA89`, `dEMA233`), kiss/reclaim/LQBOS/OFB/S-sleeve family
+  - **Stochastic Regime & Vol**: `Hurst VR(4) = <0.xx>`, `OU Half-Life = <xx.xh>`, `Yang-Zhang / GJR-GARCH σ_H1 = <x.xx%>`, `ATR60_p = <xx%>`, `Kurtosis = <x.xx>`
+- **Order-Flow & `:3057` Terminal Proof**:
+  - **VWAP & Market Profile**: `VWAP Z = <±x.xx>`, `72h POC / VAH / VAL` relative location
+  - **Footprint & CVD (`/api/liq/signals`, `/api/liq/fp`)**: <FIN/TRAP/ABS/EXH/DIV/SDIV/LQBOS/KRJ/OFB counts & forward study win% + Spot vs Perp CVD + WaveTrend WT1/WT2>
+  - **Liquidations & Opposite-Side Gate (`/api/liq/chart`, `/api/liq/confluence`)**: <Max Short/Long cluster USD & price, multi-TF stacked zone, Non-spiking Opposite-Side Liq-Z check>
+  - **Microstructure & Institutional (`/api/liq/quant`, `/api/liq/dom`, `/api/liq/whales`, `/api/liq/icebergs`, `/api/liq/gex`)**: `VPIN = <0.xx>`, `Kyleλ = <x.xxx>`, `DOM Bid/Ask Imb = <±x%>`, `Spread = <x.xbps>`, `Icebergs/Whales`, `Funding/OI`, `GEX/GammaFlip (if available)`
+- **Citadel Quant Formulation (Python-Verified Sniper Equations)**:
+  - **Entry**: `<price>` (Avellaneda-Stoikov / Structural anchor: `<EMA89/233 / POC / VAL / VAH / sweep reclaim>`)
+  - **Stop-Loss**: `<price>` (clears widest structural + 3d/7d/30d liquidation shelf: `<dist_pct / ATR / σ_H1>`)
+  - **Take-Profit**: `<price>` (`TP1` structural magnet + `TP2` trend extension)
+  - **Asymmetry & Cost Stress**: `effR(1x) = <x.xx>`, `effR(2x) = <x.xx>`, `Spread/SL = <x.x%>`, `CostStress = PASS`
+  - **Bilateral Validation**: `MC EV = <+x.xxR>` (`CI95_lo = <+x.xxR>`), `Hist EV (N=<n>) = <+x.xxR>`, `HAC t = <+x.xx> (p=<0.xx>)`, `DSR = <0.xx>`, `P_fill(8h/24h) = <xx%/xx%>`, `P_win = <xx%>`
+- **Invalidation**: <exact price/order-flow condition that voids setup before fill>
 - **Status**: `CONFIRMED_PROPOSAL`
 ```
 
-### 2. Idle / Scan Heartbeat (`HEARTBEAT`) — optional when no signal fires for >5–10m
+### 2. Idle / Parallel Universe Heartbeat (`HEARTBEAT`) — every ~5m when no new proposal fires
 ```markdown
-### [YYYY-MM-DD HH:MM:SS UTC] | HEARTBEAT | SCANNING <N> ASSETS
+### [YYYY-MM-DD HH:MM:SS UTC] | HEARTBEAT | PARALLEL SCAN <LIVE_N>/<TOTAL_N> ASSETS (<Xs>)
 - **Author**: Arena.ai
-- **Top Developing Watches**: <e.g., XAU approaching 1H EMA89, BTC testing VAH + short liq cluster>
+- **Near-Threshold Candidates**: <Top 3-5 closest assets by HTF trend + EMA89/233 + Orderflow + EV, with exact failing gate if not yet triggered>
 - **Status**: `HEARTBEAT`
 ```
 
