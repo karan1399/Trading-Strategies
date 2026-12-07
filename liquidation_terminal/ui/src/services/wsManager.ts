@@ -932,6 +932,29 @@ export function loadLiveEngine(): Promise<void> {
   return engineRequest;
 }
 
+let dryTickInFlight = false;
+
+export async function loadDryTick() {
+  if (dryTickInFlight) return;
+  dryTickInFlight = true;
+  try {
+    const resp = await fetchTerminal("/api/liq/dry-tick");
+    const j = await resp.json();
+    if (j?.ok) {
+      useTerminalStore.setState({
+        dryPnlTick: {
+          ts: Date.now(),
+          marks: j.marks && typeof j.marks === "object" ? j.marks : {},
+          trades: Array.isArray(j.trades) ? j.trades : [],
+          summary: j.summary || null,
+        },
+      });
+    }
+  } catch {} finally {
+    dryTickInFlight = false;
+  }
+}
+
 let liveStatsRequest: { sym: string; controller: AbortController } | null = null;
 
 export async function refreshLiveStats() {
@@ -1200,33 +1223,29 @@ export function evaluateBosSignalAlerts() {
     const tb = Number(sd.totalBars || 0);
     const fx = isFxSym(s.sym);
     for (const w of sd.activeBosWatches || []) {
-      const isKiss = w.t === "krj";
-      if (!isKiss && fx && w.liqSource !== "fx_stop_pool_estimate") continue;
-      if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) continue;
+      if (w.t === "krj") continue; // KISS setups removed — BOS/LQR/OFB only
+      if (fx && w.liqSource !== "fx_stop_pool_estimate") continue;
+      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
       if (w.grade !== "A+" && w.grade !== "A") continue;
       const k = `${w.t || "bos"}w:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
+      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
       const vwLbl = w.setupMode === "TREND_SQZ_15M" ? (w.side === "buy" ? "+SD SQZ" : "-SD FLUSH") : (w.side === "buy" ? "-2SD VWAP" : "+2SD VWAP");
-      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS");
+      const stateLbl = w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS";
       const title = `👁 [${w.grade}·${modeLbl}] ${s.sym} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel, s.data?.priceStep, s.data?.priceDecimals)})`;
-      const sub = isKiss
-        ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
-        : `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
+      const sub = `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
       pushToast(k, "watch", w.side, title, sub, s.sym);
     }
     for (const sig of (sd.signals || []) as FpSignal[]) {
-      const isKiss = sig.t === "krj";
-      if ((sig.t !== "lqb" && sig.t !== "lqr" && !isKiss) || !sig.isClosed) continue;
-      if (!isKiss && fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
-      if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) continue;
+      if (sig.t === "krj") continue; // KISS setups removed — BOS/LQR only
+      if ((sig.t !== "lqb" && sig.t !== "lqr") || !sig.isClosed) continue;
+      if (fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
+      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
       const barsAgo = tb - 2 - Number(sig.i || 0);
       if (barsAgo > 2) continue;
       const k = `${sig.t}c:${s.sym}:${sig.signalTf || s.tf}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
-      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} ${isKiss ? "Reject" : sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = isKiss
-        ? `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`
-        : `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
+      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
+      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} ${sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
+      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
       pushToast(k, "confirm", sig.side, title, sub, s.sym);
     }
   }
@@ -1236,55 +1255,30 @@ export function evaluateBosSignalAlerts() {
   if (br?.ok) {
     for (const sig of br.confirmed || []) {
       const sy = sig.sym || s.sym;
-      const isKiss = sig.t === "krj";
-      if (!isKiss && Number(sig.liqUsd || 0) < minLiqUsd) continue;
+      if (sig.t === "krj") continue; // KISS setups removed — BOS/LQR only
+      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
       if (sig.grade !== "A+" && sig.grade !== "A") continue;
       const k = `${sig.t || "lqb"}c:${sy}:${sig.tf || sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.setupMode === "KISS_1H" ? "1H KISS" : sig.setupMode === "KISS_15M" ? "15M KISS" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
-      const title = `[${sig.grade}] ${sy} ${modeLbl} ${isKiss ? "Reject" : sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = isKiss
-        ? `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`
-        : `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
+      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
+      const title = `[${sig.grade}] ${sy} ${modeLbl} ${sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
+      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
       pushToast(k, "confirm", sig.side, title, sub, sy);
     }
     for (const w of br.watches || []) {
       const sy = w.sym || s.sym;
-      const isKiss = w.t === "krj";
-      if (!isKiss && Number(w.liqUsd || 0) < minLiqUsd) continue;
-      if (w.grade !== "A+" && (!isKiss || w.grade !== "A")) continue;
+      if (w.t === "krj") continue; // KISS setups removed — BOS/LQR only
+      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
+      if (w.grade !== "A+" && w.grade !== "A") continue;
       const k = `${w.t || "bos"}w:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : w.setupMode === "KISS_1H" ? "1H KISS" : w.setupMode === "KISS_15M" ? "15M KISS" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
-      const stateLbl = isKiss ? (w.formingBreaksWatch ? "REJECTING" : "KISSING") : (w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS");
+      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
+      const stateLbl = w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS";
       const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
-      const sub = isKiss
-        ? `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`
-        : `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
+      const sub = `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
       pushToast(k, "watch", w.side, title, sub, sy);
     }
   }
 
-  // 3. Evaluate 97-market live Kiss & Reject stream
-  for (const w of s.liveKissWatches || []) {
-    const sy = w.sym || s.sym;
-    if (w.grade !== "A+" && w.grade !== "A") continue;
-    const k = `krjw:${sy}:${w.tf || "1h"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-    const modeLbl = w.setupMode === "KISS_15M" ? "15M KISS" : "1H KISS";
-    const stateLbl = w.formingBreaksWatch ? "REJECTING" : "KISSING";
-    const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
-    const sub = `Lines ${(w.linesHit || []).join("+")} · RSI ${w.rsi14 ?? "--"} · Vol ${w.volRatio ?? "--"}x · ${w.barsRemaining}m left`;
-    pushToast(k, "watch", w.side, title, sub, sy);
-  }
-  const nowSec = Math.floor(Date.now() / 1000);
-  for (const sig of s.liveKissSignals || []) {
-    const sy = sig.sym || s.sym;
-    const confTs = Number(sig.causalConfirmTs || sig.ts || 0);
-    if (nowSec - confTs > 5400) continue;
-    const k = `krjc:${sy}:${sig.signalTf || "1h"}:${confTs}:${sig.side}`;
-    const modeLbl = sig.setupMode === "KISS_15M" ? "15M KISS" : "1H KISS";
-    const title = `[${sig.grade || "A"}] ${sy} ${modeLbl} Reject ${sig.side === "buy" ? "long" : "short"}`;
-    const sub = `Entry ${fmtPx(sig.retestEntry)} · SL ${fmtPx(sig.sl)} · Trail ${sig.trailRule || "BE@+1R · 2.5x ATR"}`;
-    pushToast(k, "confirm", sig.side, title, sub, sy);
-  }
+  // 3. 97-market live Kiss & Reject stream removed — KISS setups dropped from alert feed.
 }
 
 let strategySleevesAbort: AbortController | null = null;

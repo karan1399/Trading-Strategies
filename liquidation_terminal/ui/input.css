@@ -224,6 +224,9 @@ body, #root { background: var(--surface-base); }
 .execution-button.tone-up { color: var(--up); }
 .execution-button.tone-warm { color: var(--warm); }
 .pnl-button strong { font-variant-numeric: tabular-nums; font-size: 11px; }
+.pnl-button strong { display: inline-flex; align-items: center; gap: 4px; }
+.pnl-live-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; animation: sigPnlPulse 1.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .pnl-live-dot { animation: none; } }
 .execution-error {
   position: absolute;
   z-index: 1;
@@ -473,9 +476,9 @@ body, #root { background: var(--surface-base); }
   cursor: pointer;
   transition: transform .14s ease, border-color .15s ease, background .15s ease, box-shadow .15s ease;
 }
-.trade-bos-card.is-watch.is-krj,
-.trade-bos-card.is-confirm.is-krj { border-left: 3px solid #00e5a8; background: linear-gradient(135deg, #0c2228 0%, #0b1424 100%); }
+.trade-bos-card.is-watch.is-ofb { border-left: 3px solid #a78bfa; }
 .trade-bos-card.is-watch.is-bos { border-left: 3px solid #22d3ee; }
+.trade-bos-card.is-confirm.is-ofb { border-left: 3px solid #8b5cf6; }
 .trade-bos-card.is-confirm.is-bos { border-left: 3px solid #38bdf8; }
 .trade-bos-card:hover, .trade-bos-card:focus-visible,
 .trade-watch:hover, .trade-watch:focus-visible,
@@ -485,10 +488,6 @@ body, #root { background: var(--surface-base); }
   background: #132038;
   box-shadow: 0 6px 18px rgba(2, 6, 18, .62);
   outline: none;
-}
-.trade-bos-card.is-krj:hover, .trade-bos-card.is-krj:focus-visible {
-  border-color: rgba(0, 229, 168, 0.55);
-  background: #102a30;
 }
 
 .sig-card-top { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
@@ -521,8 +520,31 @@ body, #root { background: var(--surface-base); }
 .sig-ev-chip { font-family: var(--font-mono); font-size: 10px; font-weight: 700; color: #7dd3fc; white-space: nowrap; }
 .sig-hover-cta { color: #00e5a8; font-weight: 700; white-space: nowrap; margin-left: auto; }
 
+/* Running per-card dry PnL chip (1s dry-tick heartbeat) */
+.sig-pnl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  letter-spacing: .02em;
+}
+.sig-pnl-chip.is-pos { color: #5ef2b8; border-color: rgba(0, 229, 168, .4); background: rgba(0, 229, 168, .12); }
+.sig-pnl-chip.is-neg { color: #fda4af; border-color: rgba(244, 63, 94, .4); background: rgba(244, 63, 94, .12); }
+.sig-pnl-chip.is-wait { color: #fde68a; border-color: rgba(245, 158, 11, .4); background: rgba(245, 158, 11, .1); }
+.sig-pnl-chip.is-live { color: #93c5fd; border-color: rgba(56, 189, 248, .4); background: rgba(56, 189, 248, .1); }
+.sig-pnl-chip.is-idle { color: #64748b; border-color: rgba(100, 116, 139, .35); background: rgba(100, 116, 139, .08); }
+.sig-pnl-dot { width: 5px; height: 5px; border-radius: 999px; background: currentColor; animation: sigPnlPulse 1.6s ease-in-out infinite; }
+@keyframes sigPnlPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.72); } }
+@media (prefers-reduced-motion: reduce) { .sig-pnl-dot { animation: none; } }
+
 .trade-bos-mode { color: #7dd3fc; font-size: 9.5px; font-weight: 700; letter-spacing: .03em; border: 1px solid rgba(56, 189, 248, 0.36); border-radius: 4px; padding: 1px 5px; background: rgba(14, 116, 144, 0.22); white-space: nowrap; }
-.trade-bos-mode.is-krj { color: #5ef2df; border-color: rgba(0, 229, 168, 0.36); background: rgba(0, 229, 168, 0.14); }
 .trade-side { padding: 1px 5px; border: 1px solid currentColor; border-radius: 4px; font-size: 9px; font-weight: 750; letter-spacing: .04em; }
 .trade-tier { padding: 1px 5px; border-radius: 4px; font-weight: 800; font-size: 9.5px; letter-spacing: .04em; line-height: 1.4; }
 .trade-tier-A { color: #06121a; background: linear-gradient(180deg, #ffe27a, #f5b53b); box-shadow: 0 0 10px rgba(245, 181, 59, .45); }

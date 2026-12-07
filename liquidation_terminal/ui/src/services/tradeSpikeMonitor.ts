@@ -4,15 +4,12 @@ import {
   LiquidationCandle, PriceCandle, SPIKE_BAR_SECONDS, TREND_BAR_SECONDS, TREND_EMA_PERIOD, SPIKE_SOURCES,
   TradeSpikeSignal, scanLiquidationSpikeSignals,
 } from "../utils/liquidationSpikeSignal";
-import { scanKissRejectLive } from "../utils/kissRejectSignal";
 import { fetchTerminal } from "./terminalApi";
 import { ensureSpikeFeedBridged, probeAndDetectClientBridge, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll, TRADE_LOG_LIMIT, TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
 const LOG_KEY = "liquidationSpikeTradeLog.v3";
-const KISS_LOG_KEY = "kissRejectLog.v1";
-const KISS_LOG_LIMIT = 60;
 const PUMP_MS = 350;
 const MAX_IN_FLIGHT = 2;
 const CORE = RADAR_PACK_OPTIONS.find((pack) => pack.id === "core")?.syms ?? [];
@@ -49,12 +46,6 @@ function hydrateLog() {
       Object.hasOwn(SPIKE_SOURCES, item.source) &&
       Array.isArray(item.confluence) && item.confluence.length >= 2);
     useTerminalStore.setState({ tradeSpikeSignals: rows.slice(0, TRADE_LOG_LIMIT) });
-  } catch {}
-  try {
-    const savedK = JSON.parse(localStorage.getItem(KISS_LOG_KEY) || "[]");
-    if (!Array.isArray(savedK)) return;
-    const rowsK = savedK.filter((item) => item?.t === "krj" && typeof item?.sym === "string" && Number.isFinite(item?.ts));
-    useTerminalStore.setState({ liveKissSignals: rowsK.slice(0, KISS_LOG_LIMIT) });
   } catch {}
 }
 
@@ -165,14 +156,13 @@ export function monitorTradeSpikes() {
       const checkedAt = Math.floor(Date.now() / 1000);
       market.lastCheckedAt = checkedAt;
       const result = scanLiquidationSpikeSignals(sym, feed.candles, trend, Math.min(feed.generatedAt, checkedAt));
-      const kissRes = scanKissRejectLive(sym, feed.candles, trend, Math.min(feed.generatedAt, checkedAt));
       const expectedClose = Math.floor(checkedAt / SPIKE_BAR_SECONDS) * SPIKE_BAR_SECONDS;
       const delay = result.lastClosedAt == null ? Infinity : expectedClose - result.lastClosedAt;
       const hasMatureHistory = trend.length >= TREND_EMA_PERIOD && result.eligibleBars > 0;
       const ready = hasMatureHistory && result.trendReady && delay === 0;
       market.status = ready ? "ready" : hasMatureHistory ? "delayed" : "unavailable";
       market.watches = ready ? result.watches : [];
-      market.kissWatches = hasMatureHistory ? kissRes.watches : [];
+      market.kissWatches = [];
       market.failures = 0;
       const nearClose = checkedAt - expectedClose < 120;
       market.dueAt = !hasMatureHistory
@@ -181,27 +171,6 @@ export function monitorTradeSpikes() {
           ? checkedAt + 30
           : nextTradeSpikePoll(checkedAt, market.position);
       updateLog(result.signals, startedAt, checkedAt, ready);
-      if (kissRes.signals.length) {
-        const curKiss = useTerminalStore.getState().liveKissSignals;
-        const map = new Map<string, FpSignal & { sym: string }>();
-        for (const item of curKiss) map.set(`${item.sym}:${item.signalTf || "1h"}:${item.causalConfirmTs ?? item.ts}`, item);
-        let addedFresh = false;
-        let newestFresh: (FpSignal & { sym: string }) | null = null;
-        for (const item of kissRes.signals) {
-          const k = `${item.sym}:${item.signalTf || "1h"}:${item.causalConfirmTs ?? item.ts}`;
-          if (!map.has(k) && (item.causalConfirmTs ?? item.ts) >= startedAt - 1800) {
-            addedFresh = true;
-            newestFresh = item;
-          }
-          map.set(k, item);
-        }
-        const merged = [...map.values()].sort((a, b) => (b.causalConfirmTs || b.ts) - (a.causalConfirmTs || a.ts)).slice(0, KISS_LOG_LIMIT);
-        useTerminalStore.setState({ liveKissSignals: merged });
-        try { localStorage.setItem(KISS_LOG_KEY, JSON.stringify(merged)); } catch {}
-        if (addedFresh && newestFresh && useTerminalStore.getState().tradeSpikeSound && useTerminalStore.getState().replayBarIdx < 0) {
-          playBosSignalChime("confirm", newestFresh.side, true);
-        }
-      }
     } catch {
       if (lifecycle.signal.aborted) return;
       market.watches = [];

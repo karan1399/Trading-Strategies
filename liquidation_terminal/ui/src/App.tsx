@@ -22,6 +22,7 @@ import {
   loadChart,
   loadDeepTrades,
   loadDomSnapshot,
+  loadDryTick,
   loadFootprintBars,
   loadIcebergs,
   loadLiqTape,
@@ -353,6 +354,9 @@ export const App: React.FC = () => {
     const engineTimer = window.setInterval(() => {
       if (!isHidden() && !useTerminalStore.getState().syncing) void loadLiveEngine();
     }, 12000);
+    const dryTickTimer = window.setInterval(() => {
+      if (!isHidden()) void loadDryTick();
+    }, 1000);
     const sweepTimer = window.setInterval(() => {
       if (isHidden()) return;
       const cur = useTerminalStore.getState();
@@ -390,6 +394,7 @@ export const App: React.FC = () => {
       window.clearInterval(statsTimer);
       window.clearInterval(chartBgTimer);
       window.clearInterval(engineTimer);
+      window.clearInterval(dryTickTimer);
       window.clearInterval(sweepTimer);
       window.clearInterval(radarTimer);
       window.clearInterval(sleevesTimer);

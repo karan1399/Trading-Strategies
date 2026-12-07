@@ -8,6 +8,7 @@ import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, SPIKE_SOURCES, TradeSpikeSignal, spikePolarity } from "../utils/liquidationSpikeSignal";
 import { computeLiqZNeg } from "../utils/liqZScore";
 import { fmtPx, fmtUsd } from "../utils/formatters";
+import { strategyFamilyKey } from "../utils/strategyPerf";
 
 const utcTime = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
@@ -20,8 +21,6 @@ function bosModeLabel(setupMode?: string): string {
   if (setupMode === "OFB_DON48_1H") return "1H OFB";
   if (setupMode === "TREND_LIQ_1H") return "1H LIQ BOS";
   if (setupMode === "COUNTER_1H") return "1H COUNTER";
-  if (setupMode === "KISS_1H") return "1H KISS";
-  if (setupMode === "KISS_15M") return "15M KISS";
   if (setupMode === "LQR_RECLAIM_15M" || setupMode === "RECLAIM") return "15M RECLAIM";
   if (setupMode === "TREND_SQZ_15M") return "15M SQZ";
   if (setupMode === "TREND_PB_15M") return "15M PB";
@@ -33,6 +32,70 @@ function stopPctText(entry?: number, stop?: number): string {
   const s = Number(stop || 0);
   if (e <= 0 || s <= 0) return "";
   return `${((Math.abs(e - s) / e) * 100).toFixed(2)}%`;
+}
+
+// ---- Running dry PnL per signal card -----------------------------------------
+// Every card carries a live PnL chip ticked by the 1s dry-tick heartbeat:
+//  · staged dry trade matched (sym+side+entry) -> its server-ticked mark-to-market
+//  · otherwise a virtual mark-to-market at the desk's $6.00 max-risk convention
+//  · cards without an actionable entry (spike watches/logs, armed sleeves) show the
+//    live dry mark so every card still visibly moves with the market.
+const VIRT_RISK_USD = 6.0;
+const normCardSym = (s: string) => (s || "").toUpperCase().replace(/\.PI$/i, "").replace(/USDT$/, "");
+
+type CardPnl = { usd: number | null; r: number | null; mark: number | null; src: "trade" | "virtual" | "mark" | null; status?: string };
+
+function pickDryTradeFor(trades: any[] | undefined, cardSym: string, side: string, entry: number): any | null {
+  if (!trades?.length) return null;
+  const ns = normCardSym(cardSym);
+  const wantLong = side === "buy" || side === "long";
+  let best: any = null;
+  let bestDiff = Infinity;
+  for (const tr of trades) {
+    if (normCardSym(String(tr.sym || "")) !== ns) continue;
+    const trLong = tr.side === "buy" || tr.side === "long";
+    if (trLong !== wantLong) continue;
+    const e = Number(tr.entry_price || 0);
+    if (!(e > 0)) continue;
+    const diff = entry > 0 ? Math.abs(e - entry) / entry : 0;
+    if (diff <= 0.006 && diff < bestDiff) {
+      best = tr;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
+function SigPnlChip({ pnl }: { pnl: CardPnl }) {
+  if (pnl.src === "trade" && pnl.status === "DRY_PENDING") {
+    return (
+      <span className="sig-pnl-chip is-wait" title="Staged dry limit pending — live mark ticks every second">
+        PENDING {fmtPx(pnl.mark || 0)}<i className="sig-pnl-dot" aria-hidden="true" />
+      </span>
+    );
+  }
+  if (pnl.src === "mark" || pnl.usd == null || pnl.r == null) {
+    if (pnl.mark != null && pnl.mark > 0) {
+      return (
+        <span className="sig-pnl-chip is-live" title="Live dry mark — ticks every second (stage with + Paper to start tracking PnL)">
+          MKT {fmtPx(pnl.mark)}<i className="sig-pnl-dot" aria-hidden="true" />
+        </span>
+      );
+    }
+    return <span className="sig-pnl-chip is-idle" title="Dry PnL feed unavailable for this market">PNL —</span>;
+  }
+  const pos = pnl.usd >= 0;
+  return (
+    <span
+      className={`sig-pnl-chip ${pos ? "is-pos" : "is-neg"}`}
+      title={pnl.src === "trade"
+        ? "Running PnL of the matched staged dry trade — marked to market every second"
+        : `Virtual dry mark-to-market at $${VIRT_RISK_USD.toFixed(2)} desk risk — stage with + Paper to track for real`}
+    >
+      {pnl.src === "trade" ? "DRY" : "SIM"} {pos ? "+$" : "-$"}{Math.abs(pnl.usd).toFixed(2)} · {pos ? "+" : ""}{pnl.r.toFixed(2)}R
+      <i className="sig-pnl-dot" aria-hidden="true" />
+    </span>
+  );
 }
 
 export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
@@ -48,7 +111,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 }) {
   const {
     sym, signals, watches, coverage, sound, setSound, replay,
-    sigData, bosRadar, strategySleeves, liveKissWatches, liveKissSignals, data,
+    sigData, bosRadar, strategySleeves, dryPnlTick, mutedStrategies, data,
   } = useTerminalStore(useShallow((s) => ({
     sym: s.sym,
     signals: s.tradeSpikeSignals,
@@ -60,13 +123,13 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     sigData: s.sigData,
     bosRadar: s.bosRadar,
     strategySleeves: s.strategySleeves,
-    liveKissWatches: s.liveKissWatches,
-    liveKissSignals: s.liveKissSignals,
+    dryPnlTick: s.dryPnlTick,
+    mutedStrategies: s.mutedStrategies,
     data: s.data,
   })));
 
   const [marketOnly, setMarketOnly] = useState(false);
-  const [setupTab, setSetupTab] = useState<"all" | "krj" | "bos" | "spikes" | "sleeves">("all");
+  const [setupTab, setSetupTab] = useState<"all" | "bos" | "spikes" | "sleeves">("all");
   const [sleeveView, setSleeveView] = useState<"signals" | "baskets" | "gates">("signals");
   const [sideFilter, setSideFilter] = useState<"all" | "buy" | "sell">("all");
   const [spikeWindow, setSpikeWindow] = useState<"24h" | "7d">("24h");
@@ -92,16 +155,17 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const SoundIcon = sound ? Bell : BellOff;
   const fxOnlySelected = marketOnly && isFxSym(sym);
 
-  // ---- Merge live setups across sigData, bosRadar, and 97-market KRJ scanner ----
+  // ---- Merge live setups across sigData + bosRadar (97-market KISS scanner removed) ----
   const minLiqUsd = 15000;
   const allWatches: (ActiveBosWatch & { sym: string })[] = [];
   const seenWatch = new Set<string>();
   const addWatch = (w: ActiveBosWatch) => {
-    const isNonLiq = w.t === "krj" || w.t === "ofb";
+    if (w.t === "krj") return; // KISS setups removed — BOS / LQR / OFB only
+    const isNonLiq = w.t === "ofb";
     if (w.grade !== "A+" && w.grade !== "A") return;
     if (!isNonLiq && Number(w.liqUsd || 0) < minLiqUsd) return;
     const symbol = w.sym || sym;
-    const tfKey = w.tf || (w.setupMode === "KISS_1H" || w.setupMode === "OFB_DON48_1H" || w.setupMode === "TREND_LIQ_1H" ? "1h" : "15m");
+    const tfKey = w.tf || (w.setupMode === "OFB_DON48_1H" || w.setupMode === "TREND_LIQ_1H" ? "1h" : "15m");
     const wType = w.t || "lqb";
     const key = `${wType}:${symbol}:${tfKey}:${w.spikeTs}:${w.side}`;
     if (seenWatch.has(key)) return;
@@ -110,7 +174,6 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   };
   for (const w of sigData?.activeBosWatches || []) addWatch(w);
   for (const w of bosRadar?.watches || []) addWatch({ ...w, sym: w.sym || sym });
-  for (const w of liveKissWatches || []) addWatch(w);
   allWatches.sort(
     (a, b) =>
       (a.grade === "A+" ? 0 : 1) - (b.grade === "A+" ? 0 : 1)
@@ -121,11 +184,12 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const allConfirmed: (FpSignal & { sym: string })[] = [];
   const seenSig = new Set<string>();
   const addSig = (sig: FpSignal, symbol: string) => {
-    const isNonLiq = sig.t === "krj" || sig.t === "ofb";
+    if (sig.t === "krj") return; // KISS setups removed — BOS / LQR / OFB only
+    const isNonLiq = sig.t === "ofb";
     if ((sig.t !== "lqb" && sig.t !== "lqr" && !isNonLiq) || !sig.isClosed) return;
     if (sig.grade !== "A+" && sig.grade !== "A") return;
     if (!isNonLiq && Number(sig.liqUsd || 0) < minLiqUsd) return;
-    const tfKey = sig.signalTf || (sig.setupMode === "KISS_1H" || sig.setupMode === "OFB_DON48_1H" || sig.setupMode === "TREND_LIQ_1H" ? "1h" : "15m");
+    const tfKey = sig.signalTf || (sig.setupMode === "OFB_DON48_1H" || sig.setupMode === "TREND_LIQ_1H" ? "1h" : "15m");
     const key = `${sig.t}:${symbol}:${tfKey}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
     if (seenSig.has(key)) return;
     seenSig.add(key);
@@ -133,18 +197,51 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   };
   for (const sig of sigData?.signals || []) addSig(sig, sym);
   for (const sig of bosRadar?.confirmed || []) addSig(sig, sig.sym || sym);
-  for (const sig of liveKissSignals || []) addSig(sig, sig.sym || sym);
   allConfirmed.sort((a, b) => (b.causalConfirmTs || b.ts) - (a.causalConfirmTs || a.ts));
+
+  // ---- Running dry PnL plumbing (1s dry-tick heartbeat) ----
+  const dryTrades = dryPnlTick?.trades || [];
+  const liveMarks: Record<string, number> = {};
+  if (dryPnlTick?.marks) {
+    for (const k of Object.keys(dryPnlTick.marks)) {
+      const v = Number(dryPnlTick.marks[k]);
+      if (Number.isFinite(v) && v > 0) liveMarks[normCardSym(k)] = v;
+    }
+  }
+  const cardPnl = (cardSym: string, side: string, entry: number, sl: number): CardPnl => {
+    const tr = pickDryTradeFor(dryTrades, cardSym, side, entry);
+    if (tr) {
+      return {
+        usd: Number(tr.unrealized_pnl_usd || 0),
+        r: Number(tr.r_now || 0),
+        mark: Number(tr.mark_price || 0),
+        src: "trade",
+        status: String(tr.status || ""),
+      };
+    }
+    const mark = liveMarks[normCardSym(cardSym)] || 0;
+    const e = Number(entry || 0);
+    const slp = Number(sl || 0);
+    if (mark > 0 && e > 0 && slp > 0 && Math.abs(e - slp) > 0) {
+      const dSign = side === "buy" || side === "long" ? 1 : -1;
+      const r = ((mark - e) * dSign) / Math.abs(e - slp);
+      return { usd: r * VIRT_RISK_USD, r, mark, src: "virtual" };
+    }
+    if (mark > 0) return { usd: null, r: null, mark, src: "mark" };
+    return { usd: null, r: null, mark: null, src: null };
+  };
 
   const matchScope = (sName: string) => !marketOnly || sName === sym;
   const matchSide = (side: "buy" | "sell" | "long" | "short") =>
     sideFilter === "all" || (sideFilter === "buy" ? (side === "buy" || side === "long") : (side === "sell" || side === "short"));
+  const notMuted = (setupType: string | undefined, fallback?: string) =>
+    !mutedStrategies[strategyFamilyKey(String(setupType || fallback || ""))];
 
   const latestSpikeTs = signals.reduce((mx, r) => Math.max(mx, Number(r.confirmedAt || 0)), 0);
   const spikeCutoffSec = spikeWindow === "24h" && latestSpikeTs > 0 ? latestSpikeTs - 86400 : 0;
 
-  const scopedWatches = allWatches.filter((w) => matchScope(w.sym) && matchSide(w.side));
-  const scopedConfirmed = allConfirmed.filter((s) => matchScope(s.sym) && matchSide(s.side));
+  const scopedWatches = allWatches.filter((w) => matchScope(w.sym) && matchSide(w.side) && notMuted(w.setupMode, w.t));
+  const scopedConfirmed = allConfirmed.filter((s) => matchScope(s.sym) && matchSide(s.side) && notMuted(s.setupMode, s.t));
   const scopedSpikeWatches = watches.filter((w) => matchScope(w.sym) && matchSide(w.side));
   const scopedSpikeRows = signals.filter(
     (s) => matchScope(s.sym) && matchSide(s.side) && (spikeCutoffSec === 0 || Number(s.confirmedAt || 0) >= spikeCutoffSec),
@@ -165,16 +262,15 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const longNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "long") : null;
   const shortNegZ = lastIdx >= 0 ? computeLiqZNeg(candles, lastIdx, "short") : null;
 
-  const krjCount = scopedWatches.filter((w) => w.t === "krj").length + scopedConfirmed.filter((s) => s.t === "krj").length;
-  const bosCount = scopedWatches.filter((w) => w.t !== "krj").length + scopedConfirmed.filter((s) => s.t !== "krj").length;
+  const bosCount = scopedWatches.length + scopedConfirmed.length;
   const spikeTotalCount = scopedSpikeWatches.length + scopedSpikeRows.length;
-  const totalCount = krjCount + bosCount + spikeTotalCount;
+  const totalCount = bosCount + spikeTotalCount;
 
   const scopedSleeveSignals = (strategySleeves?.confirmedSignals || []).filter(
-    (sg) => matchScope(sg.sym) && matchSide(sg.side),
+    (sg) => matchScope(sg.sym) && matchSide(sg.side) && notMuted(sg.shortCode),
   );
   const scopedSleeveWatches = (strategySleeves?.armedWatches || []).filter(
-    (w) => matchScope(w.sym) && matchSide(w.side),
+    (w) => matchScope(w.sym) && matchSide(w.side) && notMuted(w.shortCode),
   );
   const sleeveBaskets = strategySleeves?.crossSectionalBaskets || [];
   const sleeveMatrix = strategySleeves?.symbolCriteriaMatrix || [];
@@ -189,11 +285,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const visibleSetupWatches =
     setupTab === "spikes" || setupTab === "sleeves"
       ? []
-      : scopedWatches.filter((w) => (setupTab === "all" ? true : setupTab === "krj" ? w.t === "krj" : w.t !== "krj"));
+      : scopedWatches.filter((w) => (setupTab === "bos" ? w.t !== "ofb" : true));
   const visibleSetupConfirmed =
     setupTab === "spikes" || setupTab === "sleeves"
       ? []
-      : scopedConfirmed.filter((s) => (setupTab === "all" ? true : setupTab === "krj" ? s.t === "krj" : s.t !== "krj"));
+      : scopedConfirmed.filter((s) => (setupTab === "bos" ? s.t !== "ofb" : true));
   const showSpikesSection = setupTab === "all" || setupTab === "spikes";
 
   const coverageTitle = coverage.total > 0
@@ -216,6 +312,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           </div>
 
           <div className="trade-sound-controls">
+            <button
+              type="button"
+              className="sig-mini-pill"
+              onClick={() => useTerminalStore.getState().setDrawer(true, "strats")}
+              title="Strategy Lab — per-strategy performance, ranges, enable/disable"
+            >
+              <Activity size={12} aria-hidden="true" /> Lab
+            </button>
             <button
               type="button"
               className={`sig-mini-pill ${marketOnly ? "is-on" : ""}`}
@@ -285,15 +389,6 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           <button
             type="button"
             role="tab"
-            aria-selected={setupTab === "krj"}
-            className={`trade-setup-tab is-krj ${setupTab === "krj" ? "is-active" : ""}`}
-            onClick={() => setSetupTab("krj")}
-          >
-            Kiss <span className="trade-tab-count">{krjCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
             aria-selected={setupTab === "bos"}
             className={`trade-setup-tab is-bos ${setupTab === "bos" ? "is-active" : ""}`}
             onClick={() => setSetupTab("bos")}
@@ -327,9 +422,6 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           <div className="trade-rule">
             <p>
               <b>1H EMA 89 &amp; 1H EMA 233 Master Law:</b> Every trade sleeve requires strict 1H EMA 89 &amp; 1H EMA 233 stack alignment (+ macro 4H EMA 233 non-contradiction).
-            </p>
-            <p>
-              <b>Kiss &amp; Reject (KRJ):</b> Bidirectional pullback sweep &amp; rejection of Daily VWAP or 1H EMA 89/233 on ≥1.5x vol · BE@+1R + 2.5x ATR Chandelier trail.
             </p>
             <p>
               <b>BOS / LQR / OFB:</b> 15m &amp; 1H Liquidation Squeeze/Reclaim + 1H 48-Bar Donchian Orderflow Breakout (≥1.35x vol, |CLV| ≥ 0.45, 5.5x 1H ATR Chandelier).
@@ -433,6 +525,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     <div className="sig-swap-foot">
                       <div className="sig-foot-rest">
                         <span>{w.strategyName} · Need: {w.missingGate}</span>
+                        <SigPnlChip pnl={cardPnl(w.sym, w.side, 0, 0)} />
                       </div>
                     </div>
                   </button>
@@ -479,6 +572,8 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                         <span className="sig-v tone-up">{fmtPx(sg.tp2r)}</span>
                       </div>
                     </div>
+
+                    <SigPnlChip pnl={cardPnl(sg.sym, sg.side, Number(sg.entryPrice || 0), Number(sg.sl || 0))} />
 
                     <div className="sig-swap-foot">
                       <div className="sig-foot-rest">
@@ -614,13 +709,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               <small>Live intrabar</small>
             </div>
             {visibleSetupWatches.map((watch) => {
-              const isKiss = watch.t === "krj";
               const isOfb = watch.t === "ofb";
-              const isNonLiq = isKiss || isOfb;
               return (
                 <button
                   type="button"
-                  className={`trade-bos-card is-watch ${isKiss ? "is-krj" : "is-bos"}`}
+                  className={`trade-bos-card is-watch ${isOfb ? "is-ofb" : "is-bos"}`}
                   key={`bosw:${watch.t || "lqb"}:${watch.sym}:${watch.tf || "15m"}:${watch.spikeTs}:${watch.side}`}
                   onClick={() => onInspectBosWatch(watch)}
                 >
@@ -630,11 +723,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     </span>
                     <strong className="sig-sym">{watch.sym}</strong>
                     <span className={`trade-tier trade-tier-${watch.grade === "A+" ? "A" : "B"}`}>{watch.grade}</span>
-                    <span className={`trade-bos-mode ${isKiss ? "is-krj" : ""}`}>{bosModeLabel(watch.setupMode)}</span>
+                    <span className="trade-bos-mode">{bosModeLabel(watch.setupMode)}</span>
                     <span className={`sig-state-pill ${watch.formingBreaksWatch ? "is-hot" : ""}`}>
                       <Clock3 size={10} aria-hidden="true" />
-                      {isNonLiq
-                        ? (watch.formingBreaksWatch ? `${isOfb ? "Brk" : "Rej"} · ${watch.barsRemaining}m` : `${isOfb ? "Don48" : "Kiss"} · ${watch.barsRemaining}m`)
+                      {isOfb
+                        ? (watch.formingBreaksWatch ? `Brk · ${watch.barsRemaining}m` : `Don48 · ${watch.barsRemaining}m`)
                         : (watch.formingBreaksWatch ? `Closing · ${watch.barsRemaining}b` : `Wait Close · ${watch.barsRemaining}b`)}
                     </span>
                     <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
@@ -642,23 +735,21 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
                   <div className="sig-kv-grid">
                     <div className="sig-kv">
-                      <span className="sig-k">{isNonLiq ? "Trigger" : `${(watch.tf || "15m").toUpperCase()} Close BOS`}</span>
+                      <span className="sig-k">{isOfb ? "Trigger" : `${(watch.tf || "15m").toUpperCase()} Close BOS`}</span>
                       <span className="sig-v">{watch.side === "buy" ? ">" : "<"} {fmtPx(watch.watchLevel)}</span>
                     </div>
                     <div className="sig-kv">
-                      <span className="sig-k">{isKiss ? "Lines · RSI" : isOfb ? "Stack · Vol" : watch.t === "lqr" ? `${watch.side === "buy" ? "L-Liq" : "S-Liq"} · Z` : "Liq Est · Z"}</span>
+                      <span className="sig-k">{isOfb ? "Stack · Vol" : watch.t === "lqr" ? `${watch.side === "buy" ? "L-Liq" : "S-Liq"} · Z` : "Liq Est · Z"}</span>
                       <span className="sig-v">
-                        {isKiss
-                          ? `${(watch.linesHit || []).slice(0, 2).join("+") || "VWAP/EMA"} · ${watch.rsi14 ?? "--"}`
-                          : isOfb
-                            ? `${(watch.linesHit || []).slice(0, 2).join("+") || "1H_E89/233"} · ${watch.volRatio ?? "--"}x`
-                            : `${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}
+                        {isOfb
+                          ? `${(watch.linesHit || []).slice(0, 2).join("+") || "1H_E89/233"} · ${watch.volRatio ?? "--"}x`
+                          : `${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}
                       </span>
                     </div>
                     <div className="sig-kv sig-kv-right">
-                      <span className="sig-k">{isNonLiq ? "Vol · Prob" : "Win · EV"}</span>
+                      <span className="sig-k">{isOfb ? "Vol · Prob" : "Win · EV"}</span>
                       <span className="sig-v tone-up">
-                        {isNonLiq
+                        {isOfb
                           ? `${watch.volRatio ?? "--"}x · P${(Number(watch.probability || 0) * 100).toFixed(0)}%`
                           : `P${(Number(watch.probability || 0) * 100).toFixed(0)}% · +${Number(watch.expectedR || 0).toFixed(1)}R`}
                       </span>
@@ -667,9 +758,10 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
                   <div className="sig-swap-foot">
                     <div className="sig-foot-rest">
-                      <span>{isNonLiq ? `Est SL ${fmtPx(watch.estSl)} · Tgt ${fmtPx(watch.estTp2r)}` : `Est SL ${fmtPx(watch.estSl)} · VWAP ${Number(watch.vwapZ || 0).toFixed(1)}σ`}</span>
+                      <span>{isOfb ? `Est SL ${fmtPx(watch.estSl)} · Tgt ${fmtPx(watch.estTp2r)}` : `Est SL ${fmtPx(watch.estSl)} · VWAP ${Number(watch.vwapZ || 0).toFixed(1)}σ`}</span>
                       <span className="sig-ev-chip">EV +{Number(watch.expectedR || 0).toFixed(2)}R</span>
-                      {!isNonLiq && watch.t !== "lqr" && watch.setupMode !== "TREND_LIQ_1H" && (() => {
+                      <SigPnlChip pnl={cardPnl(watch.sym, watch.side, Number(watch.watchLevel || 0), Number(watch.estSl || 0))} />
+                      {!isOfb && watch.t !== "lqr" && watch.setupMode !== "TREND_LIQ_1H" && (() => {
                         const gateZ = watch.setupMode === "TREND_SQZ_15M"
                           ? (watch.side === "buy" ? Number(watch.longLiqZNeg || 0) : Number(watch.shortLiqZNeg || 0))
                           : (watch.side === "buy" ? Number(watch.shortLiqZNeg || 0) : Number(watch.longLiqZNeg || 0));
@@ -678,7 +770,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                       })()}
                     </div>
                     <div className="sig-foot-hover">
-                      <span>{isNonLiq ? (watch.trailRule || "Chandelier Trail") : `${watch.t === "lqr" ? (watch.side === "buy" ? "L-Liq" : "S-Liq") : "Liq"} ${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}</span>
+                      <span>{isOfb ? (watch.trailRule || "Chandelier Trail") : `${watch.t === "lqr" ? (watch.side === "buy" ? "L-Liq" : "S-Liq") : "Liq"} ${fmtUsd(watch.liqUsd)} · Z${Number(watch.liqZ || 0).toFixed(1)}`}</span>
                       <span className="sig-hover-cta">Focus {watch.tf || "15m"} chart →</span>
                     </div>
                   </div>
@@ -695,14 +787,12 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               <small>Click to focus &amp; fill Risk</small>
             </div>
             {visibleSetupConfirmed.map((sig) => {
-              const isKiss = sig.t === "krj";
               const isOfb = sig.t === "ofb";
-              const isNonLiq = isKiss || isOfb;
               const slDist = stopPctText(sig.retestEntry, sig.sl);
               return (
                 <button
                   type="button"
-                  className={`trade-bos-card is-confirm ${isKiss ? "is-krj" : "is-bos"}`}
+                  className={`trade-bos-card is-confirm ${isOfb ? "is-ofb" : "is-bos"}`}
                   key={`bosc:${sig.t}:${sig.sym}:${sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`}
                   onClick={() => onInspectBosSignal(sig)}
                 >
@@ -712,7 +802,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     </span>
                     <strong className="sig-sym">{sig.sym}</strong>
                     <span className={`trade-tier trade-tier-${sig.grade === "A+" ? "A" : "B"}`}>{sig.grade || "B"}</span>
-                    <span className={`trade-bos-mode ${isKiss ? "is-krj" : ""}`}>{bosModeLabel(sig.setupMode)}</span>
+                    <span className="trade-bos-mode">{bosModeLabel(sig.setupMode)}</span>
                     <time className="sig-time" dateTime={new Date((sig.causalConfirmTs || sig.ts) * 1000).toISOString()}>
                       {formatUtc(sig.causalConfirmTs || sig.ts)}
                     </time>
@@ -737,15 +827,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   <div className="sig-swap-foot">
                     <div className="sig-foot-rest">
                       <span>
-                        {isKiss
-                          ? `${(sig.linesHit || []).join("+") || "VWAP/EMA"} · RSI ${sig.rsi14 ?? "--"} · ${sig.volRatio ?? "--"}x`
-                          : isOfb
-                            ? `${(sig.linesHit || []).join("+") || "1H_E89/233"} · Vol ${sig.volRatio ?? "--"}x`
-                            : `${sig.t === "lqr" ? (sig.side === "buy" ? "L-Liq" : "S-Liq") : "Liq"} ${fmtUsd(Number(sig.liqUsd || 0))} · Z${Number(sig.liqZ || 0).toFixed(1)}`}
+                        {isOfb
+                          ? `${(sig.linesHit || []).join("+") || "1H_E89/233"} · Vol ${sig.volRatio ?? "--"}x`
+                          : `${sig.t === "lqr" ? (sig.side === "buy" ? "L-Liq" : "S-Liq") : "Liq"} ${fmtUsd(Number(sig.liqUsd || 0))} · Z${Number(sig.liqZ || 0).toFixed(1)}`}
                       </span>
                       <span className="sig-ev-chip">
                         P{(Number(sig.probability || 0) * 100).toFixed(0)}% · EV +{Number(sig.expectedR || 0).toFixed(2)}R
                       </span>
+                      <SigPnlChip pnl={cardPnl(sig.sym, sig.side, Number(sig.retestEntry || 0), Number(sig.sl || 0))} />
                       {Number(sig.retestEntry) > 0 && Number(sig.sl) > 0 && Number(sig.tp2r) > 0 && (() => {
                         const pk = `bos:${sig.t}:${sig.sym}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
                         return (
@@ -775,7 +864,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                           </span>
                         );
                       })()}
-                      {!isNonLiq && sig.t !== "lqr" && sig.setupMode !== "TREND_LIQ_1H" && (() => {
+                      {!isOfb && sig.t !== "lqr" && sig.setupMode !== "TREND_LIQ_1H" && (() => {
                         const gateZ = sig.setupMode === "TREND_SQZ_15M"
                           ? (sig.side === "buy" ? Number(sig.longLiqZNeg || 0) : Number(sig.shortLiqZNeg || 0))
                           : (sig.side === "buy" ? Number(sig.shortLiqZNeg || 0) : Number(sig.longLiqZNeg || 0));
@@ -785,7 +874,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     </div>
                     <div className="sig-foot-hover">
                       <span>
-                        {isNonLiq
+                        {isOfb
                           ? `BE@+1R ${sig.beLevel ? fmtPx(sig.beLevel) : "--"} · ${sig.trailRule || "ATR Chand"}`
                           : `VWAP ${Number(sig.vwapZ || 0).toFixed(2)}σ · P${(Number(sig.probability || 0) * 100).toFixed(0)}%`}
                       </span>
@@ -839,8 +928,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     <span className="sig-k">Venue</span>
                     <span className="sig-v">{SPIKE_SOURCES[watch.source]}</span>
                   </div>
+                </div>
+                <div className="sig-swap-foot">
+                  <div className="sig-foot-rest">
+                    <span>Break gate {fmtPx(watch.side === "long" ? watch.spikeHigh : watch.spikeLow)} · stage on confirm</span>
+                    <SigPnlChip pnl={cardPnl(watch.sym, watch.side, 0, 0)} />
                   </div>
-                </button>
+                </div>
+              </button>
               ))}
                 </div>
               );
@@ -915,13 +1010,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                         ))}
                       </span>
                     )}
+                    <SigPnlChip pnl={cardPnl(signal.sym, signal.side, Number(signal.confirmClose || 0), Number(signal.side === "short" ? signal.spikeHigh : signal.spikeLow))} />
                   </div>
                   <div className="sig-foot-hover">
                     <span>{(signal.liquidationUsd / Math.max(1, signal.thresholdUsd)).toFixed(2)}x thr · Conf {signal.confluenceCount ?? 0}/3</span>
                       <span className="sig-hover-cta">Open 15m candle →</span>
-                    </div>
                   </div>
-                </button>
+                </div>
+              </button>
               ))}
                 </div>
               );
@@ -931,14 +1027,12 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
         {setupTab !== "sleeves" && visibleSetupWatches.length === 0 && visibleSetupConfirmed.length === 0 && (!showSpikesSection || (scopedSpikeWatches.length === 0 && scopedSpikeRows.length === 0)) && (
           <div className="trade-log-empty">
-            {setupTab === "krj" ? <Layers size={20} aria-hidden="true" /> : <Activity size={20} aria-hidden="true" />}
+            <Activity size={20} aria-hidden="true" />
             <strong>{coverage.pending > 0 && coverage.ready === 0 ? "Scanning market catalog" : "No signals match filter"}</strong>
             <span>
               {fxOnlySelected
-                ? `No exchange liquidation stream for spot FX (${sym}). Try All markets or check Kiss setups.`
-                : setupTab === "krj"
-                  ? `Scanning ${coverage.ready || coverage.total} markets across 1H & TradFi 15M for active VWAP/EMA kiss rejections.`
-                  : "Adjust All / Kiss / BOS / Spikes or direction filter above."}
+                ? `No exchange liquidation stream for spot FX (${sym}). Try All markets or check BOS setups.`
+                : "Adjust All / BOS / Spikes / Sleeves or the direction filter above."}
             </span>
             {(marketOnly || sideFilter !== "all") && (
               <button

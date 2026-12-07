@@ -24,8 +24,8 @@ function loadCfg(): RiskConfig {
 }
 
 export const RiskPanel = React.memo(function RiskPanel() {
-  const { sym, sigData, liveKissSignals, liveKissWatches, data } = useTerminalStore(useShallow((s) => ({
-    sym: s.sym, sigData: s.sigData, liveKissSignals: s.liveKissSignals, liveKissWatches: s.liveKissWatches, data: s.data,
+  const { sym, sigData, data } = useTerminalStore(useShallow((s) => ({
+    sym: s.sym, sigData: s.sigData, data: s.data,
   })));
   const [cfg, setCfg] = useState<RiskConfig>(loadCfg);
   const [realizedPnl, setRealizedPnl] = useState(0);
@@ -44,15 +44,15 @@ export const RiskPanel = React.memo(function RiskPanel() {
 
   // auto-fill from the strongest BOS signal for the current symbol
   const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {
-    const symWatches = liveKissWatches.filter((w) => w.sym === sym);
-    const watches = [...((sigData?.activeBosWatches || []) as ActiveBosWatch[]), ...symWatches].filter((w) => w.grade === "A+" || w.grade === "A");
+    const watches = ((sigData?.activeBosWatches || []) as ActiveBosWatch[]).filter(
+      (w) => w.t !== "krj" && (w.grade === "A+" || w.grade === "A"),
+    );
     if (watches.length) {
       const w = watches[0];
       return { kind: "watch", side: w.side, entry: w.watchLevel, stop: w.estSl, target: w.estTp2r, prob: w.probability };
     }
-    const symKiss = liveKissSignals.filter((s) => s.sym === sym);
-    const confirmed = [...((sigData?.signals || []) as FpSignal[]), ...symKiss].filter(
-      (s) => (s.t === "lqb" || s.t === "lqr" || s.t === "krj" || s.t === "ofb") && s.isClosed && (s.grade === "A+" || s.grade === "A") && Number(s.retestEntry || 0) > 0 && Number(s.sl || 0) > 0,
+    const confirmed = ((sigData?.signals || []) as FpSignal[]).filter(
+      (s) => (s.t === "lqb" || s.t === "lqr" || s.t === "ofb") && s.isClosed && (s.grade === "A+" || s.grade === "A") && Number(s.retestEntry || 0) > 0 && Number(s.sl || 0) > 0,
     );
     if (confirmed.length) {
       const s = confirmed[0];
@@ -66,7 +66,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
       };
     }
     return null;
-  }, [sym, sigData, liveKissWatches, liveKissSignals]);
+  }, [sym, sigData]);
 
   const dir = manualSide === "short" ? -1 : manualSide === "long" ? 1 : candidate?.side === "sell" ? -1 : 1;
   const manualEntry = manual.entry !== "" ? Number(manual.entry) : candidate?.entry ?? 0;

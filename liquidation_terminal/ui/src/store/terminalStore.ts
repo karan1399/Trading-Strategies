@@ -35,6 +35,7 @@ const DISMISSED_SPIKE_KEY = "liquidationSpikeDismissed.v1";
 // Persisted layout / settings snapshot — saved via the "Save layout" button in
 // Settings, restored on startup so a tuned workspace survives reloads.
 const LAYOUT_KEY = "terminalLayout.v1";
+const STRATEGY_MUTES_KEY = "strategyMutes.v1";
 
 export interface LayoutSnapshot {
   sym: string;
@@ -165,7 +166,9 @@ export interface TerminalState {
   setTradeSpikeSound: (on: boolean) => void;
   drawerOpen: boolean;
   drawerTall: boolean;
-  studioTab: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live";
+  studioTab: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live" | "strats";
+  mutedStrategies: Record<string, boolean>;
+  toggleStrategyMuted: (key: string) => void;
   commandOpen: boolean;
 
   wsStatus: "CONNECTING" | "WS LIVE" | "MT5+FX LIVE" | "SPOT FALLBACK" | "STALE" | "RECONNECTING" | "REST ONLY";
@@ -177,6 +180,7 @@ export interface TerminalState {
   conf: any;
   sigData: any;
   liveEngine: any;
+  dryPnlTick: { ts: number; marks: Record<string, number>; trades: any[]; summary: any } | null;
   engineLastReceivedAt: number;
   engineError: string | null;
   fpData: {
@@ -293,7 +297,7 @@ export interface TerminalState {
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
   toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
   setSideTab: (tab: TerminalState["sideTab"]) => void;
-  setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live") => void;
+  setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live" | "strats") => void;
   setDrawerTall: (tall: boolean) => void;
   setCommandOpen: (open: boolean) => void;
   setFilterState: (patch: Partial<TerminalState>) => void;
@@ -382,6 +386,22 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   drawerOpen: false,
   drawerTall: false,
   studioTab: "signals",
+  mutedStrategies: (() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STRATEGY_MUTES_KEY) || "{}");
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const out: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(raw)) if (typeof v === "boolean") out[k] = v;
+        return out;
+      }
+    } catch {}
+    return {};
+  })(),
+  toggleStrategyMuted: (key) => set((s) => {
+    const next = { ...s.mutedStrategies, [key]: !s.mutedStrategies[key] };
+    try { localStorage.setItem(STRATEGY_MUTES_KEY, JSON.stringify(next)); } catch {}
+    return { mutedStrategies: next };
+  }),
   commandOpen: false,
 
   wsStatus: "CONNECTING",
@@ -393,6 +413,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   conf: null,
   sigData: null,
   liveEngine: null,
+  dryPnlTick: null,
   engineLastReceivedAt: 0,
   engineError: null,
   fpData: null,

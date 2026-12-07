@@ -146,7 +146,7 @@ export function mountLegendCharts(
       vertLine: { color: "rgba(56, 189, 248, 0.42)", labelBackgroundColor: "#0f172a" },
       horzLine: { color: "rgba(56, 189, 248, 0.42)", labelBackgroundColor: "#0f172a" },
     },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22, kineticScroll: { mouse: true, touch: true } },
     rightPriceScale: {
       visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol,
       entireTextOnly: true, alignLabels: true, scaleMargins: { top: 0.14, bottom: 0.10 },
@@ -218,6 +218,22 @@ export function mountLegendCharts(
   let syncingRange = false;
   let fpPanTimer = 0;
 
+  // Zoom-gesture fast path: while the user is actively zooming/panning the overlay
+  // renders a lightweight pass (no heatmap cells, no label pills, dot chevrons) and
+  // one settle timer restores full detail — this keeps wheel zoom smooth instead of
+  // repainting the entire canvas overlay per wheel tick.
+  let lastUserRangeTs = 0;
+  let overlaySettleTimer = 0;
+  const markUserRange = () => {
+    lastUserRangeTs = performance.now();
+    if (!overlaySettleTimer) {
+      overlaySettleTimer = window.setTimeout(() => {
+        overlaySettleTimer = 0;
+        mainChart.applyOptions({});
+      }, 170);
+    }
+  };
+
   class DeepChartsOverlayPrimitive {
     _chart: any = null;
     _series: any = null;
@@ -245,9 +261,10 @@ export function mountLegendCharts(
                 const showHeat = s.chartType === "candles" && s.lens !== "walls";
                 const showWalls = (s.chartType === "candles" && s.lens !== "heat") || s.chartType === "fp_liq";
                 const showFootprint = s.chartType === "footprint" || s.chartType === "fp_liq";
+                const interacting = performance.now() - lastUserRangeTs < 150;
 
-                // 1. 2D Thermal VolBook Heatmap
-                if (showHeat && d.heatCells?.length) {
+                // 1. 2D Thermal VolBook Heatmap (deferred during zoom gesture)
+                if (showHeat && d.heatCells?.length && !(interacting && barW < 8)) {
                   const baseAlpha = s.lens === "both" ? 0.44 : 0.85;
                   const candles = d.candles;
                   const yArr = d.yPrices;
@@ -986,7 +1003,7 @@ export function mountLegendCharts(
                     ctx.strokeStyle = t.isHit ? "rgba(251, 191, 36, 0.42)" : beamCol;
                     ctx.lineWidth = t.isPinned ? 1.5 : 1.0;
                     ctx.beginPath(); ctx.moveTo(detailed || t.isPinned ? 0 : Math.max(0, wallMaxX - 70), yk); ctx.lineTo(wallMaxX, yk); ctx.stroke(); ctx.setLineDash([]);
-                    if (!t.isPinned || !detailed) continue;
+                    if (!t.isPinned || !detailed || interacting) continue;
                     const tag = `PIN · ${t.label}`;
                     const tw = ctx.measureText(tag).width;
                     const tx = Math.max(12, wallMaxX - tw - 20);
@@ -1345,6 +1362,7 @@ export function mountLegendCharts(
                 const vis = tsApi.getVisibleLogicalRange();
                 const visCount = Math.max(6, vis ? vis.to - vis.from : 80);
                 const barW = Math.max(2, tsApi.width() / visCount);
+                const interacting = performance.now() - lastUserRangeTs < 150;
                 const showFootprint = s.chartType === "footprint" || s.chartType === "fp_liq";
                 const overlayMaxY = showFootprint && s.fpShowFooterStats && H > 260 ? H - 76 : H;
                 const profW = s.showProfile ? Math.min(96, W * 0.11) : 0;
@@ -1682,7 +1700,7 @@ export function mountLegendCharts(
                         : "rgba(244, 63, 94, 0.72)";
 
                     // Wide-zoom macro chevron mode (> 215 visible bars)
-                    if (visCount > 215) {
+                    if (visCount > 215 || (interacting && visCount > 90)) {
                       const dotY = item.isBuy ? wickY + 6 : wickY - 6;
                       ctx.save();
                       ctx.fillStyle = accentSoft;
@@ -2252,6 +2270,7 @@ export function mountLegendCharts(
   let latestVisRange: any = null;
   mainChart.timeScale().subscribeVisibleLogicalRangeChange((r: any) => {
     latestVisRange = r;
+    if (!syncingRange && r) markUserRange();
     const s = useTerminalStore.getState();
     if (r && s.data) {
       const showExpand = r.from < -5 && s.win !== "all";
@@ -2438,6 +2457,8 @@ export function mountLegendCharts(
     destroy: () => {
       unsub();
       ro.disconnect();
+      if (overlaySettleTimer) { window.clearTimeout(overlaySettleTimer); overlaySettleTimer = 0; }
+      if (fpPanTimer) { window.clearTimeout(fpPanTimer); fpPanTimer = 0; }
       registerChartHooks(null);
       try { mainChart.remove(); subChart.remove(); wtChart.remove(); } catch {}
     },
