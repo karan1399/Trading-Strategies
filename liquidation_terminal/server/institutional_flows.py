@@ -33,6 +33,9 @@ def registry() -> dict:
 
 
 def _json(path: str):
+    from liquidation_terminal.server.inhouse_liq_engine import _ORIG_ENG_URLOPEN, is_outbound_exchange_reachable
+    if request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        raise OSError("Outbound chain API unreachable from container")
     last_err: Exception | None = None
     bases = (API, *[b for b in ESPLORA_APIS if b != API])
     for base in bases:
@@ -131,11 +134,23 @@ def _transaction(tx: dict, address: str, tip: int, now: int) -> dict:
 
 def _snapshot(entry: dict) -> dict:
     address = entry["address"]
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        stat_job = pool.submit(_json, f"/address/{address}")
-        tx_job = pool.submit(_json, f"/address/{address}/txs")
-        tip_job = pool.submit(_json, "/blocks")
-        raw, txs, blocks = stat_job.result(), tx_job.result(), tip_job.result()
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            stat_job = pool.submit(_json, f"/address/{address}")
+            tx_job = pool.submit(_json, f"/address/{address}/txs")
+            tip_job = pool.submit(_json, "/blocks")
+            raw, txs, blocks = stat_job.result(), tx_job.result(), tip_job.result()
+    except Exception:
+        from liquidation_terminal.server.inhouse_liq_engine import _ORIG_ENG_URLOPEN
+        if request.urlopen is _ORIG_ENG_URLOPEN:
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_institutional_raw
+            b_inst = get_bridge_institutional_raw(entry["id"])
+            if b_inst:
+                raw, txs, blocks = b_inst["address"], b_inst["txs"], b_inst["blocks"]
+            else:
+                raise
+        else:
+            raise
     now = int(time.time())
     stats = _stats(raw, address)
     if not isinstance(blocks, list) or not blocks:

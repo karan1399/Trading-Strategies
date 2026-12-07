@@ -103,3 +103,13 @@ class TTLCache:
     def count(self) -> int:
         with self._lock:
             return len(self._data)
+
+    def invalidate_degraded(self) -> int:
+        with self._lock:
+            drop = [
+                k for k, (_ts, val) in self._data.items()
+                if isinstance(val, dict) and (val.get("degraded") or val.get("stale") or val.get("liveFetchFailed"))
+            ]
+            for k in drop:
+                self._data.pop(k, None)
+            return len(drop)

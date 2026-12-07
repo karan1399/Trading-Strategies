@@ -32,7 +32,8 @@ export async function fetchTerminal(input: string, init: RequestInit = {}, timeo
       throw new Error(`Terminal API returned a non-JSON response (HTTP ${response.status}). The server or preview proxy may be unavailable; check backend connectivity and retry.`);
     }
     if (!response.ok || !payload || typeof payload !== "object" || payload.ok !== true || (payload.available === false && payload.supported !== false && payload.sourceHealth)) {
-      throw new Error(payload?.error || payload?.reason || `Terminal request failed (HTTP ${response.status})`);
+      const status = Number(payload?.upstreamStatus || response.status || 500);
+      throw new Error(payload?.error || payload?.reason || `Terminal request failed (HTTP ${status})`);
     }
     reportApiHealth(input, payload.stale ? "Cached response — upstream refresh unavailable" : payload.degraded ? (payload.reason || "Partial upstream coverage") : undefined);
     return { ok: response.ok, status: response.status, json: async () => payload };

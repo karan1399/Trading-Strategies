@@ -663,6 +663,22 @@ def _build_universe_snapshot(extra_sym: Optional[str] = None) -> Dict[str, Any]:
             closed_mask = (raw["ts"].to_numpy(np.int64) + 14400) <= (now_i + 60)
             if not np.all(closed_mask):
                 raw = raw.loc[closed_mask].reset_index(drop=True)
+            from liquidation_terminal.server.client_bridge_cache import get_bridge_klines
+            b_kl = get_bridge_klines(base, "4h", 320)
+            if b_kl:
+                b_df = _df_from_klines(b_kl)
+                if b_df is not None and len(b_df) > 0:
+                    common_cols = [col for col in raw.columns if col in b_df.columns]
+                    extra_cols = [col for col in raw.columns if col not in b_df.columns]
+                    for col in extra_cols:
+                        b_df[col] = raw[col].iloc[-1] if len(raw) else 0.0
+                    raw = (
+                        pd.concat([raw, b_df[raw.columns]], ignore_index=True)
+                        .drop_duplicates("ts", keep="last")
+                        .sort_values("ts")
+                        .tail(750)
+                        .reset_index(drop=True)
+                    )
             if len(raw) < 220:
                 continue
             d4[base] = raw

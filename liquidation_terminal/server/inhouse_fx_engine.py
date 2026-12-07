@@ -395,14 +395,30 @@ def _http_get_json(url: str, timeout: float = 6.0, ttl_s: float = 20.0, post_bod
     hit = _cache_get(ck, ttl_s)
     if hit is not None:
         return hit
+    from liquidation_terminal.server.inhouse_liq_engine import (
+        _ORIG_ENG_URLOPEN,
+        _record_transport_failure,
+        _record_transport_success,
+        is_outbound_exchange_reachable,
+    )
+    if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        raise OSError("Outbound FX exchange network unreachable from container")
     headers = {"User-Agent": "Mozilla/5.0 TradingStrategies-FX/1.0", "Accept": "application/json"}
     if post_body is not None:
         headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=json.dumps(post_body).encode("utf-8"), headers=headers)
     else:
         req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    try:
+        with urllib.request.urlopen(req, timeout=min(timeout, 3.5) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        _record_transport_success()
+    except urllib.error.HTTPError:
+        _record_transport_success()
+        raise
+    except Exception:
+        _record_transport_failure(url)
+        raise
     return _cache_set(ck, data)
 
 
@@ -826,6 +842,28 @@ def fetch_fx_venue_market_data(sym: str, need_trades: bool = True, need_depth: b
             venue_trades[venue] = []
             raw_books[venue] = {"buy": [], "sell": []}
 
+    if not usable_venues and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_venue_market
+        b_vm = get_bridge_venue_market(pair)
+        if b_vm:
+            b_sources: Dict[str, Optional[str]] = {}
+            for vn in ("kraken", "hyperliquid"):
+                vdata = b_vm.get(vn)
+                if not vdata:
+                    continue
+                b_bids = [(float(p), float(q), float(q) if (vn == "hyperliquid" and hl_coin == "xyz:JPY") else float(p) * float(q)) for p, q in (vdata.get("bids") or []) if float(p) > 0 and float(q) > 0]
+                b_asks = [(float(p), float(q), float(q) if (vn == "hyperliquid" and hl_coin == "xyz:JPY") else float(p) * float(q)) for p, q in (vdata.get("asks") or []) if float(p) > 0 and float(q) > 0]
+                b_trs = list(vdata.get("trades") or [])
+                depth_ok = (not need_depth) or (bool(b_bids) and bool(b_asks) and max(r[0] for r in b_bids) < min(r[0] for r in b_asks))
+                trades_ok = (not need_trades) or isinstance(vdata.get("trades"), list)
+                if depth_ok and trades_ok:
+                    raw_books[vn] = {"buy": b_bids, "sell": b_asks}
+                    venue_trades[vn] = b_trs
+                    usable_venues.append(vn)
+                    b_sources[f"bridge:{vn}"] = None
+            if usable_venues:
+                sources = b_sources
+
     ref_prices = [row[0] for book in raw_books.values() for rows in book.values() for row in rows]
     ref_prices.extend(trade["price"] for trades in venue_trades.values() for trade in trades)
     if not ref_prices:
@@ -1030,6 +1068,12 @@ def fetch_fx_live_stats(sym: str) -> Dict[str, Any]:
         if yh:
             raw_c = yh[-1]["c"]
             last_px = (1.0 / raw_c) if (spec.get("cme_inv") and raw_c > 0) else raw_c
+    b_st = None
+    if last_px is None and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_live_stats
+        b_st = get_bridge_live_stats(pair)
+        if b_st and b_st.get("lastPrice"):
+            last_px = float(b_st["lastPrice"])
 
     return {
         "binanceSymbol": pair,
@@ -1039,11 +1083,11 @@ def fetch_fx_live_stats(sym: str) -> Dict[str, Any]:
         "bid": snap.get("bid") if snap else None,
         "ask": snap.get("ask") if snap else None,
         "spreadBps": snap.get("spreadBps") if snap else None,
-        "pct24h": snap.get("pct24h") if snap else None,
-        "vol24hUsd": (hl.get("dayNtlVlm") if hl and hl.get("dayNtlVlm") else (snap.get("vol24hUsd") if snap else None)),
-        "liveOiCoin": hl.get("oiCoin") if hl else None,
-        "liveOiUsd": hl.get("oiUsd") if hl else None,
-        "fundingRatePct": round(hl["fundingPct1h"], 5) if hl else None,
+        "pct24h": snap.get("pct24h") if snap else (b_st.get("pct24h") if b_st else None),
+        "vol24hUsd": (hl.get("dayNtlVlm") if hl and hl.get("dayNtlVlm") else (snap.get("vol24hUsd") if snap else (b_st.get("vol24hUsd") if b_st else None))),
+        "liveOiCoin": hl.get("oiCoin") if hl else (b_st.get("liveOiCoin") if b_st else None),
+        "liveOiUsd": hl.get("oiUsd") if hl else (b_st.get("liveOiUsd") if b_st else None),
+        "fundingRatePct": round(hl["fundingPct1h"], 5) if hl else (b_st.get("fundingRatePct") if b_st else None),
         "nextFundingTimeMs": None,
         "swapLong": snap.get("swapLong") if snap else None,
         "swapShort": snap.get("swapShort") if snap else None,
@@ -1105,9 +1149,76 @@ def load_fx_klines_and_context(
             })
         k_src = "yahoo-fx-fallback"
 
+    used_pq = False
+    stale_fx = False
+    if not candles and _http_get_json.__module__ == __name__:
+        from liquidation_terminal.server.client_bridge_cache import get_bridge_klines
+        b_kl = get_bridge_klines(pair, tf_k)
+        if b_kl:
+            candles = b_kl[-n_bars:]
+            k_src = "browser-fx-bridge"
+
+    if not candles:
+        try:
+            from pathlib import Path
+            from historical_data.paths import BINANCE_DIR as _CANON_BN_DIR, MT5_DIR as _CANON_MT5_DIR
+            from liquidation_terminal.server import inhouse_liq_engine as _le_mod
+            if Path(_le_mod.HIST_FOOTPRINT_DIR).resolve() == Path(_CANON_BN_DIR).resolve():
+                import duckdb
+                bar_sec = bar_min * 60
+                src_tf_folder = "5M" if bar_min <= 5 else ("15M" if bar_min in (15, 30) else ("1H" if bar_min in (60, 120) else "4H"))
+                mt5_sub = Path(_CANON_MT5_DIR) / src_tf_folder
+                pq_fx: Optional[Path] = None
+                for st_c in (f"{pair}.pi", f"{pair}.p", pair):
+                    cand_p = mt5_sub / f"{st_c}.parquet"
+                    if cand_p.exists():
+                        pq_fx = cand_p
+                        break
+                if pq_fx is not None:
+                    con_fx = duckdb.connect()
+                    try:
+                        lim_b = max(int(n_bars) + 16, 260)
+                        rows_fx = con_fx.execute(
+                            f"""
+                            SELECT bts, o, h, l, c, vb FROM (
+                                SELECT
+                                    CAST(FLOOR(CAST(timestamp AS BIGINT) / {bar_sec}) * {bar_sec} AS BIGINT) AS bts,
+                                    FIRST(open ORDER BY timestamp) AS o,
+                                    MAX(high) AS h,
+                                    MIN(low) AS l,
+                                    LAST(close ORDER BY timestamp) AS c,
+                                    SUM(COALESCE(NULLIF(CAST(real_volume AS DOUBLE), 0.0), CAST(tick_volume AS DOUBLE), 1.0)) AS vb
+                                FROM "{pq_fx}"
+                                WHERE close > 0
+                                GROUP BY 1
+                                ORDER BY 1 DESC
+                                LIMIT {lim_b}
+                            ) sub ORDER BY bts ASC
+                            """
+                        ).fetchall()
+                        for bts_v, o_v, h_v, l_v, c_v, vb_v in rows_fx:
+                            cl_f, hi_f, lo_f, op_f = float(c_v), float(h_v), float(l_v), float(o_v)
+                            vb_f = float(vb_v or 1.0)
+                            rng_px = max(hi_f - lo_f, 1e-12)
+                            tb_frac = min(0.85, max(0.15, 0.5 + 0.35 * ((cl_f - op_f) / rng_px)))
+                            qv_f = vb_f * 100.0 * (1.0 if pair.startswith("USD") else cl_f)
+                            candles.append({
+                                "ts": int(bts_v),
+                                "o": op_f, "h": hi_f, "l": lo_f, "c": cl_f,
+                                "vol_base": vb_f, "qvol": qv_f, "taker_buy_qvol": qv_f * tb_frac,
+                            })
+                        if candles:
+                            used_pq = True
+                            stale_fx = True
+                            k_src = "mt5-parquet-archive"
+                    finally:
+                        con_fx.close()
+        except Exception:
+            pass
+
     # Enrich with real CME futures volume per matching timestamp when cme_fut exists
     cme_vol_map: Dict[int, float] = {}
-    if spec.get("cme_fut") and bar_min in (15, 30, 60):
+    if spec.get("cme_fut") and bar_min in (15, 30, 60) and not stale_fx:
         yh_fut = fetch_yahoo_series(spec["cme_fut"], interval=f"{bar_min}m" if bar_min != 60 else "1h", rng="5d")
         for r in yh_fut:
             if r["vol"] > 0:
@@ -1134,16 +1245,24 @@ def load_fx_klines_and_context(
     if not candles:
         raise RuntimeError(f"No live FX bars returned for {pair}")
     candles = candles[-n_bars:]
-    meta = {
+    if not live_stats.get("lastPrice") and candles:
+        live_stats = {**live_stats, "lastPrice": candles[-1]["c"], "markPrice": candles[-1]["c"]}
+    meta: Dict[str, Any] = {
         "klineSource": k_src + ("+cme-vol" if cme_vol_map else ""),
         "oiSource": f"hyperliquid-{spec['hl_coin']}" if hl else "none-otc-spot-fx",
-        "usedParquet": False,
+        "usedParquet": used_pq,
         "isFx": True,
         "fxSpec": spec,
         "liveStats": live_stats,
         "spanStartTs": int(candles[0]["ts"]),
         "spanEndTs": int(candles[-1]["ts"]),
     }
+    if stale_fx:
+        meta["stale"] = True
+        meta["staleAgeSec"] = round(max(0.0, time.time() - float(candles[-1]["ts"] + bar_min * 60)), 1)
+        meta["degraded"] = True
+        meta["liveFetchFailed"] = True
+        meta["reason"] = f"Live FX feed unavailable for {pair}; serving MT5 parquet archive"
     return candles, oi_map, meta
 
 
