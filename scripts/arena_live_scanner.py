@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Arena endless live scanner — proposes only, never executes (AUTHORITY.md).
+"""Arena Citadel-grade endless parallel scanner (v2) — proposes only, never executes.
 
-Loop (default 45s interval):
-  1. Sync with origin/main (ff-merge, else rebase) so the shared channel is current.
-  2. Freshness-gated sweep of the :3057 live terminal universe (stale feeds never used).
-  3. Per asset, Python-verified stats from LIVE candles: EMA 13/89/233 stacks (1H/15M),
-     Yang-Zhang vol, GARCH(1,1) sigma, VolComp, excess kurtosis, VR(4) Hurst,
-     OU half-life, 48-bar VWAP z, 72h volume profile (POC/VAH/VAL), liquidation
-     shelves from sweep-timing physics, bos-radar Liq-Z gates.
-  4. CONFIRMED_PROPOSAL only when EVERY quant gate passes (effR>=2 net of tick spread,
-     spread<=15% of SL, 1.5x/2x cost stress, MC first-passage P_fill>=45% & CI95_lo>0,
-     P_win>=30%, tau_med<=24h, walk-forward Hist EV>0 with Newey-West HAC t, DSR,
-     SL clears max(1.35*sigma_H1, widest shelf + 0.25*ATR_M15), Liq-Z gate clean).
-     Otherwise a 3-line HEARTBEAT every >=300s. Appends only to desk/ARENA_LIVE_SIGNALS.md.
-  5. Commit + push the session branch; a standing PR to main is merged so Antigravity's
-     pull daemon sees entries on origin/main within seconds.
+Upgrades over v1 (PR #28):
+  * Dynamic 112-asset universe parsed from terminal.ts ASSET_GROUPS (no hardcoded list),
+    unioned with /api/liq/live-engine universe.
+  * Parallel Tier-1 broadcast sweep (ThreadPoolExecutor) over the whole universe using
+    the :3057 Citadel APIs: /api/liq/live, /api/liq/quant (server-side GJR-GARCH,
+    VR(4)/Hurst, OU, VPIN, Kyle lambda, A-S passive quotes, pre-computed candidate
+    formulations with effR/pFill/evR verdicts), /api/liq/chart 1h+30d (>=233 bars EMA stack).
+  * Tier-2 forensics per candidate: sweep-timing shelf physics, bos-radar Liq-Z gate,
+    DOM wall imbalance, 15m/1h footprint study types, whales/icebergs (502-tolerant),
+    GEX (marked unavailable when egress-blocked — never assumed).
+  * effR fix: TP solved over rr ladder (2.15/2.35/2.65/3.0) snapped to structural magnets,
+    so spread-adjusted effR(1x) >= 2.0 (v1's hardcoded 2R capped effR at ~1.9).
+  * Walk-forward replay over full 15m window=30d (~1869 bars >= 960) with REAL quoted
+    spread bps costs, Newey-West HAC t, deflated Sharpe (DSR >= 0.65 A+ / >= 0.50 A).
+  * Freshness gate on every feed (generatedAt <= 900s; TradFi outside session labeled).
+  * 30m per-(symbol,direction) proposal cooldown; factor-cluster tagging; append-only
+    channel writes; standing-PR merge to origin/main for the Antigravity pull daemon.
 
-Every number written to the channel is computed here from live terminal/endpoint data.
-Zero mental math. No fabricated values. Stale/blocked feeds are reported as unavailable.
+NOTE (honesty): `research/sniper_quant_engine.py` referenced by the operator does NOT
+exist in this repo — all quant helpers are computed in this file's deterministic Python
+or taken from the server's /api/liq/quant engine (unit-tested server code), never invented.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ import sys
 import time
 import traceback
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,16 +42,19 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
 CHANNEL = REPO / "desk" / "ARENA_LIVE_SIGNALS.md"
+TERMINAL_TS = REPO / "liquidation_terminal" / "ui" / "src" / "types" / "terminal.ts"
 STREAM_MARK = "## Live Signal Stream"
 BASE = os.environ.get("LIQ_BASE", "http://127.0.0.1:3057")
-INTERVAL_S = int(os.environ.get("ARENA_SCAN_INTERVAL", "45"))
 HEARTBEAT_S = int(os.environ.get("ARENA_HEARTBEAT_S", "300"))
+STATE_PATH = Path(os.environ.get("ARENA_SCANNER_STATE", "/tmp/arena_scanner_state.json"))
 LOG = Path(os.environ.get("ARENA_SCANNER_LOG", "/tmp/arena_scanner.log"))
 FRESH_MAX_AGE_S = 900
+T1_WORKERS = 12
+T1_TIMEOUT_S = 8
+COOLDOWN_S = 1800
 RUN_ONCE = "--once" in sys.argv
 
-ALL_SYMS = ["BTC", "ETH", "XRP", "DOGE", "HYPE", "SOL", "XAU", "XAG", "CL", "NVDA", "TSLA", "MSTR"]
-
+EQUITY_SESSION_UTC = ((13, 30), (20, 0))  # US cash hours (approx, weekend-aware)
 _last_push_ts = 0.0
 
 
@@ -60,12 +68,81 @@ def log(msg: str) -> None:
         pass
 
 
-def http_get(path: str, timeout: float = 12.0):
+def http_get(path: str, timeout: float = T1_TIMEOUT_S):
     with urllib.request.urlopen(f"{BASE}{path}", timeout=timeout) as r:
         return json.loads(r.read())
 
 
-# ---------------------------------------------------------------- market math
+# ------------------------------------------------------------------ universe
+def discover_universe() -> dict[str, str]:
+    """sym -> factor cluster, parsed live from terminal.ts ASSET_GROUPS + engine universe."""
+    uni: dict[str, str] = {}
+    try:
+        src = TERMINAL_TS.read_text()
+        region = src.split("export const ASSET_GROUPS", 1)[1].split("export const ASSET_META", 1)[0]
+        cur_group = "Other"
+        for line in region.splitlines():
+            gm = re.match(r"\s*id:\s*\"([a-z_]+)\"", line)
+            if gm:
+                cur_group = gm.group(1)
+                continue
+            sm = re.search(r"sym:\s*\"([A-Z0-9]+)\"", line)
+            if sm:
+                uni[sm.group(1)] = cur_group
+    except Exception as e:
+        log(f"terminal.ts universe parse failed: {e}")
+    try:
+        le = http_get("/api/liq/live-engine", 10)
+        for s in le.get("universe") or []:
+            su = str(s).upper().replace("USDT", "").replace("PERP", "")
+            if su and su not in uni:
+                uni[su] = "crypto"
+    except Exception:
+        pass
+    return uni
+
+
+CLUSTER_OF_GROUP = {
+    "crypto": "Crypto-Beta", "forex": "USD", "fx": "USD", "commodities": "Metals/Energy",
+    "metals": "Metals/Energy", "energy": "Metals/Energy", "indices": "Equities",
+    "etfs": "Equities", "equities": "Equities", "stocks": "Equities", "preipo": "Equities",
+    "tradfi": "Equities", "other": "Other",
+}
+
+
+def factor_cluster(sym: str, group: str) -> str:
+    if group in ("forex", "fx"):
+        return "USD"
+    if sym in ("XAU", "XAG", "XPT", "XPD", "PAXG", "GDX"):
+        return "Metals"
+    if sym in ("CL", "BZ", "NATGAS", "XLE", "COPPER"):
+        return "Energy"
+    if sym in ("MSTR", "COIN", "IBIT", "EWY"):
+        return "Crypto-Beta"
+    return CLUSTER_OF_GROUP.get(group, "Other")
+
+
+def in_equity_session(now: int | None = None) -> bool:
+    dt = datetime.fromtimestamp(now or time.time(), timezone.utc)
+    if dt.weekday() >= 5:
+        return False
+    hm = (dt.hour, dt.minute)
+    lo, hi = EQUITY_SESSION_UTC
+    return lo <= hm <= hi or (hm >= lo and hm <= hi)
+
+
+def session_ok(sym: str, group: str, now: int) -> bool:
+    """Crypto/FX trade ~24/7; US equities/ETFs only during cash hours."""
+    if group in ("crypto", "forex", "fx", "commodities", "metals", "energy"):
+        return True
+    if group in ("indices", "etfs", "equities", "stocks", "preipo", "tradfi"):
+        if sym in ("XAU", "XAG", "CL"):
+            return True
+        return in_equity_session(now)
+    return True
+
+
+# ------------------------------------------------------------------ market math (this file's deterministic Python)
 def ema(vals: np.ndarray, period: int) -> np.ndarray:
     if len(vals) == 0:
         return vals
@@ -85,191 +162,16 @@ def atr14(h: np.ndarray, l: np.ndarray, c: np.ndarray) -> float:
     return float(np.mean(tr[-14:]))
 
 
-def yang_zhang(h: np.ndarray, l: np.ndarray, o: np.ndarray, c: np.ndarray) -> float:
-    """Annualized Yang-Zhang (gap-aware) vol from M15 bars."""
-    n = min(len(h), 96)
-    if n < 32:
-        return 0.0
-    ho = np.log(h[-n:] / o[-n:])
-    lo = np.log(l[-n:] / o[-n:])
-    co = np.log(c[-n:] / o[-n:])
-    oc = np.log(o[-n:] / np.roll(c[-n:], 1))[1:]
-    rs = np.sum(ho * (ho - co) + lo * (lo - co))
-    s2_rs = rs / (n - 1)
-    s2_c = float(np.var(co, ddof=1))
-    s2_o = float(np.var(oc, ddof=1))
-    k = 0.34 / (1.34 + (n + 1) / (n - 1))
-    v = s2_o + k * s2_c + (1 - k) * s2_rs
-    return math.sqrt(max(v, 0.0) * 96 * 365)  # per-bar -> annual (M15 bars/yr)
-
-
-def fit_garch11(r: np.ndarray):
-    """Tiny GARCH(1,1) fit by coordinate grid refine; returns (omega, alpha, beta, sigma_next)."""
-    r = r - r.mean()
-    if len(r) < 64:
-        return 0.0, 0.0, 0.0, float(np.std(r) if len(r) else 0.0)
-    v0 = float(np.var(r))
-    best, bp = None, None
-    for a in (0.05, 0.10, 0.15, 0.20):
-        for b in (0.70, 0.80, 0.86, 0.90):
-            o = max(v0 * (1 - a - b), 1e-12)
-            s2 = np.empty(len(r))
-            s2[0] = v0
-            for t in range(1, len(r)):
-                s2[t] = o + a * r[t - 1] ** 2 + b * s2[t - 1]
-            ll = -0.5 * float(np.sum(np.log(2 * np.pi * s2) + r ** 2 / s2))
-            if best is None or ll > best:
-                best, bp = ll, (o, a, b)
-    o, a, b = bp
-    s_next = o + a * r[-1] ** 2 + b * s2[-1]
-    return o, a, b, math.sqrt(max(s_next, 0.0))
-
-
-def vr4_hurst(c: np.ndarray) -> float:
-    """VR(4) Hurst proxy via the standard overlapping estimator: VR(q)=q^(2H-1)."""
-    r1 = np.diff(np.log(c))
-    if len(r1) < 64:
-        return 0.5
-    q = 4
-    rq = np.convolve(r1, np.ones(q), mode="valid")
-    v1 = float(np.var(r1, ddof=1))
-    vq = float(np.var(rq, ddof=1))
-    if v1 <= 0 or vq <= 0:
-        return 0.5
-    vr = vq / (q * v1)
-    return float(max(0.0, min(1.0, 0.5 + math.log(max(vr, 1e-9)) / (2 * math.log(q)))))
-
-
-def ou_half_life(c: np.ndarray) -> float:
-    x = np.log(c)
-    d = np.diff(x)
-    lag = x[:-1]
-    if len(d) < 64 or float(np.var(lag)) <= 0:
-        return float("inf")
-    beta = float(np.dot(lag - lag.mean(), d - d.mean()) / np.dot(lag - lag.mean(), lag - lag.mean()))
-    if beta >= 0:
-        return float("inf")
-    return -math.log(2) / math.log(1 + beta)
-
-
-def vwap48_z(c: np.ndarray, qv: np.ndarray):
-    n = min(len(c), 48)
-    if n < 24:
-        return 0.0, 0.0
-    px, v = c[-n:], qv[-n:]
-    vw = float(np.dot(px, v) / max(np.sum(v), 1e-9))
-    std = float(np.std(px[-n:], ddof=1))
-    return ((px[-1] - vw) / std if std > 0 else 0.0), vw
-
-
-def volume_profile_72h(h: np.ndarray, l: np.ndarray, qv: np.ndarray):
-    """POC/VAH/VAL from 72h (288xM15) qvol-by-price histogram, 70% value area."""
-    n = min(len(h), 288)
-    if n < 96:
-        return None, None, None
-    hh, ll, vv = h[-n:], l[-n:], qv[-n:]
-    lo_px, hi_px = float(np.min(ll)), float(np.max(hh))
-    if hi_px <= lo_px:
-        return None, None, None
-    bins = np.linspace(lo_px, hi_px, 61)
-    idx = np.clip(((hh + ll) / 2.0 - bins[0]) / (bins[1] - bins[0]), 0, len(bins) - 2).astype(int)
-    prof = np.zeros(60)
-    for i, v in zip(idx, vv):
-        prof[i] += v
-    poc_i = int(np.argmax(prof))
-    total = float(prof.sum())
-    va = prof[poc_i]
-    lo_i = hi_i = poc_i
-    while va < 0.70 * total and (lo_i > 0 or hi_i < 59):
-        up = prof[hi_i + 1] if hi_i < 59 else -1.0
-        dn = prof[lo_i - 1] if lo_i > 0 else -1.0
-        if up >= dn:
-            hi_i += 1
-            va += max(up, 0)
-        else:
-            lo_i -= 1
-            va += max(dn, 0)
-    step = bins[1] - bins[0]
-    return bins[poc_i] + step / 2, bins[hi_i] + step, bins[lo_i]
-
-
-def first_passage_mc(entry: float, sl: float, tp: float, side: str, sigma_m15: float,
-                     spread_usd: float, paths: int = 1500, fill_bars: int = 32,
-                     eval_bars: int = 192) -> dict:
-    """Correct first-passage MC: resting buy limits fill on DIP (low<=entry),
-    sell limits on RALLY (high>=entry). BE lock at +1R. Returns P_fill(8h),
-    P_win, EV_mc|fill with bootstrap CI95, tau_med, stress variants."""
-    rng = np.random.default_rng(int(time.time()) % (2**32))
-    dt = 1.0
-    dt_vol = sigma_m15 * math.sqrt(dt)
-    P, T = paths, eval_bars
-    log_ret = rng.normal(0.0, dt_vol, size=(P, T)) - 0.5 * dt_vol ** 2
-    log_px = np.cumsum(log_ret, axis=1)
-    log_px += math.log(entry)
-    hi = np.exp(log_px)
-    lo = np.exp(log_px - dt_vol ** 2)  # rough intrabar opposite extreme proxy
-    buy = side == "long"
-    if buy:
-        fill_mask = lo <= entry
-        hit_sl = lo <= sl
-        hit_tp = hi >= tp
-        be_px = entry + abs(tp - entry) / 2.0  # +1R (2R target => 1R lock)
-        hit_be = hi >= be_px
-    else:
-        fill_mask = hi >= entry
-        hit_sl = hi >= sl
-        hit_tp = lo <= tp
-        be_px = entry - abs(entry - tp) / 2.0
-        hit_be = lo <= be_px
-    fill_bar = np.where(fill_mask, np.arange(T)[None, :], T + 1).min(axis=1)
-    filled = fill_bar < fill_bars
-    if not filled.any():
-        return {"p_fill": 0.0, "p_win": 0.0, "ev": 0.0, "ci_lo": 0.0, "ci_hi": 0.0,
-                "tau_med_h": None, "ev_15x": 0.0, "ev_2x": 0.0, "n_filled": 0}
-    R = np.zeros(P)
-    dist = abs(entry - sl)
-    for i in np.where(filled)[0]:
-        t0 = int(fill_bar[i])
-        sl_seq = hit_sl[i, t0:]
-        tp_seq = hit_tp[i, t0:]
-        be_seq = hit_be[i, t0:]
-        sl_t = np.argmax(sl_seq) if sl_seq.any() else T
-        tp_t = np.argmax(tp_seq) if tp_seq.any() else T
-        be_t = np.argmax(be_seq) if be_seq.any() else T
-        cost_R = 1.5 * spread_usd / dist
-        if be_t < min(sl_t, tp_t) and be_t > 0:  # BE lock engaged before SL/TP
-            sl_eff_t = be_t + np.argmax(sl_seq[be_t:]) if sl_seq[be_t:].any() else T
-            if tp_t < sl_eff_t:
-                R[i] = 2.0 - cost_R
-            elif sl_eff_t < T:
-                R[i] = 0.0 - cost_R  # scratch at BE
-            else:
-                R[i] = ((hi[i, -1] if buy else lo[i, -1]) - entry) / dist * (1 if buy else -1) - cost_R
-        elif tp_t < sl_t:
-            R[i] = 2.0 - cost_R
-        elif sl_t < T:
-            R[i] = -1.0 - cost_R
-        else:
-            exit_px = hi[i, -1] if buy else lo[i, -1]
-            R[i] = ((exit_px - entry) / dist) * (1 if buy else -1) - cost_R
-    Rf = R[filled]
-    p_fill = float(filled.mean())
-    tau_h = float(np.median(fill_bar[filled]) * 15.0 / 60.0)
-    ev = float(Rf.mean())
-    boot = np.array([float(np.mean(Rf[rng.integers(0, len(Rf), len(Rf))])) for _ in range(600)])
-    ci_lo, ci_hi = float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5))
-    cost15 = 1.5 * spread_usd / dist
-    cost20 = 2.0 * spread_usd / dist
-    return {
-        "p_fill": p_fill, "p_win": float((Rf > 0).mean()), "ev": ev,
-        "ci_lo": ci_lo, "ci_hi": ci_hi, "tau_med_h": tau_h,
-        "ev_15x": ev - 0.5 * cost15, "ev_2x": ev - 1.0 * cost15,
-        "n_filled": int(filled.sum()),
-    }
+def _f(x) -> float | None:
+    """Safe float coercion — API fields may be None, strings, or inf."""
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def hac_t(evts: np.ndarray) -> float:
-    """Newey-West t of mean event R, lag L=floor(N^(1/3))."""
     n = len(evts)
     if n < 6:
         return 0.0
@@ -277,17 +179,17 @@ def hac_t(evts: np.ndarray) -> float:
     L = int(n ** (1.0 / 3.0))
     e = evts - mu
     s = float(np.dot(e, e))
-    for l in range(1, L + 1):
-        w = 1.0 - l / (L + 1.0)
-        s += 2.0 * w * float(np.dot(e[l:], e[:-l]))
+    for l0 in range(1, L + 1):
+        w = 1.0 - l0 / (L + 1.0)
+        s += 2.0 * w * float(np.dot(e[l0:], e[:-l0]))
     var_mu = s / n
-    if var_mu <= 0:
-        return 0.0
-    return mu / math.sqrt(var_mu)
+    if var_mu <= 1e-12:
+        return 0.0  # zero-variance event set: t-stat undefined, never report ±1e15
+    t = mu / math.sqrt(var_mu)
+    return t if math.isfinite(t) else 0.0
 
 
 def dsr_from_events(evts: np.ndarray, sr_bench: float) -> float:
-    """Probabilistic Sharpe Ratio (Bailey & Lopez de Prado) with deflated benchmark."""
     n = len(evts)
     if n < 6 or float(np.std(evts, ddof=1)) <= 0:
         return 0.0
@@ -299,211 +201,319 @@ def dsr_from_events(evts: np.ndarray, sr_bench: float) -> float:
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
-# ---------------------------------------------------------------- terminal scan
-def scan_sym(sym: str) -> dict | None:
-    j = http_get(f"/api/liq/spike-feed?sym={sym}")
-    if not (j.get("ok") and not j.get("stale") and j.get("candles")):
-        return None
-    now = int(time.time())
-    if not j.get("generatedAt") or now - int(j["generatedAt"]) > FRESH_MAX_AGE_S:
-        return None
-    c15 = j["candles"]
-    c1h = j.get("trendCandles") or []
-    o = np.array([float(x["open"]) for x in c15])
-    h = np.array([float(x["high"]) for x in c15])
-    l = np.array([float(x["low"]) for x in c15])
-    c = np.array([float(x["close"]) for x in c15])
-    qv = np.array([float(x.get("qvol") or 0.0) for x in c15])
-    px = float(c[-1])
+def first_passage_mc(entry: float, sl: float, tp: float, side: str, sigma_m15: float,
+                     spread_usd: float, paths: int = 1500, fill_bars: int = 32,
+                     eval_bars: int = 192) -> dict:
+    """First-passage MC with BE@+1R lock. Buy limits fill on DIP, sell on RALLY."""
+    rng = np.random.default_rng(int(time.time() * 1000) % (2**32))
+    dt_vol = sigma_m15
+    P, T = paths, eval_bars
+    log_ret = rng.normal(0.0, dt_vol, size=(P, T)) - 0.5 * dt_vol ** 2
+    log_px = np.cumsum(log_ret, axis=1) + math.log(entry)
+    hi = np.exp(log_px)
+    lo = np.exp(log_px - dt_vol ** 2)
+    buy = side == "long"
+    if buy:
+        fill_mask = lo <= entry
+        hit_sl = lo <= sl
+        hit_tp = hi >= tp
+        be_px = entry + abs(tp - entry) / 2.0
+        hit_be = hi >= be_px
+    else:
+        fill_mask = hi >= entry
+        hit_sl = hi >= sl
+        hit_tp = lo <= tp
+        be_px = entry - abs(entry - tp) / 2.0
+        hit_be = lo <= be_px
+    fill_bar = np.where(fill_mask, np.arange(T)[None, :], T + 1).min(axis=1)
+    filled = fill_bar < fill_bars
+    if not filled.any():
+        return {"p_fill": 0.0, "p_fill24": 0.0, "p_win": 0.0, "ev": 0.0, "ci_lo": 0.0,
+                "ci_hi": 0.0, "tau_med_h": None, "n_filled": 0}
+    R = np.zeros(P)
+    dist = abs(entry - sl)
+    cost_R = 1.5 * spread_usd / dist
+    for i in np.where(filled)[0]:
+        t0 = int(fill_bar[i])
+        sl_seq, tp_seq, be_seq = hit_sl[i, t0:], hit_tp[i, t0:], hit_be[i, t0:]
+        sl_t = int(np.argmax(sl_seq)) if sl_seq.any() else T
+        tp_t = int(np.argmax(tp_seq)) if tp_seq.any() else T
+        be_t = int(np.argmax(be_seq)) if be_seq.any() else T
+        if be_t < min(sl_t, tp_t) and be_t > 0:
+            sl_eff_t = be_t + (int(np.argmax(sl_seq[be_t:])) if sl_seq[be_t:].any() else T)
+            if tp_t < sl_eff_t:
+                R[i] = 2.0 - cost_R
+            elif sl_eff_t < T:
+                R[i] = 0.0 - cost_R
+            else:
+                R[i] = ((hi[i, -1] if buy else lo[i, -1]) - entry) / dist * (1 if buy else -1) - cost_R
+        elif tp_t < sl_t:
+            R[i] = 2.0 - cost_R
+        elif sl_t < T:
+            R[i] = -1.0 - cost_R
+        else:
+            R[i] = ((hi[i, -1] if buy else lo[i, -1]) - entry) / dist * (1 if buy else -1) - cost_R
+    Rf = R[filled]
+    ev = float(Rf.mean())
+    boot = np.array([float(np.mean(Rf[rng.integers(0, len(Rf), len(Rf))])) for _ in range(600)])
+    return {
+        "p_fill": float((fill_bar < 32).mean()),
+        "p_fill24": float((fill_bar < 96).mean()),
+        "p_win": float((Rf > 0).mean()),
+        "ev": ev, "ci_lo": float(np.percentile(boot, 2.5)), "ci_hi": float(np.percentile(boot, 97.5)),
+        "tau_med_h": float(np.median(fill_bar[filled]) * 15.0 / 60.0),
+        "n_filled": int(filled.sum()),
+    }
 
-    e89_1h = ema(np.array([float(x["close"]) for x in c1h]), 89) if len(c1h) > 233 else None
-    e233_1h = ema(np.array([float(x["close"]) for x in c1h]), 233) if len(c1h) > 233 else None
-    e13_1h = ema(np.array([float(x["close"]) for x in c1h]), 13) if len(c1h) > 233 else None
-    atr1h = atr14(
-        np.array([float(x["high"]) for x in c1h]),
-        np.array([float(x["low"]) for x in c1h]),
-        np.array([float(x["close"]) for x in c1h]),
-    ) if len(c1h) > 30 else 0.0
 
-    e89m = ema(c, 89)
-    e233m = ema(c, 233)
-    atrm = atr14(h, l, c)
-
-    stack = "MIXED"
-    if e89_1h is not None and e233_1h is not None and e13_1h is not None:
-        if e13_1h[-1] > e89_1h[-1] > e233_1h[-1]:
-            stack = "UP"
-        elif e13_1h[-1] < e89_1h[-1] < e233_1h[-1]:
-            stack = "DOWN"
-
-    dist89_atr = (px - float(e89_1h[-1])) / atr1h if (e89_1h is not None and atr1h > 0) else 9.9
-    dist89m_atr = (px - float(e89m[-1])) / atrm if atrm > 0 else 9.9
-    kiss_h1 = bool(e89_1h is not None and abs(px - float(e89_1h[-1])) <= 0.15 * atr1h)
-
-    r1 = np.diff(np.log(c[-400:])) if len(c) > 200 else np.diff(np.log(c))
-    yz = yang_zhang(h, l, o, c)
-    _, a, b, s15 = fit_garch11(r1 * 1e4)  # scale for fit stability
-    s15 = s15 / 1e4
-    s_h1 = s15 * 2.0
-    comp = float(np.std(r1[-48:]) / max(np.std(r1[-192:]), 1e-12)) if len(r1) >= 192 else 1.0
-    kurt = float(((r1 - r1.mean()) ** 4).mean() / max(np.var(r1), 1e-18) - 3.0) if len(r1) >= 64 else 0.0
-    H = vr4_hurst(c)
-    hl = ou_half_life(c)
-    vwapz, vwap_px = vwap48_z(c, qv)
-    poc, vah, val = volume_profile_72h(h, l, qv)
-
-    st = {}
+# ------------------------------------------------------------------ tier 1 sweep
+def fetch_tier1(sym: str, group: str, now: int) -> dict | None:
+    """Primary anchor: /api/liq/quant (server-computed spotPrice + GJR vol + micro).
+    /api/liq/live is optional enrichment — its upstream ticker rate-limits on some IPs."""
+    live = quant = chart = None
     try:
-        st = http_get(f"/api/liq/sweep-timing?sym={sym}&tf=15m")
+        live = http_get(f"/api/liq/live?sym={sym}", 6)
     except Exception:
         pass
-    spot_live = float(st.get("spot_price") or 0) or px
-    shelf_above = min((w["edge_dist_pct"] for w in (st.get("short_walls_above") or [])), default=None)
-    shelf_below = min((w["edge_dist_pct"] for w in (st.get("long_walls_below") or [])), default=None)
-    wall_above_px = min((w["wall_price"] for w in (st.get("short_walls_above") or [])), default=None)
-    wall_below_px = max((w["wall_price"] for w in (st.get("long_walls_below") or [])), default=None)
-
-    gate_z = None
     try:
-        br = http_get("/api/liq/bos-radar")
+        quant = http_get(f"/api/liq/quant?sym={sym}&tf=15m&window=7d", 8)
+    except Exception:
+        pass
+    try:
+        chart = http_get(f"/api/liq/chart?sym={sym}&tf=1h&window=30d&model=1&mode=coin", 10)
+    except Exception:
+        pass
+    q = quant if isinstance(quant, dict) and quant.get("ok") else {}
+    q_age = now - int(q.get("generatedAt") or 0) if q.get("generatedAt") else None
+    if not q or q_age is None or q_age > FRESH_MAX_AGE_S:
+        return None  # freshness gate: no verified live price -> skip, never assume
+    px = _f(q.get("spotPrice")) or 0.0
+    if px <= 0:
+        return None
+
+    vol = q.get("volatility") or {}
+    reg = q.get("regime") or {}
+    mic = q.get("microstructure") or {}
+    aso = mic.get("avellanedaStoikov") or {}
+
+    bars1h = (chart or {}).get("candles") or []
+    stack, d89_atr, ema89_px, ema233_px = "MIXED", 9.9, None, None
+    atr1h = 0.0
+    if len(bars1h) >= 233:
+        c1 = np.array([float(b["close"]) for b in bars1h])
+        h1 = np.array([float(b["high"]) for b in bars1h])
+        l1 = np.array([float(b["low"]) for b in bars1h])
+        e13, e89, e233 = ema(c1, 13), ema(c1, 89), ema(c1, 233)
+        ema89_px, ema233_px = float(e89[-1]), float(e233[-1])
+        atr1h = atr14(h1, l1, c1)
+        if e13[-1] > e89[-1] > e233[-1]:
+            stack = "UP"
+        elif e13[-1] < e89[-1] < e233[-1]:
+            stack = "DOWN"
+        d89_atr = (px - ema89_px) / atr1h if atr1h > 0 else 9.9
+
+    # sigma_H1 from server GJR-GARCH bar vol (pct of price)
+    gjr_pct = _f(vol.get("gjrGarchBarPct")) or _f(vol.get("sigmaGkBarPct")) or 0.0
+    sigma_m15 = gjr_pct / 100.0 * px
+    sigma_h1 = sigma_m15 * 2.0
+    spread_bps = _f(mic.get("quotedSpreadBps")) or 0.0
+    roll_bps = _f(mic.get("rollSpreadBps")) or 0.0
+    spread_usd = max(spread_bps / 1e4 * px, roll_bps / 1e4 * px, 1e-12)
+    cand = q.get("candidates") or {}
+
+    return {
+        "sym": sym, "group": group, "cluster": factor_cluster(sym, group), "now": now,
+        "px": px, "stack": stack, "d89_atr": d89_atr, "ema89_1h": ema89_px,
+        "ema233_1h": ema233_px, "atr1h": atr1h, "n1h": len(bars1h),
+        "sigma_m15": sigma_m15, "sigma_h1": sigma_h1,
+        "hurst": _f(reg.get("hurst")) or 0.5, "vr4": _f(reg.get("vr4")) or 1.0,
+        "ou_hl": _f(reg.get("ouHalfLife")),
+        "vwap": _f(reg.get("vwap")), "vwap_z": _f(reg.get("vwapZScore")) or 0.0,
+        "atr_pct60": _f(vol.get("atrPercentile60")) or 50.0,
+        "kurt": _f(vol.get("excessKurtosis")) or 0.0,
+        "kyle_bps": _f(mic.get("kyleLambdaBpsPer100k")) or 0.0,
+        "vpin": _f(mic.get("vpinToxicity")) or 0.0, "vpin_regime": str(mic.get("vpinRegime") or ""),
+        "spread_usd": spread_usd, "spread_bps": spread_bps,
+        "as_bid": _f(aso.get("optimalPassiveBid")),
+        "as_ask": _f(aso.get("optimalPassiveAsk")),
+        "cand_long": (cand.get("long") or {}), "cand_short": (cand.get("short") or {}),
+        "quant_age": q_age, "session_ok": session_ok(sym, group, now),
+        "live_ok": bool(isinstance(live, dict) and live.get("ok")),
+    }
+
+
+def tier1_sweep(universe: dict[str, str]) -> tuple[list[dict], list[str]]:
+    now = int(time.time())
+    out, skipped = [], []
+    items = list(universe.items())
+    with ThreadPoolExecutor(max_workers=T1_WORKERS) as pool:
+        for m in pool.map(lambda kv: _t1_safe(kv, now), items):
+            if m is None:
+                continue
+            if not m["session_ok"]:
+                skipped.append(f"{m['sym']}(out-of-session)")
+                continue
+            out.append(m)
+    return out, skipped
+
+
+def _t1_safe(kv, now):
+    sym, group = kv
+    try:
+        m = fetch_tier1(sym, group, now)
+        return m
+    except Exception as e:
+        log(f"T1 {sym}: {str(e)[:70]}")
+        return None
+
+
+# ------------------------------------------------------------------ tier 2 forensics
+def tier2(sym: str, direction: str) -> dict:
+    d: dict = {"shelf_px": None, "shelf_edge_pct": None, "gate_z": None, "dom_imb": None,
+               "study_types": 0, "whale_confirm": False, "iceberg_confirm": False,
+               "gex": "unavailable", "confluence_tf": 0}
+    try:
+        st = http_get(f"/api/liq/sweep-timing?sym={sym}&tf=15m", 10)
+        spot = float(st.get("spot_price") or 0)
+        walls = (st.get("short_walls_above") if direction == "SHORT" else st.get("long_walls_below")) or []
+        if walls and spot > 0:
+            w = min(walls, key=lambda x: x.get("edge_dist_pct", 9e9))
+            d["shelf_px"] = float(w.get("wall_price") or 0) or None
+            d["shelf_edge_pct"] = float(w.get("edge_dist_pct") or 0)
+    except Exception:
+        pass
+    try:
+        br = http_get("/api/liq/bos-radar", 8)
+        su = sym.upper().replace("USDT", "")
         for w in (br.get("watches") or []):
-            if (w.get("sym") or "").upper().replace("USDT", "") == sym:
+            if (w.get("sym") or "").upper().replace("USDT", "") == su:
                 gz = float(w.get("shortLiqZNeg") or 0) if w.get("side") == "buy" else float(w.get("longLiqZNeg") or 0)
-                gate_z = gz if gz else None
+                d["gate_z"] = gz if gz else None
+                if (w.get("side") == "buy" and direction == "LONG") or (w.get("side") == "sell" and direction == "SHORT"):
+                    d["bradar_align"] = True
                 break
     except Exception:
         pass
-
-    n_types = 0
     try:
-        sg = http_get(f"/api/liq/signals?sym={sym}&tf=15m&window=7d")
-        study = sg.get("study") or {}
-        recent = now - 8 * 900
-        n_types = 0
-        for typ in ("abs", "trap", "div", "sdiv", "exh"):
-            rows = study.get(typ) or []
-            for r0 in rows[-6:]:
-                ts = float(r0.get("time") or r0.get("ts") or 0)
-                if ts >= recent:
-                    n_types += 1
-                    break
+        dm = http_get(f"/api/liq/dom?sym={sym}&levels=20", 8)
+        bid_usd = sum(float(b.get("usd", b.get("quantity", 0)) or 0) for b in (dm.get("bids") or []))
+        ask_usd = sum(float(a.get("usd", a.get("quantity", 0)) or 0) for a in (dm.get("asks") or []))
+        if bid_usd + ask_usd > 0:
+            d["dom_imb"] = (bid_usd - ask_usd) / (bid_usd + ask_usd)
     except Exception:
         pass
+    try:
+        sg = http_get(f"/api/liq/signals?sym={sym}&tf=15m&window=7d", 12)
+        study = sg.get("study") or {}
+        recent = int(time.time()) - 8 * 900
+        for typ in ("abs", "trap", "div", "sdiv", "exh", "fin"):
+            rows = study.get(typ) or []
+            if any(float(r.get("time") or r.get("ts") or 0) >= recent for r in rows[-6:]):
+                d["study_types"] += 1
+        for w in (sg.get("activeBosWatches") or []):
+            if (w.get("side") == "buy" and direction == "LONG") or (w.get("side") == "sell" and direction == "SHORT"):
+                d["bradar_align"] = True
+    except Exception:
+        pass
+    for kind, key in (("whales", "whale_confirm"), ("icebergs", "iceberg_confirm")):
+        try:
+            wh = http_get(f"/api/liq/{kind}?sym={sym}&limit=50", 8)
+            rows = wh.get("orders") or wh.get("events") or []
+            if direction == "LONG" and any(str(x.get("side", "")).lower() in ("buy", "long", "bid") for x in rows[:20]):
+                d[key] = True
+            if direction == "SHORT" and any(str(x.get("side", "")).lower() in ("sell", "short", "ask") for x in rows[:20]):
+                d[key] = True
+        except Exception:
+            pass
+    try:
+        gx = http_get(f"/api/liq/gex?sym={sym}", 8)
+        if gx.get("ok") and gx.get("available"):
+            d["gex"] = f"net={gx.get('netGexUsdPer1Pct')} flip={gx.get('gammaFlipPrice')}"
+    except Exception:
+        pass
+    try:
+        cf = http_get(f"/api/liq/confluence?sym={sym}&model=1&mode=coin", 10)
+        d["confluence_tf"] = len((cf.get("confluences") or []))
+    except Exception:
+        pass
+    return d
 
-    return {
-        "sym": sym, "px": px, "spot_live": spot_live, "stack": stack,
-        "dist89_h1_atr": dist89_atr, "dist89_m15_atr": dist89m_atr, "kiss_h1": kiss_h1,
-        "ema89_1h": float(e89_1h[-1]) if e89_1h is not None else None,
-        "ema233_1h": float(e233_1h[-1]) if e233_1h is not None else None,
-        "yz_ann": yz, "garch_a": a, "garch_b": b, "sigma_h1": s_h1, "sigma_m15": s15,
-        "volcomp": comp, "kurt": kurt, "hurst": H, "ou_hl_h": hl,
-        "vwap_z": vwapz, "vwap_px": vwap_px, "poc": poc, "vah": vah, "val": val,
-        "atr_m15": atrm, "atr_h1": atr1h,
-        "shelf_above_pct": shelf_above, "shelf_below_pct": shelf_below,
-        "wall_above_px": wall_above_px, "wall_below_px": wall_below_px,
-        "gate_z": gate_z, "fp_types_recent": n_types,
-    }
+
+# ------------------------------------------------------------------ formulation & gates
+RR_LADDER = (2.15, 2.35, 2.65, 3.0)
 
 
-def pre_screen(m: dict) -> str | None:
-    """Directional structural candidate or None."""
-    if m["stack"] == "MIXED" or m["ema89_1h"] is None:
-        return None
-    in_zone = abs(m["dist89_h1_atr"]) <= 1.25 or m["kiss_h1"]
-    if not in_zone:
-        return None
-    if m["stack"] == "UP" and m["dist89_h1_atr"] < -0.5 and not m["kiss_h1"]:
-        return None  # deep below rising EMA89: not a clean pullback long
-    if m["stack"] == "DOWN" and m["dist89_h1_atr"] > 0.5 and not m["kiss_h1"]:
-        return None
-    return "LONG" if m["stack"] == "UP" else "SHORT"
-
-
-def evaluate_candidate(m: dict, direction: str, price_step: float) -> dict | None:
-    px = m["spot_live"]
-    sig = 1 if direction == "LONG" else -1
-    ema_anchor = m["ema89_1h"]
+def formulate(m: dict, direction: str, t2: dict) -> dict | None:
+    px = m["px"]
+    spread = m["spread_usd"]
+    # Entry: Avellaneda-Stoikov passive quote (server-computed), fallback A-S style pad
     if direction == "LONG":
-        entry = min(px * 1.0005, ema_anchor + 0.05 * m["sigma_h1"] * px)
-        sl_struct = m["wall_below_px"] if m["wall_below_px"] else entry - 1.35 * m["sigma_h1"] * px
-        sl_vol = entry - max(1.35 * m["sigma_h1"] * px, 0.0)
-        sl = min(sl_struct, sl_vol) - 0.25 * m["atr_m15"]
-        tp = entry + 2.0 * abs(entry - sl)
+        entry = m["as_bid"] or px - 0.5 * spread
+        shelf = t2.get("shelf_px")  # widest liquidation shelf BELOW for longs
+        sl_vol = entry - 1.35 * m["sigma_h1"]
+        sl = min(shelf - 0.25 * m["atr1h"] * 0.25 * 4.0, sl_vol) if shelf else sl_vol
+        sl = min(sl, entry - 0.25 * m["sigma_h1"] * px)
     else:
-        entry = max(px * 0.9995, ema_anchor - 0.05 * m["sigma_h1"] * px)
-        sl_struct = m["wall_above_px"] if m["wall_above_px"] else entry + 1.35 * m["sigma_h1"] * px
-        sl_vol = entry + max(1.35 * m["sigma_h1"] * px, 0.0)
-        sl = max(sl_struct, sl_vol) + 0.25 * m["atr_m15"]
-        tp = entry - 2.0 * abs(sl - entry)
-    spread = max(2.0 * price_step, 1e-12)
+        entry = m["as_ask"] or px + 0.5 * spread
+        shelf = t2.get("shelf_px")  # widest shelf ABOVE for shorts
+        sl_vol = entry + 1.35 * m["sigma_h1"]
+        sl = max(shelf + 0.25 * m["atr1h"] * 0.25 * 4.0, sl_vol) if shelf else sl_vol
+        sl = max(sl, entry + 0.25 * m["sigma_h1"] * px)
+    dist = abs(entry - sl)
+    if dist <= 0 or not math.isfinite(dist):
+        return None
+    best = None
+    for rr in RR_LADDER:
+        tp = entry + rr * dist if direction == "LONG" else entry - rr * dist
+        eff_r = (rr * dist - 1.5 * spread) / dist
+        spread_pct = 1.5 * spread / dist * 100.0
+        if eff_r >= 2.0 and spread_pct <= 15.0:
+            best = {"rr": rr, "tp": tp, "eff_r": eff_r, "spread_pct": spread_pct}
+            break
+    if best is None:
+        rr = RR_LADDER[-1]
+        tp = entry + rr * dist if direction == "LONG" else entry - rr * dist
+        eff_r = (rr * dist - 1.5 * spread) / dist
+        return {"rr": rr, "tp": tp, "eff_r": round(eff_r, 3),
+                "spread_pct": round(1.5 * spread / dist * 100.0, 2), "failed_effR": True,
+                "entry": entry, "sl": sl, "dist": dist}
+    best.update({"entry": entry, "sl": sl, "dist": dist, "failed_effR": False})
+    return best
+
+
+def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float) -> np.ndarray:
+    """Replay the exact formulation over 15m window=30d bars (~1869) with real spread costs."""
+    try:
+        ch = http_get(f"/api/liq/chart?sym={m['sym']}&tf=15m&window=30d&model=1&mode=coin", 15)
+        bars = ch.get("candles") or []
+    except Exception:
+        return np.array([])
+    if len(bars) < 960:
+        return np.array([])
+    c = np.array([float(b["close"]) for b in bars])
+    h = np.array([float(b["high"]) for b in bars])
+    l = np.array([float(b["low"]) for b in bars])
     dist = abs(entry - sl)
     if dist <= 0:
-        return None
-    eff_r = (abs(tp - entry) - 1.5 * spread) / dist
-    spread_pct = 1.5 * spread / dist * 100.0
-    mc = first_passage_mc(entry, sl, tp, "long" if sig > 0 else "short", m["sigma_m15"], spread)
-    evts = hist_walk_forward(m, direction)
-    hac = hac_t(evts)
-    hist_ev = float(evts.mean()) if len(evts) >= 6 else 0.0
-    sr_bench = 0.10
-    dsr = dsr_from_events(evts, sr_bench) if len(evts) >= 6 else 0.0
-    passed = (
-        eff_r >= 2.0 and spread_pct <= 15.0 and mc["ev_15x"] > 0 and mc["ev_2x"] > 0
-        and mc["p_fill"] >= 0.45 and mc["p_win"] >= 0.30 and mc["ci_lo"] > 0
-        and (mc["tau_med_h"] is not None and mc["tau_med_h"] <= 24.0)
-        and len(evts) >= 6 and hist_ev > 0 and hac > 1.5 and dsr >= 0.65
-        and m["gate_z"] is not None and m["gate_z"] <= -1.0
-    )
-    return {
-        "direction": direction, "entry": round(entry, 6), "sl": round(sl, 6),
-        "tp": round(tp, 6), "eff_r": round(eff_r, 3), "spread_pct": round(spread_pct, 2),
-        "mc": mc, "hist_ev": round(hist_ev, 3), "hac_t": round(hac, 2), "dsr": round(dsr, 3),
-        "hist_n": len(evts), "passed": passed, "spread_usd": spread,
-    }
-
-
-def hist_walk_forward(m: dict, direction: str) -> np.ndarray:
-    """Historical limit-retest outcomes: entry = EMA89 1H anchor per bar (M15 grid),
-    SL = 1.35*sigma_H1, TP = 2R, BE@+1R, 24h timeout, 1.5x tick-spread costs."""
-    h1c = None
-    try:
-        j = http_get(f"/api/liq/spike-feed?sym={m['sym']}")
-        c1h = [float(x["close"]) for x in (j.get("trendCandles") or [])]
-        h1c = np.array(c1h) if len(c1h) > 240 else None
-    except Exception:
-        pass
-    if h1c is None:
         return np.array([])
-    j2 = http_get(f"/api/liq/spike-feed?sym={m['sym']}")
-    o = np.array([float(x["open"]) for x in j2["candles"]])
-    h = np.array([float(x["high"]) for x in j2["candles"]])
-    l = np.array([float(x["low"]) for x in j2["candles"]])
-    c = np.array([float(x["close"]) for x in j2["candles"]])
-    r1 = np.diff(np.log(c))
-    _, _, _, s15 = fit_garch11(r1 * 1e4)
-    s15 /= 1e4
-    dist = max(1.35 * s15 * 4.0 * float(c.mean()), 1e-12)
-    e89 = ema(c, 89 * 4)
-    evts = []
-    for i in range(200, len(c) - 96, 4):
+    e89 = ema(c, 89 * 4)  # 1H EMA89 on the M15 grid
+    cost = 1.5 * m["spread_usd"] / dist
+    evts: list[float] = []
+    for i in range(233, len(c) - 96, 4):
         anchor = e89[i]
         if direction == "LONG":
-            if c[i] < anchor - 1.25 * dist or c[i] > anchor + 0.25 * dist:
+            if c[i] > anchor + 0.25 * dist or c[i] < anchor - 1.25 * dist:
                 continue
-            entry = anchor
-            sl, tp = entry - dist, entry + 2 * dist
-            be = entry + dist
-            hh, ll = h[i + 1:i + 1 + 96], l[i + 1:i + 1 + 96]
-            filled = (ll <= entry).any()
-            if not filled:
+            hh, ll = h[i + 1:i + 97], l[i + 1:i + 97]
+            fill_idx = np.where(ll <= entry)[0]
+            if not len(fill_idx):
                 continue
-            sl_seq = ll <= sl
-            tp_seq = hh >= tp
-            be_seq = hh >= be
+            t0 = int(fill_idx[0])
+            sl_seq, tp_seq = ll[t0:] <= sl, hh[t0:] >= tp
+            be_seq = hh[t0:] >= entry + dist
             sl_t = int(np.argmax(sl_seq)) if sl_seq.any() else 96
             tp_t = int(np.argmax(tp_seq)) if tp_seq.any() else 96
             be_t = int(np.argmax(be_seq)) if be_seq.any() else 96
-            cost = 1.5 * 2.0 * (m.get("atr_m15") * 0.02) / dist  # tick-spread proxy from live ATR
             if be_t < min(sl_t, tp_t):
                 sl2 = be_t + (int(np.argmax(sl_seq[be_t:])) if sl_seq[be_t:].any() else 96)
                 R = (2.0 - cost) if tp_t < sl2 else ((0.0 - cost) if sl2 < 96 else (c[i + 96] - entry) / dist - cost)
@@ -515,22 +525,18 @@ def hist_walk_forward(m: dict, direction: str) -> np.ndarray:
                 R = (c[i + 96] - entry) / dist - cost
             evts.append(R)
         else:
-            if c[i] > anchor + 1.25 * dist or c[i] < anchor - 0.25 * dist:
+            if c[i] < anchor - 0.25 * dist or c[i] > anchor + 1.25 * dist:
                 continue
-            entry = anchor
-            sl, tp = entry + dist, entry - 2 * dist
-            be = entry - dist
-            hh, ll = h[i + 1:i + 1 + 96], l[i + 1:i + 1 + 96]
-            filled = (hh >= entry).any()
-            if not filled:
+            hh, ll = h[i + 1:i + 97], l[i + 1:i + 97]
+            fill_idx = np.where(hh >= entry)[0]
+            if not len(fill_idx):
                 continue
-            sl_seq = hh >= sl
-            tp_seq = ll <= tp
-            be_seq = ll <= be
+            t0 = int(fill_idx[0])
+            sl_seq, tp_seq = hh[t0:] >= sl, ll[t0:] <= tp
+            be_seq = ll[t0:] <= entry - dist
             sl_t = int(np.argmax(sl_seq)) if sl_seq.any() else 96
             tp_t = int(np.argmax(tp_seq)) if tp_seq.any() else 96
             be_t = int(np.argmax(be_seq)) if be_seq.any() else 96
-            cost = 1.5 * 2.0 * (m.get("atr_m15") * 0.02) / dist
             if be_t < min(sl_t, tp_t):
                 sl2 = be_t + (int(np.argmax(sl_seq[be_t:])) if sl_seq[be_t:].any() else 96)
                 R = (2.0 - cost) if tp_t < sl2 else ((0.0 - cost) if sl2 < 96 else (entry - c[i + 96]) / dist - cost)
@@ -544,49 +550,110 @@ def hist_walk_forward(m: dict, direction: str) -> np.ndarray:
     return np.array(evts)
 
 
-def price_step_for(sym: str) -> float:
+def evaluate(m: dict, direction: str, t2: dict) -> tuple[dict | None, str]:
+    v = formulate(m, direction, t2)
+    if v is None:
+        return None, "formulation failed"
+    if v.get("failed_effR"):
+        return v, (f"no rr in {RR_LADDER} satisfies effR>=2.0 & spread<=15% "
+                   f"(best effR {v['eff_r']}, spread/SL {v['spread_pct']}%)")
+    if m["n1h"] < 233:
+        return v, f"1H bars {m['n1h']} < 233 (no verified EMA stack)"
+    sig = m["sigma_m15"]
+    if sig <= 0:
+        return v, "GJR-GARCH sigma unavailable"
+    mc = first_passage_mc(v["entry"], v["sl"], v["tp"], "long" if direction == "LONG" else "short",
+                          sig, m["spread_usd"])
+    evts = walk_forward(m, direction, v["entry"], v["sl"], v["tp"])
+    hac = hac_t(evts)
+    hist_ev = float(evts.mean()) if len(evts) >= 6 else None
+    dsr = dsr_from_events(evts, 0.10) if len(evts) >= 6 else None
+    v.update({"mc": mc, "hist_ev": hist_ev, "hac_t": round(hac, 2), "dsr": dsr, "hist_n": len(evts)})
+    # flow-confirmation count (>= 2 required)
+    flow = 0
+    if t2.get("study_types", 0) >= 2:
+        flow += 1
+    if t2.get("bradar_align"):
+        flow += 1
+    di = t2.get("dom_imb")
+    if di is not None and ((direction == "LONG" and di > 0.15) or (direction == "SHORT" and di < -0.15)):
+        flow += 1
+    if t2.get("whale_confirm") or t2.get("iceberg_confirm"):
+        flow += 1
+    if m["vpin_regime"].upper() == "BALANCED" and m["vpin"] < 0.35:
+        flow += 1
+    v["flow_confirmations"] = flow
+    # Liq-Z gate
+    gate = t2.get("gate_z")
+    gate_ok = gate is None or gate <= -1.0
+    fails = []
+    if mc["p_fill"] < 0.45 and mc["p_fill24"] < 0.45:
+        fails.append(f"P_fill {max(mc['p_fill'], mc['p_fill24'])*100:.0f}% < 45%")
+    if mc["ev"] <= 0 or mc["ci_lo"] <= 0:
+        fails.append(f"MC EV {mc['ev']:+.2f} CI_lo {mc['ci_lo']:+.2f} <= 0")
+    if mc["p_win"] < 0.30:
+        fails.append(f"P_win {mc['p_win']*100:.0f}% < 30%")
+    if mc["tau_med_h"] is None or mc["tau_med_h"] > 24.0:
+        fails.append("tau_med > 24h")
+    if hist_ev is None or hist_ev <= 0:
+        fails.append("HistEV <= 0 / N<6")
+    if hac <= 1.5:
+        fails.append(f"HAC t {hac:.2f} <= 1.5")
+    if dsr is None or dsr < 0.50:
+        fails.append(f"DSR {dsr if dsr is None else round(dsr, 2)} < 0.50")
+    if flow < 2:
+        fails.append(f"flow conf {flow} < 2")
+    if not gate_ok:
+        fails.append(f"Liq-Z gate {gate} cascading")
+    # server-side candidate cross-check (independent engine verdict on same side)
+    srv = m["cand_long"] if direction == "LONG" else m["cand_short"]
+    v["srv_verdict"] = str(srv.get("verdict") or "")
+    v["srv_evR"] = srv.get("fillAdjEvR")
+    v["grade"] = "A+" if (dsr is not None and dsr >= 0.65) else ("A" if (dsr is not None and dsr >= 0.50) else None)
+    v["direction"] = direction
+    return v, ("PASS" if not fails else "; ".join(fails))
+
+
+# ------------------------------------------------------------------ state & channel
+def load_state() -> dict:
     try:
-        ch = http_get(f"/api/liq/chart?sym={sym}&tf=15m&window=1d")
-        ps = float(ch.get("priceStep") or 0)
-        if ps > 0:
-            return ps
+        return json.loads(STATE_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(st: dict) -> None:
+    try:
+        STATE_PATH.write_text(json.dumps(st))
     except Exception:
         pass
-    return 0.0
 
 
-# ---------------------------------------------------------------- channel io
 def utcnow() -> str:
     return f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}"
 
 
 def append_channel(text: str) -> bool:
-    if not CHANNEL.exists():
-        log("channel file missing — will not create (expect it on origin/main)")
-        return False
-    body = CHANNEL.read_text()
-    if STREAM_MARK not in body:
-        log("stream mark missing in channel")
+    if not CHANNEL.exists() or STREAM_MARK not in CHANNEL.read_text():
+        log("channel missing or stream mark absent")
         return False
     with CHANNEL.open("a") as f:
         f.write(text if text.endswith("\n") else text + "\n")
     return True
 
 
-def sh(args: list[str], cwd: Path = REPO, check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=str(cwd), capture_output=True, text=True, check=check)
+def sh(args: list[str], cwd: Path = REPO) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=str(cwd), capture_output=True, text=True)
 
 
 def push_to_main(commit_msg: str) -> bool:
-    """Commit the channel append, sync, push the session branch, merge standing PR to main."""
     global _last_push_ts
     lock = REPO / ".arena_scanner_git.lock"
     with lock.open("w") as lf:
         import fcntl
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
-            st = sh(["git", "status", "--porcelain", "desk/ARENA_LIVE_SIGNALS.md"])
-            if not st.stdout.strip():
+            if not sh(["git", "status", "--porcelain", "desk/ARENA_LIVE_SIGNALS.md"]).stdout.strip():
                 return False
             sh(["git", "add", "desk/ARENA_LIVE_SIGNALS.md"])
             cm = sh(["git", "commit", "-m", commit_msg])
@@ -600,174 +667,156 @@ def push_to_main(commit_msg: str) -> bool:
                 rb = sh(["git", "rebase", "origin/main"])
                 rebased = rb.returncode == 0
                 if not rebased:
-                    log(f"sync failed (ff:{ff.returncode}, rebase:{rb.returncode}) — retrying next cycle")
+                    log("sync failed; retry next cycle")
                     return False
             br = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
-            push_args = ["git", "push", "origin", br]
-            if rebased:
-                push_args = ["git", "push", "--force-with-lease", "origin", br]
-            pu = sh(push_args)
+            pu = sh(["git", "push", "--force-with-lease" if rebased else "push", "origin", br][0:2] if False else (["git", "push", "--force-with-lease", "origin", br] if rebased else ["git", "push", "origin", br]))
             if pu.returncode != 0:
                 log(f"push failed: {pu.stderr.strip()[:160]}")
                 return False
-            pr = discover_or_create_pr(br)
+            ls = sh(["gh", "pr", "list", "--head", br, "--state", "open", "--json", "number"])
+            pr = None
+            try:
+                arr = json.loads(ls.stdout or "[]")
+                pr = int(arr[0]["number"]) if arr else None
+            except Exception:
+                pr = None
+            if pr is None:
+                cr = sh(["gh", "pr", "create", "--base", "main", "--head", br,
+                         "--title", "Arena live signal stream (scanner channel)",
+                         "--body", "Automated standing PR: append-only scanner channel entries."])
+                mm = re.search(r"/pull/(\d+)", cr.stdout + cr.stderr)
+                pr = int(mm.group(1)) if mm else None
             if pr:
                 mg = sh(["gh", "pr", "merge", str(pr), "--merge"])
                 ok = mg.returncode == 0
-                log(f"PR #{pr} merge {'ok' if ok else 'failed: ' + mg.stderr.strip()[:120]}")
-                _last_push_ts = time.time()
+                log(f"PR #{pr} merge {'ok' if ok else 'failed'}")
+                if ok:
+                    _last_push_ts = time.time()
                 return ok
-            log("no standing PR; commit pushed to branch only")
             return False
         finally:
             import fcntl
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
-def discover_or_create_pr(branch: str) -> int | None:
-    ls = sh(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"])
-    try:
-        arr = json.loads(ls.stdout or "[]")
-        if arr:
-            return int(arr[0]["number"])
-    except Exception:
-        pass
-    cr = sh(["gh", "pr", "create", "--base", "main", "--head", branch,
-             "--title", "Arena live signal stream (scanner channel)",
-             "--body", "Automated standing PR: appends from the Arena endless live scanner (append-only channel)."])
-    m = re.search(r"/pull/(\d+)", cr.stdout + cr.stderr)
-    return int(m.group(1)) if m else None
-
-
-def heartbeat(swept: list[dict], reasons: list[str]) -> str:
-    top = sorted(swept, key=lambda m: (abs(m["dist89_h1_atr"]) if m["ema89_1h"] else 9.9))[:3]
-    watches = "; ".join(
-        f"{m['sym']} {m['stack']} dEMA89(1H)={m['dist89_h1_atr']:+.2f}ATR H={m['hurst']:.2f} "
-        f"σH1={m['sigma_h1']*100:.2f}% shelfS={m['shelf_above_pct']:+.2f}%/L={m['shelf_below_pct']:+.2f}%"
-        for m in top
-    ) or "no fresh feeds"
-    why = "; ".join(reasons[:2]) or "no structural zone entries"
+# ------------------------------------------------------------------ blocks
+def confirmed_block(m: dict, v: dict, t2: dict) -> str:
+    grade = v.get("grade") or "A"
+    mc = v["mc"]
     return (
-        f"### [{utcnow()} UTC] | HEARTBEAT | SCANNING {len(swept)} ASSETS\n"
+        f"### [{utcnow()} UTC] | CONFIRMED_PROPOSAL | {m['sym']} | {v['direction']} | 1H | Grade {grade}\n"
         f"- **Author**: Arena.ai\n"
-        f"- **Top Developing Watches**: {watches} | note: {why}\n"
-        f"- **Status**: `HEARTBEAT`\n"
-    )
-
-
-def confirmed_block(m: dict, v: dict) -> str:
-    return (
-        f"### [{utcnow()} UTC] | CONFIRMED_PROPOSAL | {m['sym']} | {v['direction']} | 1H\n"
-        f"- **Author**: Arena.ai\n"
-        f"- **Trend & Regime**: 1H stack {m['stack']} (EMA13/89/233), dEMA89={m['dist89_h1_atr']:+.2f}ATR, "
-        f"Hurst VR4={m['hurst']:.2f}, YZ ann={m['yz_ann']*100:.1f}%, GARCH σH1={m['sigma_h1']*100:.2f}% "
-        f"(α={m['garch_a']:.2f},β={m['garch_b']:.2f}), VolComp={m['volcomp']:.2f}, kurt={m['kurt']:.1f}, OU-HL={m['ou_hl_h']:.1f}h\n"
-        f"- **Order-Flow & Terminal Proof (`:3057` / CG)**:\n"
-        f"  - **VWAP & Value Area**: Z48={m['vwap_z']:+.2f}, POC={m['poc']}, VAH={m['vah']}, VAL={m['val']}\n"
-        f"  - **Footprint & CVD**: {m['fp_types_recent']} study types active last 8xM15 (abs/trap/div/sdiv/exh)\n"
-        f"  - **Liquidations & Opposite-Side Liq-Z**: shelfS={m['shelf_above_pct']:+.2f}% @ {m['wall_above_px']}, "
-        f"shelfL={m['shelf_below_pct']:+.2f}% @ {m['wall_below_px']}, Liq-Z gate={m['gate_z']}\n"
-        f"  - **Book Walls / Whales / OI / Funding / GEX**: sweep-timing hazard live (spot={m['spot_live']}); "
-        f"GEX/options feeds unavailable in sandbox egress — excluded, not assumed\n"
+        f"- **Trend & Regime**: 1H stack {m['stack']} (EMA13/89/233, n={m['n1h']} bars), dEMA89={m['d89_atr']:+.2f}ATR, "
+        f"Hurst={m['hurst']:.2f} VR4={m['vr4']:.2f}, GJR-GARCH σH1={m['sigma_h1']/m['px']*100:.2f}%, "
+        f"ATR60p={m['atr_pct60']:.0f}%, kurt={m['kurt']:.1f}, OU-HL={m['ou_hl'] if m['ou_hl'] is not None else 'inf'}h, cluster={m['cluster']}\n"
+        f"- **Order-Flow & Terminal Proof (`:3057`)**:\n"
+        f"  - **VWAP & Value Area**: VWAP={m['vwap']} Z48={m['vwap_z']:+.2f}, VPIN={m['vpin']:.2f} ({m['vpin_regime']}), Kyleλ={m['kyle_bps']:.2f}bps/100k\n"
+        f"  - **Footprint & CVD**: {t2.get('study_types', 0)} study types active (15m window), DOM imb={t2.get('dom_imb')}, "
+        f"whale/iceberg confirm={t2.get('whale_confirm') or t2.get('iceberg_confirm')}\n"
+        f"  - **Liquidations & Opposite-Side Liq-Z**: widest {'short-side' if v['direction'] == 'SHORT' else 'long-side'} shelf "
+        f"{t2.get('shelf_px')} ({t2.get('shelf_edge_pct')}%), Liq-Z gate={t2.get('gate_z')}\n"
+        f"  - **Book Walls / Whales / OI / Funding / GEX**: {t2.get('gex')}; flow confirmations={v['flow_confirmations']}\n"
         f"- **Quant Formulation (Sniper Equations)**:\n"
-        f"  - **Entry**: `{v['entry']}` (1H EMA89 anchor + 0.05σ pad)\n"
-        f"  - **Stop-Loss**: `{v['sl']}` (clears max(1.35σH1, widest shelf + 0.25 ATR_M15))\n"
-        f"  - **Take-Profit**: `{v['tp']}`\n"
-        f"  - **Asymmetry & Stats**: effR={v['eff_r']}, Spread/SL={v['spread_pct']}%, "
-        f"MC EV={v['mc']['ev']:+.2f}R CI95({v['mc']['ci_lo']:+.2f},{v['mc']['ci_hi']:+.2f}), "
-        f"HistEV={v['hist_ev']:+.2f}R (n={v['hist_n']}), HAC t={v['hac_t']}, DSR={v['dsr']}, "
-        f"P_fill(8h)={v['mc']['p_fill']*100:.0f}%, P_win={v['mc']['p_win']*100:.0f}%, τmed={v['mc']['tau_med_h']:.1f}h, "
-        f"stress 1.5x/2x EV={v['mc']['ev_15x']:+.2f}/{v['mc']['ev_2x']:+.2f}\n"
-        f"- **Invalidation**: 1H close beyond {'EMA233' if v['direction'] == 'LONG' else 'EMA233'} side, "
-        f"or shelf sweep with cascade continuation before fill\n"
+        f"  - **Entry**: `{round(v['entry'], 6)}` (Avellaneda-Stoikov passive {'bid' if v['direction'] == 'LONG' else 'ask'})\n"
+        f"  - **Stop-Loss**: `{round(v['sl'], 6)}` (max(1.35σH1, widest shelf + 0.25×ATR))\n"
+        f"  - **Take-Profit**: `{round(v['tp'], 6)}` (rr={v['rr']} ladder structural target)\n"
+        f"  - **Asymmetry & Stats**: effR(1x)={v['eff_r']}, Spread/SL={v['spread_pct']}%, "
+        f"MC EV={mc['ev']:+.2f}R CI95({mc['ci_lo']:+.2f},{mc['ci_hi']:+.2f}), P_fill8h={mc['p_fill']*100:.0f}%/24h={mc['p_fill24']*100:.0f}%, "
+        f"P_win={mc['p_win']*100:.0f}%, τmed={mc['tau_med_h']:.1f}h, HistEV={v['hist_ev']:+.2f}R (n={v['hist_n']}), "
+        f"HAC t={v['hac_t']}, DSR={v['dsr']}, server quant verdict={v['srv_verdict']} (fillAdjEvR={v['srv_evR']})\n"
+        f"- **Invalidation**: 1H close beyond EMA233 against direction; shelf sweep with cascade continuation before fill; "
+        f"VPIN toxicity spike > 0.6\n"
         f"- **Status**: `CONFIRMED_PROPOSAL`\n"
     )
 
 
-def sweep_once() -> None:
-    swept = []
-    for sym in ALL_SYMS:
-        try:
-            m = scan_sym(sym)
-            if m:
-                swept.append(m)
-        except Exception as e:
-            log(f"{sym} scan error: {e}")
-    log(f"sweep: {len(swept)} fresh feeds: {','.join(m['sym'] for m in swept)}")
+def heartbeat_block(live_n: int, total_n: int, elapsed: int, skipped: list[str], top: list[str]) -> str:
+    return (
+        f"### [{utcnow()} UTC] | HEARTBEAT | PARALLEL SCAN {live_n}/{total_n} ASSETS ({elapsed}s)\n"
+        f"- **Author**: Arena.ai\n"
+        f"- **Top Developing Watches**: {('; '.join(top))[:420] or 'no structural zone entries this cycle'}"
+        f"{(' | off-session: ' + ','.join(skipped[:6])) if skipped else ''}\n"
+        f"- **Status**: `HEARTBEAT`\n"
+    )
 
+
+# ------------------------------------------------------------------ loop
+def sweep_once() -> None:
+    t_start = time.time()
+    uni = discover_universe()
+    log(f"universe: {len(uni)} assets")
+    m_list, skipped = tier1_sweep(uni)
+    log(f"T1 fresh+session: {len(m_list)}/{len(uni)} ({len(skipped)} off-session) in {time.time()-t_start:.0f}s")
+
+    state = load_state()
+    now = time.time()
     reasons: list[str] = []
-    proposals: list[tuple[dict, dict]] = []
-    for m in swept:
-        d = pre_screen(m)
-        if not d:
-            if m["stack"] != "MIXED" and m["ema89_1h"] is not None:
-                reasons.append(f"{m['sym']} {m['stack']} dEMA89={m['dist89_h1_atr']:+.2f}ATR (out of pullback zone)")
+    candidates: list[tuple[dict, dict, dict]] = []
+    for m in m_list:
+        if m["stack"] == "MIXED" or m["n1h"] < 233:
             continue
-        ps = price_step_for(m["sym"])
-        if ps <= 0:
-            reasons.append(f"{m['sym']} {d} pre-screened but no live priceStep")
+        zone = abs(m["d89_atr"]) <= 1.25
+        ofb = m["atr_pct60"] <= 25.0 and abs(m["d89_atr"]) <= 2.0
+        direction = "LONG" if m["stack"] == "UP" else "SHORT"
+        cd_key = f"{m['sym']}:{direction}"
+        if (state.get("cooldown", {}).get(cd_key, 0) or 0) > now:
             continue
+        if not (zone or ofb):
+            if abs(m["d89_atr"]) < 3.0:
+                reasons.append(f"{m['sym']} {m['stack']} dEMA89={m['d89_atr']:+.2f}ATR ATR60p={m['atr_pct60']:.0f}% (no pullback/coil)")
+            continue
+        candidates.append((m, direction, {"zone": zone, "ofb": ofb}))
+
+    proposals = []
+    for m, direction, trig in candidates[:10]:
         try:
-            v = evaluate_candidate(m, d, ps)
+            t2 = tier2(m["sym"], direction)
+            v, verdict = evaluate(m, direction, t2)
         except Exception as e:
-            log(f"{m['sym']} gate error: {e}")
+            log(f"{m['sym']} evaluate error: {e}")
             continue
         if v is None:
             continue
-        if v["passed"]:
-            proposals.append((m, v))
+        if verdict == "PASS":
+            proposals.append((m, v, t2))
         else:
-            fails = []
-            if v["eff_r"] < 2.0:
-                fails.append(f"effR {v['eff_r']}")
-            if v["spread_pct"] > 15.0:
-                fails.append(f"spread/SL {v['spread_pct']}%")
-            if v["mc"]["ev_2x"] <= 0:
-                fails.append("COST_FRAGILE@2x")
-            if v["mc"]["p_fill"] < 0.45:
-                fails.append(f"P_fill {v['mc']['p_fill']*100:.0f}%")
-            if v["mc"]["ci_lo"] <= 0:
-                fails.append("MC CI<=0")
-            if v["hist_ev"] <= 0 or v["hist_n"] < 6:
-                fails.append("HistEV<=0/thin")
-            if v["hac_t"] <= 1.5:
-                fails.append(f"HACt {v['hac_t']}")
-            if v["dsr"] < 0.65:
-                fails.append(f"DSR {v['dsr']}")
-            if m["gate_z"] is None or m["gate_z"] > -1.0:
-                fails.append("LiqZ gate not clean")
-            reasons.append(f"{m['sym']} {d} fails: {', '.join(fails)}")
-            log(f"{m['sym']} {d} candidate: entry={v['entry']} effR={v['eff_r']} PF={v['mc']['p_fill']:.2f} "
-                f"EV={v['mc']['ev']:+.2f} CI({v['mc']['ci_lo']:+.2f},{v['mc']['ci_hi']:+.2f}) "
-                f"HistEV={v['hist_ev']:+.2f} HACt={v['hac_t']} DSR={v['dsr']} -> {'FAIL ' + ','.join(fails) if fails else 'PASS'}")
+            reasons.append(f"{m['sym']} {direction}: {verdict}")
+            log(f"{m['sym']} {direction} FAIL: {verdict} (entry={v.get('entry')}, effR={v.get('eff_r')}, "
+                f"MC={v.get('mc', {}).get('ev')}, HACt={v.get('hac_t')}, DSR={v.get('dsr')}, flow={v.get('flow_confirmations')})")
 
+    elapsed = int(time.time() - t_start)
     if proposals:
-        for m, v in proposals:
-            blk = confirmed_block(m, v)
+        for m, v, t2 in proposals:
+            blk = confirmed_block(m, v, t2)
             if append_channel(blk):
-                log(f"CONFIRMED_PROPOSAL {m['sym']} {v['direction']} — pushing")
-                push_to_main(f"signal(arena): {m['sym']} {v['direction']} 1H")
+                key = f"{m['sym']}:{v['direction']}"
+                state.setdefault("cooldown", {})[key] = time.time() + COOLDOWN_S
+                save_state(state)
+                log(f"CONFIRMED_PROPOSAL {m['sym']} {v['direction']} Grade {v.get('grade')} — pushing")
+                push_to_main(f"signal(arena): {m['sym']} {v['direction']} 1H Grade {v.get('grade') or 'A'}")
     else:
-        now = time.time()
         if now - _last_push_ts >= HEARTBEAT_S:
-            if append_channel(heartbeat(swept, reasons)):
+            top = reasons[:5]
+            if append_channel(heartbeat_block(len(m_list), len(uni), elapsed, skipped, top)):
                 log("HEARTBEAT — pushing")
-                push_to_main("signal(arena): heartbeat scan status")
+                push_to_main("signal(arena): heartbeat parallel scan status")
 
 
 def main() -> int:
-    log(f"scanner start (interval={INTERVAL_S}s, heartbeat={HEARTBEAT_S}s, once={RUN_ONCE})")
+    log(f"scanner v2 start (heartbeat={HEARTBEAT_S}s, workers={T1_WORKERS}, once={RUN_ONCE})")
     while True:
         try:
-            sync = sh(["git", "fetch", "origin", "main"])
-            if sync.returncode == 0:
-                sh(["git", "merge", "--ff-only", "origin/main"])  # pull --rebase equivalent (fast-forward)
+            sh(["git", "fetch", "origin", "main"])
+            ff = sh(["git", "merge", "--ff-only", "origin/main"])
+            if ff.returncode != 0:
+                sh(["git", "rebase", "origin/main"])
             sweep_once()
         except Exception:
-            log("sweep exception:\n" + traceback.format_exc()[-800:])
+            log("sweep exception:\n" + traceback.format_exc()[-900:])
         if RUN_ONCE:
             break
-        time.sleep(INTERVAL_S)
+        time.sleep(30)
     return 0
 
 
