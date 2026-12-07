@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
-import { loadAll, loadLiveEngine, loadQuantTelemetry, toggleExecutionSwitch } from "../services/wsManager";
+import { loadAll, loadLiveEngine, loadQuantTelemetry, runDryEngineAction, toggleExecutionSwitch } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
 import { FpSignal, IcebergOrderEvent, isFxSym, SignalStudyMetric, WallRow } from "../types/terminal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
@@ -140,10 +140,24 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
     iceStatusFilter: state.iceStatusFilter, iceThreshUsd: state.iceThreshUsd, iceVenue: state.iceVenue, liveEngine: state.liveEngine,
     liveTradeModeFilter: state.liveTradeModeFilter, pinLevel: state.pinLevel, quantData: state.quantData, quantLoading: state.quantLoading,
     selectedConfKey: state.selectedConfKey, setDrawer: state.setDrawer, setDrawerTall: state.setDrawerTall, setFilterState: state.setFilterState,
-    setSym: state.setSym, showLadderPreview: state.showLadderPreview, sigData: state.sigData, sigFilter: state.sigFilter,
+    setSym: state.setSym, setTf: state.setTf, setUnifiedThreshold: state.setUnifiedThreshold, showLadderPreview: state.showLadderPreview, sigData: state.sigData, sigFilter: state.sigFilter,
     sigSearch: state.sigSearch, studioTab: state.studioTab, sym: state.sym, tf: state.tf,
     wallFilter: state.wallFilter, wallSearch: state.wallSearch,
   })));
+
+  const [liveSubTab, setLiveSubTab] = useState<"overview" | "scanner" | "blotter" | "logs">("overview");
+  const [blotterStatusFilter, setBlotterStatusFilter] = useState<"ALL" | "OPEN" | "CLOSED">("ALL");
+  const [blotterSearch, setBlotterSearch] = useState("");
+  const [scannerStatusFilter, setScannerStatusFilter] = useState<"ALL" | "READY" | "ML_FILTERED" | "EXCLUDED" | "NO_WALL">("ALL");
+  const [scannerSearch, setScannerSearch] = useState("");
+  const [logLevelFilter, setLogLevelFilter] = useState<"ALL" | "TRADE" | "WARN" | "ERROR" | "INFO">("ALL");
+  const [logEventFilter, setLogEventFilter] = useState<string>("ALL");
+  const [logSearch, setLogSearch] = useState("");
+  const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
+  const [dryBusy, setDryBusy] = useState<string | null>(null);
+  const [dryMsg, setDryMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [editingPaperEq, setEditingPaperEq] = useState(false);
+  const [paperEqDraft, setPaperEqDraft] = useState("10000");
 
   const signals: FpSignal[] = useMemo(() => {
     const raw: FpSignal[] = s.sigData?.signals || [];
@@ -385,6 +399,144 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
   const pxDec = s.data?.priceDecimals;
   const pxStep = s.data?.priceStep;
 
+  const readySetups = useMemo(
+    () =>
+      (le.active_setups || [])
+        .filter((st: any) => st.status === "READY_SETUP" || st.status === "SHADOW_OBSERVE")
+        .slice()
+        .sort(
+          (a: any, b: any) =>
+            Number(Boolean(b.ml_pass)) - Number(Boolean(a.ml_pass)) ||
+            Number(b.expected_r ?? b.ml_prob ?? 0) - Number(a.expected_r ?? a.ml_prob ?? 0),
+        ),
+    [le.active_setups],
+  );
+  const mlPassSetups = useMemo(
+    () => readySetups.filter((st: any) => st.ml_pass === true),
+    [readySetups],
+  );
+  const activeDryTrades = useMemo(
+    () => (le.db_trades || []).filter((t: any) => t.mode === "DRY" && (t.status === "DRY_OPEN" || t.status === "DRY_PENDING")),
+    [le.db_trades],
+  );
+  const actionableEngineCount = mlPassSetups.length + activeDryTrades.length + (le.open_positions || []).length;
+
+  const filteredBlotterTrades = useMemo(() => {
+    return dbTrades.filter((tr: any) => {
+      const st = String(tr.status || "");
+      const isOpen = st === "DRY_OPEN" || st === "DRY_PENDING" || st === "LIVE_OPEN" || st === "LIVE_PENDING";
+      if (blotterStatusFilter === "OPEN" && !isOpen) return false;
+      if (blotterStatusFilter === "CLOSED" && isOpen) return false;
+      if (blotterSearch.trim()) {
+        const qStr = blotterSearch.trim().toLowerCase();
+        return (
+          String(tr.sym || "").toLowerCase().includes(qStr) ||
+          String(tr.setup_type || "").toLowerCase().includes(qStr) ||
+          st.toLowerCase().includes(qStr) ||
+          String(tr.exit_reason || "").toLowerCase().includes(qStr)
+        );
+      }
+      return true;
+    });
+  }, [dbTrades, blotterStatusFilter, blotterSearch]);
+
+  const filteredScannerSlots = useMemo(() => {
+    const slots: any[] = le.active_setups || [];
+    return slots.filter((sl) => {
+      const st = String(sl.status || "");
+      if (scannerStatusFilter === "READY" && !(st === "READY_SETUP" && sl.ml_pass === true)) return false;
+      if (scannerStatusFilter === "ML_FILTERED" && !(st === "READY_SETUP" && sl.ml_pass === false)) return false;
+      if (scannerStatusFilter === "EXCLUDED" && st !== "PROFILE_EXCLUDED") return false;
+      if (scannerStatusFilter === "NO_WALL" && st !== "NO_WALL_MATCH") return false;
+      if (scannerSearch.trim()) {
+        const qStr = scannerSearch.trim().toLowerCase();
+        return (
+          String(sl.sym || "").toLowerCase().includes(qStr) ||
+          String(sl.tf || "").toLowerCase().includes(qStr) ||
+          String(sl.setup_type || "").toLowerCase().includes(qStr) ||
+          st.toLowerCase().includes(qStr)
+        );
+      }
+      return true;
+    });
+  }, [le.active_setups, scannerStatusFilter, scannerSearch]);
+
+  const filteredLogs = useMemo(() => {
+    const logs: any[] = le.trading_logs || [];
+    return logs.filter((lg) => {
+      if (s.liveTradeModeFilter !== "ALL" && String(lg.mode || "").toUpperCase() !== s.liveTradeModeFilter && lg.mode !== "SYSTEM") return false;
+      if (logLevelFilter !== "ALL" && String(lg.level || "").toUpperCase() !== logLevelFilter) return false;
+      if (logEventFilter !== "ALL" && String(lg.event_type || "").toUpperCase() !== logEventFilter) return false;
+      if (logSearch.trim()) {
+        const qStr = logSearch.trim().toLowerCase();
+        return (
+          String(lg.message || "").toLowerCase().includes(qStr) ||
+          String(lg.sym || "").toLowerCase().includes(qStr) ||
+          String(lg.event_type || "").toLowerCase().includes(qStr) ||
+          String(lg.setup_type || "").toLowerCase().includes(qStr)
+        );
+      }
+      return true;
+    });
+  }, [le.trading_logs, s.liveTradeModeFilter, logLevelFilter, logEventFilter, logSearch]);
+
+  const execDryAction = async (label: string, payload: Record<string, any>) => {
+    setDryBusy(label);
+    setDryMsg(null);
+    try {
+      const res = await runDryEngineAction(payload);
+      if (payload.action === "replay_sim" && res?.replay_result) {
+        const rr = res.replay_result;
+        setDryMsg({ ok: true, text: `Replayed ${rr.days}d: ${rr.staged} paper trades staged, ${rr.closed_events} exits resolved` });
+      } else if (payload.action === "scan") {
+        const ss = res?.scan_summary || {};
+        setDryMsg({ ok: true, text: `Scanned ${ss.total_slots ?? 39} slots (${ss.symbols_scanned ?? 21} syms) in ${Math.round(Number(ss.scan_ms || 0))}ms · ${ss.ml_pass_setups ?? 0} ML-ready` });
+      } else {
+        setDryMsg({ ok: true, text: `${label} completed` });
+      }
+    } catch (err: any) {
+      setDryMsg({ ok: false, text: String(err?.message || err) });
+    } finally {
+      setDryBusy(null);
+    }
+  };
+
+  const exportBlotterCsv = () => {
+    const hdr = ["id", "mode", "status", "sym", "tf", "side", "setup_type", "entry_price", "sl_price", "trail_sl", "tp_price", "exit_price", "risk_usd", "realized_pnl_usd", "unrealized_pnl_usd", "realized_r", "max_r", "mae_r", "trail_phase", "exit_reason", "opened_ts", "closed_ts"];
+    const lines = [hdr.join(",")];
+    for (const tr of filteredBlotterTrades) {
+      lines.push(hdr.map((k) => JSON.stringify(tr[k] ?? "")).join(","));
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `trade_blotter_${s.liveTradeModeFilter.toLowerCase()}.csv`;
+    a.click();
+  };
+
+  const exportLogsJson = () => {
+    const blob = new Blob([JSON.stringify(filteredLogs, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `engine_audit_logs_${Date.now()}.json`;
+    a.click();
+  };
+
+  const fmtTsShort = (tsSec?: number | null) => {
+    if (!tsSec || !Number.isFinite(tsSec) || tsSec <= 0) return "--";
+    return new Date(Number(tsSec) * 1000).toISOString().slice(5, 16).replace("T", " ");
+  };
+
+  const jumpSymTf = (rawSym?: string, rawTf?: string) => {
+    if (!rawSym) return;
+    const cleanSym = String(rawSym).toUpperCase().replace(/USDT$/, "");
+    if (cleanSym && s.sym !== cleanSym) s.setSym(cleanSym);
+    if (rawTf) {
+      const cleanTf = String(rawTf).toLowerCase();
+      if (["15m", "1h", "4h", "1d"].includes(cleanTf) && s.tf !== cleanTf) s.setTf(cleanTf);
+    }
+  };
+
   return (
     <AnimatePresence initial={false}>
       <motion.section
@@ -406,7 +558,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
               ["conf", `Multi-TF Conf & GEX`],
               ["icebergs", `Icebergs Audit (${filteredIceEvents.length})`],
               ["quant", `Quant Desk (${q?.regime?.label || "Equations"})`],
-              ["live", `ML Live Engine (${(le.active_setups || []).length})`],
+              ["live", `ML Live Engine (${actionableEngineCount})`],
             ] as const).map(([id, label]) => (
               <button
                 key={id}
@@ -708,6 +860,19 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
         {/* TAB 4: ICEBERGS & DEEP TRADES AUDIT */}
         <div className={`${s.studioTab === "icebergs" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
+          {filteredIceEvents.length === 0 && s.iceEvents.length > 0 && (
+            <div className="flex items-center justify-between px-3 py-1.5 bg-amber-500/10 border-b border-amber-400/25 text-[10.5px] text-amber-200 shrink-0">
+              <span>
+                0 icebergs ≥ {fmtUsd(s.iceThreshUsd)} on {s.sym}, but <strong>{s.iceEvents.length}</strong> smaller iceberg episodes were detected below your current threshold.
+              </span>
+              <button
+                onClick={() => s.setUnifiedThreshold(5000, "ice")}
+                className="px-2 py-0.5 rounded bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 font-bold text-amber-100"
+              >
+                Show ≥ $5K
+              </button>
+            </div>
+          )}
           <SortableTable
             data={filteredIceEvents}
             columns={iceCols}
@@ -890,112 +1055,793 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
           )}
         </div>
 
-        {/* TAB 5: ML LIVE ENGINE & SQLITE BLOTTER (id="liveEnginePanel" always mounted) */}
+        {/* TAB 5: ML LIVE ENGINE & DRY-RUN DESK (id="liveEnginePanel" always mounted) */}
         <div
           id="liveEnginePanel"
-          className={`${s.studioTab === "live" ? "flex" : "hidden"} flex-col flex-1 min-h-0 overflow-y-auto p-3 gap-3`}
+          className={`${s.studioTab === "live" ? "flex" : "hidden"} flex-col flex-1 min-h-0 overflow-hidden`}
         >
-          <div className="flex items-center justify-between flex-wrap gap-2">
-            <div className="flex items-center gap-2 flex-wrap font-mono text-[11px]">
-              <span className={`px-2 py-1 rounded-lg border font-bold ${
+          {/* Top Telemetry & Action Ribbon */}
+          <div className="flex items-center justify-between flex-wrap gap-1.5 px-3 py-1.5 bg-[#060913]/65 border-b border-sky-400/[0.12] shrink-0">
+            <div className="flex items-center gap-1.5 flex-wrap font-mono text-[10.5px]">
+              <span className={`px-2 py-0.5 rounded-md border font-bold ${
                 le.execution_enabled
                   ? "bg-[#00e5a8]/15 text-[#00e5a8] border-[#00e5a8]/35"
                   : "bg-amber-400/15 text-amber-300 border-amber-400/35"
               }`}>
-                {le.execution_enabled ? "LIVE EXECUTION ON" : "DRY RUN - LOG ONLY"}
+                {le.execution_enabled ? "LIVE EXECUTION ON" : "DRY RUN · PAPER DESK"}
               </span>
-              <span className="px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.14]">
-                Equity: <strong>{fmtUsd(le.equity_usd || 0)}</strong>
+
+              {editingPaperEq ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const v = Number(paperEqDraft);
+                    if (Number.isFinite(v) && v >= 500) {
+                      void execDryAction("Paper equity update", { action: "set_paper_equity", paper_equity_usd: v });
+                    }
+                    setEditingPaperEq(false);
+                  }}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0f172a] border border-sky-400/35"
+                >
+                  <span className="text-[#9db0d1] text-[9.5px]">Paper $</span>
+                  <input
+                    type="number"
+                    min={500}
+                    max={1000000}
+                    step={100}
+                    value={paperEqDraft}
+                    onChange={(e) => setPaperEqDraft(e.target.value)}
+                    className="w-20 bg-transparent text-[#eef4ff] text-[10.5px] focus:outline-none"
+                    autoFocus
+                  />
+                  <button type="submit" className="px-1.5 py-0.2 rounded bg-sky-500 text-white text-[9.5px] font-bold">Save</button>
+                  <button type="button" onClick={() => setEditingPaperEq(false)} className="text-[#64789c] hover:text-white text-[9.5px]">✕</button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaperEqDraft(String(Math.round(Number(le.paper_equity_usd || 10000))));
+                    setEditingPaperEq(true);
+                  }}
+                  title="Click to configure Paper Equity base"
+                  className="px-2 py-0.5 rounded-md bg-[#0f172a] hover:bg-sky-500/15 border border-sky-400/[0.16] text-left"
+                >
+                  Paper Eq: <strong className="text-sky-200">{fmtUsd(Number(le.paper_net_equity_usd ?? le.paper_equity_usd ?? 10000))}</strong>
+                  <span className="text-[#64789c] ml-1">(Base {fmtUsd(Number(le.paper_equity_usd ?? 10000))})</span>
+                </button>
+              )}
+
+              <span className="px-2 py-0.5 rounded-md bg-[#0f172a] border border-sky-400/[0.14]">
+                {le.equity_verified ? (
+                  <>MT5 Eq: <strong className="text-[#00e5a8]">{fmtUsd(Number(le.equity_usd || 0))}</strong></>
+                ) : (
+                  <>Paper Risk: <strong className="text-amber-300">{fmtUsd(Number(le.dry_book_risk_usd || 0))}</strong> / {fmtUsd(Number(le.max_book_risk_usd || 300))}</>
+                )}
               </span>
-              <span className="px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.14]">
-                Book Risk: <strong>{fmtUsd(le.book_risk_usd || 0)}</strong> / {fmtUsd(le.max_book_risk_usd || 12.5)}
-              </span>
-              <span className="px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.14]">
-                Live PnL: <strong className={Number(pnl.live_total_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-                  {Number(pnl.live_total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(pnl.live_total_pnl_usd || 0)}
+
+              <span className="px-2 py-0.5 rounded-md bg-[#0f172a] border border-sky-400/[0.14]">
+                Dry PnL:{" "}
+                <strong className={Number(pnl.dry_total_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
+                  {Number(pnl.dry_total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.dry_total_pnl_usd || 0))}
                 </strong>
+                <span className="text-[#64789c] ml-1">
+                  ({pnl.dry_wins ?? 0}W/{pnl.dry_losses ?? 0}L · WR {Number(pnl.dry_wr_pct || 0).toFixed(0)}% · PF {Number(pnl.dry_pf || 0).toFixed(2)})
+                </span>
               </span>
-              <span className="px-2 py-1 rounded-lg bg-[#0f172a] border border-sky-400/[0.14]">
-                Dry PnL: <strong className={Number(pnl.dry_total_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-                  {Number(pnl.dry_total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(pnl.dry_total_pnl_usd || 0)}
+
+              <span className="px-2 py-0.5 rounded-md bg-[#0f172a] border border-sky-400/[0.14]">
+                Live PnL:{" "}
+                <strong className={Number(pnl.live_total_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
+                  {Number(pnl.live_total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.live_total_pnl_usd || 0))}
                 </strong>
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 flex-wrap">
+              <select
+                aria-label="Dry scan profile"
+                value={String(le.dry_profile || "P3_PURE")}
+                onChange={(e) => void execDryAction("Profile scan", { action: "scan", profile: e.target.value })}
+                disabled={Boolean(dryBusy)}
+                className="px-1.5 py-0.5 rounded bg-[#0f172a] border border-sky-400/25 text-[10px] font-mono text-sky-200 focus:outline-none"
+                title="Dry-Run strategy profile (LIVE MT5 stays locked to P3_PURE)"
+              >
+                <option value="P3_PURE">Profile: P3_PURE</option>
+                <option value="ALL_V3">Profile: ALL_V3</option>
+              </select>
+              <button
+                type="button"
+                disabled={Boolean(dryBusy)}
+                onClick={() => void execDryAction("Dry scan", { action: "scan", profile: le.dry_profile || "P3_PURE" })}
+                className="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-[10px] font-bold text-sky-200 disabled:opacity-45"
+                title="Run immediate closed-candle scan across all 21 universe assets"
+              >
+                {dryBusy === "Dry scan" ? "Scanning…" : "Scan Now"}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(dryBusy)}
+                onClick={() => void execDryAction("Replay 14d", { action: "replay_sim", days: 14, profile: "ALL_V3", clear_first: false })}
+                className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[10px] font-bold text-emerald-200 disabled:opacity-45"
+                title="Causally replay last 14 days of closed 4H+1H historical bars through the Dry-Run Paper Blotter & Chandelier trail"
+              >
+                {dryBusy === "Replay 14d" ? "Simulating…" : "Sim 14d"}
+              </button>
               {(["ALL", "LIVE", "DRY"] as const).map((m) => (
                 <button
                   key={m}
                   onClick={() => s.setFilterState({ liveTradeModeFilter: m })}
-                  className={`px-2 py-1 rounded text-[10px] font-bold ${
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                     s.liveTradeModeFilter === m ? "bg-sky-500 text-white" : "bg-white/[0.05] text-[#9db0d1]"
                   }`}
                 >
                   {m}
                 </button>
               ))}
+              {le.execution_control_available !== false && (
+                <button
+                  onClick={() => void toggleExecutionSwitch()}
+                  className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/10 text-[10px] font-bold text-[#eef4ff] border border-sky-400/25"
+                >
+                  Toggle Switch
+                </button>
+              )}
               <button
-                onClick={toggleExecutionSwitch}
-                className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/10 text-[10px] font-bold text-[#eef4ff] border border-sky-400/25"
-              >
-                Toggle Switch
-              </button>
-              <button
-                onClick={() => loadLiveEngine()}
+                onClick={() => void loadLiveEngine()}
                 className="p-1 rounded bg-white/[0.06] hover:bg-white/10 text-[#9db0d1]"
+                title="Refresh Live Engine snapshot"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-3 h-3" />
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[10.5px] font-mono">
-            <div className="p-2 rounded-xl bg-[#060913]/75 border border-sky-400/[0.12] space-y-1">
-              <div className="font-sans font-bold text-[#eef4ff] mb-1">
-                Active Engine Setups ({(le.active_setups || []).length}) & Open MT5 ({(le.open_positions || []).length})
-              </div>
-              {(le.active_setups || []).length === 0 && (le.open_positions || []).length === 0 ? (
-                <div className="text-[#64789c] font-sans">No active setups right now.</div>
-              ) : (
-                <>
-                  {(le.active_setups || []).map((st: any, i: number) => (
-                    <div
-                      key={i}
-                      onClick={() => { if (st.sym) { s.setSym(st.sym); } }}
-                      className="flex items-center justify-between px-2 py-1 rounded bg-[#0f172a] hover:bg-sky-500/15 cursor-pointer"
-                    >
-                      <span><strong>{st.sym}</strong> {st.side} · {st.setup_name || st.model}</span>
-                      <span className="text-[#00e5a8]">@{fmtPx(st.entry_px || 0)} · R {Number(st.rr || 0).toFixed(2)}</span>
-                    </div>
-                  ))}
-                  {(le.open_positions || []).map((p: any, i: number) => (
-                    <div key={`mt5-${i}`} className="flex items-center justify-between px-2 py-1 rounded bg-[#0f172a]/70">
-                      <span>MT5 <strong>{p.symbol}</strong> {p.side} {p.volume}</span>
-                      <span className={Number(p.profit || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-                        {fmtUsd(p.profit || 0)}
-                      </span>
-                    </div>
-                  ))}
-                </>
-              )}
-            </div>
-
-            <div className="p-2 rounded-xl bg-[#060913]/75 border border-sky-400/[0.12] space-y-1 max-h-[145px] overflow-y-auto">
-              <div className="font-sans font-bold text-[#eef4ff] mb-1">
-                SQLite Trade Blotter ({dbTrades.length})
-              </div>
-              {dbTrades.slice(0, 12).map((tr: any, i: number) => (
-                <div key={i} className="flex items-center justify-between px-2 py-1 rounded bg-[#0f172a]/70">
-                  <span>
-                    <strong className="text-sky-300">{tr.mode}</strong> · {tr.sym} {tr.side} @{fmtPx(tr.entry_px || 0)}
-                  </span>
-                  <span className={Number(tr.pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-                    {tr.status} ({fmtUsd(tr.pnl_usd || 0)})
-                  </span>
-                </div>
+          {/* Sub-Navigation Bar */}
+          <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#0a101d]/90 border-b border-sky-400/[0.10] shrink-0 flex-wrap">
+            <div className="flex items-center gap-1">
+              {([
+                ["overview", `Active Book & Ready (${actionableEngineCount})`],
+                ["scanner", `Universe Matrix (${(le.active_setups || []).length})`],
+                ["blotter", `SQLite Blotter (${dbTrades.length})`],
+                ["logs", `Execution & Dry Logs (${(le.trading_logs || []).length})`],
+              ] as const).map(([tid, tlabel]) => (
+                <button
+                  key={tid}
+                  type="button"
+                  onClick={() => setLiveSubTab(tid)}
+                  className={`px-2 py-0.5 rounded text-[10.5px] font-semibold transition ${
+                    liveSubTab === tid
+                      ? "bg-sky-500/25 text-sky-200 border border-sky-400/40"
+                      : "text-[#9db0d1] hover:text-[#eef4ff] hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {tlabel}
+                </button>
               ))}
             </div>
+            <div className="flex items-center gap-2 text-[10px] font-mono text-[#9db0d1]">
+              {dryMsg && (
+                <span className={dryMsg.ok ? "text-emerald-300" : "text-rose-300"}>
+                  {dryMsg.text}
+                </span>
+              )}
+              {le.scan_summary?.latest_bar_close_utc && (
+                <span className="text-[#64789c]">
+                  Bar {String(le.scan_summary.latest_bar_close_utc).slice(5, 16).replace("T", " ")} UTC · {le.scan_summary.insufficient_bars ?? 0} missing
+                </span>
+              )}
+            </div>
           </div>
+
+          {/* SUB-TAB 1: OVERVIEW & READY SETUPS */}
+          {liveSubTab === "overview" && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 p-2.5 overflow-y-auto flex-1 min-h-0 text-[10.5px] font-mono">
+              {/* Left Column: Ready Setups + Open Paper/MT5 Positions */}
+              <div className="flex flex-col gap-2">
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-sans font-bold text-[#eef4ff] text-[11px]">
+                      Actionable ML Setups ({mlPassSetups.length} pass / {readySetups.length} cand)
+                    </span>
+                    <span className="text-[9.5px] text-[#64789c]">
+                      {le.scan_summary?.total_slots ?? (le.active_setups || []).length} slots · {le.scan_summary?.symbols_scanned ?? 21} syms
+                    </span>
+                  </div>
+                  {readySetups.length === 0 ? (
+                    <div className="py-2 text-[#9db0d1] font-sans text-[10.5px] flex items-center justify-between gap-2 flex-wrap">
+                      <span>
+                        0 setups firing on current closed candle ({le.scan_summary?.no_wall_match ?? 0} no-wall · {le.scan_summary?.profile_excluded ?? 0} profile-gated).
+                      </span>
+                      {(le.scan_summary?.profile_excluded ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void execDryAction("Switch ALL_V3", { action: "scan", profile: "ALL_V3" })}
+                          className="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-sky-200 font-bold text-[10px]"
+                        >
+                          Unlock {le.scan_summary.profile_excluded} ALL_V3 Candidates
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-1 max-h-[135px] overflow-y-auto pr-1">
+                      {readySetups.map((st: any, idx: number) => {
+                        const isLong = String(st.side || st.regime || "").toLowerCase() === "long";
+                        const erVal = Number(st.expected_r ?? st.ml_prob ?? 0);
+                        const thrVal = Number(st.er_thr ?? st.ml_thr ?? 0);
+                        return (
+                          <div
+                            key={`${st.sym}-${st.tf}-${st.setup_type}-${idx}`}
+                            onClick={() => jumpSymTf(st.sym, st.tf)}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#0f172a] hover:bg-sky-500/15 cursor-pointer border border-white/[0.05]"
+                          >
+                            <div className="truncate">
+                              <strong className="text-[#eef4ff]">{st.sym}</strong>{" "}
+                              <span className="text-sky-300">{st.tf}</span>{" "}
+                              <span className={isLong ? "text-[#00e5a8] font-bold" : "text-[#ff8aa6] font-bold"}>
+                                {String(st.side || "").toUpperCase()}
+                              </span>{" "}
+                              <span className="text-[#9db0d1]">{st.setup_type}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-[#eef4ff]">@{fmtPx(Number(st.entry || 0))}</span>
+                              <span className="text-[#ff8aa6]">SL {fmtPx(Number(st.sl || 0))}</span>
+                              <span className="text-[#00e5a8]">TP {fmtPx(Number(st.tp || 0))}</span>
+                              <span className={`px-1 py-0.2 rounded text-[9.5px] ${st.ml_pass ? "bg-emerald-500/20 text-emerald-200" : "bg-amber-500/15 text-amber-300"}`}>
+                                E[R] {erVal >= 0 ? "+" : ""}{erVal.toFixed(2)}/{thrVal.toFixed(2)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void execDryAction(`Stage ${st.sym}`, {
+                                    action: "stage_paper",
+                                    sym: st.sym,
+                                    tf: st.tf || "4H",
+                                    side: st.side || "long",
+                                    entry: Number(st.entry),
+                                    sl: Number(st.sl),
+                                    tp: Number(st.tp),
+                                    setup_type: st.setup_type || "ML_SETUP",
+                                    order_type: st.order_type || "MARKET",
+                                  });
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/35 text-[9.5px] font-bold text-sky-200"
+                              >
+                                + Paper
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Open Paper & MT5 Book */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-sans font-bold text-[#eef4ff] text-[11px]">
+                      Active Positions — Paper ({activeDryTrades.length}) · MT5 ({(le.open_positions || []).length})
+                    </span>
+                    <span className="text-[9.5px] text-[#9db0d1]">
+                      Net After Cost:{" "}
+                      <strong className={Number(pnl.dry_net_after_cost_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
+                        {Number(pnl.dry_net_after_cost_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.dry_net_after_cost_usd || 0))}
+                      </strong>
+                      {" "}(Est Fees {fmtUsd(Number(pnl.dry_est_costs_usd || 0))})
+                    </span>
+                  </div>
+                  {activeDryTrades.length === 0 && (le.open_positions || []).length === 0 ? (
+                    <div className="py-2 text-[#64789c] font-sans text-[10.5px]">
+                      No open paper or MT5 positions. Click <strong>Sim 14d</strong> above or <strong>+ Paper</strong> on any signal card to stage paper positions.
+                    </div>
+                  ) : (
+                    <div className="space-y-1 max-h-[135px] overflow-y-auto pr-1">
+                      {activeDryTrades.map((tr: any) => {
+                        const upnl = Number(tr.unrealized_pnl_usd || 0);
+                        const effSl = Number(tr.trail_sl || tr.sl_price || 0);
+                        return (
+                          <div
+                            key={`dry-open-${tr.id}`}
+                            onClick={() => jumpSymTf(tr.sym, tr.tf)}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#0f172a] hover:bg-sky-500/15 cursor-pointer border border-sky-400/[0.12]"
+                          >
+                            <div className="truncate">
+                              <span className="px-1 py-0.2 rounded bg-amber-400/15 text-amber-300 text-[9px] font-bold mr-1">
+                                {tr.status === "DRY_PENDING" ? "LIM" : "PAPER"}
+                              </span>
+                              <strong className="text-[#eef4ff]">{tr.sym}</strong>{" "}
+                              <span className="text-sky-300">{tr.tf}</span>{" "}
+                              <span className={tr.side === "long" ? "text-[#00e5a8] font-bold" : "text-[#ff8aa6] font-bold"}>
+                                {String(tr.side || "").toUpperCase()}
+                              </span>{" "}
+                              <span className="text-[#9db0d1]">{tr.setup_type}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span>@{fmtPx(Number(tr.entry_price || 0))}</span>
+                              <span className="text-[#ff8aa6]">SL {fmtPx(effSl)}</span>
+                              <span className="text-cyan-300 text-[9.5px]">{tr.trail_phase || "INIT"}</span>
+                              <strong className={upnl >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
+                                {upnl >= 0 ? "+" : ""}{fmtUsd(upnl)}
+                              </strong>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void execDryAction(`Close #${tr.id}`, { action: "close_trade", trade_id: tr.id });
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/35 text-[9px] font-bold text-rose-200"
+                              >
+                                {tr.status === "DRY_PENDING" ? "Cancel" : "Close"}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {(le.open_positions || []).map((p: any, i: number) => (
+                        <div key={`mt5-${i}`} className="flex items-center justify-between px-2 py-1 rounded bg-[#0f172a]/80 border border-emerald-400/20">
+                          <span><strong className="text-[#00e5a8]">MT5</strong> <strong>{p.symbol}</strong> {p.side} {p.volume} @{fmtPx(Number(p.entry || 0))}</span>
+                          <span className={Number(p.profit || 0) >= 0 ? "text-[#00e5a8] font-bold" : "text-[#ff3b6b] font-bold"}>
+                            {fmtUsd(Number(p.profit || 0))}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Column: Strategy Attribution + Breaker / Audit Counters */}
+              <div className="flex flex-col gap-2">
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-sans font-bold text-[#eef4ff] text-[11px]">Strategy Family Attribution (SQLite)</span>
+                    <button
+                      type="button"
+                      onClick={() => setLiveSubTab("blotter")}
+                      className="text-[9.5px] text-sky-300 hover:underline"
+                    >
+                      Open Full Blotter →
+                    </button>
+                  </div>
+                  {(le.strategy_breakdown || []).length === 0 ? (
+                    <div className="py-2 text-[#64789c] font-sans text-[10.5px]">
+                      No strategy trades recorded yet. Run <strong>Sim 14d</strong> to evaluate causal multi-strategy attribution.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto max-h-[145px]">
+                      <table className="w-full text-left text-[10px]">
+                        <thead className="text-[#64789c] border-b border-white/[0.08]">
+                          <tr>
+                            <th className="py-0.5 pr-2">Setup Family</th>
+                            <th className="py-0.5 px-1.5 text-right">Trd</th>
+                            <th className="py-0.5 px-1.5 text-right">WR%</th>
+                            <th className="py-0.5 px-1.5 text-right">PF</th>
+                            <th className="py-0.5 px-1.5 text-right">Avg R</th>
+                            <th className="py-0.5 pl-1.5 text-right">Total PnL</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05]">
+                          {(le.strategy_breakdown || []).map((sb: any) => (
+                            <tr key={sb.setup_type} className="hover:bg-white/[0.03]">
+                              <td className="py-1 pr-2 font-bold text-sky-200">{sb.setup_type}</td>
+                              <td className="py-1 px-1.5 text-right">{sb.trades}{sb.open > 0 ? ` (${sb.open}o)` : ""}</td>
+                              <td className="py-1 px-1.5 text-right">{Number(sb.wr_pct || 0).toFixed(0)}%</td>
+                              <td className="py-1 px-1.5 text-right text-cyan-300">{Number(sb.pf || 0).toFixed(2)}</td>
+                              <td className="py-1 px-1.5 text-right">{Number(sb.avg_r || 0) >= 0 ? "+" : ""}{Number(sb.avg_r || 0).toFixed(2)}R</td>
+                              <td className={`py-1 pl-1.5 text-right font-bold ${Number(sb.total_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
+                                {Number(sb.total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(sb.total_pnl_usd || 0))}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Interlocks & Log Event Telemetry */}
+                <div className="p-2 rounded-xl bg-[#060913]/80 border border-sky-400/[0.14] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-sans font-bold text-[#eef4ff] text-[11px]">Risk Interlocks & Structured Audit Counters</span>
+                    <button
+                      type="button"
+                      onClick={() => setLiveSubTab("logs")}
+                      className="text-[9.5px] text-sky-300 hover:underline"
+                    >
+                      Inspect Logs →
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[9.5px]">
+                    <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
+                      <div className="text-[#64789c]">MT5 Probe</div>
+                      <div className="font-bold text-amber-300 truncate" title={le.mt5_status?.reason || "MT5_OFFLINE"}>
+                        {le.mt5_status?.reason || "MT5_OFFLINE"}
+                      </div>
+                    </div>
+                    <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
+                      <div className="text-[#64789c]">Circuit Breaker</div>
+                      <div className={`font-bold ${le.breaker_state?.tripped_reason ? "text-rose-300" : "text-[#00e5a8]"}`}>
+                        {le.breaker_state?.tripped_reason || "NOMINAL"}
+                      </div>
+                    </div>
+                    <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
+                      <div className="text-[#64789c]">Consec Losses</div>
+                      <div className="font-bold text-[#eef4ff]">
+                        {le.breaker_state?.consec_losses ?? 0} / 4 max
+                      </div>
+                    </div>
+                    <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
+                      <div className="text-[#64789c]">ML Ensemble</div>
+                      <div className="font-bold text-cyan-300 truncate">
+                        {le.model_info?.version || "liq_fp_v3"}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                    {Object.entries(le.log_counts || {}).map(([evKey, cnt]) => (
+                      <button
+                        key={evKey}
+                        type="button"
+                        onClick={() => {
+                          setLogEventFilter(evKey);
+                          setLiveSubTab("logs");
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-white/[0.05] hover:bg-sky-500/20 text-[9.5px] text-[#9db0d1]"
+                      >
+                        <strong className="text-sky-300">{evKey}</strong>: {String(cnt)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SUB-TAB 2: UNIVERSE MATRIX (ALL 39 MULTI-TF SLOTS) */}
+          {liveSubTab === "scanner" && (
+            <div className="flex flex-col flex-1 min-h-0">
+              <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#060913]/45 border-b border-white/[0.06] shrink-0 flex-wrap text-[10px]">
+                <div className="flex items-center gap-1">
+                  {([
+                    ["ALL", "All Slots"],
+                    ["READY", "ML Ready"],
+                    ["ML_FILTERED", "ML Filtered"],
+                    ["EXCLUDED", "Profile Excluded"],
+                    ["NO_WALL", "No Wall Match"],
+                  ] as const).map(([fid, flbl]) => (
+                    <button
+                      key={fid}
+                      type="button"
+                      onClick={() => setScannerStatusFilter(fid)}
+                      className={`px-2 py-0.5 rounded font-bold ${
+                        scannerStatusFilter === fid ? "bg-sky-500 text-white" : "bg-white/[0.04] text-[#9db0d1]"
+                      }`}
+                    >
+                      {flbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#060913] border border-sky-400/[0.16]">
+                  <Search className="w-3 h-3 text-[#64789c]" />
+                  <input
+                    value={scannerSearch}
+                    onChange={(e) => setScannerSearch(e.target.value)}
+                    placeholder="Search symbol / setup..."
+                    className="bg-transparent text-[10.5px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none w-36"
+                  />
+                </div>
+              </div>
+              <div className="overflow-auto flex-1 font-mono text-[10.5px]">
+                <table className="w-full text-left border-collapse">
+                  <thead className="sticky top-0 bg-[#0a101d] border-b border-sky-400/[0.14] text-[#64789c] uppercase text-[9.5px]">
+                    <tr>
+                      <th className="px-2.5 py-1.5">Symbol</th>
+                      <th className="px-2 py-1.5">TF</th>
+                      <th className="px-2 py-1.5">Regime</th>
+                      <th className="px-2 py-1.5 text-right">Close</th>
+                      <th className="px-2 py-1.5 text-right">EMA233</th>
+                      <th className="px-2 py-1.5 text-right">Walls</th>
+                      <th className="px-2 py-1.5">Candidate Setup</th>
+                      <th className="px-2 py-1.5 text-right">Entry / SL / TP</th>
+                      <th className="px-2 py-1.5 text-right">E[R] / Thr</th>
+                      <th className="px-2.5 py-1.5">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-sky-400/[0.06]">
+                    {filteredScannerSlots.map((sl: any, idx: number) => {
+                      const st = String(sl.status || "");
+                      const erV = sl.expected_r ?? sl.ml_prob;
+                      const thrV = sl.er_thr ?? sl.ml_thr;
+                      return (
+                        <tr
+                          key={`${sl.sym}-${sl.tf}-${sl.setup_type || "none"}-${idx}`}
+                          onClick={() => jumpSymTf(sl.sym, sl.tf)}
+                          className="hover:bg-sky-500/[0.08] cursor-pointer"
+                        >
+                          <td className="px-2.5 py-1 font-bold text-[#eef4ff]">{sl.sym}</td>
+                          <td className="px-2 py-1 text-sky-300">{sl.tf}</td>
+                          <td className={`px-2 py-1 font-bold ${sl.regime === "long" || sl.side === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+                            {String(sl.side || sl.regime || "--").toUpperCase()}
+                          </td>
+                          <td className="px-2 py-1 text-right">{sl.close ? fmtPx(Number(sl.close)) : "--"}</td>
+                          <td className="px-2 py-1 text-right text-[#9db0d1]">{sl.ema233 ? fmtPx(Number(sl.ema233)) : "--"}</td>
+                          <td className="px-2 py-1 text-right">{sl.walls_count ?? 0}</td>
+                          <td className="px-2 py-1 text-cyan-200">{sl.setup_type || "—"}</td>
+                          <td className="px-2 py-1 text-right">
+                            {sl.entry ? `${fmtPx(Number(sl.entry))} / ${fmtPx(Number(sl.sl || 0))} / ${fmtPx(Number(sl.tp || 0))}` : "—"}
+                          </td>
+                          <td className="px-2 py-1 text-right">
+                            {erV != null ? `${Number(erV) >= 0 ? "+" : ""}${Number(erV).toFixed(2)} / ${Number(thrV || 0).toFixed(2)}` : "—"}
+                          </td>
+                          <td className="px-2.5 py-1">
+                            <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
+                              st === "READY_SETUP" && sl.ml_pass
+                                ? "bg-emerald-500/20 text-emerald-200"
+                                : st === "READY_SETUP"
+                                ? "bg-amber-500/15 text-amber-300"
+                                : st === "PROFILE_EXCLUDED"
+                                ? "bg-purple-500/15 text-purple-200"
+                                : "bg-white/[0.05] text-[#9db0d1]"
+                            }`}>
+                              {st === "READY_SETUP" && !sl.ml_pass ? "ML_FILTERED" : st}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* SUB-TAB 3: SQLITE TRADE BLOTTER */}
+          {liveSubTab === "blotter" && (
+            <div className="flex flex-col flex-1 min-h-0">
+              <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#060913]/45 border-b border-white/[0.06] shrink-0 flex-wrap text-[10px]">
+                <div className="flex items-center gap-1">
+                  {(["ALL", "OPEN", "CLOSED"] as const).map((stf) => (
+                    <button
+                      key={stf}
+                      type="button"
+                      onClick={() => setBlotterStatusFilter(stf)}
+                      className={`px-2 py-0.5 rounded font-bold ${
+                        blotterStatusFilter === stf ? "bg-sky-500 text-white" : "bg-white/[0.04] text-[#9db0d1]"
+                      }`}
+                    >
+                      {stf}
+                    </button>
+                  ))}
+                  <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#060913] border border-sky-400/[0.16] ml-1">
+                    <Search className="w-3 h-3 text-[#64789c]" />
+                    <input
+                      value={blotterSearch}
+                      onChange={(e) => setBlotterSearch(e.target.value)}
+                      placeholder="Filter blotter..."
+                      className="bg-transparent text-[10.5px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none w-32"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={exportBlotterCsv}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/10 text-[#eef4ff] font-semibold"
+                  >
+                    <Download className="w-3 h-3" /> CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(dryBusy)}
+                    onClick={() => {
+                      if (window.confirm("Clear all DRY paper trades from SQLite? (LIVE trades are never touched.)")) {
+                        void execDryAction("Reset dry ledger", { action: "clear_dry_trades" });
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 font-bold"
+                  >
+                    Reset Dry Ledger
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-auto flex-1 font-mono text-[10.5px]">
+                <table className="w-full text-left border-collapse">
+                  <thead className="sticky top-0 bg-[#0a101d] border-b border-sky-400/[0.14] text-[#64789c] uppercase text-[9.5px]">
+                    <tr>
+                      <th className="px-2 py-1.5">#</th>
+                      <th className="px-2 py-1.5">Mode</th>
+                      <th className="px-2 py-1.5">Market</th>
+                      <th className="px-2 py-1.5">Side</th>
+                      <th className="px-2 py-1.5">Setup Family</th>
+                      <th className="px-2 py-1.5 text-right">Entry</th>
+                      <th className="px-2 py-1.5 text-right">SL / Trail</th>
+                      <th className="px-2 py-1.5 text-right">TP</th>
+                      <th className="px-2 py-1.5 text-right">Exit / Mark</th>
+                      <th className="px-2 py-1.5 text-right">Risk $</th>
+                      <th className="px-2 py-1.5 text-right">MFE / MAE</th>
+                      <th className="px-2 py-1.5">Status / Phase</th>
+                      <th className="px-2 py-1.5 text-right">PnL (R)</th>
+                      <th className="px-2 py-1.5">Opened</th>
+                      <th className="px-2 py-1.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-sky-400/[0.06]">
+                    {filteredBlotterTrades.length === 0 ? (
+                      <tr>
+                        <td colSpan={15} className="py-6 text-center text-[#64789c] font-sans">
+                          No trades match filter. Click <strong>Sim 14d</strong> above to populate causal Dry-Run paper trades.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredBlotterTrades.map((tr: any) => {
+                        const isClosed = String(tr.status || "").includes("CLOSED") || String(tr.status || "").includes("EXPIRED") || String(tr.status || "").includes("CANCEL");
+                        const netPnl = isClosed ? Number(tr.realized_pnl_usd || 0) : Number(tr.unrealized_pnl_usd || 0);
+                        const rVal = isClosed && tr.realized_r != null ? Number(tr.realized_r) : (Number(tr.risk_usd || 0) > 0 ? netPnl / Number(tr.risk_usd) : 0);
+                        const effSl = Number(tr.trail_sl || tr.sl_price || 0);
+                        const markOrExit = isClosed ? tr.exit_price : tr.mark_price;
+                        const canCloseDry = tr.mode === "DRY" && (tr.status === "DRY_OPEN" || tr.status === "DRY_PENDING");
+                        return (
+                          <tr
+                            key={tr.id}
+                            onClick={() => jumpSymTf(tr.sym, tr.tf)}
+                            className="hover:bg-sky-500/[0.08] cursor-pointer"
+                          >
+                            <td className="px-2 py-1 text-[#64789c]">{tr.id}</td>
+                            <td className="px-2 py-1">
+                              <span className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold ${
+                                tr.mode === "LIVE" ? "bg-emerald-500/20 text-emerald-200" : "bg-amber-400/15 text-amber-300"
+                              }`}>
+                                {tr.mode}
+                              </span>
+                            </td>
+                            <td className="px-2 py-1 font-bold text-[#eef4ff]">{tr.sym} <span className="text-sky-300 font-normal">{tr.tf}</span></td>
+                            <td className={`px-2 py-1 font-bold ${tr.side === "long" ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+                              {String(tr.side || "").toUpperCase()}
+                            </td>
+                            <td className="px-2 py-1 text-cyan-200">{tr.setup_type}</td>
+                            <td className="px-2 py-1 text-right">{fmtPx(Number(tr.entry_price || 0))}</td>
+                            <td className="px-2 py-1 text-right text-[#ff8aa6]">{effSl > 0 ? fmtPx(effSl) : "--"}</td>
+                            <td className="px-2 py-1 text-right text-[#00e5a8]">{tr.tp_price ? fmtPx(Number(tr.tp_price)) : "--"}</td>
+                            <td className="px-2 py-1 text-right">{markOrExit ? fmtPx(Number(markOrExit)) : "--"}</td>
+                            <td className="px-2 py-1 text-right">{fmtUsd(Number(tr.risk_usd || 0))}</td>
+                            <td className="px-2 py-1 text-right text-[#9db0d1]">
+                              +{Number(tr.max_r || 0).toFixed(2)}R / {Number(tr.mae_r || 0).toFixed(2)}R
+                            </td>
+                            <td className="px-2 py-1">
+                              <span className="text-[#eef4ff]">{tr.status}</span>
+                              {(tr.exit_reason || tr.trail_phase) && (
+                                <span className="text-[#64789c] ml-1">· {tr.exit_reason || tr.trail_phase}</span>
+                              )}
+                            </td>
+                            <td className={`px-2 py-1 text-right font-bold ${netPnl >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
+                              {netPnl >= 0 ? "+" : ""}{fmtUsd(netPnl)} ({rVal >= 0 ? "+" : ""}{rVal.toFixed(2)}R)
+                            </td>
+                            <td className="px-2 py-1 text-[#9db0d1] whitespace-nowrap">{fmtTsShort(tr.opened_ts)}</td>
+                            <td className="px-2 py-1 text-right">
+                              {canCloseDry && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void execDryAction(`Close #${tr.id}`, { action: "close_trade", trade_id: tr.id });
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/35 text-[9.5px] font-bold text-rose-200"
+                                >
+                                  {tr.status === "DRY_PENDING" ? "Cancel" : "Close"}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* SUB-TAB 4: STRUCTURED EXECUTION & DRY-RUN AUDIT LOGS */}
+          {liveSubTab === "logs" && (
+            <div className="flex flex-col flex-1 min-h-0">
+              <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#060913]/45 border-b border-white/[0.06] shrink-0 flex-wrap text-[10px]">
+                <div className="flex items-center gap-1 flex-wrap">
+                  {(["ALL", "TRADE", "WARN", "ERROR", "INFO"] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => setLogLevelFilter(lvl)}
+                      className={`px-2 py-0.5 rounded font-bold ${
+                        logLevelFilter === lvl ? "bg-sky-500 text-white" : "bg-white/[0.04] text-[#9db0d1]"
+                      }`}
+                    >
+                      {lvl}
+                    </button>
+                  ))}
+                  <select
+                    aria-label="Filter log event type"
+                    value={logEventFilter}
+                    onChange={(e) => setLogEventFilter(e.target.value)}
+                    className="px-1.5 py-0.5 rounded bg-[#0f172a] border border-sky-400/25 text-[10px] font-mono text-sky-200 focus:outline-none ml-1"
+                  >
+                    <option value="ALL">Event: ALL</option>
+                    {["SCAN", "DRY_SIGNAL", "DRY_STAGE", "DRY_FILL", "DRY_TRAIL", "CLOSE", "ML_FILTER", "BLOCK", "COOLDOWN", "DRIFT", "SWITCH", "BREAKER"].map((ev) => (
+                      <option key={ev} value={ev}>{ev}</option>
+                    ))}
+                  </select>
+                  <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#060913] border border-sky-400/[0.16]">
+                    <Search className="w-3 h-3 text-[#64789c]" />
+                    <input
+                      value={logSearch}
+                      onChange={(e) => setLogSearch(e.target.value)}
+                      placeholder="Search audit logs..."
+                      className="bg-transparent text-[10.5px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none w-36"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={exportLogsJson}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/10 text-[#eef4ff] font-semibold"
+                >
+                  <Download className="w-3 h-3" /> JSON
+                </button>
+              </div>
+
+              <div className="overflow-auto flex-1 p-2 space-y-1 font-mono text-[10.5px]">
+                {filteredLogs.length === 0 ? (
+                  <div className="py-6 text-center text-[#64789c] font-sans">
+                    No audit log entries match current filter. Click <strong>Scan Now</strong> or <strong>Sim 14d</strong> to generate structured telemetry.
+                  </div>
+                ) : (
+                  filteredLogs.map((lg: any) => {
+                    const isExp = expandedLogId === lg.id;
+                    const lvl = String(lg.level || "INFO").toUpperCase();
+                    const lvlCls =
+                      lvl === "ERROR" ? "bg-rose-500/20 text-rose-200 border-rose-400/35" :
+                      lvl === "WARN" ? "bg-amber-500/20 text-amber-200 border-amber-400/35" :
+                      lvl === "TRADE" ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/35" :
+                      "bg-sky-500/15 text-sky-200 border-sky-400/30";
+                    return (
+                      <div
+                        key={lg.id}
+                        onClick={() => setExpandedLogId(isExp ? null : lg.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0f172a]/85 hover:bg-[#0f172a] border border-white/[0.06] cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <span className="text-[#64789c] shrink-0">{fmtTsShort(lg.ts)}</span>
+                            <span className={`px-1.5 py-0.2 rounded border text-[9px] font-bold shrink-0 ${lvlCls}`}>{lvl}</span>
+                            <span className="px-1.5 py-0.2 rounded bg-white/[0.06] text-cyan-200 text-[9px] font-bold shrink-0">{lg.event_type}</span>
+                            {lg.sym && <strong className="text-[#eef4ff] shrink-0">{lg.sym}</strong>}
+                            {lg.tf && <span className="text-sky-300 shrink-0">{lg.tf}</span>}
+                            <span className="text-[#dbe7ff] truncate">{lg.message}</span>
+                          </div>
+                          {lg.payload_json && lg.payload_json !== "{}" && (
+                            <span className="text-[9px] text-[#64789c] shrink-0">{isExp ? "▲ Hide JSON" : "▼ JSON"}</span>
+                          )}
+                        </div>
+                        {isExp && lg.payload_json && (
+                          <pre className="mt-1.5 p-2 rounded bg-[#060913] border border-sky-400/15 text-[9.5px] text-sky-200 overflow-x-auto">
+                            {(() => {
+                              try {
+                                return JSON.stringify(JSON.parse(lg.payload_json), null, 2);
+                              } catch {
+                                return lg.payload_json;
+                              }
+                            })()}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </motion.section>
     </AnimatePresence>

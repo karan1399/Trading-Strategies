@@ -968,7 +968,13 @@ export const App: React.FC = () => {
             ["conf", `Conf & GEX`],
             ["icebergs", `Icebergs (${s.iceEvents.filter((e) => e.totalUsd >= s.iceThreshUsd).length})`],
             ["quant", s.quanRegime ? `Quant · ${s.quanRegime}` : "Quant"],
-            ["live", `ML Engine (${(s.liveEngine?.active_setups || []).length})`],
+            ["live", (() => {
+              const leObj = s.liveEngine;
+              const readyCnt = (leObj?.active_setups || []).filter((x: any) => (x.status === "READY_SETUP" || x.status === "SHADOW_OBSERVE") && x.ml_pass).length;
+              const openDryCnt = Number(leObj?.pnl_summary?.dry_open || 0) + Number(leObj?.pnl_summary?.dry_pending || 0);
+              const openLiveCnt = (leObj?.open_positions || []).length;
+              return `ML Engine (${readyCnt + openDryCnt + openLiveCnt})`;
+            })()],
           ] as const).map(([tab, lbl]) => {
             const active = s.drawerOpen && s.studioTab === tab;
             return (
