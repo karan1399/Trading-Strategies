@@ -9,24 +9,41 @@ import time
 import pytest
 
 from liquidation_terminal.engine.liq_fp_live_engine import _MT5_PARQUET_ALIASES
-from liquidation_terminal.server import client_bridge_cache, inhouse_fx_engine, inhouse_liq_engine, institutional_flows
+from liquidation_terminal.server import (
+    client_bridge_cache,
+    inhouse_fp_signals,
+    inhouse_fx_engine,
+    inhouse_liq_engine,
+    inhouse_whale_tracker,
+    institutional_flows,
+)
 from liquidation_terminal.server.inhouse_liq_server import CACHE, LiqHandler, ReusableThreadingHTTPServer
 
 
+def _reset_all_caches() -> None:
+    client_bridge_cache.clear_bridge_cache()
+    CACHE._data.clear()
+    inhouse_liq_engine._HTTP_CACHE.clear()
+    inhouse_fx_engine._FX_CACHE.clear()
+    inhouse_fp_signals._LIVE_FP_CACHE.clear()
+    inhouse_fp_signals._LIVE_1M_KLINE_CACHE.clear()
+    inhouse_whale_tracker._MIDS_CACHE.clear()
+    inhouse_whale_tracker._WALLET_DEX_CACHE.clear()
+    with inhouse_whale_tracker._LB_LOCK:
+        inhouse_whale_tracker._LB_MEMORY["wallets"] = []
+        inhouse_whale_tracker._LB_MEMORY["fetchedAt"] = 0.0
+    institutional_flows._PROBES._data.clear()
+    institutional_flows._SUCCESS._data.clear()
+
+
 @pytest.fixture(autouse=True)
-def _clean_bridge_and_cache(monkeypatch):
+def _clean_bridge_and_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(inhouse_liq_engine, "_OUTBOUND_FIREWALLED_UNTIL", time.time() + 3600.0)
-    client_bridge_cache.clear_bridge_cache()
-    CACHE._data.clear()
-    inhouse_liq_engine._HTTP_CACHE.clear()
-    institutional_flows._PROBES._data.clear()
-    institutional_flows._SUCCESS._data.clear()
+    monkeypatch.setattr(inhouse_liq_engine, "_record_transport_success", lambda: None)
+    monkeypatch.setattr(inhouse_whale_tracker, "DEFAULT_LB_CACHE_PATH", tmp_path / "no_lb_cache.json")
+    _reset_all_caches()
     yield
-    client_bridge_cache.clear_bridge_cache()
-    CACHE._data.clear()
-    inhouse_liq_engine._HTTP_CACHE.clear()
-    institutional_flows._PROBES._data.clear()
-    institutional_flows._SUCCESS._data.clear()
+    _reset_all_caches()
 
 
 def _extract_csrf(port: int) -> str:

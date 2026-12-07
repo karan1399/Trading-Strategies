@@ -1748,6 +1748,8 @@ _CG_CLIENT_LOCK = threading.Lock()
 def _cg_fetch_decrypted(url: str, ttl_s: float = 4.0) -> Any:
     """Fetch and decrypt a capi.coinglass.com payload using scripts/cg_client.py with short TTL cache."""
     now = time.time()
+    if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        return None
     cache_key = f"cg_dec:{url}"
     with _HTTP_LOCK:
         hit = _HTTP_CACHE.get(cache_key)

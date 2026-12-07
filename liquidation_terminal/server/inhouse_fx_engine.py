@@ -381,12 +381,28 @@ def _http_get_text(url: str, timeout: float = 6.0, ttl_s: float = 20.0) -> str:
     hit = _cache_get(ck, ttl_s)
     if hit is not None:
         return hit
+    from liquidation_terminal.server.inhouse_liq_engine import (
+        _ORIG_ENG_URLOPEN,
+        _record_transport_failure,
+        _record_transport_success,
+        is_outbound_exchange_reachable,
+    )
+    if urllib.request.urlopen is _ORIG_ENG_URLOPEN and not is_outbound_exchange_reachable():
+        raise OSError("Outbound FX exchange network unreachable from container")
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 TradingStrategies-FX/1.0", "Accept": "*/*"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        txt = resp.read().decode("utf-8", errors="ignore")
+    try:
+        with urllib.request.urlopen(req, timeout=min(timeout, 3.5) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout) as resp:
+            txt = resp.read().decode("utf-8", errors="ignore")
+        _record_transport_success()
+    except urllib.error.HTTPError:
+        _record_transport_success()
+        raise
+    except Exception:
+        _record_transport_failure(url)
+        raise
     return _cache_set(ck, txt)
 
 

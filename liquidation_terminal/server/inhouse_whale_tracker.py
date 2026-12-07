@@ -740,6 +740,28 @@ def fetch_live_whale_orders(
             if bw_wallets:
                 bridged_addrs = {a for (a, _d) in bw_wallets.keys()}
                 filtered_w = [w for w in wallets if str(w.get("address", "")).lower() in bridged_addrs]
+                seen_fw = {str(w.get("address", "")).lower() for w in filtered_w}
+                for b_addr in sorted(bridged_addrs - seen_fw):
+                    seed_m = KNOWN_WALLET_SEEDS.get(b_addr)
+                    sm_flag, sm_tier = classify_whale_tier(
+                        float((seed_m or {}).get("accountValueUsd") or 0.0),
+                        float((seed_m or {}).get("allTimePnlUsd") or 0.0),
+                        0.0,
+                    )
+                    filtered_w.append({
+                        "address": b_addr,
+                        "displayName": seed_m["name"] if seed_m else "",
+                        "hasName": bool(seed_m),
+                        "nameSource": str((seed_m or {}).get("source") or "verified_seed") if seed_m else "wallet",
+                        "accountValueUsd": float((seed_m or {}).get("accountValueUsd") or 0.0),
+                        "dayVlmUsd": float((seed_m or {}).get("dayVlmUsd") or 0.0),
+                        "dayPnlUsd": 0.0,
+                        "monthPnlUsd": 0.0,
+                        "monthVlmUsd": 0.0,
+                        "allTimePnlUsd": float((seed_m or {}).get("allTimePnlUsd") or 0.0),
+                        "isSmartMoney": sm_flag,
+                        "tierTag": sm_tier,
+                    })
                 if filtered_w:
                     wallets = filtered_w
 
