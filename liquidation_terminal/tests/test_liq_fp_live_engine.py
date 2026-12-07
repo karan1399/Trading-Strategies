@@ -1901,6 +1901,50 @@ def test_live_dom_deep_trades_and_gex_endpoints(monkeypatch):
     assert len(gex["strikes"]) == 5
 
 
+def test_gex_expiry_parser_locale_and_one_d_move_fallback(monkeypatch):
+    """GEX hardening: locale-proof expiry tokens + near-dated 1D implied-move ladder."""
+    import liquidation_terminal.server.inhouse_liq_engine as eng
+    from datetime import datetime, timedelta, timezone
+
+    # 1. Locale-proof expiry parser: upper/title month, 1-digit day, rejects junk.
+    base = int(datetime(2024, 12, 27, 8, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    assert eng._parse_option_expiry_ms("27DEC24") == base
+    assert eng._parse_option_expiry_ms("27Dec24") == base
+    assert eng._parse_option_expiry_ms("27dec24") == base
+    assert eng._parse_option_expiry_ms("3DEC26") == int(datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    assert eng._parse_option_expiry_ms("garbage") is None
+    assert eng._parse_option_expiry_ms("99XXX99") is None
+
+    # 2. Monthly-only chain: no legs inside the +/-6% / 14d ATM band, so the 1D move
+    #    must come from the <=30d OI-weighted IV band (~0.40), NOT the all-leg median
+    #    (~0.60) which would overstate the 1D implied move by ~50%.
+    exp_near = (datetime.now(timezone.utc) + timedelta(days=25)).strftime("%d%b%y").upper()
+    exp_far = (datetime.now(timezone.utc) + timedelta(days=85)).strftime("%d%b%y").upper()
+
+    def _fake_monthly_gex(url, *args, **kwargs):
+        if "deribit.com" in url:
+            rows = []
+            for tok, iv_pct in ((exp_near, 40.0), (exp_far, 80.0)):
+                for k, oi in ((50000.0, 400.0), (55000.0, 300.0), (70000.0, 500.0), (75000.0, 350.0)):
+                    rows.append({"instrument_name": f"BTC-{tok}-{int(k)}-C", "underlying_price": 60000.0,
+                                 "open_interest": oi, "mark_iv": iv_pct})
+                    rows.append({"instrument_name": f"BTC-{tok}-{int(k)}-P", "underlying_price": 60000.0,
+                                 "open_interest": oi * 0.8, "mark_iv": iv_pct})
+            return {"result": rows}
+        return {"retCode": 0, "result": {"list": []}}
+
+    monkeypatch.setattr(eng, "_http_get_json", _fake_monthly_gex)
+    gex = eng.fetch_live_gex_levels(sym="BTC")
+    assert gex["ok"] is True and gex["available"] is True
+    spot = float(gex["spot"])
+    near_band_move = spot * (0.40 / math.sqrt(365.0))
+    median_move = spot * (0.60 / math.sqrt(365.0))
+    up_move = float(gex["oneDMax"]) - spot
+    assert abs(up_move - near_band_move) < 0.02 * near_band_move, (
+        f"1D move {up_move:.1f} must track the <=30d band ({near_band_move:.1f}), not the 90d median ({median_move:.1f})"
+    )
+
+
 def test_statistical_deep_trade_mad_and_sweep_clustering(monkeypatch):
     import liquidation_terminal.server.inhouse_liq_engine as eng
 

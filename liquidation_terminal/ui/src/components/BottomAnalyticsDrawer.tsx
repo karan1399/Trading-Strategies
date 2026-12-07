@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
+import { StrategyPerformancePanel } from "./StrategyPerformancePanel";
 import { loadAll, loadLiveEngine, loadQuantTelemetry, runDryEngineAction, toggleExecutionSwitch } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
 import { FpSignal, IcebergOrderEvent, isFxSym, SignalStudyMetric, WallRow } from "../types/terminal";
@@ -559,6 +560,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
               ["icebergs", `Icebergs Audit (${filteredIceEvents.length})`],
               ["quant", `Quant Desk (${q?.regime?.label || "Equations"})`],
               ["live", `ML Live Engine (${actionableEngineCount})`],
+              ["strats", "Strategy Lab"],
             ] as const).map(([id, label]) => (
               <button
                 key={id}
@@ -1843,6 +1845,11 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
             </div>
           )}
         </div>
+
+        {/* TAB 7: STRATEGY LAB — CRM-style per-strategy performance, ranges, enable/disable */}
+        {s.studioTab === "strats" && (
+          <StrategyPerformancePanel />
+        )}
       </motion.section>
     </AnimatePresence>
   );

@@ -2951,9 +2951,25 @@ def fetch_live_deep_trades(sym: str = "SOL", limit: int = 100, min_usd: float = 
 
 
 def _parse_option_expiry_ms(exp_token: str) -> Optional[int]:
-    """Parse Deribit/Bybit expiry tokens like 18DEC26 or 3DEC26 into UTC ms at 08:00."""
+    """Parse Deribit/Bybit expiry tokens like 18DEC26, 3DEC26 or 27Dec24 into UTC ms at 08:00.
+
+    Locale-proof: an explicit month map is used instead of strptime %b, which silently
+    fails on non-English locales and would drop every leg (GEX unavailable).
+    """
+    import re as _re
+
+    _MONTHS = {
+        "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+        "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+    }
     try:
-        dt = datetime.strptime(exp_token.upper(), "%d%b%y").replace(tzinfo=timezone.utc, hour=8, minute=0, second=0)
+        m = _re.match(r"^(\d{1,2})([A-Za-z]{3})(\d{2})$", str(exp_token).strip())
+        if not m:
+            return None
+        day, mon, yy = int(m.group(1)), m.group(2).upper(), int(m.group(3))
+        if mon not in _MONTHS or not 1 <= day <= 31 or not 0 <= yy <= 79:
+            return None
+        dt = datetime(2000 + yy, _MONTHS[mon], day, 8, 0, 0, tzinfo=timezone.utc)
         return int(dt.timestamp() * 1000)
     except Exception:
         return None
@@ -3191,8 +3207,19 @@ def fetch_live_gex_levels(sym: str = "BTC") -> Dict[str, Any]:
                 best_pain = pain
                 max_pain = cand_k
 
-    # 1D expected implied move (+Max / -Min)
-    one_d_iv = (sum(iv * oi for iv, oi in atm_ivs) / max(sum(oi for _iv, oi in atm_ivs), 1e-9)) if atm_ivs else float(np.median([l["ivDec"] for l in active]))
+    # 1D expected implied move (+Max / -Min).
+    # Ladder: ±6%/≤14d OI-weighted ATM band -> ≤30d OI-weighted band (chains with
+    # only monthly expiries) -> all-legs median. Falling straight to the 90d all-leg
+    # median overstated the 1D move on monthly-only chains.
+    if atm_ivs:
+        one_d_iv = sum(iv * oi for iv, oi in atm_ivs) / max(sum(oi for _iv, oi in atm_ivs), 1e-9)
+    else:
+        near_legs = [l for l in active if (l["expMs"] - now_ms) <= 30.0 * 86_400_000.0]
+        oi_pool = sum(float(l["oi"]) for l in near_legs)
+        if near_legs and oi_pool > 0:
+            one_d_iv = sum(float(l["ivDec"]) * float(l["oi"]) for l in near_legs) / oi_pool
+        else:
+            one_d_iv = float(np.median([l["ivDec"] for l in active]))
     move_1d_pct = one_d_iv / math.sqrt(365.0)
     one_d_max = round(spot * (1.0 + move_1d_pct), 2 if spot >= 100 else 4)
     one_d_min = round(spot * (1.0 - move_1d_pct), 2 if spot >= 100 else 4)

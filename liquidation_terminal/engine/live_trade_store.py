@@ -399,6 +399,113 @@ class LiveTradeStore:
             )
             self._conn.commit()
 
+    def mark_dry_ticks(self, quotes: dict[str, float] | None = None) -> list[dict[str, Any]]:
+        """Tick-only mark-to-market for open/pending DRY trades.
+
+        Unlike update_open_marks (bar-close lifecycle: fills, SL/TP, Chandelier trail),
+        this ONLY refreshes mark_price + unrealized_pnl_usd so the UI dry PnL moves
+        continuously between engine scan cycles. It never executes, fills, trails,
+        or mutates trade lifecycle in any way, and it never touches LIVE rows.
+        """
+        now_ts_usd = float(time.time())
+        q_map: dict[str, float] = {}
+        for k, v in (quotes or {}).items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv > 0:
+                q_map[str(k).upper()] = fv
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM trades WHERE status IN ('DRY_OPEN','DRY_PENDING')"
+            ).fetchall()
+            for row in rows:
+                tid = int(row["id"])
+                sym = str(row["sym"]).upper()
+                side = str(row["side"]).lower()
+                is_long = side == "long"
+                d_sign = 1.0 if is_long else -1.0
+                entry_px = float(row["entry_price"])
+                orig_sl = float(row["orig_sl_price"])
+                risk_usd = max(float(row["risk_usd"]), 0.01)
+                status = str(row["status"])
+                px = q_map.get(sym, 0.0)
+                if px <= 0:
+                    try:
+                        px = float(row["mark_price"] or 0.0)
+                    except (TypeError, ValueError):
+                        px = 0.0
+                if px <= 0:
+                    try:
+                        px = float(entry_px)
+                    except (TypeError, ValueError):
+                        continue
+                dist = max(abs(entry_px - orig_sl), 1e-9)
+                if status == "DRY_OPEN":
+                    r_now = ((px - entry_px) * d_sign) / dist
+                    upnl = round(r_now * risk_usd, 2)
+                    self._conn.execute(
+                        "UPDATE trades SET unrealized_pnl_usd=?, mark_price=? WHERE id=? AND status='DRY_OPEN'",
+                        (upnl, px, tid),
+                    )
+                    out.append({
+                        "id": tid, "sym": sym, "tf": str(row["tf"]),
+                        "setup_type": str(row["setup_type"] or ""),
+                        "side": "long" if is_long else "short", "status": status,
+                        "entry_price": entry_px, "sl_price": float(row["sl_price"]),
+                        "tp_price": float(row["tp_price"]), "risk_usd": risk_usd,
+                        "mark_price": px, "unrealized_pnl_usd": upnl,
+                        "r_now": round(r_now, 3), "ts": now_ts_usd,
+                    })
+                else:
+                    self._conn.execute(
+                        "UPDATE trades SET mark_price=? WHERE id=? AND status='DRY_PENDING'",
+                        (px, tid),
+                    )
+                    out.append({
+                        "id": tid, "sym": sym, "tf": str(row["tf"]),
+                        "setup_type": str(row["setup_type"] or ""),
+                        "side": "long" if is_long else "short", "status": status,
+                        "entry_price": entry_px, "sl_price": float(row["sl_price"]),
+                        "tp_price": float(row["tp_price"]), "risk_usd": risk_usd,
+                        "mark_price": px, "unrealized_pnl_usd": 0.0,
+                        "r_now": round(((px - entry_px) * d_sign) / dist, 3), "ts": now_ts_usd,
+                    })
+            self._conn.commit()
+        return out
+
+    def get_dry_pnl_summary(self) -> dict[str, Any]:
+        """Light dry-PnL summary (no logs/trades payloads) for high-frequency UI polling."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS dry_closed,
+                    COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS dry_flt,
+                    COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN est_cost_usd ELSE 0.0 END), 0.0) AS dry_costs,
+                    SUM(CASE WHEN mode='DRY' AND status='DRY_OPEN' THEN 1 ELSE 0 END) AS dry_open,
+                    SUM(CASE WHEN mode='DRY' AND status='DRY_PENDING' THEN 1 ELSE 0 END) AS dry_pending,
+                    SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN 1 ELSE 0 END) AS dry_closed_n
+                FROM trades
+                """
+            ).fetchone()
+        closed = round(float(row["dry_closed"] or 0.0), 2)
+        flt = round(float(row["dry_flt"] or 0.0), 2)
+        costs = round(float(row["dry_costs"] or 0.0), 2)
+        return {
+            "dry_closed_pnl_usd": closed,
+            "dry_floating_pnl_usd": flt,
+            "dry_total_pnl_usd": round(closed + flt, 2),
+            "dry_est_costs_usd": costs,
+            "dry_net_after_cost_usd": round(closed + flt - costs, 2),
+            "dry_open": int(row["dry_open"] or 0),
+            "dry_pending": int(row["dry_pending"] or 0),
+            "dry_closed": int(row["dry_closed_n"] or 0),
+            "ts": int(time.time()),
+        }
+
     def record_trade_entry(
         self,
         trade_key: str,

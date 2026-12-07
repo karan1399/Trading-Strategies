@@ -61,9 +61,9 @@ function Metric({ label, value, detail, tone }: {
 }
 
 export function WorkspaceHeader() {
-  const { liveEngine, syncing, wsStatus, engineError, engineLastReceivedAt } = useTerminalStore(useShallow((s) => ({
+  const { liveEngine, syncing, wsStatus, engineError, engineLastReceivedAt, dryPnlTick } = useTerminalStore(useShallow((s) => ({
     liveEngine: s.liveEngine, syncing: s.syncing, wsStatus: s.wsStatus,
-    engineError: s.engineError, engineLastReceivedAt: s.engineLastReceivedAt,
+    engineError: s.engineError, engineLastReceivedAt: s.engineLastReceivedAt, dryPnlTick: s.dryPnlTick,
   })));
   const [toggling, setToggling] = useState(false);
   const [executionError, setExecutionError] = useState("");
@@ -77,6 +77,15 @@ export function WorkspaceHeader() {
   const mt5 = liveEngine?.mt5_status;
   const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
   const pnl = liveEngine?.pnl_summary;
+  // Dry PnL rides the 1s dry-tick heartbeat so the number is always moving;
+  // falls back to the 12s engine payload when the heartbeat is stale.
+  const dryFresh = Boolean(dryPnlTick?.summary && now - Number(dryPnlTick?.ts || 0) < 5_000);
+  const drySum = dryFresh ? dryPnlTick!.summary : pnl;
+  const dryVal = Number(drySum?.dry_total_pnl_usd ?? 0);
+  const dryAgeS = dryPnlTick?.ts ? Math.max(0, Math.round((now - Number(dryPnlTick.ts)) / 1000)) : null;
+  const dryTitle = drySum
+    ? `Dry run · 1s tick mark-to-market${dryAgeS != null ? ` · last tick ${dryAgeS}s ago` : ""}\nFloating $${Number(drySum?.dry_floating_pnl_usd ?? 0).toFixed(2)} · Closed $${Number(drySum?.dry_closed_pnl_usd ?? 0).toFixed(2)} · Open ${Number(drySum?.dry_open ?? 0)} / Pending ${Number(drySum?.dry_pending ?? 0)}`
+    : "Dry run PnL waiting for engine payload";
   const readOnly = liveEngine?.execution_control_available === false;
   const engineLabel = readOnly ? "Read-only" : engineStale ? (enabled ? "Armed · status stale" : "Engine offline") : !liveEngine ? "Engine status pending" : enabled ? (ready ? "MT5 execution on" : "MT5 armed") : "Dry run";
   const engineTone = !liveEngine ? "" : enabled && ready ? "tone-up" : "tone-warm";
@@ -113,9 +122,10 @@ export function WorkspaceHeader() {
           <strong className={pnl ? (Number(pnl.live_total_pnl_usd ?? 0) < 0 ? "tone-down" : "tone-up") : ""}>
             {pnl ? `$${Number(pnl.live_total_pnl_usd ?? 0).toFixed(2)}`.replace("$-", "-$") : "—"}
           </strong>
-          <span>Dry</span>
-          <strong className={pnl ? (Number(pnl.dry_total_pnl_usd ?? 0) < 0 ? "tone-down" : "tone-up") : ""}>
-            {pnl ? `$${Number(pnl.dry_total_pnl_usd ?? 0).toFixed(2)}`.replace("$-", "-$") : "—"}
+          <span>{dryFresh ? "Dry · LIVE" : "Dry"}</span>
+          <strong className={drySum ? (dryVal < 0 ? "tone-down" : "tone-up") : ""} title={dryTitle}>
+            {dryFresh && <i className="pnl-live-dot" aria-hidden="true" />}
+            {drySum ? `$${dryVal.toFixed(2)}`.replace("$-", "-$") : "—"}
           </strong>
         </button>
         <button id="engineSwitchBtn" className={`shell-button execution-button ${engineTone}`} role="switch"

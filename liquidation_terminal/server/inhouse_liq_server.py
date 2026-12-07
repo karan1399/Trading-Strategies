@@ -362,6 +362,98 @@ SYM_RE = re.compile(r"^[A-Za-z0-9]{1,15}$")
 START_TIME = time.time()
 
 
+# --- Dry-PnL live tick (1s UI heartbeat) -------------------------------------
+_DRY_MARK_CACHE: Dict[str, tuple[float, float]] = {}  # sym -> (ts, last_px)
+_DRY_MARK_LOCK = threading.Lock()
+
+
+def _resolve_dry_marks(store: "LiveTradeStore") -> Dict[str, float]:
+    """Best-effort live mark per symbol carrying open/pending DRY exposure.
+
+    Resolution order: fresh cached tick -> MT5 FX snapshot (FX pairs) -> Binance
+    perp ticker/price -> fetch_binance_live_stats fallback -> last stored mark.
+    Results are cached ~1.1s so a 1s UI poll never hammers upstream feeds.
+    """
+    open_syms: Dict[str, float] = {}
+    for tr in store.get_trades(limit=500):
+        if str(tr.get("status")) not in ("DRY_OPEN", "DRY_PENDING"):
+            continue
+        try:
+            open_syms[str(tr.get("sym") or "").upper()] = float(tr.get("mark_price") or 0.0)
+        except (TypeError, ValueError):
+            open_syms[str(tr.get("sym") or "").upper()] = 0.0
+    if not open_syms:
+        return {}
+    now_i = time.time()
+    out: Dict[str, float] = {}
+    pending: Dict[str, float] = {}
+    with _DRY_MARK_LOCK:
+        for sym, last_px in open_syms.items():
+            ts_px = _DRY_MARK_CACHE.get(sym)
+            if ts_px and now_i - ts_px[0] < 1.1 and ts_px[1] > 0:
+                out[sym] = ts_px[1]
+            else:
+                pending[sym] = last_px
+    if not pending:
+        return out
+
+    def _fetch_sym(kv: tuple[str, float]) -> tuple[str, float]:
+        sym, last_px = kv
+        px = 0.0
+        try:
+            from liquidation_terminal.server.inhouse_fx_engine import (
+                fetch_mt5_fx_snapshot,
+                get_fx_spec,
+                is_fx_symbol,
+            )
+            if is_fx_symbol(sym):
+                snap = fetch_mt5_fx_snapshot(get_fx_spec(sym)["pair"])
+                if snap:
+                    bid = float(snap.get("bid") or 0.0)
+                    ask = float(snap.get("ask") or 0.0)
+                    mid = 0.5 * (bid + ask) if bid > 0 and ask > 0 else float(snap.get("mid") or 0.0)
+                    if math.isfinite(mid) and mid > 0:
+                        px = mid
+        except Exception:
+            px = 0.0
+        if px <= 0:
+            try:
+                from liquidation_terminal.server.inhouse_liq_engine import (
+                    _binance_symbol,
+                    _http_get_json,
+                )
+                j = _http_get_json(
+                    f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={_binance_symbol(sym)}",
+                    ttl_s=0.8,
+                    timeout=2.5,
+                )
+                cand = float(j.get("price") or 0.0)
+                if math.isfinite(cand) and cand > 0:
+                    px = cand
+            except Exception:
+                px = 0.0
+        if px <= 0:
+            try:
+                st = fetch_binance_live_stats(sym)
+                cand = float(st.get("lastPrice") or st.get("markPrice") or 0.0)
+                if math.isfinite(cand) and cand > 0:
+                    px = cand
+            except Exception:
+                px = 0.0
+        if px <= 0:
+            px = last_px if last_px > 0 else 0.0  # stale fallback: keep prior mark
+        return sym, px
+
+    workers = min(6, max(1, len(pending)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for sym, px in pool.map(_fetch_sym, list(pending.items())):
+            if px > 0:
+                out[sym] = px
+                with _DRY_MARK_LOCK:
+                    _DRY_MARK_CACHE[sym] = (time.time(), px)
+    return out
+
+
 CACHE = TTLCache(max_items=512)
 
 
@@ -523,6 +615,24 @@ class LiqHandler(BaseHTTPRequestHandler):
                     builder=lambda: _require_market_price({"ok": True, **fetch_binance_live_stats(sym)}, "lastPrice"),
                 )
                 self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/dry-tick":
+            # High-frequency dry-PnL heartbeat: tick mark-to-market every open/pending
+            # DRY trade so the UI dry PnL and per-signal-card PnL chips move continuously.
+            store = get_live_store()
+            try:
+                marks = _resolve_dry_marks(store)
+                tick_trades = store.mark_dry_ticks(marks)
+                self._send_json(200, {
+                    "ok": True,
+                    "ts": int(time.time()),
+                    "marks": {k: round(v, 8) for k, v in marks.items()},
+                    "trades": tick_trades,
+                    "summary": store.get_dry_pnl_summary(),
+                })
             except Exception as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
