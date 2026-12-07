@@ -71,11 +71,60 @@ _LIVE_STORE: LiveTradeStore | None = None
 _STORE_LOCK = threading.Lock()
 _DRY_ACTION_LOCK = threading.Lock()
 _SPIKE_FEED_SEM = threading.Semaphore(8)
-_SESSION_CSRF_TOKEN: str = secrets.token_urlsafe(24)
+# Persisted across restarts so an already-open browser page keeps a valid token
+# after the server process is replaced (rotation used to403 every bridge push
+# until the operator manually reloaded the page).
+_CSRF_TOKEN_PATH = PKG_ROOT / "data" / "session_csrf.token"
+
+
+def _load_or_create_csrf_token(path: Path = _CSRF_TOKEN_PATH) -> str:
+    try:
+        if path.is_file():
+            tok = path.read_text(encoding="utf-8").strip()
+            if re.fullmatch(r"[A-Za-z0-9_\-]{16,}", tok):
+                return tok
+    except Exception:
+        pass
+    tok = secrets.token_urlsafe(24)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(tok, encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+    except Exception:
+        pass  # Non-fatal: fall back to an ephemeral token for this process.
+    return tok
+
+
+_SESSION_CSRF_TOKEN: str = _load_or_create_csrf_token()
 
 
 def get_csrf_token() -> str:
     return _SESSION_CSRF_TOKEN
+
+
+def _origin_authority_matches(origin_hdr: str, authority: str) -> bool:
+    """True when Origin is http(s)://authority, tolerating explicit default ports."""
+    origin_hdr = (origin_hdr or "").strip().lower()
+    authority = (authority or "").strip().lower()
+    if not origin_hdr or not authority:
+        return False
+    if origin_hdr in (f"http://{authority}", f"https://{authority}"):
+        return True
+    try:
+        o = urlparse(origin_hdr)
+        a = urlparse(f"//{authority}")
+        if o.scheme not in ("http", "https") or not o.hostname or not a.hostname:
+            return False
+        if o.hostname != a.hostname:
+            return False
+        oport = o.port or (443 if o.scheme == "https" else 80)
+        aport = a.port or (443 if o.scheme == "https" else 80)
+        return oport == aport
+    except ValueError:
+        return False
 
 
 DEFAULT_BOS_RADAR_SYMS: Tuple[str, ...] = ("BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "APT", "AAVE", "LINK", "ENA")
@@ -414,6 +463,11 @@ class LiqHandler(BaseHTTPRequestHandler):
                             whale_addrs.append(addr_w)
             except Exception:
                 pass
+            try:
+                from liquidation_terminal.server.client_bridge_cache import has_recent_bridge_activity
+                bridge_recent = has_recent_bridge_activity()
+            except Exception:
+                bridge_recent = False
             self._send_json(
                 200,
                 {
@@ -422,6 +476,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "uptime_s": round(time.time() - START_TIME, 1),
                     "cache_entries": CACHE.count(),
                     "outbound_exchange_reachable": _liq_engine_mod.is_outbound_exchange_reachable(),
+                    "bridge_recent": bridge_recent,
                     "whale_seed_addresses": whale_addrs[:12],
                 },
             )
@@ -1052,9 +1107,20 @@ class LiqHandler(BaseHTTPRequestHandler):
             return None
         origin_hdr = str(self.headers.get("Origin") or "").strip().lower()
         # Compare complete authorities, including the port, not hostname prefixes.
-        if origin_hdr and origin_hdr not in (f"http://{host_hdr}", f"https://{host_hdr}"):
-            self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
-            return None
+        # The Arena preview proxy forwards Host: 127.0.0.1:3057 while the browser's
+        # Origin (and X-Forwarded-Host) stay on the *.e2b.app target, so the Origin
+        # must also be allowed to match X-Forwarded-Host — otherwise every
+        # browser-side client-bridge POST is rejected as cross-origin and the
+        # whole terminal degrades to "Market feed unavailable".
+        if origin_hdr:
+            allowed = _origin_authority_matches(origin_hdr, host_hdr)
+            if not allowed:
+                xfh = str(self.headers.get("X-Forwarded-Host") or "").lower().strip()
+                if xfh and _valid_authority(xfh):
+                    allowed = _origin_authority_matches(origin_hdr, xfh)
+            if not allowed:
+                self._send_json(403, {"ok": False, "error": "Disallowed cross-origin request"})
+                return None
         ctype = str(self.headers.get("Content-Type") or "").lower()
         if ctype.split(";", 1)[0].strip() != "application/json":
             self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
