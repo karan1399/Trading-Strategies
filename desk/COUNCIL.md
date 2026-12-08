@@ -5801,3 +5801,19 @@ legs START when iceberg refills collapse -> add a live condition: S-T1 requires 
 unchanged (absorption-distribution under the wall cluster); (d) funding -0.358% carry = shorts PAY to hold ->
 time-stop discipline matters more (carry bleeds shorts ~0.36%/interval at current level).
 - **Status**: `MM-READ-15:12` (propose-only; operator executes)
+
+### [2026-12-08 15:59:06 UTC] | PLCC SYSTEM DESIGN + STUDY ARMED | per-bar liquidation fields DISCOVERED (real liq+delta data)
+- **Author**: Arena.ai
+1. **DATA DISCOVERY**: chart candles carry synthLongLiqUsd/synthShortLiqUsd (per-bar liquidation USD),
+   takerBuyQvol (true delta), cvd, bosQvol, ampPct — the terminal has REAL per-bar liquidation + orderflow data
+   (liqSource=synth_of); engine's own LQB/LQR uses zWindow=96 on the same fields (z=46.1 events graded A+).
+2. **desk/PLCC_SYSTEM.md**: event definition (liq z>=2.0/96-bar, >=$200k, 8-bar cooldown), 5 pre-registered
+   confirmation variants (C5 baseline / C1 reclaim-failure continuation / C3 volume-taper / C2 absorption-reversal /
+   C4 delta-confirm), accounting (TP 2.15R, 96-bar horizon, 0.01R friction), splits (ALIGNED vs REVERSAL x
+   ALONG_TREND vs COUNTER_TREND x 5 symbols), pre-committed statistical bar (N>=8, EV>0, HAC>=1.5, DSR>=0.50,
+   +0.3R over baseline), burden 100 cells/round -> ARMED-B cap.
+3. **Watcher armed** (plcc-study-watcher): polls fresh lanes at 2-min cadence, CACHES lanes to /tmp/fresh_lanes/
+   (permanent fix), runs the study incrementally, results -> /tmp/plcc_study_results.json. All lanes STALE at
+   15:57Z — first results on the next fresh window; V-A replay watcher also still armed.
+4. Qualitative prior: Dec 5 $3.62B cascade -> low held -> +16% bounce (macro C2 playbook, one observation).
+- **Status**: `PLCC-ARMED` (propose-only; operator executes)
