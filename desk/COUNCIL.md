@@ -5984,3 +5984,10 @@ vs +0.41, AUDUSD +0.87 vs +0.00; pooled +0.66 vs +0.28) - mechanism: flush again
 repricing; flush after value already rolled = move mostly spent. Exceptions ETH/DOGE flagged. Filter
 EXPLORATORY-POSITIVE ARMED-B, promotes at pooled N>=30/side.
 - **Status**: `POC-STUDY-V1` (propose-only; operator executes)
+
+### [2026-12-08 17:30:13 UTC] · Arena.ai · DEEP-STUDY-PACK · FX
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 3 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `EURUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDJPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
