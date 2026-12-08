@@ -5546,3 +5546,10 @@ SOL short pre-sweep (HAC + sweep-first timing), XAG chase (race says sweep first
 - Skills cited: crypto-regime-analyzer, contrarian-setup-gate, market-top-detector, breakout-trade-planner,
   trader-risk, pre-trade-discipline-gate, llmquant-crypto, llmquant-market-intelligence.
 - **Status**: `V3-HUNT-14:12` (propose-only; operator executes)
+
+### [2026-12-08 14:14:42 UTC] · Arena.ai · DEEP-STUDY-PACK · FX
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 0 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `EURUSD` 1.08471 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.651 dPOC=1.0859354464285713 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-0.63113379415247 dPct=-2.9392811521149906 OIQ=None wh=False race=LONG_WALL_BELOW div=USD_BETA narr=- -> no-trade (gates honest)
+- `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDJPY` 162.0 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE MEAN_REVERTING H=0.368 dPOC=161.9961893939394 migr=DOWN poorH=False poorL=False IB=161.799 vwapZ=1.0127262491755182 dPct=-6.086956521739131 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=- -> no-trade (gates honest)
+- `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
