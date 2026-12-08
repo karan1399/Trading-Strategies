@@ -5508,3 +5508,41 @@ confluence lastPrice stale-cache (45,474 vs live 47,599 — flagged, use /api/li
    (>=3 endpoint families per card), P6 trend+narrative+blackout, P7 book audit with deltas,
    P8 output contract + endless scan. Fresh-derivation mandate: every prompt = cache cleared.
 - **Status**: `GATES-SHIPPED` (propose-only; operator executes)
+
+### [2026-12-08 14:14:39 UTC] | v3 HUNT (8-PHASE, GATE-GOVERNED) | 4TH REPLICATION + BLACKOUT-DATE CORRECTION
+- **Author**: Arena.ai
+**P0 GATE: PASS** — 34 routes, 31 read, 0 silent skips, 1,540 data points; per-symbol map: micro bridge BTC-only
+(ETH/SOL/XAG/XAU live/DOM/icebergs/deep-trades 502; gex XAG/XAU available:false); footprint kline-only proxy;
+sweep-radar+spike-feed DEGRADED; institutional-flows 400 (schema TBD); confluence price=stale cache (excluded).
+**P1 DELTAS (4.7min window, fast-tape tagged)**: BTC forensic short-first +0.065, short-wall 24h odds 0.56->0.63,
+long-wall -0.056, DOM imb +0.51 (bid-heavy strengthening), ice_lr -0.07; ETH short-first +0.124; SOL -0.026 mixed;
+XAG +0.018. Evolution claims stay pending until >=15min history accumulates (13 snapshots so far) — honest baseline.
+**P2 DEBATE**: Equities-event block intensified: TSLA -10% (SpaceX merger collapsed), NVDA -6% Mon (after -5% Fri,
+material weaknesses), chip index -4%, VIX 24 (high since Nov 27), DAX -0.5% (Infineon AI contagion) BUT futures
+bounce pre-FOMC (S&P +0.55, NQ +0.89); FOMC decision WED Dec 9 19:00 UTC (95% for 25bp; SEP/dots are the event);
+Heraeus: metals bottom signs, gold can gain EVEN ON HIKE if end-of-tightening read; Fear&Greed 7; BTC -20%/wk.
+**P3 MATRIX (4th independent fresh-window replication)**: ETH V2-S 15/+1.99/+4.3/D1.00, BTC V2-S 11/+2.01/+4.5/D1.00
+(replication series ETH 6.4/4.9/5.1/4.3, BTC 4.3/4.7/4.3/4.5 — all HAC>=4.3); LONG arms dead x4 (ETH V1-L 109/-0.89);
+SOL/XAG mild-positive short, HAC<0.5; **XAU: NO pullback edge either side (V1-S -0.49, V1-L +0.09, V2 both weak)**
+-> gold entries must be event-reaction-driven, never formulation-driven.
+**P5 CONTRADICTION SCANS**: BTC range-short — FOR: triple-desk zone + shelf wall 48,364 + rising sweep-first odds +
+GEX neg-gamma + server preferred=short; AGAINST: DOM 2.33 bid-heavy + $259k block buys (squeeze fuel up), tape 0.91,
+RSI 25 oversold, F&G 7 (squeeze regime) -> wait-for-sweep rule STRENGTHENED. REG-001 — FOR: 4x replication + server
+preferred=short + 11-session ETF outflows; AGAINST: upside-sweep-first odds rising on both BTC/ETH, ETH tape 2.98
+long-dominant, Glamsterdam Dec 15, heat gate. XAG long — FOR: race long-wall-first ~0.90, TD $60, Heraeus;
+AGAINST: V2-L -0.69 (chase forbidden), micro 502. XAU — AGAINST: no matrix edge (binding). SOL short — race stable
+short-wall-first, HAC 0.2 not registrable.
+**P6 CALENDAR CORRECTION (binding)**: FOMC decision is TOMORROW Wed Dec 9 19:00 UTC; code blackout window Dec 9
+16:00-21:00 UTC; NVDA-10Q window Dec 9 09:30-23:30; CPI Dec 10 12:30-14:30. TODAY IS CLEAR until Dec 9 09:30
+(~19h tradable). Prior-cycle "tighten before 17:00 today" urgency framing was WRONG ON THE DATE — corrected; the
+real deadline for pre-event SL tightening is Dec 9 ~09:00 UTC.
+**P7 BOOK (14:11:01)**: margin decay third consecutive print 107.4->107.1->106.9; FRA40 -0.40R / UK100 -0.61R
+worsening (NVDA -6% + Infineon contagion); BTC leg +0.03R (race now favors UPSIDE sweep of 48,364 first -> BTC
+TP-pull to 47,000 urgency STANDS: leg risks being swept up before any TP touch); LNK NO_SL -0.09; proposals 0/5.
+**P8 GRADES**: A-GRADE none (no fresh 1H stack + heat 4.5x cap); ARMED-B REG-001 (gates pending, 4x replication
+satisfies the 3-replication pre-registration rule — registration already in place); BLACKOUT-HELD Dec 9 16:00-21:00
++ NVDA 09:30-23:30 + CPI Dec 10 12:30-14:30; NO-TRADE: all new entries (heat), XAU non-event formulations (no edge),
+SOL short pre-sweep (HAC + sweep-first timing), XAG chase (race says sweep first).
+- Skills cited: crypto-regime-analyzer, contrarian-setup-gate, market-top-detector, breakout-trade-planner,
+  trader-risk, pre-trade-discipline-gate, llmquant-crypto, llmquant-market-intelligence.
+- **Status**: `V3-HUNT-14:12` (propose-only; operator executes)
