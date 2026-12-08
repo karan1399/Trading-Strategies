@@ -829,6 +829,25 @@ def harvest_promoted(now: float) -> dict:
     return out
 
 
+# Macro blackout calendar — mirrors scripts/arena_deep_study.py MACRO_EVENTS (epochs verified 2026-12-08).
+# Scanner escalations (CONFIRMED_PROPOSAL) are HELD inside these windows; engine verdicts already gate.
+MACRO_BLACKOUTS = [
+    ("FOMC", 1796842800, 2 * 3600, 3 * 3600),              # 2026-12-09 19:00 UTC decision + presser
+    ("NVDA-10Q", 1796851800, 2 * 3600, 12 * 3600),         # 2026-12-09 21:30 UTC filing window
+    ("CPI", 1796909400, 1 * 3600, 1 * 3600),               # 2026-12-10 13:30 UTC
+    ("HUANG-TESTIMONY", 1796914800, 1 * 3600, 3 * 3600),   # 2026-12-10 15:00 UTC approx
+    ("BOJ", 1797562800, 4 * 3600, 5 * 3600),               # 2026-12-18 03:00 UTC decision + presser
+]
+
+
+def macro_blackout(now: float) -> list:
+    active = []
+    for name, ts, pre_s, post_s in MACRO_BLACKOUTS:
+        if -pre_s <= now - ts <= post_s:  # active from (ts - pre) through (ts + post)
+            active.append(name)
+    return active
+
+
 # ------------------------------------------------------------------ loop
 def sweep_once() -> None:
     t_start = time.time()
@@ -893,6 +912,21 @@ def sweep_once() -> None:
 
     elapsed = int(time.time() - t_start)
     BOOK_DIR = {"BTC": "SHORT", "ETH": "SHORT", "EURUSD": "SHORT"}  # published open book (propose-only)
+    blk_now = macro_blackout(now)
+    if proposals and blk_now:
+        # Blackout discipline: gates passed, but no CONFIRMED_PROPOSAL escalation inside
+        # a macro window — publish as BLACKOUT-HELD notices instead (propose-only).
+        ts_h = utcnow()
+        names = ", ".join(f"{m['sym']} {v['direction']}" for m, v, t2 in proposals[:6])
+        if append_channel(f"### [{ts_h} UTC] | BLACKOUT-HELD | {'/'.join(blk_now)}\n"
+                          f"- **Author**: Arena.ai\n"
+                          f"- **Held**: {names} — walk-forward + spread/effR battery PASSED; escalation held until "
+                          f"{'/'.join(blk_now)} window clears (propose-only; no execution during window)\n"
+                          f"- **Status**: `HEARTBEAT`\n"):
+            log(f"BLACKOUT-HELD {len(proposals)} proposals ({'/'.join(blk_now)}) — pushing")
+            push_to_main("signal(arena): blackout-held proposals (macro window)")
+        proposals = []
+
     if proposals:
         for m, v, t2 in proposals:
             blk = confirmed_block(m, v, t2)
