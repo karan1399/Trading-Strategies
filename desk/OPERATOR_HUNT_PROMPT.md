@@ -29,6 +29,23 @@ The hunt FAILS unless the audit prints GATE RESULT: PASS:
    deep-trades/gex) may be live for some symbols and 502 for others — cards may only
    cite micro data for symbols where THIS cycle's audit shows OK.
 
+=== PHASE 0.6 — GRAVITAS RELIABILITY RUNTIME (DEFAULT-ON, MECHANICAL) ===
+Every hunt runs under GRAVITAS (installed per operator directive; CLI `gravitas` + Core skill
+.agents/skills/gravitas/ + high-stakes variant):
+ - P0.6.1 POLICY RECORD: emit `gravitas decide --signals '{...}'` at hunt start (hunts escalate
+   to planning=deep / context=subsystem / verification=impact). The record is printed in the report.
+ - P0.6.2 TASK CONTRACT: the hunt prompt IS the contract — objective (entry list + modifications),
+   allowed_write_scope (desk/* + scripts/*), acceptance criteria = the phase list; writes outside
+   scope denied.
+ - P0.6.3 NO EXACT-RETRY: a failed or already-executed action is BLOCKED unless diagnosis, context,
+   or strategy materially changed (invariant 4). Concretely: matrix replays only on NEW fresh windows;
+   identical stale-lane replays are self-blocked; repeated same-conclusion replies are a doctrine failure.
+ - P0.6.4 FRESH EVIDENCE OR NO CLAIM: any "done/verified/PASS" claim must cite validator output
+   observed THIS cycle (terminal_audit GATE, pytest suite, book-delta print). Stale evidence and
+   self-review don't count (invariant 3). Unverifiable => say so (invariant 6).
+ - P0.6.5 FAILURE LEDGER: use resolve-failure semantics — after 2 prior failed hunts the recovery
+   loop requires changed strategy before re-running the same battery.
+
 === PHASE 1 — HISTORY-DELTA NARRATIVE GATE (MECHANICAL) ===
 The audit appends a numeric snapshot per card symbol to
 /tmp/terminal_history/snapshots.jsonl (spot, funding, OI, race favored side + forensic
