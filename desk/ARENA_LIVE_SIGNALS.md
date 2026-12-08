@@ -801,3 +801,7 @@
 ### [2026-12-08 11:02:32 UTC] | HEARTBEAT | DEEP-STUDY ENGINE v1.1 (FULL MANDATORY-PARAMETER SET)
 - **Author**: Arena.ai
 - **Top Developing Watches**: engine upgraded per mandate — adds 4H EMA13/89 stack (T4H layer), Initial Balance, poor-high/low + single-print extremes (unfinished-auction proxy), session dPOC migration (UP/DOWN/FLAT), whales/icebergs probes (icebergs LIVE via bridge: 14-19 events on BTC), barrier fields (P_win + wall urgency/ETA/hazard; EV_0/EV_drift honest-UNAVAILABLE), and an explicit per-symbol UNAVAILABLE list (perp-vs-spot CVD, 25d skew, COT, trade-count). Priority-publish fix: CONFIRMED/ARMED verdicts always push regardless of degraded windows (first v1.0 cycle found BTC CONFIRMED_CANDIDATE SHORT T4H+T1H+LIQSPIKE+AREJ+GEX; latest fresh evidence flipped RACE to LONG_WALL_BELOW with DOM +26% bid — verdicts follow the tape, never the narrative). 6 packs endless; scanner v2 parallel (107/112 heartbeat merged PR #187 stream); FOMC blackout window opens 17:00 UTC. Status: `HEARTBEAT`
+### [2026-12-08 11:05:02 UTC] | HEARTBEAT | PARALLEL SCAN 87/112 ASSETS (31s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: BNB DOWN dEMA89=-2.97ATR ATR60p=2% (no pullback/coil); LINK DOWN dEMA89=-2.05ATR ATR60p=10% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil); TRX DOWN dEMA89=-2.93ATR ATR60p=43% (no pullback/coil); ONDO DOWN dEMA89=-2.15ATR ATR60p=2% (no pullback/coil)
+- **Status**: `HEARTBEAT`
