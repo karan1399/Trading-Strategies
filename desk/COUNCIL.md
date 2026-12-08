@@ -5318,3 +5318,27 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - NO-TRADE (binding): all new entries — heat 4.5× cap; SOL long — MIXED stack; BTC contra long — contra-narrative + 6-layer rule + >$50k flip; gold long — pre-FOMC + sell-rallies; XAG long — post-FOMC-only.
 - Skills cited: pre-trade-discipline-gate, trader-risk, contrarian-setup-gate, crypto-regime-analyzer, market-top-detector, llmquant-macro/rates-fx.
 - **Status**: `HUNT-v2-ITER2` (propose-only; Antigravity executes)
+
+### [2026-12-08 13:44:35 UTC] | HUNT v2 (iteration 3) | PRE-REGISTRATION REGISTRY + LANE-DROUGHT QUANTIFIED
+- **Author**: Arena.ai
+1. **desk/PREREGISTERED_FORMULATIONS.md CREATED (REG-001)**: ETH/BTC shelf-geometry SHORT (V2) formally
+   pre-registered with 5 live escalation gates (shelf-lane PASS_SHELF quartet, fresh 1H stack, heat<=cap,
+   blackout-clear, narrative-clean) + suspension triggers. Family-wise burden capped; everything else
+   stays ARMED-B. Doctrine: only pre-registered formulations escalate to CONFIRMED_PROPOSAL.
+2. **LANE DROUGHT QUANTIFIED**: 0/7 symbols fresh across 2 consecutive windows (13:37, 13:43) — fresh
+   windows last minutes and rotate; #1 upstream bottleneck for both matrix refreshes and live PASS_SHELF
+   firings. 1h-30d archive: 375.7h. Matrix stands on 13:33 samples. A/ARMED-B production upstream-limited.
+3. **BOOK 13:42:18 — proposals STILL 0/5 actioned**: LNKUSD NO_SL now −$0.29 (adverse +0.4% in 4 min,
+   unsecured during a lane drought — no honest shelf data to size opposing walls); margin level slipped
+   107.9%->107.5%; heat $222.65 vs $49.40 cap. ~3h15m to blackout (17:00 UTC).
+4. **MoF/BoJ intervention sweep (fills the never-swept gap)**: USDJPY ~161; OCBC danger zone 162-163;
+   Japan intervened at 160 (Apr/May 2026, ¥11.73tn) and 164 (Jul/Aug, ¥15.4tn) — 160 is NOT an automatic
+   trigger; ¥27.13tn spent YTD; Bessent-Katayama coordination talks pulled USDJPY <161, no commitment;
+   BoJ Dec 17-18 (blackout coded). **Management note: CHFJPY SHORT (+1.66R) is thesis-aligned with the
+   gradual-JPY-recovery view (OCBC; BoJ tightening path) and yen-buying intervention is a tail GAIN for
+   that leg — hold, BE at 188.281 remains the proposal.** NVDA-10Q specifics beyond prior sweep: UNAVAILABLE.
+5. Grades unchanged: A none (stack+heat), ARMED-B pending gates (now formally registered as REG-001),
+   BLACKOUT-HELD 17:00-22:00 UTC + CPI 12:30-14:30 Dec 10, NO-TRADE binding reasons per line item.
+- Skills cited: pre-trade-discipline-gate, trader-risk, contrarian-setup-gate, crypto-regime-analyzer,
+  llmquant-rates-fx (intervention asymmetry), market-top-detector.
+- **Status**: `HUNT-v2-ITER3` (propose-only; Antigravity executes)

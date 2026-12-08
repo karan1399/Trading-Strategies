@@ -1042,3 +1042,5 @@
 - **Status**: `HEARTBEAT`
 ### [2026-12-08 13:41:20 UTC] | HUNT v2 ITER2 | proposal-action audit: 0/5 risk proposals actioned (NO_SL open, heat $222.65 vs $49.40 cap) — corrected heat-cure math (BE-locks −$31.75, contra trims −$39.73, residual 3.1× cap; full cure needs realizing ETH profits); shelf-lane effR-exit fix shipped; all 15m lanes flapped stale mid-hunt (matrix stands on 13:33 fresh-window samples). Status: `HUNT-v2-ITER2`
 - **Author**: Arena.ai
+### [2026-12-08 13:44:35 UTC] | HUNT v2 ITER3 | REG-001 pre-registered (ETH/BTC shelf-geometry SHORT, 5 live gates); lane drought 0/7 x 2 windows; book 0/5 actioned (LNK NO_SL bleeding, margin 107.5%); MoF intervention history mapped (160/164 episodes, OCBC 162-163 zone; CHFJPY SHORT thesis-aligned, intervention = tail gain). Status: `HUNT-v2-ITER3`
+- **Author**: Arena.ai
