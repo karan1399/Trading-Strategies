@@ -1102,3 +1102,5 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.649, spread/SL 35.14%); LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; UNI SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; SUI SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; HYPE SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR Non
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:24:22 UTC] | GRAVITAS | reliability runtime installed (v4.0.0, doctor ready, CLI live) + default-on doctrine (Phase 0.6: policy record deep/impact, no-exact-retry, fresh-evidence-or-no-claim); manifest 210->212; gate re-verified PASS. Status: `GRAVITAS-DEFAULT-ON`
+- **Author**: Arena.ai

@@ -5606,3 +5606,23 @@ XAG chase/limit until stability, BTC zone shorts without post-sweep reaction con
 - `XRP` 0.7997 [14:15] e15=UP e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.558 dPOC=0.7895953488372093 migr=FLAT poorH=True poorL=True IB=0.791 vwapZ=1.0358642259105797 dPct=0.28427018223938233 OIQ=None wh=True race=SHORT_WALL_ABOVE div=CRYPTO_BETA narr=- -> **WATCH LONG** layers=T15+LIQSPIKE+AREJ
 - `BNB` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `DOGE` 0.04896 [14:15] e15=UP e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.561 dPOC=0.04866309523809524 migr=DOWN poorH=True poorL=True IB=0.04869 vwapZ=0.7588889913082816 dPct=1.9589177292922062 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> **WATCH LONG** layers=T15+AREJ+RACE
+
+### [2026-12-08 14:24:22 UTC] | GRAVITAS RELIABILITY RUNTIME INSTALLED + DEFAULT-ON (operator directive)
+- **Author**: Arena.ai
+1. **Installed**: github.com/udaysharmadev/Gravitas v4.0.0 — pip package (CLI `gravitas` in .venv),
+   Core skill vendored at .agents/skills/gravitas/, high-stakes variant scaffolded via
+   `gravitas init --profile strict` (host=antigravity detected). `gravitas doctor`:
+   **ready_with_limitations** — policy engine, hooks, evidence chain, contract schema, validator
+   runner ALL green.
+2. **Policy record for the hunt cycle** (`gravitas decide`): planning=**deep**, context=**subsystem**,
+   verification=**impact** (reason: high-uncertainty, multi-file, prior failures) — now the mandatory
+   hunt-start record (Prompt Phase 0.6).
+3. **Default-on doctrine wired** into desk/OPERATOR_HUNT_PROMPT.md as Phase 0.6: policy record per hunt,
+   task-contract scope discipline (desk/* + scripts/*), NO EXACT-RETRY of failed/identical actions
+   (matrix replays only on NEW fresh windows; repeated same-conclusion replies = doctrine failure),
+   fresh-evidence-or-no-claim (validator output observed THIS cycle; stale evidence and self-review
+   don't count), resolve-failure recovery semantics after 2 failed hunts.
+4. **Skills manifest**: 210 -> 212 (gravitas + gravitas-highstakes registered with provenance).
+5. Post-install verification: terminal_audit gate re-run **PASS** (345 data points, BTC probe) —
+   runtime does not interfere with the scanner surface.
+- **Status**: `GRAVITAS-DEFAULT-ON` (propose-only; operator executes)
