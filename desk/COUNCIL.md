@@ -5222,3 +5222,22 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `GOOGL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 13:22:49 UTC] | HIGH-POTENTIAL ASSET HUNT | TREND-ONLY · NARRATIVE-FIRST · FRESH-LANE BATTERY
+- **Author**: Arena.ai
+- **Narrative sweep (13:2x UTC)**: BTC $282M net liqs/24h + $120M net SPOT-exchange outflow; whale distribution 220k BTC/5wk (Santiment); liq map: long shelf ~$46,940 ($89M+), short magnet ~$48,856 ($367M) — bias BEAR_RALLY_REBOUND_UNTIL_50K_CLOSE stands. ETH post-quantum EIP-8483/8530 proposals (event risk both ways), Ether ETFs −$364.6M 10th straight week. Gold $3,779 after $3,822.83 high; Pepperstone dovish-SEP scenario = gold upside post-FOMC; resistance $3,820/support $3,650-3,700. Brent 4th straight down day → $89 despite Hormuz tanker strikes (supply resilience narrative) — OIL bearish persistence confirmed. FOMC 93-96% 25bp; Warsh presser 19:30 UTC; CPI Thu 13:30 UTC.
+- **Lane status**: 15m RECOVERED (5.7min fresh — first real walk-forward of the session); 1h-30d archive STILL 15.6d stale → per operator doctrine: 0 A-grade candidates (no verified 1H stack), all battery runs cap at ARMED-B or fail.
+- **A-GRADE**: NONE (no verified 1H stack + no battery PASS).
+- **B-GRADE / ARMED-B**: NONE — see battery below.
+- **BLACKOUT-HELD**: none (no battery-passers to hold; FOMC window opens 17:00 UTC).
+- **BATTERY (trend-aligned sides, fresh-lane walk-forward)**:
+  - ETH SHORT px 1443.7 effR 2.14 spread% 0.75 — FAIL: HistEV −1.01 (n=13, 15m-30d-FRESH), HAC 0.00, DSR 0.00, flow 1/2
+  - LINK SHORT px 7.47 effR 2.14 spread% 0.56 — FAIL: HistEV −1.01 (n=67 FRESH), HAC 0.00, DSR 0.00
+  - ADA SHORT px 0.1298 effR 2.14 spread% 1.01 — FAIL: P_win 29%, HistEV −1.01 (n=41 FRESH)
+  - XAG SHORT px 45.30 effR 2.05 spread% 10.02 — FAIL: HistEV −1.07 (n=51 FRESH), HAC −5.39; ALSO narrative-CONTRA vs POST_FOMC_ONLY_LONG
+  - WIF/ARB/1000SHIB/OP/ENA/HYPE SHORT — FAIL: no-fresh-lane (30d flapped mid-hunt) → honest N=0, no edge claim
+  - BTC LONG (contra, management-only) — FAIL cost-stress: best effR 2.58, spread/SL 42.3% (shelf-tight SL) + narrative-CONTRA
+- **NO-TRADE list (binding reason each)**: every trend-aligned candidate fails the empirical quartet on FRESH tape — the pullback formulation at σ_H1-anchored stops has NEGATIVE walk-forward EV in the post-crash diffusive regime (bounce window hostile to 24h-horizon short pullbacks). This is a regime-mismatch finding, not a data failure.
+- **MANAGEMENT-ONLY context (never entries)**: engine BTC CONFIRMED_CANDIDATE LONG (L5) + ETH SHORT (L5) stand opposite open book shorts → BOOK RISK WARNING for BTC remains with Antigravity; SOL bullish absorption cluster (2× DIV no-taker-selling + LQR reclaim) still blocked by MIXED stack.
+- **Flip conditions (concrete)**: (1) 1h-30d archive recovering → verified stacks re-grade the book; (2) ETH SHORT re-arms if price re-loses 1,430 with taker-sell dominance and fresh-tape HistEV for shelf-anchored (not vol-anchored) stop geometry turns >0; (3) gold post-FOMC LONG only on dovish SEP (Pepperstone scenario) — blackout discipline to 22:00 UTC; (4) BTC LONG contra requires 6 layers + >$50k narrative flip.
+- **Status**: `HUNT-COMPLETE` (propose-only; Antigravity executes)
