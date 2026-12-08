@@ -518,7 +518,8 @@ def formulate(m: dict, direction: str, t2: dict) -> dict | None:
     return best
 
 
-def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float) -> np.ndarray:
+def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float,
+                 be_lock: bool = True) -> np.ndarray:
     """Replay the exact formulation over FRESH 15m bars with real spread costs.
     Lanes: 30d (full history) then 7d (recent, still statistically usable) — each
     freshness-gated <=900s on the last bar. The 30d archive lane is observed to
@@ -559,7 +560,7 @@ def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float) ->
                 continue
             t0 = int(fill_idx[0])
             sl_seq, tp_seq = ll[t0:] <= sl, hh[t0:] >= tp
-            be_seq = hh[t0:] >= entry + dist
+            be_seq = hh[t0:] >= entry + dist if be_lock else np.zeros(1, dtype=bool)
             sl_t = int(np.argmax(sl_seq)) if sl_seq.any() else 96
             tp_t = int(np.argmax(tp_seq)) if tp_seq.any() else 96
             be_t = int(np.argmax(be_seq)) if be_seq.any() else 96
@@ -582,7 +583,7 @@ def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float) ->
                 continue
             t0 = int(fill_idx[0])
             sl_seq, tp_seq = hh[t0:] >= sl, ll[t0:] <= tp
-            be_seq = ll[t0:] <= entry - dist
+            be_seq = ll[t0:] <= entry - dist if be_lock else np.zeros(1, dtype=bool)
             sl_t = int(np.argmax(sl_seq)) if sl_seq.any() else 96
             tp_t = int(np.argmax(tp_seq)) if tp_seq.any() else 96
             be_t = int(np.argmax(be_seq)) if be_seq.any() else 96
@@ -625,6 +626,22 @@ def evaluate(m: dict, direction: str, t2: dict, promoted: bool = False) -> tuple
     hist_ev = float(evts.mean()) if len(evts) >= 6 else None
     dsr = dsr_from_events(evts, 0.10) if len(evts) >= 6 else None
     v.update({"mc": mc, "hist_ev": hist_ev, "hac_t": round(hac, 2), "dsr": dsr, "hist_n": len(evts)})
+    # shelf-geometry alt lane (formulation-family finding 2026-12-08): the BE@+1R lock +
+    # tight sigma stop scratches winners in diffusive post-crash tape; fresh-lane replay
+    # shows SHORT pullbacks POSITIVE with 2.2x wider stops and NO BE lock (ETH HAC +6.4,
+    # BTC +4.3). Promoted candidates get this second evidence lane (Lensing:
+    # contrarian-setup-gate + breakout-trade-planner; multiple-testing burden => ARMED-B cap).
+    if promoted and len(evts) < 6 or (promoted and (hist_ev is None or hist_ev <= 0 or hac <= 1.5 or (dsr is None or dsr < 0.50))):
+        try:
+            dist2 = 2.2 * v["dist"]
+            sl2 = entry - dist2 if direction == "LONG" else entry + dist2
+            tp2 = entry + 2.15 * dist2 if direction == "LONG" else entry - 2.15 * dist2
+            evts2 = walk_forward(m, direction, entry, sl2, tp2, be_lock=False)
+            if len(evts2) >= 6:
+                h2 = float(evts2.mean()); hc2 = hac_t(evts2); d2 = dsr_from_events(evts2, 0.10)
+                v["shelf_lane"] = dict(hist_ev=round(h2, 3), hac_t=round(hc2, 2), dsr=round(d2, 3), n=len(evts2))
+        except Exception:
+            pass
     # flow-confirmation count (>= 2 required)
     flow = 0
     if t2.get("study_types", 0) >= 2:
@@ -655,6 +672,9 @@ def evaluate(m: dict, direction: str, t2: dict, promoted: bool = False) -> tuple
         fails.append(f"P_win {mc['p_win']*100:.0f}% < 30%")
     if mc["tau_med_h"] is None or mc["tau_med_h"] > 24.0:
         fails.append("tau_med > 24h")
+    sl_lane = v.get("shelf_lane")
+    if sl_lane and sl_lane["hist_ev"] > 0 and sl_lane["hac_t"] > 1.5 and sl_lane["dsr"] >= 0.50 and sl_lane["n"] >= 6:
+        return v, "PASS_SHELF"  # base geometry failed; shelf-geometry lane passed the full quartet
     if hist_ev is None or hist_ev <= 0:
         fails.append("HistEV <= 0 / N<6")
     if hac <= 1.5:
@@ -956,6 +976,8 @@ def sweep_once() -> None:
             continue
         if verdict == "PASS":
             (proposals if v.get("stack_verified", True) else armed_b).append((m, v, t2))
+        elif verdict == "PASS_SHELF":
+            armed_b.append((m, v, t2))  # shelf-geometry lane: exploratory tier, never CONFIRMED_PROPOSAL
         else:
             reasons.append(f"{m['sym']} {direction}: {verdict}")
             log(f"{m['sym']} {direction} FAIL: {verdict} (entry={v.get('entry')}, effR={v.get('eff_r')}, "
