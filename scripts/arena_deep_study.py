@@ -106,7 +106,7 @@ def wait_fresh(sym, tf, win, tries=5):
     """Return (payload, age_s) or (payload, None) when no FRESH candles were ever seen.
     A non-None age ALWAYS means the chart passed the freshness gate. Patient backoff
     for upstream rate-limit windows (endless-loop discipline)."""
-    bar = {"15m": 900, "1h": 3600}[tf]
+    bar = {"15m": 900, "1h": 3600, "4h": 14400}[tf]
     d = {"ok": False}
     for a in range(tries):
         d = get(f"{BASE}/api/liq/chart?sym={sym}&tf={tf}&window={win}")
@@ -173,7 +173,8 @@ def vwap_bands(candles):
     sd = math.sqrt(max(var, 1e-18))
     last = candles[-1]["close"]
     return dict(vwap=vwap, sd=sd, z=(last - vwap) / sd, day=day,
-                bands={k: vwap + k * sd for k in (1, 2, 3)} | {f"-{k}": vwap - k * sd for k in (1, 2, 3)})
+                bands={f"+{k}": vwap + k * sd for k in (1, 2, 3)}
+                      | {f"-{k}": vwap - k * sd for k in (1, 2, 3)})
 
 
 def footprint_metrics(candles, hours=6):
@@ -340,8 +341,11 @@ def deep_eval(sym, state):
         p["gex"] = get(f"{BASE}/api/liq/gex?sym={sym}")
         p["dom"] = get(f"{BASE}/api/liq/dom?sym={sym}&levels=10")
         p["tape"] = get(f"{BASE}/api/liq/tape?sym={sym}&limit=120&min_usd=5000")
+        p["whales"] = get(f"{BASE}/api/liq/whales?sym={sym}&limit=20&min_usd=25000")
+        p["icebergs"] = get(f"{BASE}/api/liq/icebergs?sym={sym}&limit=20&min_usd=5000")
         time.sleep(0.15)
     p["c1h"], p["c1h_age"] = wait_fresh(sym, "1h", "30d", tries=2)
+    p["c4h"], p["c4h_age"] = wait_fresh(sym, "4h", "30d", tries=2)
 
     c = (p["c15"]).get("candles") or []
     closes = [f(x["close"], 0.0) for x in c]
@@ -365,6 +369,17 @@ def deep_eval(sym, state):
         st1 = "DERIVED" if (e1.get(13) and e1.get(89)) else "UNAVAILABLE"
         h1_src = "derived-15m"
 
+    # 4H stack (30d window = 180 bars; EMA13/89 only, EMA233 UNAVAILABLE at this depth)
+    c4 = (p.get("c4h") or {}).get("candles") or []
+    c4_age = p.get("c4h_age")
+    cl4 = [f(x["close"], 0.0) for x in c4] if (c4 and c4_age is not None and c4_age <= 14400 * 1.1 + 150) else []
+    if len(cl4) >= 90:
+        e4 = {n: ema(cl4, n) for n in (13, 89)}
+        st4 = "UP" if e4[13] > e4[89] else ("DOWN" if e4[13] < e4[89] else "MIXED")
+        h4_src = "4h-fresh"
+    else:
+        st4, h4_src, e4 = "UNAVAILABLE", None, {}
+
     q = p.get("quant") or {}
     reg = q.get("regime") or {}
     vol = q.get("volatility") or {}
@@ -382,7 +397,24 @@ def deep_eval(sym, state):
     tk = keys[-1] if keys and keys[-1] in profs else None
     prior = [k for k in keys if k in profs and k != tk][-5:]
     today = profs.get(tk)
+    prior_sess = profs.get(prior[-1]) if prior else None
     weekly = session_profile([x for k in prior for x in sessions[k]], bw) if prior else None
+    # IB (first 2 session bars), poor extremes / single-print proxy, dPOC migration
+    ib = poor = spx = migr = None
+    if tk and tk in sessions:
+        seg = sessions[tk]
+        ib_bars = seg[:2]
+        if ib_bars:
+            ib = dict(h=max(x["high"] for x in ib_bars), l=min(x["low"] for x in ib_bars))
+        if seg and today:
+            tol = 0.10 * A
+            hi_n = sum(1 for x in seg if x["high"] >= today["hi"] - tol)
+            lo_n = sum(1 for x in seg if x["low"] <= today["lo"] + tol)
+            poor = dict(poor_high=hi_n <= 2, poor_low=lo_n <= 2, hi_touch=hi_n, lo_touch=lo_n)
+            spx = dict(sp_top=hi_n, sp_bot=lo_n, unfinished=poor["poor_high"] or poor["poor_low"])
+        if today and prior_sess:
+            d = today["poc"] - prior_sess["poc"]
+            migr = "UP" if d > 0.25 * bw * 10 else ("DOWN" if d < -0.25 * bw * 10 else "FLAT")
     monthly = session_profile([x for k in keys for x in sessions[k]], bw) if keys else None
     naked = []
     for i, k in enumerate(prior):
@@ -461,6 +493,8 @@ def deep_eval(sym, state):
         layers = []
         if st15 == want:
             layers.append("T15")
+        if st4 == want:
+            layers.append("T4H")
         if st1 == want:
             layers.append("T1H")
         elif st1 == "DERIVED" and e1.get(13) and e1.get(89) and (
@@ -516,6 +550,14 @@ def deep_eval(sym, state):
         annV=f(vol.get("annVolPct")), atrPct=f(vol.get("atrPercentile60")),
         vpin=f(mic.get("vpinToxicity")), vpin_reg=mic.get("vpinRegime"),
         kyle=f(mic.get("kyleLambdaBpsPer100k")),
+        ema4h=st4, h4_src=h4_src,
+        ib=ib, poor=poor, sp=spx, dPocMigration=migr,
+        micro=dict(whales=bool((p.get("whales") or {}).get("available")),
+                   whales_n=len(((p.get("whales") or {}).get("orders") or [])),
+                   icebergs=bool((p.get("icebergs") or {}).get("available")),
+                   icebergs_n=len(((p.get("icebergs") or {}).get("events") or []))),
+        unavailable=["perp-vs-spot CVD", "25delta skew", "COT net positioning", "trade count/avg size (kline-based)"]
+        + (["GEX"] if not gex_ok else []),
         today={k: today[k] for k in ("poc", "vah", "val", "hi", "lo")} if today else None,
         weekly={k: weekly[k] for k in ("poc", "vah", "val")} if weekly else None,
         monthly={k: monthly[k] for k in ("poc", "vah", "val")} if monthly else None,
@@ -524,6 +566,15 @@ def deep_eval(sym, state):
         liq_spike=liq_spike, dom=dict(imb=f(dom.get("imbalancePct")), avail=bool(dom.get("available"))) if dom else None,
         race=dict(fav=race.get("favored_first_sweep"), s=f(race.get("forensic_short_first_prob")),
                   l=f(race.get("forensic_long_first_prob"))),
+        barrier=dict(
+            P_win=race.get("forensic_short_first_prob"),
+            walls=[dict(p=f(w.get("wall_price")), p24=f((w.get("sweep_prob") or {}).get("24h")),
+                        urg=f(w.get("urgency_score")), eta_s=f(w.get("eta_countdown_sec")),
+                        hazard=f(w.get("hazard_multiplier_vs_physics"))) for w in (st.get("short_walls_above") or [])[:2]]
+            + [dict(p=f(w.get("wall_price")), p24=f((w.get("sweep_prob") or {}).get("24h")),
+                    urg=f(w.get("urgency_score")), eta_s=f(w.get("eta_countdown_sec")),
+                    hazard=f(w.get("hazard_multiplier_vs_physics"))) for w in (st.get("long_walls_below") or [])[:2]],
+            EV_0="UNAVAILABLE", EV_drift="UNAVAILABLE"),
         walls_a=[dict(p=f(w.get("wall_price")), usd=f(w.get("zone_usd")), p24=f((w.get("sweep_prob") or {}).get("24h"))) for w in (st.get("short_walls_above") or [])[:2]],
         walls_b=[dict(p=f(w.get("wall_price")), usd=f(w.get("zone_usd")), p24=f((w.get("sweep_prob") or {}).get("24h"))) for w in (st.get("long_walls_below") or [])[:2]],
         gex=dict(regime=gex.get("regime"), flip=f(gex.get("gammaFlipPrice")), net=f(gex.get("netGexUsdPer1Pct")),
@@ -542,7 +593,7 @@ def verdict(ev):
     best_side = "LONG" if len(ev["long_layers"]) >= len(ev["short_layers"]) else "SHORT"
     layers = ev["long_layers"] if best_side == "LONG" else ev["short_layers"]
     n = len(layers)
-    core = {"T15", "T1H", "T1H~", "AREJ", "FLOW", "RACE", "OIQ"}
+    core = {"T15", "T1H", "T1H~", "T4H", "AREJ", "FLOW", "RACE", "OIQ"}
     has_core = len(core & set(layers)) >= 2
     status = None
     if n >= 5 and has_core and has_t1 and not ev["blackout"]:
@@ -628,7 +679,11 @@ def cycle(pack_name, syms, state):
             findings.append(f"`{sym}` UNAVAILABLE ({ev.get('reason')}) — labeled, not assumed.")
             continue
         v = verdict(ev)
-        tag = f"`{sym}` {ev['spot']} [{ev['cut']}] ema15={ev['ema15']} ema1h={ev['ema1h']}({ev['h1_src']}) {ev['regime']} H={ev['hurst']} dPOC={(ev['today'] or {}).get('poc')} vwapZ={(ev['vwap'] or {}).get('z')} dPct={(ev['fp'] or {}).get('delta_pct')} OIQ={ev['quad']} race={ev['race']['fav']}"
+        tag = (f"`{sym}` {ev['spot']} [{ev['cut']}] e15={ev['ema15']} e1h={ev['ema1h']}({ev['h1_src']}) e4h={ev['ema4h']} "
+               f"{ev['regime']} H={ev['hurst']} dPOC={(ev['today'] or {}).get('poc')} migr={ev.get('dPocMigration')} "
+               f"poorH={(ev.get('poor') or {}).get('poor_high')} poorL={(ev.get('poor') or {}).get('poor_low')} "
+               f"IB={(ev.get('ib') or {}).get('h')} vwapZ={(ev['vwap'] or {}).get('z')} dPct={(ev['fp'] or {}).get('delta_pct')} "
+               f"OIQ={ev['quad']} wh={ev.get('micro',{}).get('whales')} race={ev['race']['fav']}")
         if v:
             line = (f"{tag} -> **{v['status']} {v['side']}** layers={'+'.join(v['layers'])}"
                     f"{' [BLACKOUT ' + ','.join(ev['blackout']) + ']' if ev['blackout'] else ''}")
@@ -660,11 +715,15 @@ def main():
             lines = confirmed + armed + findings[:6]
             n_unavail = sum(1 for ln in findings if "UNAVAILABLE" in ln)
             degraded = n_unavail >= max(1, len(findings) - 1)
-            if degraded:
-                state["last_push"] = state.get("last_push", 0)  # no push in degraded windows
+            # CONFIRMED/ARMED findings always publish, degraded window or not.
+            priority = confirmed + armed
+            if priority:
+                git_publish(pk, (priority + findings[:6])[:12], force=True)
+                state["last_heartbeat"] = time.time()
+            elif degraded:
                 log(f"pack {pk}: DEGRADED WINDOW ({n_unavail}/{len(findings)} unavailable) - backing off 120s")
-                git_publish(pk, [], force=(time.time() - state.get("last_heartbeat", 0) > 1500))
                 if time.time() - state.get("last_heartbeat", 0) > 1500:
+                    git_publish(pk, [], force=True)
                     state["last_heartbeat"] = time.time()
                 time.sleep(120)
             else:
