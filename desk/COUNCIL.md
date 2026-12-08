@@ -5626,3 +5626,43 @@ XAG chase/limit until stability, BTC zone shorts without post-sweep reaction con
 5. Post-install verification: terminal_audit gate re-run **PASS** (345 data points, BTC probe) —
    runtime does not interfere with the scanner surface.
 - **Status**: `GRAVITAS-DEFAULT-ON` (propose-only; operator executes)
+
+### [2026-12-08 14:28:18 UTC] | v3 HUNT (ALL-SKILLS cycle) | 133 RELEVANT LENSES LOADED · 125 NEW · OPERATOR DELEVERED CRYPTO BOOK
+- **Author**: Arena.ai
+**SKILLS (operator mandate: load ALL, use them)**: manifest 212 parsed; 133 trading-relevant; 8 previously cited;
+**125 NEW lenses inventoried**; top-7 NEW doctrines read and APPLIED this cycle: backtest-expert (robustness-over-
+optimism: validates wide-stop shelf geometry vs fragile tight-stop V1), cot-contrarian-detector (Shapiro step-1
+precondition; COT feed UNAVAILABLE on terminal — honest), drawdown-circuit-breaker (heat $146.79 vs $49.40 cap =
+3.0x over -> new-risk breaker STILL ENGAGED), downtrend-duration-analyzer (BTC crash day-3 bounce = inside typical
+correction window; holding-period realism), breadth-chart-analyst (no breadth feed on terminal — web context
+substituted: decliners 3:1, VIX 24), earnings-trade-analyzer (NVDA-10Q = event-analog, no PEAD trade), 
+data-quality-checker (advisory scan of own outputs: issuer-attribution contradiction flagged, DOM glitch excluded,
+confluence stale price excluded). Gravitas policy record: planning=deep, verification=impact.
+**P0 GATE: PASS** (34 routes, 0 silent skips, 1,540 data points; bridge BTC-only persists).
+**P1 FIRST EVOLUTION CLAIMS (18.5min, EVOLUTION-tagged)**: ETH forensic short-first 0.536->0.581 RISING, favored
+SHORT_WALL_ABOVE stable -> the 14:18 flip was fast-tape noise; squeeze signal for ETH WEAKENED. BTC long-wall-first
+STRENGTHENING (fShort 0.265->0.224) -> 48,364 upside-sweep odds firming; zone-short wait-for-sweep confirmed.
+SOL flat (0.478->0.473). XAG long-wall-first 0.906->0.923 CONFIRMED -> XAG sweep-zone-long card RE-INSTATED
+(from WATCH) with evolution-tagged stability.
+**P2 DEBATE**: BoJ reportedly poised to hike Dec 17-18 (4 sources) -> CHFJPY SHORT hold thesis strengthened (JPY
+recovery + MoF tail = gain); BOC/RBNZ decide tomorrow; OPEC+ holds limits through 2027; gold firm $3,780 on
+equity vol (Heraeus bottom thesis intact); 10Y 5.0%; 95% hike priced.
+**P3 MATRIX — 6TH INDEPENDENT REPLICATION**: ETH V2-S 16/+2.06/+7.0/D1.00 (series HAC: 6.4/4.9/5.1/4.3/6.9/7.0),
+BTC 11/+1.98/+3.7 (4.3/4.7/4.3/4.5/3.7/3.7); LONG arms dead x6; SOL/XAG mild HAC<0.5; XAU no edge (stable).
+backtest-expert lens: parameter-robustness across 6 windows + friction (0.01R) modeled = robustness-first holds;
+tight-stop V1 remains fragile (HAC 0). 3-replication rule: exceeded x2.
+**P5 CONTRADICTION SCANS**: REG-001 — FOR: 6x replication, server preferred=short, ETH short-first odds RISING,
+11-session ETH ETF outflows; AGAINST: heat breaker 3.0x over, no fresh 1H stack, BTC squeeze firming, Glamsterdam
+Dec 15. BTC zone-short — FOR: sweep-first odds firming + triple-desk zone; AGAINST: RSI 25 oversold, F&G 7.
+XAG long — FOR: evolution-confirmed race 0.923 + Heraeus + TD $60; AGAINST: heat breaker, micro 502 (no DOM/tape
+confirmation), V2-L -0.69 (sweep-entry only, never chase).
+**P7 BOOK (14:24:53) — OPERATOR DELEVERED THE CRYPTO BOOK**: BTCUSD + ETHUSD x4 CLOSED (~$43 realized on ETH legs;
+heat $222.68->$146.79; margin 107.0%->497.8%; 18->13 positions). REMAINING: AUDUSD S, CADCHF x2 L, CHFJPY S,
+EURUSD S, FRA40 L, GBPUSD x3 S, LNKUSD S, UK100 L, USDCHF L, XAUUSD S. **LNKUSD STILL NO_SL ~1h after first
+flag — MOST URGENT book item (hard SL 7.565 proposal stands)**. FRA40 -0.22R / UK100 -0.55R improving; pre-FOMC
+tighten deadline Dec 9 ~09:00 UTC. Circuit breaker: heat still 3.0x cap -> new-entry gate remains ENGAGED.
+**P8 GRADES**: A-GRADE none (breaker + no fresh 1H stack); REG-001 ARMED-B (6x replication; gates: breaker-off,
+fresh stack, blackout-clear); XAG sweep-zone long = highest-conviction WATCH->LIMIT-READY (evolution-confirmed);
+BLACKOUT: FOMC Dec 9 16:00-21:00, NVDA 09:30-23:30, CPI Dec 10 12:30-14:30, BoJ Dec 17-22:00->07:00; NO-TRADE:
+new entries (breaker), XAU non-event, SOL pre-sweep, BTC zone shorts without post-sweep reaction.
+- **Status**: `V3-HUNT-ALLSKILLS-14:27` (propose-only; operator executes)
