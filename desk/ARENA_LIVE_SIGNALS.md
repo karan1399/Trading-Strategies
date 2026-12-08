@@ -947,3 +947,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); AAVE DOWN dEMA89=-1.43ATR ATR60p=72% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 12:31:23 UTC] | DEEP-STUDY | FX | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 0 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `EURUSD` 1.08343 [12:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=1.0859575892857143 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-2.4732763686916144 dPct=-7.404011866547843 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA -> WATCH SHORT** layers=REGIME+AREJ+RACE ; `EURUSD` 1.08343 [12:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=1.0859575892857143 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-2.4732763686916144 dPct=-7.404011866547843 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA -> **WATCH SHORT** layers=REGIME+AREJ+RACE ; `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`

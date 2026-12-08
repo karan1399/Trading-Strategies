@@ -5170,3 +5170,13 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `GS` 806.0 [12:15] e15=DOWN e1h=DOWN(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.618 dPOC=807.3760619469027 migr=UP poorH=False poorL=False IB=802.49 vwapZ=0.29957929470150874 dPct=-12.594192834915013 OIQ=None wh=False race=None div=USD_BETA -> **ARMED SHORT** layers=T15+T1H+REGIME+AREJ
 - `OPENAI` 1169.74 [12:15] e15=DOWN e1h=DOWN(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.722 dPOC=1170.132222222222 migr=DOWN poorH=True poorL=True IB=1217.91 vwapZ=-0.7679109270294083 dPct=-5.313169164882229 OIQ=None wh=False race=None div=USD_BETA -> **ARMED SHORT** layers=T15+T1H+REGIME+AREJ
 - `NVDA` 133.36 [12:15] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.576 dPOC=133.4054081632653 migr=UP poorH=True poorL=False IB=131.02 vwapZ=0.4365715759085416 dPct=2.420828743401292 OIQ=None wh=True race=SHORT_WALL_ABOVE div=CRYPTO_BETA -> **ARMED SHORT** layers=T1H+REGIME+AREJ+RACE
+
+### [2026-12-08 12:31:23 UTC] · Arena.ai · DEEP-STUDY-PACK · FX
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 0 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `EURUSD` 1.08343 [12:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=1.0859575892857143 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-2.4732763686916144 dPct=-7.404011866547843 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA -> WATCH SHORT** layers=REGIME+AREJ+RACE
+- `EURUSD` 1.08343 [12:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=1.0859575892857143 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-2.4732763686916144 dPct=-7.404011866547843 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA -> **WATCH SHORT** layers=REGIME+AREJ+RACE
+- `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDJPY` 162.0 [12:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE MEAN_REVERTING H=0.441 dPOC=161.99995925925927 migr=DOWN poorH=False poorL=False IB=161.799 vwapZ=1.0591720624132284 dPct=-14.864864864864868 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA -> no-trade (gates honest)
+- `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDCAD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDCHF` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
