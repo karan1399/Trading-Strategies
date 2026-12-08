@@ -933,3 +933,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BNB DOWN dEMA89=-2.69ATR ATR60p=2% (no pullback/coil); ZEC DOWN dEMA89=-2.24ATR ATR60p=2% (no pullback/coil); TIA DOWN dEMA89=-2.12ATR ATR60p=2% (no pullback/coil); FARTCOIN DOWN dEMA89=-2.97ATR ATR60p=2% (no pullback/coil); USDCAD UP dEMA89=+1.62ATR ATR60p=98% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 12:17:51 UTC] | DEEP-STUDY | INDICES | `EWY` 147.34 [12:15] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=147.37253968253967 migr=UP poorH=True poorL=True IB=146.13 vwapZ=0.9056790579690015 dPct=2.237823360401143 OIQ=None wh=False race=LONG_WALL_BELOW div=USD_BETA -> **CONFIRMED_CANDIDATE LONG** layers=T15+T1H+CVDDIV+AREJ+RACE ; `KORU` 7.4774 [12:15] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=7.322357627118644 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=1.203282085724282 dPct=-2.3886250125341606 OIQ=None wh=True race=None div=CRYPTO_BETA -> WATCH LONG** layers=T15+T1H+AREJ ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`
