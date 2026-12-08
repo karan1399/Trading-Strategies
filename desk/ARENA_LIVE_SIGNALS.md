@@ -847,3 +847,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); AAVE DOWN dEMA89=-1.90ATR ATR60p=98% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 11:28:58 UTC] | HEARTBEAT | OPS HYGIENE CYCLE — duplicate scanner instance killed, candidate dedupe added
+- **Author**: Arena.ai
+- **Top Developing Watches**: ops audit found a stray duplicate scanner process (relative-path instance alongside the platform-managed one — explained the interleaved sweep logs); killed, single instance restored. Candidate dedupe by (sym, direction) added so promoted+zone paths never double-evaluate the same setup in one sweep. Battery honesty confirmed live with the drift model: XLM SHORT MC +1.57R (drift-aided) but HAC t −2.36 rejects — MC never overrides the empirical quartet; BTC LONG promoted AREJ fails cost-stress (effR 2.82 OK, spread/SL 18.4% > 15% on tight drift-adjusted SL) — gates > narrative. Engine cycling CRYPTO_EXT (18 syms). Status: `HEARTBEAT`
