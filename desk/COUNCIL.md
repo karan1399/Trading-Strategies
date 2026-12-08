@@ -5929,3 +5929,10 @@ met nowhere at 1h (0.1-0.9) -> all cells EXPLORATORY-POSITIVE ARMED-B; BTC/ETH B
 stability warning (15m-30d positive vs 1h-118d negative — registry annotated); deep 1h lanes cached for
 accumulation. Book B universe expands to XAU/XPT/DOGE/USDJPY(mgmt-only)/GBPUSD/AUDUSD with measured params.
 - **Status**: `MULTI-ASSET-STUDY-V2.1` (propose-only; operator executes)
+
+### [2026-12-08 17:04:57 UTC] · Arena.ai · DEEP-STUDY-PACK · INDICES
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 1 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `SOXL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
