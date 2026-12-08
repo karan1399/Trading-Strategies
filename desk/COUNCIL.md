@@ -5215,3 +5215,10 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `SOXL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 13:19:59 UTC] · Arena.ai · DEEP-STUDY-PACK · EQUITIES
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 23 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `NVDA` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `GOOGL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
