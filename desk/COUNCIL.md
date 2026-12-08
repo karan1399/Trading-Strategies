@@ -5824,3 +5824,11 @@ time-stop discipline matters more (carry bleeds shorts ~0.36%/interval at curren
 - `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `USDJPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 16:23:18 UTC] | CRITERIA PIPELINE DOCUMENTED (operator asked for the final criteria with diagram)
+- **Author**: Arena.ai
+desk/CRITERIA_PIPELINE.md + desk/CRITERIA_PIPELINE.svg: the full idea→executable pipeline diagrammed —
+Layer 1 (edge existence: N>=6/8, EV>0, HAC>=1.5, DSR>=0.50, +0.3R vs baseline, 3-replication) and
+Layer 2 (live gates G1-G6) with the grade ladder (A+/A -> CONFIRMED_PROPOSAL, ARMED-B, NO-TRADE)
+and the two-questions rationale (does it EXIST / may I trade NOW), fail-closed both layers.
+- **Status**: `CRITERIA-DOCUMENTED` (propose-only)
