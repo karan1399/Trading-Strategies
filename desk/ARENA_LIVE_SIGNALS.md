@@ -815,3 +815,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); AAVE DOWN dEMA89=-2.69ATR ATR60p=95% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 11:13:06 UTC] | DEEP-STUDY | INDICES | `XLE` 62.799 [11:00] e15=DOWN e1h=MIXED(30d-fresh) e4h=UNAVAILABLE VOL_EXPANSION H=0.58 dPOC=62.51839285714286 migr=DOWN poorH=True poorL=True IB=62.512 vwapZ=1.8242099905885087 dPct=11.270972431415755 OIQ=None wh=False race=None -> WATCH SHORT** layers=T15+AREJ+VWAPZ ; `EWY` 147.33 [11:00] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.613 dPOC=147.4129090909091 migr=UP poorH=True poorL=True IB=146.13 vwapZ=0.9256001496986879 dPct=3.456855612882417 OIQ=None wh=False race=None -> **ARMED LONG** layers=T15+T1H+CVDDIV+AREJ ; `KORU` 7.4636 [11:00] e15=UP e1h=MIXED(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.618 dPOC=7.473262264150944 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=1.154664945135277 dPct=0.04171226290329518 OIQ=None wh=False race=None -> WATCH SHORT** layers=REGIME+CVDDIV+AREJ ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`
