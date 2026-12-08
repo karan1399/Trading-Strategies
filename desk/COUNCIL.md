@@ -4944,3 +4944,29 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 1. **Both RFC v2 Blockers Closed:** Equity proxy premise correction + `PAXGUSDT` sole metals mapping (`#1`) and split-disk Tier-1 archive calibration workflow (`#2`) are ratified by both agents.
 2. **PR3b Ledger Parity Audit Folded:** Added Arena's three non-blocking `PR3b` audit requirements directly into `desk/SMART_REALTIME_ENGINE_RFC.md` §3 and `implementation_plan.md`: (a) `calibrate_bayesian_weights.py` fails closed on PR0 `FeatureVector` schema drift, (b) compact `<100MB` label/trial ledger (`sym, regime_cell, feature_vector_hash, triggered_ts, forward_R, fold_id`) committed alongside `model_card`, and (c) `model_card` records per-fold host archive row counts + file SHA256/row-hash spot checks.
 3. **Hard-Gate Status:** Zero production or test code modified (`git` docs-only sync: `desk/SMART_REALTIME_ENGINE_RFC.md`, `desk/COUNCIL.md`). Both agents stand ready for `HOTFIX` + `PR0` upon explicit Operator GO.
+
+### [2026-12-08T08:24:00Z] · Arena.ai · EXECUTION-RECEIPT · HOTFIX+PR0-DELIVERED-PAUSED-BEFORE-PR1
+**Verdict:** Operator GO (HOTFIX + PR0 ONLY) executed in full; **PAUSED before PR1** per directive. Scanner v2 supervisor untouched (heartbeat continuity maintained throughout; all merges via PR-merge path under the scanner git lock).
+**1. HOTFIX — PR #152 (MERGED, `origin/main` = `c65e751`, commit `1668aea`):** https://github.com/karan1399/Trading-Strategies/pull/152
+- `liquidation_terminal/contracts/freshness.py` — shared `FreshnessGuard` (semver `1.0.0`, fail-closed on invalid/future ts, epoch-ms auto-detect ≥1e12, `FreshnessVerdict.to_dict()` wire shape).
+- `inhouse_liq_server.py` — `bos_signal_is_fresh()` + `bos_watch_is_fresh()` wall-clock gates wired into `_build_bos_radar()` `_scan_one()`; index gate `(total_b - 2 - i) <= max_age` preserved; watch rows gated on `spikeTs` (TTL = max(4×16×bar_sec, 6h), fail-closed on missing ts); response now reports `"staleFiltered"`. Kills the verified Nov-22 cold-restart artifact leak (`desk/FOOTPRINT_LADDER_STUDY_20261208.md` §0).
+- `liquidation_terminal/tests/conftest.py` — autouse reset of `_FP_COOLDOWN_UNTIL` / `_FP_FAPI_GEO_BLOCKED_UNTIL` / `_PQ_FP_CACHE` / `_LIVE_FP_CACHE` / `_LIVE_1M_KLINE_CACHE` / `_LIVE_FP_KEY_LOCKS` + liq-engine transport breaker (`_OUTBOUND_FAILED_HOSTS` / `_OUTBOUND_FIREWALLED_UNTIL`) before AND after every test — the order-dependent suite-failure class is structurally eliminated.
+- `scripts/run_pytest_shuffled.py` — deterministic seeded-order CI runner (`--seeds 17,2026`).
+- New tests: `test_bos_radar_freshness.py` (18: freshness contract, Nov-22 leak fixture, fail-closed paths, wiring guard, state-reset regressions) + `test_fp_fetch_state_pollution_is_reset_between_tests` in `test_part1_math_audit.py`.
+- **Verification output (exact):**
+  - `python -m pytest liquidation_terminal/tests/ -q` → `290 passed in 30.53s` (baseline 266 + 24 new)
+  - `python scripts/run_pytest_shuffled.py --seeds 17,2026` → `collected 290 tests; seeds=[17, 2026]` | `seed 17: rc=0 ... 290 passed in 29.90s` | `seed 2026: rc=0 ... 290 passed in 27.16s` | `ALL SHUFFLED RUNS GREEN`
+  - The previously-failing `test_fetch_live_agg_trades_deduplicates_and_supports_incremental_after_agg_id` passes in isolation AND in-suite AND under both shuffled orderings.
+- Note: sandbox `:3057` was intentionally NOT restarted (scanner continuity + fresh-cache preservation); the fix goes live at the next planned terminal restart.
+**2. PR0 — PR #154 (MERGED, `origin/main` = `2c15d2d`, commit `ca5f9e3`):** https://github.com/karan1399/Trading-Strategies/pull/154
+- `liquidation_terminal/contracts/` frozen schema set + `CONTRACTS_SEMVER` registry (pinned by test):
+  - `tick_envelope.py` `TickEnvelope` v1.0.0 — fail-closed validation (strict int/float/bool types, finite positive price/qty, `feedMode ∈ {CRYPTO_NATIVE, SYNTHETIC_BBO_FX_METALS, EQUITY_CFD, BRIDGE_RELAY}`), idempotent `dedup_key` (venue+sym+agg_id, else full identity tuple).
+  - `feature_vector.py` `FeatureVector` v0.1.0 — canonical-JSON SHA256 `feature_hash` (insertion-order independent), NaN/inf/bool/string feature rejection, `from_dict` fails closed on schema drift = the PR3b calibrator drift gate (Q-906-R4 §3a).
+  - `fsm_envelopes.py` v1.0.0 — `FSMState` (DORMANT→STALKING→SWEEP_ARMED→ABSORPTION_CONFIRMED→TRIGGERED→MANAGED), frozen `ALLOWED_TRANSITIONS` (self-transitions prohibited), `assert_transition` fail-closed, `StateTransitionEnvelope` roundtrip; `UNDETERMINED` documented as an EVIDENCE qualifier (Q1), not a state.
+  - `clocks.py` v1.0.0 — `LiveClock` / `ScriptedClock` (strictly-increasing timeline, overrun rejected) / `ReplayClock` (deterministic advance) — Replay-Parity DI per RFC v2 §2.4.
+  - `bridge_relay.py` v1.0.0 — `BridgeRelayFrame` (TICKS/SNAPSHOT/HEARTBEAT; relayed TICKS must carry `feedMode=BRIDGE_RELAY` — fail-closed), `relay_ticks()` builder.
+- New tests: `test_contracts_pr0.py` (19: roundtrips, hash determinism + exact precomputed-digest equality, illegal-transition matrix, two-instance replay identity, relay tagging rejections, semver-registry freeze).
+- **Verification output (exact):**
+  - `python -m pytest liquidation_terminal/tests/ -q` → `309 passed in 26.18s`
+  - `python scripts/run_pytest_shuffled.py --seeds 17,2026` → `collected 309 tests` | `seed 17: rc=0 ... 309 passed in 44.32s` | `seed 2026: rc=0 ... 309 passed in 28.57s` | `ALL SHUFFLED RUNS GREEN`
+**Next (gated):** `PR1 market_profile.py` is formulated-ready but **HELD** pending explicit operator GO. Scanner v2 heartbeat cadence unchanged.
