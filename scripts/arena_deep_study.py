@@ -613,6 +613,26 @@ def deep_eval(sym, state):
 
 
 # ---------------------------------------------------------------- verdict + publish
+_NARR_CACHE = {"t": 0.0, "bias": {}}
+
+
+def narrative_bias() -> dict:
+    """Load BIAS: lines from desk/NARRATIVE_BRIEF_LATEST.md (operator/agent-refreshed
+    news+narrative layer; EMA trend is delayed, narrative leads). 60s TTL cache."""
+    now = time.time()
+    if now - _NARR_CACHE["t"] > 60:
+        b = {}
+        try:
+            for ln in (REPO / "desk" / "NARRATIVE_BRIEF_LATEST.md").read_text().splitlines():
+                if ln.startswith("BIAS:") and "=" in ln:
+                    k, v = ln[5:].strip().split("=", 1)
+                    b[k.strip().upper()] = v.strip().upper()
+        except Exception:
+            pass
+        _NARR_CACHE.update(t=now, bias=b)
+    return _NARR_CACHE["bias"]
+
+
 def verdict(ev):
     if not ev.get("available"):
         return None
@@ -631,7 +651,16 @@ def verdict(ev):
         status = "WATCH"
     if status is None:
         return None
-    return dict(side=best_side, status=status, layers=layers, n_layers=n)
+    # narrative gate: EMA trend is DELAYED — the news/narrative layer leads. A setup
+    # contradicting the asset's narrative bias (e.g. BTC LONG during a documented
+    # short-covering rebound) needs one EXTRA layer for CONFIRMED_CANDIDATE.
+    bias = narrative_bias().get(str(ev.get("sym") or "").upper(), "")
+    bias_side = "SHORT" if ("BEAR" in bias or "SELL" in bias) else ("LONG" if ("BULL" in bias or "BUY" in bias) else None)
+    contra = bool(bias_side and bias_side != best_side)
+    if status == "CONFIRMED_CANDIDATE" and contra and n < 6:
+        status = "ARMED"  # degraded: narrative-contradicting candidates need 6 layers
+    return dict(side=best_side, status=status, layers=layers, n_layers=n,
+                narr=bias or None, narr_contra=contra)
 
 
 # ---------------------------------------------------------------- book awareness + diversification (propose-only)
@@ -755,7 +784,7 @@ def cycle(pack_name, syms, state):
                f"{ev['regime']} H={ev['hurst']} dPOC={(ev['today'] or {}).get('poc')} migr={ev.get('dPocMigration')} "
                f"poorH={(ev.get('poor') or {}).get('poor_high')} poorL={(ev.get('poor') or {}).get('poor_low')} "
                f"IB={(ev.get('ib') or {}).get('h')} vwapZ={(ev['vwap'] or {}).get('z')} dPct={(ev['fp'] or {}).get('delta_pct')} "
-               f"OIQ={ev['quad']} wh={ev.get('micro',{}).get('whales')} race={ev['race']['fav']} div={div_tag(sym)}")
+               f"OIQ={ev['quad']} wh={ev.get('micro',{}).get('whales')} race={ev['race']['fav']} div={div_tag(sym)} narr={(ev['verdict'] or {}).get('narr') or '-'}")
         if v:
             line = (f"{tag} -> **{v['status']} {v['side']}** layers={'+'.join(v['layers'])}"
                     f"{' [BLACKOUT ' + ','.join(ev['blackout']) + ']' if ev['blackout'] else ''}")
