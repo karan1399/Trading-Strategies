@@ -28,3 +28,10 @@ BIAS: ALTS=HIGH_BETA_CRASH_CONTINUATION_UNTIL_BTC_50K
 3. USDJPY any setup inside 162-163 = veto (MoF zone) — STAND-DOWN stands.
 4. EQUITIES new CONFIRMED near Dec 9 21:30 = NVDA-10Q binary; escalations held by blackout gate.
 5. All escalations hold through FOMC blackout 17:00-22:00 UTC Dec 9 and CPI 12:30-14:30 UTC Dec 10.
+
+## 13:2x UTC deltas (hunt sweep)
+- BTC: $282M net liqs 24h; $120M net SPOT-exchange outflow; whales shed 220k BTC/5wk; liq map longs ~46,940 ($89M+) / shorts ~48,856 ($367M).
+- ETH: post-quantum EIP-8483/8530 proposals; Ether ETFs -$364.6M 10th straight week; range 1,417-1,516.
+- GOLD: $3,779 after $3,822.83 high; dovish-SEP = upside scenario (Pepperstone); resist 3,820 / support 3,650-3,700.
+- OIL: Brent 4th down day -> $89 despite Hormuz tanker strikes; supply-resilience narrative dominates geopolitics.
+- HUNT FINDING: pullback formulation at sigma_H1 stops has NEGATIVE fresh-tape walk-forward EV in post-crash diffusive regime (HistEV ~-1.0R, n=13-67 fresh events) — formulation-regime mismatch documented; shelf-anchored stop geometry is the next variant to test.
