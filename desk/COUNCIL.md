@@ -5912,3 +5912,20 @@ B1 on ETH removes winners).
 - `LTC` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `DOT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `UNI` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 16:53:50 UTC] | MULTI-ASSET SWEEP-JOIN STUDY (operator request): 21 assets x 116-185d x 4 books
+- **Author**: Arena.ai
+desk/MULTI_ASSET_STUDY.md: full 1h-timeframe study on maximum history — crypto (BTC/ETH/SOL/XRP/DOGE/AVAX),
+metals/energy (XAU/XAG/XPT/CL/BZ/NATGAS/COPPER), FX (EURUSD/GBPUSD/USDJPY/AUDUSD), index proxies attempted
+(SPY/QQQ/SOXL/SMH — no populated cells, honest); equities skipped (289-bar 1h depth insufficient for stack).
+FINDINGS: (1) REGIME-DEPENDENCE CONFIRMED — BTC books flip sign between the pure-bear 30d window and the
+mixed 118d window (A0/B0 negative at 118d, C0/C1 positive +0.35/+0.57: the window contains the Sept-Nov
+uptrend) -> the EMA-stack gate IS the edge, trading a book without its matching stack sells the edge.
+(2) ROBUST FAMILIES: metals squeeze-fade B0 positive in EVERY metals asset (XAU +0.39/DSR 0.74, XPT +0.39,
+XAG, COPPER); FX squeeze-fade 3-of-4 positive (USDJPY +0.88/DSR 0.81, GBPUSD +0.57, AUDUSD +0.50);
+USDJPY = only dual-direction asset (both books positive — persistent JPY-weakness trend, stays
+management-only per MoF veto); DOGE B0 +0.71 N=22 DSR 0.89 strongest crypto cell. (3) HONEST: HAC >=1.5
+met nowhere at 1h (0.1-0.9) -> all cells EXPLORATORY-POSITIVE ARMED-B; BTC/ETH Book B timeframe-specific
+stability warning (15m-30d positive vs 1h-118d negative — registry annotated); deep 1h lanes cached for
+accumulation. Book B universe expands to XAU/XPT/DOGE/USDJPY(mgmt-only)/GBPUSD/AUDUSD with measured params.
+- **Status**: `MULTI-ASSET-STUDY-V2.1` (propose-only; operator executes)
