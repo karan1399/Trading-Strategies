@@ -300,22 +300,40 @@ def load_universe():
 
 CRYPTO_CORE = ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE"]
 CRYPTO_EXT_EXTRA = ["LINK", "ADA", "AVAX"]
-CRYPTO_SET = set(CRYPTO_CORE) | set(CRYPTO_EXT_EXTRA)
+_CURATED_SYMS_CACHE = None
+
+
+def _curated_syms() -> set:
+    global _CURATED_SYMS_CACHE
+    if _CURATED_SYMS_CACHE is None:
+        try:
+            _, cur = load_universe()
+            _CURATED_SYMS_CACHE = set(cur)
+        except Exception:
+            _CURATED_SYMS_CACHE = set()
+    return _CURATED_SYMS_CACHE
+
+
+# Crypto-derivative probes (GEX/DOM/tape/whales/icebergs) for core + extras + curated perps.
+# Curated index/macro composites are excluded -> honest non-crypto lanes (no fabricated GEX/DOM).
+_CURATED_NONPERP = {"SPX500", "UKO", "NDX100", "JP225", "DE40", "US30", "UK100", "FRA40", "NAS100"}
+CRYPTO_SET = (set(CRYPTO_CORE) | set(CRYPTO_EXT_EXTRA) | _curated_syms()) - _CURATED_NONPERP
 
 
 def build_packs():
     by_class, curated = load_universe()
     core = set(by_class.get("crypto", []))
-    curated_extra = [s for s in curated if s not in core][:12]
+    # ENTIRE-universe mandate: full curated list (231) + full asset classes, no caps.
+    curated_extra = [s for s in curated if s not in core]
     packs = {
         "CRYPTO_CORE": CRYPTO_CORE,
-        "CRYPTO_EXT": [s for s in dict.fromkeys(
+        "CRYPTO_EXT": list(dict.fromkeys(
             [s for s in by_class.get("crypto", []) if s not in CRYPTO_CORE] + CRYPTO_EXT_EXTRA + curated_extra
-        )][:18],
+        )),
         "COMMODITIES": by_class.get("commodity", []),
         "INDICES": by_class.get("index", []),
-        "EQUITIES": [s for s in by_class.get("equity", []) if s in (
-            "NVDA", "TSLA", "MSTR", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AMD", "AVGO")],
+        "EQUITIES": list(dict.fromkeys(by_class.get("equity", [])
+            + [s for s in ("NVDA", "TSLA", "MSTR", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AMD", "AVGO") if s not in by_class.get("equity", [])])),
         "FX": by_class.get("forex", []),
     }
     return {k: v for k, v in packs.items() if v}
