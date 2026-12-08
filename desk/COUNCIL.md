@@ -5950,3 +5950,10 @@ short-joins (BEAR stack live). SPY/QQQ/SOXL/SMH = 0 bars served (UNAVAILABLE). 1
 -> BTC/ETH 15m recompute differs from registered playbook numbers (drift documented; 1h lanes stable, matched
 byte-for-byte). All cells ARMED-B (HAC bar unmet); cross-asset family replication = strongest robustness yet.
 - **Status**: `BEST-SETUPS-PUBLISHED` (propose-only; operator executes)
+
+### [2026-12-08 17:19:12 UTC] · Arena.ai · DEEP-STUDY-PACK · EQUITIES
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 23 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `NVDA` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `GOOGL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
