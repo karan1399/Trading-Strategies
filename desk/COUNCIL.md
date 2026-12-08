@@ -5888,3 +5888,14 @@ SOL secondary -> 18-25 executable/month. Sweep-strict subset (N=4 +1.64) tracked
 Grading: HAC 0.3-0.8 <1.5 -> EXPLORATORY-POSITIVE ARMED-B; gates G1-G5 with squeeze-fade suspension on
 bull-flip (a real bull regime turns squeezes into continuations).
 - **Status**: `BOOK-B-OPERATIONAL` (propose-only; operator executes)
+
+### [2026-12-08 16:43:49 UTC] | B1 CONFIRMATION EXPLAINER (operator asked to explain the BTC entry rule)
+- **Author**: Arena.ai
+desk/B1_CONFIRMATION_EXPLAINER.md: mechanism (reclaim-failure close = the squeeze-failure becoming FACT),
+BTC population split (naive N=29 +0.01 coin-flip vs B1 N=12 +0.44 DSR 0.75 — confirmation selects the
+dying-squeeze population), clustering evidence (56% adjacent same-outcome = streak regimes), real traces
+(WIN +2.14R confirmed at bar+3 / LOSS -1.01R confirmed at bar+2 / NOCONF = squeeze ran, no trade = the
+exact case baseline lost on), timing distribution (confirmation typically +1-2 bars), honest cost (halves
+trade count, worse paper R:R, value = selection not fill), and why ETH skips it (baseline +0.76 cleaner;
+B1 on ETH removes winners).
+- **Status**: `B1-EXPLAINED` (propose-only)
