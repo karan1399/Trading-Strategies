@@ -5957,3 +5957,16 @@ byte-for-byte). All cells ARMED-B (HAC bar unmet); cross-asset family replicatio
 - `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `GOOGL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 17:19:48 UTC] | TIMEFRAME MATRIX: sweep-join edge tested at 30m/2h/4h (1h prior) — 3 grand patterns
+- **Author**: Arena.ai
+desk/TIMEFRAME_MATRIX.md: full asset x TF matrix. (1) BOOK A (flush-continuation SHORT) = ALL-TF MASTER EDGE —
+positive at 30m/1h/2h/4h (slower TF = higher per-trade EV, fewer trades; same phenomenon at all scales).
+(2) BOOK B1 (squeeze-fade confirmed) owns fast TFs: BTC 30m B1 +1.44/N9/WR78%/D0.86, EURUSD 2h B1 +1.29/N9/
+WR78%, SOL 30m +0.74/N18. (3) 30m = NEW SWEET SPOT: DOGE A1 N42/D0.93, XRP B0 N30/D0.94, AUDUSD A0 N22/D0.92,
+XAG A0 +1.24/N14/D0.90. CRITICAL DISCLOSURE: chart archive PARTIALLY FROZEN — 30m/2h/1h/15m lanes end ~Nov 22
+(15.8d stale), 4h ~Dec 4 -> all studies = lane-end history; prior 'REGIME-ACTIVE' labels relabeled as
+as-of-lane-end; ARCHIVE FREEZE added to broken-equipment register (blocking for next cycle). HAC bar unmet at
+every TF -> ARMED-B unchanged; Book A cross-TF x cross-asset replication satisfies family-level 3-replication.
+Stack legs per TF documented (4h = operator's actual 4H89/4H233 + 1D89; 1D233 unavailable).
+- **Status**: `TIMEFRAME-MATRIX-V1` (propose-only; operator executes)
