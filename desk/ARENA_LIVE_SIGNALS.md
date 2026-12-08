@@ -1084,3 +1084,8 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: ENA DOWN dEMA89=+1.54ATR ATR60p=93% (no pullback/coil); ONDO DOWN dEMA89=-2.93ATR ATR60p=5% (no pullback/coil); SOXL DOWN dEMA89=-2.89ATR ATR60p=40% (no pullback/coil); GOOGL UP dEMA89=+2.75ATR ATR60p=15% (no pullback/coil); AMZN UP dEMA89=+2.41ATR ATR60p=40% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:14:39 UTC] | V3 HUNT | gate PASS (1540 data points); 4th replication (ETH V2-S +1.99/+4.3, BTC +2.01/+4.5); XAU has no pullback edge (event-driven only); BLACKOUT-DATE CORRECTED (FOMC = Dec 9 19:00 UTC decision, window 16:00-21:00 + NVDA 09:30-23:30; today clear); BTC upside-sweep-first odds rising (48,364 sweep before TP1). Status: `V3-HUNT-14:12`
+- **Author**: Arena.ai
+### [2026-12-08 14:14:42 UTC] | DEEP-STUDY | FX | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 0 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `EURUSD` 1.08471 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.651 dPOC=1.0859354464285713 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-0.63113379415247 dPct=-2.9392811521149906 OIQ=None wh=False race=LONG_WALL_BELOW div=USD_BETA narr=- -> no-trade (gates honest) ; `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `USDJPY` 162.0 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE MEAN_REVERTING H=0.368 dPOC=161.9961893939394 migr=DOWN poorH=False poorL=False IB=161.799 vwapZ=1.0127262491755182 dPct=-6.086956521739131 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=- -> no-trade (gates honest)
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`
