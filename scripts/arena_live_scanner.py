@@ -865,6 +865,15 @@ def sweep_once() -> None:
             continue
         candidates.append((m, direction, {"zone": zone, "ofb": ofb}))
 
+    # dedupe (sym, direction): promoted + zone paths can add the same candidate twice
+    seen_cd, deduped = set(), []
+    for cand in candidates:
+        key = (cand[0]["sym"], cand[1])
+        if key not in seen_cd:
+            seen_cd.add(key)
+            deduped.append(cand)
+    candidates = deduped
+
     proposals = []
     for m, direction, trig in candidates[:14]:
         try:
