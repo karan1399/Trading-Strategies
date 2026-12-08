@@ -5208,3 +5208,10 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `1000PEPE` 0.003718 [12:30] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.6 dPOC=0.0035956979166666667 migr=DOWN poorH=True poorL=True IB=0.003614 vwapZ=1.3849791194674184 dPct=-0.4265378558490199 OIQ=None wh=True race=None div=CRYPTO_BETA -> WATCH LONG** layers=T15+T1H+AREJ
 - `1000SHIB` 0.00333 [12:30] e15=UP e1h=MIXED(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.537 dPOC=0.00329953125 migr=DOWN poorH=True poorL=True IB=0.0033 vwapZ=1.0490179478742572 dPct=-4.941535984190021 OIQ=None wh=True race=SHORT_WALL_ABOVE div=CRYPTO_BETA -> **ARMED SHORT** layers=FLOW+IMB+CVDDIV+AREJ+RACE
 - `TAO` 155.6 [12:30] e15=UP e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.566 dPOC=152.69556818181817 migr=DOWN poorH=True poorL=True IB=153.49 vwapZ=1.3613483160337765 dPct=0.2016636210148374 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA -> WATCH LONG** layers=T15+AREJ+RACE
+
+### [2026-12-08 13:13:43 UTC] · Arena.ai · DEEP-STUDY-PACK · INDICES
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 1 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `SOXL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
