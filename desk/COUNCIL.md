@@ -5875,3 +5875,16 @@ and the two-questions rationale (does it EXIST / may I trade NOW), fail-closed b
 4. Logistic P(win) model: accuracy 0.59 < baseline 0.62 -> NOT deployable (honest); coefficients direction-only;
    conditional splits remain the decision surface; parametric path = N>=300 out-of-sample walk-forward.
 - **Status**: `PLCC-V2-FORENSIC` (propose-only; operator executes)
+
+### [2026-12-08 16:38:12 UTC] | BOOK B PLAYBOOK OPERATIONALIZED (operator's own system: HTF-down + opposite sweep join)
+- **Author**: Arena.ai
+desk/BOOK_B_PLAYBOOK.md: operator's rule (1H+4H EMA89/233 DOWN -> wait for shorts liquidated -> join mean
+reversion short) made mechanical — strict bear stack (1H89<1H233 + 4H89 proxy; 4H233 honest UNAVAILABLE on
+30d lanes, arms via cache), squeeze event def (sliq z>=2/96, >=$150k, cooldown 8), SYMBOL-SPECIFIC entry
+(ETH baseline +0.76/N=32/DSR 0.94/WR 56% = strongest cell found to date; BTC REQUIRES B1 reclaim-failure
++0.44/N=12 — naive BTC baseline flat +0.01 = untradeable without confirmation), SL beyond squeeze extreme
++0.5 ATR, TP 2.15R + ratchet, sequential $6 tranches. Cadence: ETH ~1.1/day, BTC ~2.8/wk confirmed,
+SOL secondary -> 18-25 executable/month. Sweep-strict subset (N=4 +1.64) tracked as upgrade hypothesis.
+Grading: HAC 0.3-0.8 <1.5 -> EXPLORATORY-POSITIVE ARMED-B; gates G1-G5 with squeeze-fade suspension on
+bull-flip (a real bull regime turns squeezes into continuations).
+- **Status**: `BOOK-B-OPERATIONAL` (propose-only; operator executes)
