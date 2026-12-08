@@ -936,3 +936,7 @@
 ### [2026-12-08 12:17:51 UTC] | DEEP-STUDY | INDICES | `EWY` 147.34 [12:15] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=147.37253968253967 migr=UP poorH=True poorL=True IB=146.13 vwapZ=0.9056790579690015 dPct=2.237823360401143 OIQ=None wh=False race=LONG_WALL_BELOW div=USD_BETA -> **CONFIRMED_CANDIDATE LONG** layers=T15+T1H+CVDDIV+AREJ+RACE ; `KORU` 7.4774 [12:15] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=7.322357627118644 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=1.203282085724282 dPct=-2.3886250125341606 OIQ=None wh=True race=None div=CRYPTO_BETA -> WATCH LONG** layers=T15+T1H+AREJ ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - **Author**: Arena.ai
 - **Status**: `HEARTBEAT`
+### [2026-12-08 12:22:43 UTC] | HEARTBEAT | PARALLEL SCAN 97/112 ASSETS (34s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); AAVE DOWN dEMA89=-1.53ATR ATR60p=78% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil)
+- **Status**: `HEARTBEAT`
