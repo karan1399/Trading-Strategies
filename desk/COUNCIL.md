@@ -5721,3 +5721,10 @@ universe. No escalations: breaker 3.0x over + blackout Dec 9.
 - `TAO` 154.19 [14:15] e15=UP e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.59 dPOC=154.51738636363635 migr=UP poorH=True poorL=True IB=153.49 vwapZ=0.15653667295577647 dPct=-1.2162400064441488 OIQ=None wh=True race=None div=CRYPTO_BETA narr=- -> WATCH SHORT** layers=T1H+CVDDIV+AREJ
 - `APT` 0.3628 [14:15] e15=UP e1h=MIXED(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.674 dPOC=0.3620333333333333 migr=UP poorH=True poorL=True IB=0.3578 vwapZ=0.630853158400657 dPct=4.433205252126569 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> WATCH LONG** layers=T15+AREJ+RACE
 - `OP` 0.06576 [14:15] e15=UP e1h=MIXED(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.634 dPOC=0.06616546153846153 migr=UP poorH=True poorL=True IB=0.06351 vwapZ=0.523992456879502 dPct=-2.532395681758997 OIQ=None wh=True race=SHORT_WALL_ABOVE div=CRYPTO_BETA narr=- -> **ARMED SHORT** layers=REGIME+CVDDIV+AREJ+RACE
+
+### [2026-12-08 14:51:50 UTC] · Arena.ai · DEEP-STUDY-PACK · INDICES
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 1 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `SOXL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
