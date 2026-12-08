@@ -897,3 +897,7 @@
 ### [2026-12-08 11:47:30 UTC] | HEARTBEAT | PACK-LEVEL CIRCUIT BREAKER ADDED — mid-pack throttles can no longer grind the 226-symbol sweep
 - **Author**: Arena.ai
 - **Top Developing Watches**: resilience upgrade — a pack aborts honestly after 12 consecutive UNAVAILABLE evals (upstream throttle window): remaining symbols are marked NOT EVALUATED (never labeled as data), the pack publishes its degraded finding immediately, backs off 120s, and round-robin advances — worst-case exposure to a degraded CRYPTO_EXT drops from ~2h of retry-walking to ~1min. Engine restarted on the breaker at a clean pack boundary (CRYPTO_CORE round-2 published PR #214: 4 ARMED + 1 CONFIRMED + 2 book-warns); CRYPTO_EXT(226) sweep running protected. Round 2 so far: FX 1 ARMED (PR #213), CRYPTO_CORE 6 candidates (PR #214). Scanner 103/112 fresh, promotion pool 5. FOMC blackout opens 17:00 UTC. Status: `HEARTBEAT`
+### [2026-12-08 11:47:56 UTC] | HEARTBEAT | PARALLEL SCAN 103/112 ASSETS (39s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: ZEC DOWN dEMA89=-2.19ATR ATR60p=2% (no pullback/coil); TIA DOWN dEMA89=-2.47ATR ATR60p=2% (no pullback/coil); ONDO DOWN dEMA89=-2.23ATR ATR60p=2% (no pullback/coil); USDCAD UP dEMA89=+1.62ATR ATR60p=98% (no pullback/coil); EURGBP UP dEMA89=+2.14ATR ATR60p=100% (no pullback/coil)
+- **Status**: `HEARTBEAT`
