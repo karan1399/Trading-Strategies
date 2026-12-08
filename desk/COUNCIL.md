@@ -5387,3 +5387,29 @@ continuously maintained POTENTIAL-ENTRY list + RUNNING-TRADE MODIFICATIONS; exec
 - `DOT` 0.535 [13:30] e15=UP e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.562 dPOC=0.53844 migr=UP poorH=True poorL=True IB=0.5313 vwapZ=0.08443386742982155 dPct=-3.274176143269243 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> WATCH LONG** layers=T15+AREJ+RACE
 - `AAVE` 92.58 [13:30] e15=UP e1h=MIXED(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.614 dPOC=86.27509803921568 migr=UP poorH=True poorL=True IB=85.43 vwapZ=0.9144535212424754 dPct=0.3844662897101156 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> WATCH LONG** layers=T15+AREJ+RACE
 - `BCH` 186.28 [13:30] e15=UP e1h=MIXED(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.531 dPOC=190.51463636363638 migr=UP poorH=True poorL=True IB=186.08 vwapZ=-0.7293554274562771 dPct=-3.9577044315061625 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> WATCH LONG** layers=T15+AREJ+RACE
+
+### [2026-12-08 13:54:12 UTC] | FRESH CYCLE 13:52 | BTC TRIPLE-CONFLUENCE + EQUITY LANE AUDIT + ENGINE SCHEMA MAPPED
+- **Author**: Arena.ai
+1. **BTC range-short SHARPENED — three-desk confluence on the resistance band**: KuCoin wick zone 48,000-48,200
+   + 48,700-48,800 selling zone; ANC fib 38.2% = 48,429 + Monday high 48,727; crypto.news/admiral 24h range top
+   48,720. Unified SHORT ZONE 48,400-48,800, structural stop 49,000+, TP ladder: 46,940 ($89M long shelf) ->
+   46,500-46,600 rebound platform (KuCoin) -> 45,300-45,850 (23.6% fib) -> 42,890. Daily RSI 25.29 = oversold
+   (fade-at-resistance favored over breakdown-chasing; contrarian-setup-gate). Support-side longs 45,300-45,850 =
+   MANAGEMENT-ONLY (contra bear regime). New narrative fact: BTC devs proposed a quantum-resistant signature
+   scheme (draft end-Jan 2027, industry support; 5 Dec AI-lab statement: existing PQC standards unaffected) ->
+   encryption-fear overhang being addressed; bear-EVENT weight trimmed.
+2. **EQUITY LANE AUDIT (new ground)**: engine deep-study schema mapped (sym/ema15/ema1h/regime/hurst/vr4/ou_hl/
+   atrPct; h1_src "30d-fresh"). Chart-endpoint reality: equity 1h = 53min age (vs crypto 1h archive 375.6h) but
+   FAILS the <=900s hunt standard; equity 15m only 329 bars (7d depth) -> insufficient for the 360-bar matrix.
+   Equity candidates (TSLA COMPRESSION_COIL, both EMAs DOWN, hurst 0.607, vr4 0.828, annV 34%) stay WATCH with
+   the freshness gap printed; engine freshness tag uses a looser cut than the hunt contract — documented.
+3. **BOOK 13:50:43**: proposals 0/5 actioned; margin level decaying further 107.4%->107.1%; FRA40 -0.30R and
+   UK100 -0.65R worsening INTO the 96%-priced FOMC + NVDA-10Q (tighten-or-close urgency escalated, blackout in
+   ~3h); BTC leg oscillating at entry (+0.01R @ 47,679); LNK NO_SL still open (-0.25).
+4. **XAG desk 360**: UNAVAILABLE this cycle (search returned no dedicated silver-desk lines) — only carry-over:
+   TD $60 target, post-FOMC-only rule; spot 45.264 from the fresh lane. No fabrication.
+5. Crypto matrix: 13:52 probe confirms the window STILL fresh (7 lanes incl XAU, 7.2-7.4min); 4th replication
+   deferred to the next natural bar-window (no redundant compute — cache-discipline).
+- Skills cited: contrarian-setup-gate, breakout-trade-planner, crypto-regime-analyzer, trader-risk,
+  pre-trade-discipline-gate, llmquant-crypto, llmquant-market-intelligence.
+- **Status**: `FRESH-CYCLE-13:52` (propose-only; operator executes)
