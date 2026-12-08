@@ -289,6 +289,9 @@ def fetch_tier1(sym: str, group: str, now: int) -> dict | None:
         pass
     try:
         chart = http_get(f"/api/liq/chart?sym={sym}&tf=1h&window=30d&model=1&mode=coin", 10)
+        cb = (chart.get("candles") or []) if isinstance(chart, dict) else []
+        if cb and (now - float(cb[-1]["time"])) > 900:
+            chart = None  # archive lane flaps stale (observed 15.6d) — no verified 1H stack this sweep
     except Exception:
         pass
     q = quant if isinstance(quant, dict) and quant.get("ok") else {}
@@ -516,14 +519,26 @@ def formulate(m: dict, direction: str, t2: dict) -> dict | None:
 
 
 def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float) -> np.ndarray:
-    """Replay the exact formulation over 15m window=30d bars (~1869) with real spread costs."""
-    try:
-        ch = http_get(f"/api/liq/chart?sym={m['sym']}&tf=15m&window=30d&model=1&mode=coin", 15)
-        bars = ch.get("candles") or []
-    except Exception:
+    """Replay the exact formulation over FRESH 15m bars with real spread costs.
+    Lanes: 30d (full history) then 7d (recent, still statistically usable) — each
+    freshness-gated <=900s on the last bar. The 30d archive lane is observed to
+    flap stale (up to 15.6d old under upstream throttle); a stale lane is NEVER
+    used for statistical evidence — HistEV/HAC/DSR computed on pre-crash tape
+    would be fabricated edge. m['hist_source'] records the lane used."""
+    bars, src_lane = [], None
+    for window, min_len in (("30d", 960), ("7d", 500)):
+        try:
+            ch = http_get(f"/api/liq/chart?sym={m['sym']}&tf=15m&window={window}", 15)
+            cand = ch.get("candles") or []
+        except Exception:
+            continue
+        if cand and (time.time() - float(cand[-1]["time"])) <= 900 and len(cand) >= min_len:
+            bars, src_lane = cand, f"15m-{window}-fresh"
+            break
+    if not bars:
+        m["hist_source"] = "no-fresh-lane"
         return np.array([])
-    if len(bars) < 960:
-        return np.array([])
+    m["hist_source"] = src_lane
     c = np.array([float(b["close"]) for b in bars])
     h = np.array([float(b["high"]) for b in bars])
     l = np.array([float(b["low"]) for b in bars])
@@ -584,7 +599,7 @@ def walk_forward(m: dict, direction: str, entry: float, sl: float, tp: float) ->
     return np.array(evts)
 
 
-def evaluate(m: dict, direction: str, t2: dict) -> tuple[dict | None, str]:
+def evaluate(m: dict, direction: str, t2: dict, promoted: bool = False) -> tuple[dict | None, str]:
     v = formulate(m, direction, t2)
     if v is None:
         return None, "formulation failed"
@@ -592,7 +607,12 @@ def evaluate(m: dict, direction: str, t2: dict) -> tuple[dict | None, str]:
         return v, (f"no rr in {RR_LADDER} satisfies effR>=2.0 & spread<=15% "
                    f"(best effR {v['eff_r']}, spread/SL {v['spread_pct']}%)")
     if m["n1h"] < 233:
-        return v, f"1H bars {m['n1h']} < 233 (no verified EMA stack)"
+        if not promoted:
+            return v, f"1H bars {m['n1h']} < 233 (no verified EMA stack)"
+        v["stack_verified"] = False  # promoted setups may run the battery without a verified
+        # 1H stack (archive lane stale) — they cap at ARMED-B, never CONFIRMED_PROPOSAL.
+    else:
+        v["stack_verified"] = True
     sig = m["sigma_m15"] / m["px"] if m["px"] > 0 else 0.0  # price units -> per-bar log-return units
     if sig <= 0:
         return v, "GJR-GARCH sigma unavailable"
@@ -825,6 +845,36 @@ def harvest_promoted(now: float) -> dict:
             if now - (w.get("ts") or 0) > 4 * 3600:
                 continue
             out.setdefault(sym, []).append(("LONG" if w.get("side") == "buy" else "SHORT", "BOS-LQR"))
+        # ladder footprint events (signals endpoint): LQR/LQBOS reclaims + CVD divergences
+        try:
+            sg = json.loads(http_get(f"/api/liq/signals?sym={sym}", 8) or "{}")
+        except Exception:
+            sg = {}
+        sig = sg.get("signals") or sg.get("events") or []
+        for s in sig:
+            if not isinstance(s, dict):
+                continue
+            stype = str(s.get("short") or s.get("type") or "")
+            title = str(s.get("title") or "")
+            if stype not in ("LQR", "LQBOS", "DIV", "SDIV"):
+                continue
+            if "Bullish" in title:
+                side = "LONG"
+            elif "Bearish" in title:
+                side = "SHORT"
+            else:
+                continue
+            ts_ev = float(s.get("ts") or 0)
+            if not ts_ev:
+                # utc like "12-08 11:15" -> current-year epoch (conservative parse)
+                try:
+                    from datetime import datetime
+                    ts_ev = datetime.strptime(f"2026 {s.get('utc')}", "%Y %m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
+                except Exception:
+                    continue
+            if now - ts_ev > 4 * 3600:
+                continue
+            out.setdefault(sym, []).append((side, f"LADDER-{stype}"))
         time.sleep(0.15)
     return out
 
@@ -893,18 +943,19 @@ def sweep_once() -> None:
             deduped.append(cand)
     candidates = deduped
 
-    proposals = []
+    proposals, armed_b = [], []
     for m, direction, trig in candidates[:14]:
+        promoted = any(k in trig for k in ("DEEPSTUDY-AREJ", "BOS-LQR")) or any(k.startswith("LADDER") for k in trig)
         try:
             t2 = tier2(m["sym"], direction)
-            v, verdict = evaluate(m, direction, t2)
+            v, verdict = evaluate(m, direction, t2, promoted=promoted)
         except Exception as e:
             log(f"{m['sym']} evaluate error: {e}")
             continue
         if v is None:
             continue
         if verdict == "PASS":
-            proposals.append((m, v, t2))
+            (proposals if v.get("stack_verified", True) else armed_b).append((m, v, t2))
         else:
             reasons.append(f"{m['sym']} {direction}: {verdict}")
             log(f"{m['sym']} {direction} FAIL: {verdict} (entry={v.get('entry')}, effR={v.get('eff_r')}, "
@@ -926,6 +977,17 @@ def sweep_once() -> None:
             log(f"BLACKOUT-HELD {len(proposals)} proposals ({'/'.join(blk_now)}) — pushing")
             push_to_main("signal(arena): blackout-held proposals (macro window)")
         proposals = []
+
+    if armed_b and not macro_blackout(now):
+        ts_b = utcnow()
+        names = ", ".join(f"{m['sym']} {v['direction']} effR {v['eff_r']:.2f} HistEV {v['hist_ev']:+.2f}(n={v['hist_n']},{m.get('hist_source')}) HACt {v['hac_t']} DSR {v['dsr']} flow {v['flow_confirmations']}" for m, v, t2 in armed_b[:4])
+        if append_channel(f"### [{ts_b} UTC] | ARMED-B | PROMOTED · BATTERY PASSED · 1H STACK UNVERIFIED\n"
+                          f"- **Author**: Arena.ai\n"
+                          f"- **Setups**: {names} — full walk-forward + spread/effR battery PASSED on fresh lanes; promoted AREJ/LQR/LADDER trigger; "
+                          f"awaiting verified 1H stack (archive-lane recovery) before CONFIRMED_PROPOSAL escalation (propose-only)\n"
+                          f"- **Status**: `HEARTBEAT`\n"):
+            log(f"ARMED-B published: {len(armed_b)} battery-passed stack-unverified setups")
+            push_to_main("signal(arena): ARMED-B promoted battery-passed (stack-unverified)")
 
     if proposals:
         for m, v, t2 in proposals:
