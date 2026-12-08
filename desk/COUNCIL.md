@@ -5970,3 +5970,17 @@ as-of-lane-end; ARCHIVE FREEZE added to broken-equipment register (blocking for 
 every TF -> ARMED-B unchanged; Book A cross-TF x cross-asset replication satisfies family-level 3-replication.
 Stack legs per TF documented (4h = operator's actual 4H89/4H233 + 1D89; 1D233 unavailable).
 - **Status**: `TIMEFRAME-MATRIX-V1` (propose-only; operator executes)
+
+### [2026-12-08 17:29:55 UTC] | POC MIGRATION STUDY (operator request): two pieces of profile lore FAIL, one filter discovered
+- **Author**: Arena.ai
+desk/POC_MIGRATION_STUDY.md: daily volume profiles from OHLCV (approximation disclosed), 16 assets.
+(1) NEGATIVE: POC migration direction is a follower not a leader — pooled next-day drift +0.06 ATR after
+down-migration, -0.19 ATR after up-migration (mild fade-only) -> NO-TRADE. (2) NEGATIVE: naked-POC magnet
+lore NOT confirmed - P(visit within 3d) pooled 35% (XAG 13%, XPT 21%) -> NO-TRADE; BUT first-touch REJECTION
+~65% pooled (XRP/GBPUSD 83% from below, SOL 86% from above) -> POC is a shelf not a magnet; recorded as
+location filter for Book B. (3) POSITIVE DISCOVERY: Book A (flush-cont SHORT) EV ~2.4x higher when the POC
+is NOT already migrating down at flush time (value intact: XAU +1.35 vs +0.04, SOL +1.18 vs +0.08, XRP +1.24
+vs +0.41, AUDUSD +0.87 vs +0.00; pooled +0.66 vs +0.28) - mechanism: flush against intact value = surprise
+repricing; flush after value already rolled = move mostly spent. Exceptions ETH/DOGE flagged. Filter
+EXPLORATORY-POSITIVE ARMED-B, promotes at pooled N>=30/side.
+- **Status**: `POC-STUDY-V1` (propose-only; operator executes)
