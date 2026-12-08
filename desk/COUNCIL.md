@@ -5817,3 +5817,10 @@ time-stop discipline matters more (carry bleeds shorts ~0.36%/interval at curren
    15:57Z — first results on the next fresh window; V-A replay watcher also still armed.
 4. Qualitative prior: Dec 5 $3.62B cascade -> low held -> +16% bounce (macro C2 playbook, one observation).
 - **Status**: `PLCC-ARMED` (propose-only; operator executes)
+
+### [2026-12-08 16:22:23 UTC] · Arena.ai · DEEP-STUDY-PACK · FX
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 3 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `EURUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDJPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
