@@ -559,6 +559,13 @@ def deep_eval(sym, state):
     short_layers = score("SHORT")
     blackout = macro_blackout(time.time())
 
+    # sweep-timing forensic quality gate: endpoint can return walls computed on STALE
+    # price references (observed: BTC walls 58-64k vs live 47.8k post-crash, degraded:true)
+    # -> silently wrong forensics. Wall-vs-spot divergence >25% or degraded flag => RACE off.
+    _sw = p.get("sweept") or {}
+    _walls_px = [w.get("wall_price") for w in ((_sw.get("short_walls_above") or []) + (_sw.get("long_walls_below") or []))[:4]]
+    st_race_ok = (not _sw.get("degraded")) and bool(_walls_px) and all(
+        wp is None or not last or abs(float(wp) / float(last) - 1.0) <= 0.25 for wp in _walls_px)
     return dict(
         sym=sym, available=True, spot=last,
         cut=time.strftime("%H:%M", time.gmtime(c[-1]["time"])), c15_age=a15,
@@ -574,16 +581,18 @@ def deep_eval(sym, state):
                    whales_n=len(((p.get("whales") or {}).get("orders") or [])),
                    icebergs=bool((p.get("icebergs") or {}).get("available")),
                    icebergs_n=len(((p.get("icebergs") or {}).get("events") or []))),
-        unavailable=["perp-vs-spot CVD", "25delta skew", "COT net positioning", "trade count/avg size (kline-based)"]
-        + (["GEX"] if not gex_ok else []),
+        unavailable=(["perp-vs-spot CVD", "25delta skew", "COT net positioning", "trade count/avg size (kline-based)"]
+                     + (["sweep-timing walls stale/degraded"] if not st_race_ok else [])
+                     + (["GEX"] if not gex_ok else [])),
         today={k: today[k] for k in ("poc", "vah", "val", "hi", "lo")} if today else None,
         weekly={k: weekly[k] for k in ("poc", "vah", "val")} if weekly else None,
         monthly={k: monthly[k] for k in ("poc", "vah", "val")} if monthly else None,
         naked=naked[:4], rejections=rejs, accepts=accepts,
         vwap=vb, fp=fp, quad=quad, funding=f(lv.get("fundingRatePct")),
         liq_spike=liq_spike, dom=dict(imb=f(dom.get("imbalancePct")), avail=bool(dom.get("available"))) if dom else None,
-        race=dict(fav=race.get("favored_first_sweep"), s=f(race.get("forensic_short_first_prob")),
-                  l=f(race.get("forensic_long_first_prob"))),
+        race=dict(fav=(race.get("favored_first_sweep") if st_race_ok else None),
+                  s=(f(race.get("forensic_short_first_prob")) if st_race_ok else None),
+                  l=(f(race.get("forensic_long_first_prob")) if st_race_ok else None)),
         barrier=dict(
             P_win=race.get("forensic_short_first_prob"),
             walls=[dict(p=f(w.get("wall_price")), p24=f((w.get("sweep_prob") or {}).get("24h")),
