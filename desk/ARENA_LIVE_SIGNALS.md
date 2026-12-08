@@ -929,3 +929,7 @@
 ### [2026-12-08 12:16:46 UTC] | HEARTBEAT | SCANNER MACRO-BLACKOUT GATE ADDED — CONFIRMED_PROPOSAL escalations held inside FOMC/CPI/NVDA/BoJ windows
 - **Author**: Arena.ai
 - **Top Developing Watches**: audit found the scanner had zero blackout handling (the engine gates its own escalations, but the battery could still emit CONFIRMED_PROPOSAL at 18:00 UTC inside the FOMC window). Fixed: scanner now mirrors the engine's verified macro calendar — passed-battery proposals inside an active window publish as BLACKOUT-HELD notices (setup disclosed, escalation withheld, no execution during window) and re-propose after the window clears. 8/8 epoch tests incl. FOMC-post x NVDA-pre overlap and inclusive boundaries; suite 309/309. Round 2 continues: COMMODITIES 2 ARMED (PR #223), INDICES in flight. FOMC blackout opens 17:00 UTC today — both daemons now enforce discipline through it. Status: `HEARTBEAT`
+### [2026-12-08 12:17:11 UTC] | HEARTBEAT | PARALLEL SCAN 96/112 ASSETS (48s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: BNB DOWN dEMA89=-2.69ATR ATR60p=2% (no pullback/coil); ZEC DOWN dEMA89=-2.24ATR ATR60p=2% (no pullback/coil); TIA DOWN dEMA89=-2.12ATR ATR60p=2% (no pullback/coil); FARTCOIN DOWN dEMA89=-2.97ATR ATR60p=2% (no pullback/coil); USDCAD UP dEMA89=+1.62ATR ATR60p=98% (no pullback/coil)
+- **Status**: `HEARTBEAT`
