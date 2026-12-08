@@ -5768,3 +5768,36 @@ universe. No escalations: breaker 3.0x over + blackout Dec 9.
 - `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `GOOGL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 15:12:10 UTC] | MARKET-MAKER BEHAVIOR READ: BTC & ETH (operator question) | from snapshot history + live signals
+- **Author**: Arena.ai
+**FEED HONESTY**: bridge flapped mid-read (tape/DOM/icebergs 502 both symbols NOW); reading built from the
+14:07-14:53Z snapshot-history window (46min, EVOLUTION-grade interval per P1.1) + 2 live BTC signals + quant
+micro params. Sanity flags per P4: BTC OI 3.32B<->5.3B alternating = two-source/cache artifact (treated as
+~flat); ETH tape value frozen at 2.984 across 5 snapshots = cached (direction from the fresh window only);
+BTC tape 2.629 at 14:26 = single burst event, not a level.
+**BTC — WHAT THE MMS DID (reconstructed sequence)**:
+1. 14:07-14:17 ABSORPTION PHASE: bid-heavy book (DOM 0.81), heavy iceberg bid refills (ice 1.85), balanced tape
+   (0.91) -> price walked up 47,512->47,588; funding hit its least-negative (-0.00018) = short crowd briefly flushed.
+2. 14:24-14:26 DISTRIBUTION FLIP: DOM ask-heavy (0.26-0.33), **iceberg bid refills collapsed 1.66->0.55** (passive
+   downside support REMOVED), tape seller-dominated (0.875) with one absorbed buy-burst (2.63 sold into).
+3. 14:53 RESULT: price -0.7% to 47,256, funding re-deepened 20x to -0.00358% (shorts pressing, paying carry),
+   OI ~flat = longs being bled, NOT fresh short-building.
+**READ**: MMs sold the 47.5-47.6k bounce into buyers, withdrew the bid wall (the tell that preceded the drop),
+and are now earning carry against a crowded short crowd. Inventory parked at the 48.2-48.7k shelf (resistance
+sell zone); downside magnet = 46,937 long-liq shelf. Kyle lambda 0.0299 bps/100k = level defense is nearly free
+-> manufactured sweeps (incl. of 48.4k) are cheap for them; reaction CLOSE quality matters more than the touch.
+Live signals corroborate: sdiv (Swing CVD Divergence) + krj (VWAP/EMA Kiss & Reject) = delta diverging from
+price + algo rejection of the mean reclaim.
+**ETH — WHAT THE MMS ARE DOING**: price PINNED 1444-1448 for 20min (accordion) while race odds whipsawed
+0.30<->0.66 -> absorbing both sides into the FOMC; wall cluster 1,466-1,489 above = supply; 1,409/1,399 below =
+their downside inventory zone edges. Earlier fresh-window tape 2.98 long-dominant = aggressive dip-buyers
+ABSORBED under 1,455 (distribution into the reclaim zone) — consistent with short-first odds rising (0.536->0.581
+EVOLUTION-tagged last cycle). No directional commitment until the band breaks.
+**DESK IMPLICATIONS (propose-only)**: (a) V-A staged design IS the observed playbook (sell the rally into
+48.4-48.7k inventory) — unchanged, G6 replay watcher still armed; (b) the bid-wall-withdrawal tell = downside
+legs START when iceberg refills collapse -> add a live condition: S-T1 requires fresh DOM+iceberg confirmation
+(bridge back) showing refill collapse or ask-heavy persistence, not just the price trigger; (c) ETH REG-001
+unchanged (absorption-distribution under the wall cluster); (d) funding -0.358% carry = shorts PAY to hold ->
+time-stop discipline matters more (carry bleeds shorts ~0.36%/interval at current level).
+- **Status**: `MM-READ-15:12` (propose-only; operator executes)
