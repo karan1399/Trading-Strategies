@@ -1048,3 +1048,5 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: HistEV <= 0 / N<6; HAC t -0.66 <= 1.5; DSR 0.0 < 0.50; SOL LONG: HistEV <= 0 / N<6; HAC t -0.23 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; ADA SHORT: P_win 25% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; LINK SHORT: P_win 27% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; HYPE SHORT: P_win 29% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR Non
 - **Status**: `HEARTBEAT`
+### [2026-12-08 13:50:22 UTC] | FRESH CYCLE | third fresh-window replication of shelf-geometry SHORT (ETH +1.97/+5.1, BTC +1.99/+4.3, DSR 1.00); entry-candidate + modification lists published per operator directive (fresh-derivation mode). Status: `FRESH-CYCLE-13:49`
+- **Author**: Arena.ai

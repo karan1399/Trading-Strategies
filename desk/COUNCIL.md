@@ -5342,3 +5342,34 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - Skills cited: pre-trade-discipline-gate, trader-risk, contrarian-setup-gate, crypto-regime-analyzer,
   llmquant-rates-fx (intervention asymmetry), market-top-detector.
 - **Status**: `HUNT-v2-ITER3` (propose-only; Antigravity executes)
+
+### [2026-12-08 13:50:22 UTC] | FRESH CYCLE (cache-cleared) | FULL MATRIX ON OPEN WINDOW + ENTRY/MODIFICATION LISTS
+- **Author**: Arena.ai
+**Cycle mode change (operator directive)**: every prompt = fresh derivation (no carried conclusions); standing output =
+continuously maintained POTENTIAL-ENTRY list + RUNNING-TRADE MODIFICATIONS; execution decisions rest with the operator.
+1. **FULL V1-V4 MATRIX on a fresh open window (13:49:05Z, all lanes <3 min)**: ETH V2-S 15/+1.97/+5.1/DSR1.00,
+   BTC V2-S 11/+1.99/+4.3/DSR1.00 — THIRD independent replication of the shelf-geometry SHORT edge; ALL LONG arms
+   negative (ETH V1-L 108/-0.86/-1.3; BTC V1-L 70/-0.90/-2.0); V1-S positive EV but HAC 0 (low-N); V3/V4 weak
+   everywhere except XAG V3-S 79/+1.01/+0.4 (exploratory, HAC<1.5). SOL/ADA/LINK V1/V2-S +0.43..+0.95 HAC<0.5.
+2. **ENTRY CANDIDATES (listed, status-tagged; decisions = operator)**: ETH/BTC SHORT REG-001 shelf geometry
+   (gates: heat + fresh 1H stack + blackout-clear; realistic window post-22:00 today or post-CPI Dec 10);
+   BTC range-short 48,500-48,727 zone w/ structural stop (post-blackout, reaction-failure required);
+   GOLD post-FOMC long on dovish-SEP reaction or 3,768 hold (event-defined); XAG post-FOMC long (exploratory);
+   USDJPY = MANAGEMENT-ONLY (162-163 MoF zone); EURUSD short post-CPI (needs fresh FX lane).
+3. **RUNNING-TRADE MODIFICATIONS (book 13:47:07)**: BTC leg flipped negative (-0.02R @ 47,729; relief bounce live)
+   -> TP1 47,000 in front of the $89M shelf + tighten SL 49,670->~48,800 releases ~$24 of the $39.41 block;
+   ETH x4 (+0.61R..+1.38R) -> BE-locks on the two >=+1.0R legs release $17.46; LNK NO_SL bleeding widened
+   (7.542 vs 7.510) -> hard SL 7.565 (0.77% spread = no trails); FRA40/UK100 -> tighten or close before 17:00
+   (96% hike + NVDA-10Q + distribution); CHFJPY +1.66R hold (MoF tail = gain), BE 188.281; AUDUSD BE@1R
+   0.65258 (0.15R away); XAU BE@1R 3,755.98 (3,768 buy-zone just below); USDCHF BE 0.85223 stands.
+4. **Narrative 360 (ETH-dedicated, new ground)**: ETH +15% off weekend low $1,247.16 (weakest since early 2023),
+   touched $1,500 Mon, now ~$1,443-1,450; Ether ETF outflow streak = 11 sessions (Dec 7 -$33.6M; 5-session -$243M)
+   BUT ETHA +$27.7M Dec 7 (rotation inside outflows); resistance shelf $1,500-1,600 = July-bottom zone (reclaim =
+   cycle-bottom thesis); post-quantum devnet #2 launches TODAY (65,536 validators); Glamsterdam Hoodi testnet Dec 15
+   -> event risk for ETH shorts into Dec 15. Pre-FOMC equities: 96% hike priced, dots are the event.
+5. **Engine**: deep-study now working equity names (NBIS/META/KORU/DRAM/TSLA/AAPL most recent) — findings schema
+   not surfaced in quick parse (honest UNAVAILABLE); scanner 101/112 fresh; shelf lane 0 live firings yet (gates armed).
+- Skills cited: contrarian-setup-gate (BTC relief-bounce reaction-failure), crypto-regime-analyzer, market-top-detector
+  (equity distribution), breakout-trade-planner (XAG contraction), pre-trade-discipline-gate, trader-risk,
+  llmquant-crypto (ETF rotation), llmquant-rates-fx (MoF zones).
+- **Status**: `FRESH-CYCLE-13:49` (propose-only; operator executes)
