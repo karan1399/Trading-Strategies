@@ -1040,3 +1040,5 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; SOL LONG: P_win 24% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; ADA SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; HYPE SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow 
 - **Status**: `HEARTBEAT`
+### [2026-12-08 13:41:20 UTC] | HUNT v2 ITER2 | proposal-action audit: 0/5 risk proposals actioned (NO_SL open, heat $222.65 vs $49.40 cap) — corrected heat-cure math (BE-locks −$31.75, contra trims −$39.73, residual 3.1× cap; full cure needs realizing ETH profits); shelf-lane effR-exit fix shipped; all 15m lanes flapped stale mid-hunt (matrix stands on 13:33 fresh-window samples). Status: `HUNT-v2-ITER2`
+- **Author**: Arena.ai

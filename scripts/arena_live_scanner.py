@@ -605,6 +605,21 @@ def evaluate(m: dict, direction: str, t2: dict, promoted: bool = False) -> tuple
     if v is None:
         return None, "formulation failed"
     if v.get("failed_effR"):
+        # promoted candidates get the shelf-geometry lane even at the effR gate
+        # (the early return previously skipped it — BTC contra candidates never reached it)
+        if promoted:
+            try:
+                dist2 = 2.2 * v["dist"]
+                sl2 = entry - dist2 if direction == "LONG" else entry + dist2
+                tp2 = entry + 2.15 * dist2 if direction == "LONG" else entry - 2.15 * dist2
+                evts2 = walk_forward(m, direction, v["entry"], sl2, tp2, be_lock=False)
+                if len(evts2) >= 6:
+                    h2 = float(evts2.mean()); hc2 = hac_t(evts2); d2 = dsr_from_events(evts2, 0.10)
+                    v["shelf_lane"] = dict(hist_ev=round(h2, 3), hac_t=round(hc2, 2), dsr=round(d2, 3), n=len(evts2))
+                    if h2 > 0 and hc2 > 1.5 and d2 >= 0.50:
+                        return v, "PASS_SHELF"
+            except Exception:
+                pass
         return v, (f"no rr in {RR_LADDER} satisfies effR>=2.0 & spread<=15% "
                    f"(best effR {v['eff_r']}, spread/SL {v['spread_pct']}%)")
     if m["n1h"] < 233:

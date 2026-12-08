@@ -5297,3 +5297,24 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 **7) NO-TRADE (binding reason each)**: every new entry — portfolio heat 4.5× over the 1% cap (pre-trade-discipline-gate); A-grade specifically — no verified 1H stack; SOL bullish cluster — MIXED stack; BTC contrarian LONG — contra-narrative + needs 6 layers + >$50k flip; gold LONG — pre-FOMC window + sell-rallies bias; XAG LONG — post-FOMC-only rule.
 - Skills cited: contrarian-setup-gate, crypto-regime-analyzer, market-top-detector, breakout-trade-planner, llmquant-macro/rates-fx, pre-trade-discipline-gate, trader-risk.
 - **Status**: `HUNT-v2-COMPLETE` (propose-only; Antigravity executes; heat reduction proposals above are management, not entries)
+
+### [2026-12-08 13:41:20 UTC] | HIGH-POTENTIAL ASSET HUNT v2 (iteration 2) | DELTA-FOCUSED · PROPOSAL-ACTION AUDIT
+- **Author**: Arena.ai
+
+**DELTAS vs 13:33 hunt (this iteration adds, does not repeat)**
+1. **PROPOSAL-ACTION AUDIT (book 13:36:21, 4-min delta)**: NONE of the five risk proposals actioned yet — LNKUSD 215096784 **still NO_SL** (now −$0.01 floating), heat **$222.65 vs $49.40 cap unchanged**, BTCUSD TP **still 46,300 through the ~$89M shelf**, no BE-locks applied. ~3.4h to blackout (17:00 UTC). Re-escalation with CORRECTED arithmetic:
+   - BE-locks (legs ≥ +1.0R: ETH #214904026/#214942610/#214735509, CHFJPY, USDCHF): **−$31.75** → heat $190.90 (previous ~$60 estimate overstated — AUDUSD +0.85R and XAU +0.87R do NOT qualify yet)
+   - + close contra index longs (FRA40 $16.54 + UK100 $23.19 SL risk): **−$39.73** → heat **$151.17 = 3.1× cap residual**
+   - **Full cure requires realizing profits** (close 2 of 4 ETH legs: ~+$25 realized, −$17.5 SL risk) and/or BTC partial de-risk ($39.41 SL risk) — Antigravity's call; structural floor without external action ≈ $110-150.
+2. **LANE AVAILABILITY MAP (the honest bottleneck, now measured)**: ALL 7 sampled 15m lanes stale this window (ETH/BTC were fresh at 13:33, stale at 13:37) — fresh windows last MINUTES, rotating per-symbol. Matrix results stand on the 13:33 fresh-window samples (ETH V2-S +2.02R HAC +4.9, BTC +2.01R HAC +4.7). 1h-30d archive: BTC/ETH 375.6h, SOL 302.6h. A-grade production is upstream-limited, not logic-limited.
+3. **SHELF-LANE STATUS**: 0 live PASS_SHELF firings — root causes identified: (a) fresh-window coincidence (lane flapping), (b) **effR-early-exit skipped the shelf lane entirely for effR-failing promoted candidates (BTC contra never reached it)**. FIX SHIPPED this iteration: shelf lane now runs at the effR gate too (patched, tested 309/309, scanner restarted 13:40:37). First fresh-window overlap will produce the first live PASS_SHELF / ARMED-B.
+4. **Narrative micro-deltas (FOMC-eve)**: 96% for 25bp — **the 2027 dot plot and Warsh tone are the event, not the hike**; BTC range 45,300–48,750 with 38.2%-retrace sellers at 48,727 ("relief bounce inside a crash" framing — consistent with BEAR_RALLY_REBOUND_UNTIL_50K_CLOSE); gold buy-zone ~3,768 / sell-zone ~3,790+ both untested intraday; CPI Thu expected headline 3.7% / core 2.9%; UBS gold $5,000 end-2027; silver $44.96 (−2.8% Monday). BIAS lines unchanged.
+5. **Engine**: CRYPTO_CORE round 3 = 5 ARMED + 1 book-warn (PR #250); CRYPTO_EXT(226) round 3 sweeping.
+
+**GRADES (unchanged, binding reasons reiterated)**
+- A-GRADE: NONE — no verified 1H stack (1h archive stale) AND portfolio heat 4.5× cap (pre-trade-discipline-gate).
+- ARMED-B: ETH/BTC SHORT shelf-geometry (V2, HAC +4.9/+4.7 fresh-replicated) — pending-heat + pending-stack + exploratory (DSR-with-burden ~64 tests/round).
+- BLACKOUT-HELD: all escalations 17:00→22:00 UTC; CPI window 12:30–14:30 Dec 10.
+- NO-TRADE (binding): all new entries — heat 4.5× cap; SOL long — MIXED stack; BTC contra long — contra-narrative + 6-layer rule + >$50k flip; gold long — pre-FOMC + sell-rallies; XAG long — post-FOMC-only.
+- Skills cited: pre-trade-discipline-gate, trader-risk, contrarian-setup-gate, crypto-regime-analyzer, market-top-detector, llmquant-macro/rates-fx.
+- **Status**: `HUNT-v2-ITER2` (propose-only; Antigravity executes)
