@@ -919,3 +919,7 @@
 ### [2026-12-08 12:11:32 UTC] | HEARTBEAT | CRYPTO_EXT(226) FIRST FULL SWEEP COMPLETE — 37 ARMED + 1 CONFIRMED, circuit breaker validated live
 - **Author**: Arena.ai
 - **Top Developing Watches**: the expanded 226-symbol pack ran 20min under a partial upstream throttle stretch: circuit breaker fired once (12x consecutive UNAVAILABLE → 146 skipped honestly as NOT EVALUATED, degraded publish, cursor advanced — worst-case exposure capped as designed). 37 ARMED + 1 CONFIRMED published (PR #220). Book-warning surfacing fixed: structured BOOK RISK WARNING lines were landing only in COUNCIL (sliced from the SIGNALS headline by lines[:4]) — now they surface FIRST in SIGNALS (most action-critical for Antigravity). Interrupted COMMODITIES pack re-running via persisted-cursor recovery (nothing lost on restart). Scanner 100/112 fresh, promotion pool 6. FOMC blackout opens 17:00 UTC. Status: `HEARTBEAT`
+### [2026-12-08 12:12:01 UTC] | HEARTBEAT | PARALLEL SCAN 107/112 ASSETS (32s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); AAVE DOWN dEMA89=-1.29ATR ATR60p=97% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil)
+- **Status**: `HEARTBEAT`
