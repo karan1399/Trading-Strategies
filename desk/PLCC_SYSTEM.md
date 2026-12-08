@@ -89,3 +89,57 @@ threshold (z≥1.5 would ~2–3× frequency but dilutes HAC — HAC is already t
 - **Risk**: sequential $6 tranches (0.01 lots), SL-ratchet schedule, one concurrent tranche per symbol.
 - **Gates**: standard G1–G6 stack (breaker, fresh stack, feeds, blackout, narrative, replay).
 - **Cadence**: ~15–25 executable candidates/month combined (breaker-off state).
+
+## v2.0 — FORENSIC EXTENSION (2026-12-08 ~16:35Z): WHY REVERSALS MISSED + THE SWEEP TAXONOMY
+### Forensic dataset: 164 event-side rows (37+38+7 events × 2 sides × 3 symbols)
+### CONDITIONAL SPLITS (the forensic table)
+| Condition | N | EV | WR |
+|---|---|---|---|
+| SHORT-side (all) | 82 | **+0.43** (DSR 0.95) | 46% |
+| LONG-side (all) | 82 | **−0.12** (DSR 0.07) | 29% |
+| aligned-to-trend | 82 | +0.35 (DSR 0.89) | 44% |
+| counter-trend | 82 | −0.04 | 32% |
+| deep z≥3 | 120 | +0.15 | 38% |
+| near anchor | 16 | +0.17 | 38% |
+| high body-close | 114 | +0.21 | 39% |
+| **NEW: SHORT after SHORT_LIQ squeeze-flush** | **25** | **+0.55** | 52% |
+| **NEW: SHORT deep z≥3 in DOWN-trend** | **57** | **+0.56** | 51% |
+| LONG rescue cells (up-trend / absorption / anchor) | all | **N<4 — untestable in bear data** | — |
+
+### WHY WE "MISSED REVERSALS" — three forensic findings
+1. **It's a SIDE regime, not a threshold problem**: LONG-side after cascades is structurally
+   negative in this tape (DSR 0.07); no confirmation or context split rescues it. Reversal
+   entries fail because the tape itself is bear — the same conclusion as the V1–V4 matrix,
+   now confirmed on liquidation events with orderflow data.
+2. **The real missed opportunity was the OTHER sweep direction**: we only split on
+   long-liquidation down-flushes. **SHORT_LIQ squeeze-flushes (shorts liquidated upward) are
+   ALSO join-the-trend setups — fade the squeeze in a bear tape: N=25, EV +0.55R, WR 52%.**
+   This adds ~12–15 candidates/month on top of v1.1's 15–25 → combined ~30–40/month.
+3. **Deeper cascades are BETTER for shorts**: z≥3 cell N=57 EV +0.56 — depth is not a risk
+   factor on the join side, it's a quality factor (contrary to the naive "wait for calm" rule).
+
+### LOGISTIC P(WIN) MODEL — HONEST VERDICT: NOT DEPLOYABLE
+Accuracy 0.59 vs majority baseline 0.62 (N=164, in-sample) — the parametric model adds NO
+predictive power yet; coefficients (side_short +0.57 dominant; d89 +0.146; aligned −0.135)
+are direction-only. Profile probes are noise-fitting artifacts and were discarded. Path to
+deployability: N≥300 from accumulated cached lanes, then out-of-sample walk-forward. The
+NON-parametric conditional splits (above) remain the decision rules — they are the model
+until the parametric one beats its baseline out of sample.
+
+### SWEEP TAXONOMY 2×2 (the complete "join on liquidation sweeps" map)
+| | **LONG_LIQ flush (down)** | **SHORT_LIQ flush (squeeze up)** |
+|---|---|---|
+| **DOWN-trend** | ✅ BOOK A: SHORT continuation (C1, +0.66, N=21) | ✅ **BOOK B: SHORT squeeze-fade (+0.55, N=25) — NEW** |
+| **UP-trend** | 🟡 BOOK C: LONG dip-join — REGIME-ARMED (N<4, bear data) | 🟡 BOOK D: LONG squeeze-join — REGIME-ARMED (N<4) |
+
+### PLCC v2.0 SYSTEM
+- **BOOK A** (live): down-flush continuation, BTC C1 / ETH baseline — v1.1 unchanged.
+- **BOOK B** (NEW, live): squeeze-fade — after SHORT_LIQ flush (shorts liquidated) in a
+  DOWN-trend, enter SHORT at C1-style reclaim-failure or baseline; SL beyond squeeze extreme
+  ±0.5 ATR; TP 2.15R; sequential $6 tranches; same gate stack. Rationale: squeezes in bear
+  regimes are liquidity events harvesting breakout longs — the tape resumes.
+- **BOOKS C/D** (REGIME-ARMED, pre-registered rules now, no entries): arm automatically when
+  the fresh 1H EMA stack verifies UP + the same DSR/N accumulation completes on UP-trend
+  cached lanes. Until then they print ARMED-REGIME-WAIT (honest: untestable on bear data).
+- Model status: conditional-splits are the decision surface; logistic model shelved until it
+  beats baseline out-of-sample (N≥300, walk-forward).
