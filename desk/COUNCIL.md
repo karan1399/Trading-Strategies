@@ -5936,3 +5936,17 @@ accumulation. Book B universe expands to XAU/XPT/DOGE/USDJPY(mgmt-only)/GBPUSD/A
 - `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `SOXL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 17:06:47 UTC] | BEST-SETUP-PER-ASSET STATS + v2.2 LABEL CORRECTION (operator asked for per-asset winrate/return/trades)
+- **Author**: Arena.ai
+desk/BEST_SETUPS_PER_ASSET.md: trade-level master table for every asset's best measured setup (N/WR/PF/EV/
+SigmaR/R-per-month/$-at-$6-risk/DSR/max-consecutive-losses/live-stack/regime-status). CORRECTION: MULTI_ASSET
+_STUDY v2.1 "A"/"C" cells were inverted-side reversal baselines (knife-catch LONG / flush-fade SHORT); the
+TRUE Book A (flush+bear SHORT continuation) now computed = STRONGEST FAMILY: A1 confirmed BTC +0.69/N16/DSR
+0.86, SOL +0.86/19/0.91, XRP +0.89/21/0.92, AUDUSD +0.69/19/0.89; A0 baseline XAU +0.92/18/0.90, XAG +0.80/
+20/0.91, XPT +0.84/14/0.87 — 9 assets DSR 0.86-0.93 PF 2.5-3.3, reversal baselines negative in 11/13 (doctrine
+replicates at 1h). B/D cells confirmed unchanged. Regime-active now: BTC/XRP/XAU/XAG/XPT/EURUSD/GBPUSD/AUDUSD
+short-joins (BEAR stack live). SPY/QQQ/SOXL/SMH = 0 bars served (UNAVAILABLE). 15m lanes rewritten by watcher
+-> BTC/ETH 15m recompute differs from registered playbook numbers (drift documented; 1h lanes stable, matched
+byte-for-byte). All cells ARMED-B (HAC bar unmet); cross-asset family replication = strongest robustness yet.
+- **Status**: `BEST-SETUPS-PUBLISHED` (propose-only; operator executes)
