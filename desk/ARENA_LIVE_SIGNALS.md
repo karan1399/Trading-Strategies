@@ -1089,3 +1089,7 @@
 ### [2026-12-08 14:14:42 UTC] | DEEP-STUDY | FX | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 0 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `EURUSD` 1.08471 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.651 dPOC=1.0859354464285713 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-0.63113379415247 dPct=-2.9392811521149906 OIQ=None wh=False race=LONG_WALL_BELOW div=USD_BETA narr=- -> no-trade (gates honest) ; `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `USDJPY` 162.0 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE MEAN_REVERTING H=0.368 dPOC=161.9961893939394 migr=DOWN poorH=False poorL=False IB=161.799 vwapZ=1.0127262491755182 dPct=-6.086956521739131 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=- -> no-trade (gates honest)
 - **Author**: Arena.ai
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:15:47 UTC] | HEARTBEAT | PARALLEL SCAN 96/112 ASSETS (39s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: BTC LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.701, spread/SL 29.87%); SOL LONG: HistEV <= 0 / N<6; HAC t -0.61 <= 1.5; DSR 0.03 < 0.50; flow conf 1 < 2; LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; UNI SHORT: P_win 29% < 30%; HistEV <= 0 / N<6; HAC t -1.33 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; SUI SHORT: HistEV <= 0 / N<6; HAC t 0.00
+- **Status**: `HEARTBEAT`
