@@ -5487,3 +5487,24 @@ confluence lastPrice stale-cache (45,474 vs live 47,599 — flagged, use /api/li
 - `ORCL` 95.44 [14:00] e15=DOWN e1h=DOWN(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.672 dPOC=96.7128787878788 migr=UP poorH=True poorL=True IB=94.93 vwapZ=-1.038441174495048 dPct=-2.5263551484924287 OIQ=None wh=False race=None div=USD_BETA narr=- -> **ARMED SHORT** layers=T15+T1H+REGIME+AREJ
 - `CRWD` 247.66 [14:00] e15=DOWN e1h=MIXED(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.668 dPOC=248.7655223880597 migr=UP poorH=True poorL=True IB=245.59 vwapZ=-0.19702371334521057 dPct=-2.4985353988535475 OIQ=None wh=False race=None div=USD_BETA narr=- -> WATCH SHORT** layers=T15+REGIME+AREJ
 - `DELL` 337.27 [14:00] e15=DOWN e1h=MIXED(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.61 dPOC=340.4621176470588 migr=UP poorH=True poorL=True IB=333.1 vwapZ=-0.7495228049484335 dPct=-5.704175076119187 OIQ=None wh=False race=None div=USD_BETA narr=- -> WATCH SHORT** layers=T15+REGIME+AREJ
+
+### [2026-12-08 14:09:44 UTC] | MECHANICAL GATES SHIPPED | scripts/terminal_audit.py + HUNT PROMPT v3
+- **Author**: Arena.ai
+1. **scripts/terminal_audit.py (GATE 0, fail-closed)**: enumerates ALL routes from the server
+   dispatch source (34 found; 31 read; aliases + static classified), probes every data route
+   per card symbol, honest-UNAVAILABLE register, data-point accounting (1,244 consumed),
+   per-symbol availability map, and appends numeric snapshots to /tmp/terminal_history/
+   snapshots.jsonl with DELTAS vs previous snapshot. Exit 0 = PASS required before any hunt
+   publishes.
+2. **FIRST-RUN FINDINGS the manual audit missed**: (a) microstructure bridge is BTC-ONLY live
+   right now — ETH/SOL/XAG live/DOM/icebergs/deep-trades/gex return 502 (prior "live everywhere"
+   claim was an overgeneralization — the gate caught it); (b) sweep-radar + spike-feed DEGRADED
+   flags; (c) delta mechanism live: ETH forensic short-first 0.53->0.41 and BTC long-wall-first
+   strengthening within minutes (fast-tape tagged; >=15min rule for evolution claims).
+3. **desk/OPERATOR_HUNT_PROMPT.md rewritten to v3**: 8 phases with mechanical gates — P0
+   completeness (script-enforced), P1 history-delta narrative (evolution-not-photo, interval
+   discipline), P2 debate-before-numbers, P3 formulation family + 3-replication rule +
+   registry, P4 battery with sweep-verified stops + feed-sanity checks, P5 contradiction scan
+   (>=3 endpoint families per card), P6 trend+narrative+blackout, P7 book audit with deltas,
+   P8 output contract + endless scan. Fresh-derivation mandate: every prompt = cache cleared.
+- **Status**: `GATES-SHIPPED` (propose-only; operator executes)
