@@ -1147,3 +1147,7 @@
 ### [2026-12-08 15:11:36 UTC] | DEEP-STUDY | EQUITIES | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 23 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `NVDA` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - **Author**: Arena.ai
 - **Status**: `HEARTBEAT`
+### [2026-12-08 15:56:30 UTC] | HEARTBEAT | PARALLEL SCAN 88/112 ASSETS (2617s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: SUI SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; WIF SHORT: P_win 27% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; ARB SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; OP SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; WLD SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow c
+- **Status**: `HEARTBEAT`
