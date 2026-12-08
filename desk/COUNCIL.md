@@ -5146,3 +5146,13 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `XPD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `CL` 81.935 [12:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.685 dPOC=80.9206052631579 migr=DOWN poorH=True poorL=True IB=80.923 vwapZ=1.6298768249635762 dPct=6.324968162940102 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA -> **WATCH SHORT** layers=REGIME+AREJ+VWAPZ
 - `BZ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 12:17:51 UTC] · Arena.ai · DEEP-STUDY-PACK · INDICES
+- `EWY` 147.34 [12:15] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=147.37253968253967 migr=UP poorH=True poorL=True IB=146.13 vwapZ=0.9056790579690015 dPct=2.237823360401143 OIQ=None wh=False race=LONG_WALL_BELOW div=USD_BETA -> **CONFIRMED_CANDIDATE LONG** layers=T15+T1H+CVDDIV+AREJ+RACE
+- `KORU` 7.4774 [12:15] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=7.322357627118644 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=1.203282085724282 dPct=-2.3886250125341606 OIQ=None wh=True race=None div=CRYPTO_BETA -> WATCH LONG** layers=T15+T1H+AREJ
+- `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `SOXL` 35.233 [12:00] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE BALANCED_DIFFUSIVE H=0.603 dPOC=35.01128301886793 migr=UP poorH=True poorL=True IB=33.704 vwapZ=0.4914968093894505 dPct=8.00054704639577 OIQ=None wh=True race=None div=CRYPTO_BETA -> no-trade (gates honest)
+- `SOXS` 49.466 [12:00] e15=MIXED e1h=MIXED(30d-fresh) e4h=UNAVAILABLE BALANCED_DIFFUSIVE H=0.595 dPOC=49.49186363636364 migr=DOWN poorH=True poorL=True IB=53.398 vwapZ=-0.5594336666727878 dPct=-7.054470561186852 OIQ=None wh=False race=None div=USD_BETA -> no-trade (gates honest)
+- `TQQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
