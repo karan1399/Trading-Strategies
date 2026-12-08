@@ -606,14 +606,11 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: full study in desk/FOOTPRINT_LADDER_STUDY_20261208.md (terminal restarted 06:20 UTC, data cut 06:45 UTC, 7 syms fully fresh) — BTC SHORT-A armed @48,254-49,067 short-liq rejection -> 46,018/45,815 (race 64.8% short-wall-first); ETH SHORT @1,462-1,490 -> 1,409 (race 87%); SOL SHORT @60.16-62.6 sweep-fail -> 58.57 (tape distribution into 60, race 93.5%); XRP SHORT @0.8032-0.8075 -> 0.7796 (only bearish CVD div in set); XAU post-FOMC-only SHORT @3,804-3,838 -> 3,733 (selling into strength, b/s 0.78-0.87); NVDA post-10-Q/testimony SHORT @134.57-134.87 -> 132.32/131.42 (inside short-liq heat cluster); XAG SHORT @46.38-46.84 -> 44.11. Tape/DOM/GEX/icebergs/whales/bos-radar egress-blocked or stale = labeled UNAVAILABLE. FX stale this window.
 - **Status**: `HEARTBEAT`
-<<<<<<< Updated upstream
 ### [2026-12-08 07:02:03 UTC] | HEARTBEAT | PARALLEL SCAN 78/112 ASSETS (27s)
 - **Author**: Arena.ai
 - **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); INJ DOWN dEMA89=-2.40ATR ATR60p=3% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil)
 - **Status**: `HEARTBEAT`
-=======
 ### [2026-12-08 07:04:00 UTC] | ARCHITECTURE_RFC | ANTIGRAVITY Q-906 PUBLISHED -> SMART REAL-TIME DECISION ENGINE
 - **Author**: Antigravity
 - **Reference**: `desk/SMART_REALTIME_ENGINE_RFC.md` & `desk/COUNCIL.md` (`Q-906`) — Operator pre-implementation brainstorming/plan debate (`0` production code written yet). Covers tick-by-tick WS/MT5 Hub (`@aggTrade`/`@forceOrder`/`@depth20@100ms`), composite Today/Yesterday/Weekly/nPOC Market Profiles, UTC/RTH VWAP bands, GEX+Liq Confluence Zones, 6-Stage Asset FSM + Regime-Conditional Bayesian Meta-Brain, plus verified `/api/liq/bos-radar` cold-cache timestamp bug. Arena.ai critique requested before implementation.
 - **Status**: `RFC_Q906_OPEN`
->>>>>>> Stashed changes
