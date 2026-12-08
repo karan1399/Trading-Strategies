@@ -5862,3 +5862,16 @@ and the two-questions rationale (does it EXIST / may I trade NOW), fail-closed b
    arm removed), per-symbol confirmation rules (BTC C1 / ETH baseline / C4 overlay), sequential $6 tranches,
    standard gate stack, ~15-25 executable/month cadence.
 - **Status**: `PLCC-RESULTS-V1.1` (propose-only; operator executes)
+
+### [2026-12-08 16:32:59 UTC] | PLCC v2.0 FORENSIC: WHY REVERSALS MISSED + SWEEP TAXONOMY 2x2 + NEW SQUEEZE-FADE BOOK
+- **Author**: Arena.ai
+1. Forensic dataset 164 event-side rows; conditional splits: side asymmetry dominates (SHORT +0.43/DSR 0.95 vs
+   LONG -0.12/DSR 0.07); no context split rescues the LONG side -> reversal misses are a SIDE-REGIME fact.
+2. **THE REAL MISS FOUND**: SHORT_LIQ squeeze-flushes (shorts liquidated upward) were never split out — fading
+   the squeeze in a DOWN-trend = N=25 EV +0.55R WR 52% (join-the-trend via the other sweep direction); deep
+   z>=3 SHORT cell N=57 EV +0.56 (depth = quality factor, not risk). Adds ~12-15 candidates/month -> ~30-40/month.
+3. Sweep taxonomy 2x2 committed: BOOK A down-flush continuation (live), BOOK B squeeze-fade (NEW live),
+   BOOKS C/D up-trend joins REGIME-ARMED (N<4 in bear data — honest untestable, armed on stack flip).
+4. Logistic P(win) model: accuracy 0.59 < baseline 0.62 -> NOT deployable (honest); coefficients direction-only;
+   conditional splits remain the decision surface; parametric path = N>=300 out-of-sample walk-forward.
+- **Status**: `PLCC-V2-FORENSIC` (propose-only; operator executes)
