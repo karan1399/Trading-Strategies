@@ -42,3 +42,39 @@ Matrix: BTC V4-S +0.17–0.31, HAC 0.1 across all windows → fails battery; not
 3. sweep-timing as_of <6h (walls re-verified; STOP must clear the CURRENT widest shelf, not the carried one)
 4. Blackout-clear (FOMC Dec 9 16:00–21:00, NVDA 09:30–23:30, CPI Dec 10 12:30–14:30, BoJ Dec 17–18)
 5. Narrative clean: no $50k weekly close / ETF-streak flip (suspension triggers)
+
+## STAGED-ENTRY LADDER (added 14:58Z after quant self-audit)
+**Granularity reality (quant conclusion)**: BTCUSD min lot 0.01 ≈ $10.01 per 1,000 pt → with the structural 600 pt
+stop, ONE 0.01 tranche = the ENTIRE $6 cap. Partial TPs are impossible at 0.01 lots → the ladder becomes a
+**SL-RATCHET schedule**, and staging is **SEQUENTIAL** (one $6 tranche at risk at a time) — not concurrent.
+
+### Plan S — sequential, cap-compliant (RECOMMENDED)
+| Tranche | Trigger | Size/Stop | Risk | Gate |
+|---|---|---|---|---|
+| **S-T1** | 15m close <48,300 after tag ≥48,400 (V-A reaction) | 0.01, SL 49,050 (600pt) | $6.00 | G1-G6 below |
+| S-T2 add | ONLY when T1 BE-locked AND deep retest ≥48,450 AND fresh walls | 0.01, SL 49,050 | $6.00 (T1=$0) | walls as_of <6h |
+| S-T3 add | REG-001 pullback into EMA89 zone, fresh lane | 0.01, SL 2.2×ATR×2 | $6.00 only if ≤600pt | fresh lane required |
+**SL-RATCHET (replaces TP partials at min-lot granularity)**: +0.8R (≤47,770) → SL 48,460 (BE, risk $0) ·
++1.5R (≤47,550) → SL 47,750 (locks +1.17R) · T1 47,160 → SL 47,700 · T2 47,040 → SL 47,160 (2.15R locked) ·
+T3 46,860 → SL 47,040 · T4 46,650 → SL 46,860 (final +3.0R).
+**Aggregate heat**: never more than $6 at risk; realized ratchets fund subsequent tranches.
+
+### Plan O — concurrent 3-tranche (LISTED FOR COMPLETENESS, NOT RECOMMENDED)
+3 × 0.01 = **$18 = 3× the cap** → requires explicit operator override + breaker-off + fresh stack + fresh
+sweep-timing. Violates pre-trade-discipline-gate as standing state; only viable on explicit instruction.
+
+## QUANT SELF-AUDIT — GAP REGISTER (what the original qualification missed)
+| Gap | Status |
+|---|---|
+| V-A sweep-reaction trigger never walk-forward tested (6× was generic V2) | **CLOSED-GATED**: auto-watcher armed (`v-a-replay-watcher`), runs fixed-level + pattern-level replays on the next fresh lane → **new G6: N≥6, EV>0, HAC>0.5, DSR≥0.50 required before S-T1** |
+| Orderflow params not integrated | **CLOSED**: Kyle λ **0.0299 bps/100k** (deep liquidity — supports market-order T1 fills), σCc 0.345%/bar, funding −0.0036% (negative = shorts RECEIVE — carry tailwind); roll-spread 0.0 bps = degenerate estimator → sanity-flagged; hurst/vr4 fields empty in payload → partial UNAVAILABLE |
+| P_fill for reaction variant | folded into G6 replay output |
+| MC for exact ladder | replay R-distribution = empirical bootstrap (server pWin: direction-only, levels rejected as stale) |
+| Raw VPIN / taker% / cum-delta | **HONEST UNAVAILABLE**: footprint kline-only proxy; VPIN lives only inside sleeve S27 gates, not exposed as raw feed |
+| 4H macro stack | archive stale (375.6h) — G2 covers via fresh 1H requirement |
+
+## EXECUTION GATES (final, ALL must clear)
+G1 breaker-off (heat ≤$49.40) or explicit override · G2 fresh 1H stack <900s · G3 sweep-timing as_of <6h +
+walls re-verified · G4 blackout-clear (FOMC Dec 9 16:00-21:00, NVDA 09:30-23:30, CPI Dec 10 12:30-14:30,
+BoJ Dec 17-18) · G5 narrative clean (no $50k weekly close / ETF-streak flip) · **G6 V-A replay PASS**
+(auto-watcher, results at /tmp/vA_replay_results.json).

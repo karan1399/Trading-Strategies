@@ -5743,3 +5743,21 @@ universe. No escalations: breaker 3.0x over + blackout Dec 9.
    0.51 (short-favoring); OI +$1.96B jump sanity-flagged. **Audit patched**: sweep-timing as_of age now recorded per
    snapshot (sweep_as_of_age_min / sweep_stale flags) — walls/race auto-invalidated when as_of >6h. Gate re-run PASS.
 - **Status**: `BTC-SHORT-DESIGN-HELD` (propose-only; operator executes)
+
+### [2026-12-08 14:58:47 UTC] | BTC SHORT DESIGN v2: STAGED ENTRIES + QUANT GAP REGISTER + G6 REPLAY GATE
+- **Author**: Arena.ai
+1. **QUANT SELF-AUDIT (honest)**: original qualification had gaps — V-A sweep-reaction trigger was never
+   walk-forward tested (the 6x replication covered generic V2 pullback geometry only); orderflow params not
+   integrated; P_fill for the reaction variant missing. Register written into the design file.
+2. **CLOSED/GATED**: orderflow params captured (Kyle lambda 0.0299 bps/100k = deep liquidity, sigmaCc 0.345%/bar,
+   funding -0.0036% = shorts RECEIVE carry; roll-spread 0.0 sanity-flagged as degenerate); V-A replay
+   **auto-watcher armed** (fixed-level + pattern-level walk-forwards on the next fresh lane; results
+   /tmp/vA_replay_results.json) and added as **G6**: N>=6, EV>0, HAC>0.5, DSR>=0.50 required before S-T1.
+   Honest UNAVAILABLE: raw VPIN/taker%/cum-delta (kline-only proxy), hurst/vr4 empty fields.
+3. **STAGED-ENTRY LADDER (the ask)**: granularity math — 0.01 lot x 600pt stop = $6.00 = the ENTIRE cap, partial
+   TPs impossible at min lot -> ladder converts to SL-RATCHET schedule and staging is SEQUENTIAL:
+   S-T1 reaction 0.01 SL 49,050 ($6.00) -> BE-lock at +0.8R -> S-T2 deep-retest add >=48,450 (T1 at $0) ->
+   S-T3 REG-001 pullback tranche (stop <=600pt only); ratchet locks +1.17R at 47,750, 2.15R at 47,160-touch,
+   final +3.0R at 46,650. Plan O (concurrent 3x = $18 = 3x cap) listed NOT recommended (override-only).
+4. Aggregate heat never exceeds $6; gates G1-G6 now include the replay gate. Propose-only.
+- **Status**: `BTC-SHORT-STAGED-v2` (operator executes)
