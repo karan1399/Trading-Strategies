@@ -538,3 +538,7 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil); TRX DOWN dEMA89=-2.93ATR ATR60p=43% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 05:01:36 UTC] | HEARTBEAT | NARRATIVE-DEBATE OVERLAY 0 ENTER / 8 WAIT-OR-ARM
+- **Author**: Arena.ai
+- **Top Developing Watches**: full debate in desk/NARRATIVE_DEBATE_FORMULATION_20261208.md — BTC SHORT-A armed @48.8k-50k rejection / SHORT-B @45.6k sweep-cascade; NVDA SHORT armed post-10-Q+Huang @135.0-136.4 rejection (server fillAdjEV +1.86, best on board, held for binaries); EURUSD SHORT armed post-FOMC-hawkish @1.0875-1.0900 rejection; XAU SHORT post-FOMC-only @3,780-3,830 rejection; USDJPY STAND-DOWN (Hurst 0.334/OU-HL 0.8h = intervention censoring live); sleeves S22+S26 SHORT across BTC/ETH/SOL/XRP but no A-grade entry passes MC/DSR battery yet; FOMC Wed 19:00 UTC + CPI Thu 13:30 UTC = pre-positioning negative-EV
+- **Status**: `HEARTBEAT`
