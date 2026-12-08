@@ -5553,3 +5553,42 @@ SOL short pre-sweep (HAC + sweep-first timing), XAG chase (race says sweep first
 - `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `USDJPY` 162.0 [14:00] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE MEAN_REVERTING H=0.368 dPOC=161.9961893939394 migr=DOWN poorH=False poorL=False IB=161.799 vwapZ=1.0127262491755182 dPct=-6.086956521739131 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=- -> no-trade (gates honest)
 - `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 14:19:02 UTC] | v3 HUNT (cycle 2) | 5TH REPLICATION + FAST-TAPE REGIME EVENTS + FIRST BULL FLOW DATapoint
+- **Author**: Arena.ai
+**P0 GATE: PASS** — 34 routes, 0 silent skips, 1,519 data points; bridge BTC-only persists (honest register
+re-printed); footprint kline-only; institutional-flows 400; confluence price excluded (stale cache).
+**P1 FAST-TAPE EVENTS (9.5min window, <15min => NO evolution claims yet, noise warning printed)**:
+(a) ETH race FLIPPED: favored SHORT_WALL_ABOVE -> LONG_WALL_BELOW, forensic short-first 0.536->0.298;
+(b) SOL same direction (0.478->0.261); (c) XAG long-wall-first forensic edge DECAYED 0.906->0.638 (short-wall
+24h odds 0.102->0.239) — the XAG buy-limit card DOWNGRADED to WATCH pending >=15min stability;
+(d) BTC stable long-wall-first (0.265->0.300 short-first, short-wall 24h 0.52->0.55 rising);
+(e) FEED-SANITY FAIL: BTC DOM imbalance 0.06->113.17 = one-sided-book glitch — EXCLUDED from all claims (P4 rule).
+First evolution claims next cycle when window crosses 15min.
+**P2 DEBATE UPDATE**: BTC ETF net INFLOW +$214M Monday = FIRST inflow day in 6 sessions (net corroborated 2
+sources; issuer split CONTRADICTS between RTT [FBTC +340/IBIT -120] and Farside [IBIT +340.4] — printed, net
+is what matters). Liquidation mix: shorts liquidated $226M->$141M (short-covering easing), longs $233M;
+BTC dominance 55.2 recovering; Fear&Greed 7; corporate BTC supply: 4 companies sold >1,100 BTC last week
+(debt settlement) = new bear datapoint; Fed Oct minutes name AI buildout a material inflation risk (hawkish
+tail for dots); BTC 24h range 46,066-48,234. CONTRARIAN-GATE step-2 status: squeeze evidence ACCUMULATING
+(ETF inflow day + ETH/SOL sweep-flips + short-liq easing) — bear case weight 60%->55%, upside-sweep-first
+scenario now the primary intra-day path on ETH/SOL/BTC.
+**P3 MATRIX (5TH independent replication)**: ETH V2-S 16/+2.06/+6.9/D1.00 (strongest HAC of the series),
+BTC V2-S 11/+1.98/+3.7/D1.00; series ETH 6.4/4.9/5.1/4.3/6.9, BTC 4.3/4.7/4.3/4.5/3.7; LONG arms dead x5
+(ETH V1-L 106/-0.88); SOL/XAG mild short, HAC<0.5; XAU no edge (stable). 3-replication rule: long exceeded.
+**P4**: server quant candidates re-checked live (BTC/ETH/SOL preferred=short, XAG null); spread/SL checks
+vs MT5 table: LNK 0.76% spread = no trails (already carded).
+**P5 CONTRADICTION SCANS (deltas this cycle)**: REG-001 — AGAINST side STRENGTHENED (ETF inflow day,
+sweep-flips on 3 symbols, squeeze accumulation): short cards must NOT chase INTO the upside sweep; entry
+requires post-sweep rejection at the wall OR wait for heat+stack gates post-CPI. BTC zone-short — FOR stable
+(zone touch odds rising), AGAINST squeeze accumulation; wait-for-sweep REACTION rule unchanged.
+XAG — edge decay fast-tape: WATCH. XAU — no edge: event-driven only.
+**P7 BOOK (14:15:52)**: margin 106.9->107.0 (first improvement tick), heat $222.68; FRA40 -0.40->-0.22R,
+UK100 -0.55R (futures bounce helping the contra legs); BTC +0.07R; LNK NO_SL; proposals 0/5; 0 pending.
+**P8 GRADES**: A none (no fresh 1H stack + heat 4.5x cap); REG-001 ARMED-B (5x replication; gates: heat,
+fresh stack, blackout-clear — now also SWEEP-FIRST sequencing on ETH/SOL); BLACKOUT windows Dec 9 16:00-21:00
++ NVDA 09:30-23:30 + CPI Dec 10 12:30-14:30; NO-TRADE: new entries (heat), XAU non-event, SOL pre-sweep,
+XAG chase/limit until stability, BTC zone shorts without post-sweep reaction confirmation.
+- Skills cited: contrarian-setup-gate (squeeze accumulation read), crypto-regime-analyzer, market-top-detector,
+  breakout-trade-planner, trader-risk, pre-trade-discipline-gate, llmquant-crypto, llmquant-market-intelligence.
+- **Status**: `V3-HUNT-14:18` (propose-only; operator executes)
