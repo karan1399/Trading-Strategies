@@ -786,7 +786,9 @@ def main():
             # CONFIRMED/ARMED/BOOK-WARNING findings always publish, degraded window or not.
             priority = confirmed + armed + warns
             if priority:
-                git_publish(pk, (priority + breaker + findings[:6])[:12], force=True)
+                # Book warnings surface FIRST in the SIGNALS headline — most
+                # action-critical for Antigravity; confirmed/armed follow.
+                git_publish(pk, (warns + breaker + confirmed + armed + findings[:6])[:12], force=True)
                 state["last_heartbeat"] = time.time()
             elif degraded:
                 log(f"pack {pk}: DEGRADED WINDOW ({n_unavail}/{len(findings)} unavailable) - backing off 120s, round-robin advances")
