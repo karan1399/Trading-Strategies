@@ -39,21 +39,20 @@ PUSH_MIN_GAP_S = 300.0
 
 # ---------------------------------------------------------------- macro calendar (UTC)
 # Sources: desk/NARRATIVE_DEBATE_FORMULATION_20261208.md (web-cited).
+# (name, epoch_utc, pre_blackout_s, post_blackout_s) — epochs verified 2026-12-08
 MACRO_EVENTS = [
-    ("FOMC", 1796842800),      # 2026-12-09 19:00 UTC
-    ("NVDA-10Q", 1796750000),  # 2026-12-09 (approx window)
-    ("CPI", 1796902600),       # 2026-12-10 13:30 UTC
-    ("HUANG-TESTIMONY", 1796930000),  # 2026-12-10 (approx)
-    ("BOJ", 1798240000),       # 2026-12-17-18 window start (approx)
+    ("FOMC", 1796842800, 2 * 3600, 3 * 3600),          # 2026-12-09 19:00 UTC decision (14:00 ET); presser to 3h
+    ("NVDA-10Q", 1796851800, 2 * 3600, 12 * 3600),     # 2026-12-09 21:30 UTC filing window; reaction into next open
+    ("CPI", 1796909400, 1 * 3600, 1 * 3600),            # 2026-12-10 13:30 UTC (08:30 ET BLS release)
+    ("HUANG-TESTIMONY", 1796914800, 1 * 3600, 3 * 3600),  # 2026-12-10 15:00 UTC approx (closed-door House Intel)
+    ("BOJ", 1797562800, 4 * 3600, 5 * 3600),            # 2026-12-18 03:00 UTC decision (12:00 JST); Ueda presser 06:00 UTC
 ]
-BLACKOUT_PRE_S = 2 * 3600
-BLACKOUT_POST_S = 2 * 3600
 
 
 def macro_blackout(now: float):
     active = []
-    for name, ts in MACRO_EVENTS:
-        if BLACKOUT_PRE_S >= now - ts >= -BLACKOUT_POST_S:
+    for name, ts, pre_s, post_s in MACRO_EVENTS:
+        if -pre_s <= now - ts <= post_s:  # active from (ts - pre) through (ts + post)
             active.append(name)
     return active
 
@@ -607,6 +606,40 @@ def verdict(ev):
     return dict(side=best_side, status=status, layers=layers, n_layers=n)
 
 
+# ---------------------------------------------------------------- book awareness + diversification (propose-only)
+BOOK_POS = {  # terminal sym -> open MT5 book direction (published desk book, 2026-12-08); None = direction not published
+    "BTC": "SHORT", "ETH": "SHORT", "EURUSD": "SHORT", "XAU": "LONG_POSTFOMC",
+    "GBPUSD": None, "AUDUSD": None, "USDCHF": None, "CADCHF": None, "CHFJPY": None, "FRA40": None, "UK100": None,
+}
+BOOK_OUTSIDE_UNIVERSE = ["CADCHF", "CHFJPY", "FRA40", "UK100"]  # not in :3057 ASSET_GROUPS - no live eval possible
+NONUSD_X = {"EURGBP", "EURJPY", "GBPJPY", "AUDJPY", "EURCHF", "CADJPY", "NZDJPY", "EURAUD",
+            "XAG", "XPT", "XPD", "NATGAS", "COPPER"}
+
+
+def div_tag(sym: str) -> str:
+    if sym in NONUSD_X:
+        return "NONUSD_X"
+    return "CRYPTO_BETA" if sym in globals().get("CRYPTO_SET", set()) else "USD_BETA"
+
+
+def book_lines(verdicts: dict) -> list:
+    out = []
+    for sym, ev in verdicts.items():
+        bd = BOOK_POS.get(sym)
+        v = (ev or {}).get("verdict") if isinstance(ev, dict) else None
+        if sym == "XAU":
+            if v and v.get("side") == "LONG" and ev.get("blackout"):
+                out.append("`BOOK` XAU LONG candidate exists but post-FOMC gate active - no action until blackout clears.")
+            continue
+        if not bd or not v or v.get("status") not in ("CONFIRMED_CANDIDATE", "ARMED"):
+            continue
+        if v["side"] != bd:
+            out.append(f"`BOOK RISK WARNING` {sym} open {bd} vs engine {v['status']} {v['side']} "
+                       f"(layers {'+'.join(v['layers'])}) - hedge/management decision for Antigravity (propose-only)")
+        else:
+            out.append(f"`BOOK` {sym} engine {v['status']} {v['side']} ALIGNED with open {bd} risk - add/hold zone only; invalidation stands.")
+    return out
+
 def git_publish(pack_name, lines, force=False):
     state = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {}
     last_push = state.get("last_push", 0)
@@ -679,11 +712,13 @@ def cycle(pack_name, syms, state):
             findings.append(f"`{sym}` UNAVAILABLE ({ev.get('reason')}) — labeled, not assumed.")
             continue
         v = verdict(ev)
+        ev["verdict"] = dict(v) if v else None
+        ev["ts"] = time.time()
         tag = (f"`{sym}` {ev['spot']} [{ev['cut']}] e15={ev['ema15']} e1h={ev['ema1h']}({ev['h1_src']}) e4h={ev['ema4h']} "
                f"{ev['regime']} H={ev['hurst']} dPOC={(ev['today'] or {}).get('poc')} migr={ev.get('dPocMigration')} "
                f"poorH={(ev.get('poor') or {}).get('poor_high')} poorL={(ev.get('poor') or {}).get('poor_low')} "
                f"IB={(ev.get('ib') or {}).get('h')} vwapZ={(ev['vwap'] or {}).get('z')} dPct={(ev['fp'] or {}).get('delta_pct')} "
-               f"OIQ={ev['quad']} wh={ev.get('micro',{}).get('whales')} race={ev['race']['fav']}")
+               f"OIQ={ev['quad']} wh={ev.get('micro',{}).get('whales')} race={ev['race']['fav']} div={div_tag(sym)}")
         if v:
             line = (f"{tag} -> **{v['status']} {v['side']}** layers={'+'.join(v['layers'])}"
                     f"{' [BLACKOUT ' + ','.join(ev['blackout']) + ']' if ev['blackout'] else ''}")
@@ -695,8 +730,10 @@ def cycle(pack_name, syms, state):
             findings.append(tag + " -> no-trade (gates honest)")
         time.sleep(0.2)
     (OUT / f"pack_{pack_name}.json").write_text(json.dumps(verdicts, indent=1, default=str))
-    log(f"pack {pack_name}: findings={len(findings)} armed={len(armed)} confirmed={len(confirmed)}")
-    return findings, armed, confirmed
+    findings.sort(key=lambda ln: 0 if "NONUSD_X" in ln else 1)  # prioritize uncorrelated setups
+    warns = book_lines(verdicts)
+    log(f"pack {pack_name}: findings={len(findings)} armed={len(armed)} confirmed={len(confirmed)} warns={len(warns)}")
+    return findings, armed, confirmed, warns
 
 
 def main():
@@ -705,23 +742,25 @@ def main():
     log(f"packs: { {k: len(v) for k, v in packs.items()} }")
     state = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {}
     names = list(packs.keys())
-    i = 0
+    i = int(state.get("pack_i", 0))  # strict round-robin cursor, persists across restarts
     while True:
         pk = names[i % len(names)]
         i += 1
+        state["pack_i"] = i  # cursor advances BEFORE the pack runs: throttle/degraded/exception
+        # on one pack can never trap the worker re-running pack 0.
         try:
-            findings, armed, confirmed = cycle(pk, packs[pk], state)
+            findings, armed, confirmed, warns = cycle(pk, packs[pk], state)
             force = bool(confirmed)
-            lines = confirmed + armed + findings[:6]
+            lines = confirmed + armed + warns + findings[:6]
             n_unavail = sum(1 for ln in findings if "UNAVAILABLE" in ln)
             degraded = n_unavail >= max(1, len(findings) - 1)
-            # CONFIRMED/ARMED findings always publish, degraded window or not.
-            priority = confirmed + armed
+            # CONFIRMED/ARMED/BOOK-WARNING findings always publish, degraded window or not.
+            priority = confirmed + armed + warns
             if priority:
                 git_publish(pk, (priority + findings[:6])[:12], force=True)
                 state["last_heartbeat"] = time.time()
             elif degraded:
-                log(f"pack {pk}: DEGRADED WINDOW ({n_unavail}/{len(findings)} unavailable) - backing off 120s")
+                log(f"pack {pk}: DEGRADED WINDOW ({n_unavail}/{len(findings)} unavailable) - backing off 120s, round-robin advances")
                 if time.time() - state.get("last_heartbeat", 0) > 1500:
                     git_publish(pk, [], force=True)
                     state["last_heartbeat"] = time.time()

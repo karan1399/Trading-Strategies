@@ -203,12 +203,20 @@ def dsr_from_events(evts: np.ndarray, sr_bench: float) -> float:
 
 def first_passage_mc(entry: float, sl: float, tp: float, side: str, sigma_m15: float,
                      spread_usd: float, paths: int = 1500, fill_bars: int = 32,
-                     eval_bars: int = 192) -> dict:
-    """First-passage MC with BE@+1R lock. Buy limits fill on DIP, sell on RALLY."""
+                     eval_bars: int = 192, mu_bar: float = 0.0) -> dict:
+    """First-passage MC with BE@+1R lock. Buy limits fill on DIP, sell on RALLY.
+
+    sigma_m15 is a per-15m-bar LOG-RETURN std (caller must convert from price
+    units). mu_bar is the estimated per-bar directional drift in log-return
+    units: structural OU-style reversion toward the 1H EMA89 anchor, capped at
+    +/-0.5 sigma by structural_drift(). With mu_bar == 0 the walk is driftless
+    and EV is structurally negative after costs - the caller must then treat MC
+    EV as NEUTRAL (not tradable evidence) and bind on the empirical walk-forward
+    gates (HistEV>0 N>=6, HAC t>=1.5, DSR>=0.50, effR>=2.0) instead."""
     rng = np.random.default_rng(int(time.time() * 1000) % (2**32))
     dt_vol = sigma_m15
     P, T = paths, eval_bars
-    log_ret = rng.normal(0.0, dt_vol, size=(P, T)) - 0.5 * dt_vol ** 2
+    log_ret = rng.normal(mu_bar, dt_vol, size=(P, T)) - 0.5 * dt_vol ** 2
     log_px = np.cumsum(log_ret, axis=1) + math.log(entry)
     hi = np.exp(log_px)
     lo = np.exp(log_px - dt_vol ** 2)
@@ -439,6 +447,32 @@ def tier2(sym: str, direction: str) -> dict:
     return d
 
 
+def structural_drift(m: dict, direction: str) -> float:
+    """Conservative OU-style structural mean-reversion drift toward the 1H EMA89
+    anchor, per 15m bar, in log-return units. Non-zero only when price sits on
+    the PULLBACK side of EMA89 in the trade direction (a LONG pullback expects
+    reversion UP toward value; a SHORT pullback reversion DOWN). Capped at
+    +/-0.5 sigma per bar so the simulation never claims more edge than half the
+    realized bar vol. Zero when no EMA89 anchor or wrong side -> neutral MC."""
+    px = m.get("px") or 0.0
+    e89 = m.get("ema89_1h")
+    s_ret = m["sigma_m15"] / px if px > 0 else 0.0
+    if not e89 or px <= 0 or s_ret <= 0:
+        return 0.0
+    rev = (px - e89) / px  # >0: price above anchor; <0: below
+    sign = 1.0 if direction == "LONG" else -1.0
+    if rev * sign >= 0:  # price already beyond the anchor in trade direction: chase, no reversion edge
+        return 0.0
+    try:
+        hl = float(m.get("ou_hl") or 16.0)
+    except (TypeError, ValueError):
+        hl = 16.0
+    hl = min(max(hl, 4.0), 96.0)  # OU half-life clamp, bars
+    mu = sign * abs(rev) / hl
+    cap = 0.5 * s_ret
+    return max(-cap, min(cap, mu))
+
+
 # ------------------------------------------------------------------ formulation & gates
 RR_LADDER = (2.15, 2.35, 2.65, 3.0)
 
@@ -452,13 +486,13 @@ def formulate(m: dict, direction: str, t2: dict) -> dict | None:
         shelf = t2.get("shelf_px")  # widest liquidation shelf BELOW for longs
         sl_vol = entry - 1.35 * m["sigma_h1"]
         sl = min(shelf - 0.25 * m["atr1h"] * 0.25 * 4.0, sl_vol) if shelf else sl_vol
-        sl = min(sl, entry - 0.25 * m["sigma_h1"] * px)
+        sl = min(sl, entry - 0.25 * m["sigma_h1"])  # sigma_h1 is PRICE units (gjr%*px); never multiply by px again
     else:
         entry = m["as_ask"] or px + 0.5 * spread
         shelf = t2.get("shelf_px")  # widest shelf ABOVE for shorts
         sl_vol = entry + 1.35 * m["sigma_h1"]
         sl = max(shelf + 0.25 * m["atr1h"] * 0.25 * 4.0, sl_vol) if shelf else sl_vol
-        sl = max(sl, entry + 0.25 * m["sigma_h1"] * px)
+        sl = max(sl, entry + 0.25 * m["sigma_h1"])  # sigma_h1 is PRICE units (gjr%*px); never multiply by px again
     dist = abs(entry - sl)
     if dist <= 0 or not math.isfinite(dist):
         return None
@@ -559,11 +593,13 @@ def evaluate(m: dict, direction: str, t2: dict) -> tuple[dict | None, str]:
                    f"(best effR {v['eff_r']}, spread/SL {v['spread_pct']}%)")
     if m["n1h"] < 233:
         return v, f"1H bars {m['n1h']} < 233 (no verified EMA stack)"
-    sig = m["sigma_m15"]
+    sig = m["sigma_m15"] / m["px"] if m["px"] > 0 else 0.0  # price units -> per-bar log-return units
     if sig <= 0:
         return v, "GJR-GARCH sigma unavailable"
+    mu = structural_drift(m, direction)
     mc = first_passage_mc(v["entry"], v["sl"], v["tp"], "long" if direction == "LONG" else "short",
-                          sig, m["spread_usd"])
+                          sig, m["spread_usd"], mu_bar=mu)
+    v["mc_drift_bar"] = round(mu, 6)
     evts = walk_forward(m, direction, v["entry"], v["sl"], v["tp"])
     hac = hac_t(evts)
     hist_ev = float(evts.mean()) if len(evts) >= 6 else None
@@ -589,8 +625,12 @@ def evaluate(m: dict, direction: str, t2: dict) -> tuple[dict | None, str]:
     fails = []
     if mc["p_fill"] < 0.45 and mc["p_fill24"] < 0.45:
         fails.append(f"P_fill {max(mc['p_fill'], mc['p_fill24'])*100:.0f}% < 45%")
-    if mc["ev"] <= 0 or mc["ci_lo"] <= 0:
-        fails.append(f"MC EV {mc['ev']:+.2f} CI_lo {mc['ci_lo']:+.2f} <= 0")
+    if mu != 0.0:
+        if mc["ev"] <= 0 or mc["ci_lo"] <= 0:
+            fails.append(f"MC EV {mc['ev']:+.2f} CI_lo {mc['ci_lo']:+.2f} <= 0 (with structural drift mu={mu:+.5f}/bar)")
+    # mu == 0: driftless MC is structurally neutral — MC EV sign is NOT tradable
+    # evidence; the empirical quartet (HistEV>0 N>=6, HAC t>=1.5, DSR>=0.50,
+    # effR>=2.0) below is the binding gate instead.
     if mc["p_win"] < 0.30:
         fails.append(f"P_win {mc['p_win']*100:.0f}% < 30%")
     if mc["tau_med_h"] is None or mc["tau_med_h"] > 24.0:
@@ -741,6 +781,54 @@ def heartbeat_block(live_n: int, total_n: int, elapsed: int, skipped: list[str],
     )
 
 
+DEEP_OUT = Path("/tmp/arena_deep_study")
+
+
+def harvest_promoted(now: float) -> dict:
+    """Harvest DEEP-STUDY multi-day auction-level-rejection verdicts (pack dumps,
+    <=6h old, CONFIRMED_CANDIDATE/ARMED with AREJ layer) + BOS-radar LQR reclaims
+    (<=4h old) into promoted candidates. Promotion still requires the full
+    walk-forward + spread/effR battery to pass -> CONFIRMED_PROPOSAL."""
+    out = {}
+    for f in DEEP_OUT.glob("pack_*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        for sym, ev in d.items():
+            if not isinstance(ev, dict):
+                continue
+            vd = ev.get("verdict") or {}
+            if vd.get("status") not in ("CONFIRMED_CANDIDATE", "ARMED"):
+                continue
+            if now - (ev.get("ts") or 0) > 6 * 3600:
+                continue
+            if "AREJ" in (vd.get("layers") or []):
+                out.setdefault(sym, []).append(("LONG" if vd.get("side") == "LONG" else "SHORT", "DEEPSTUDY-AREJ"))
+    radar_syms = []
+    try:
+        r = json.loads(http_get("/api/liq/bos-radar") or "{}")
+        radar_syms = [k for k, v in (r.get("sourceHealth") or {}).items()
+                      if isinstance(v, dict) and v.get("available")]
+    except Exception:
+        radar_syms = []
+    for sym in radar_syms[:12]:
+        try:
+            rr = json.loads(http_get(f"/api/liq/bos-radar?sym={sym}") or "{}")
+        except Exception:
+            continue
+        for w in rr.get("confirmed") or []:
+            if w.get("short") != "LQR":
+                continue
+            if now - (w.get("ts") or 0) > 4 * 3600:
+                continue
+            out.setdefault(sym, []).append(("LONG" if w.get("side") == "buy" else "SHORT", "BOS-LQR"))
+        time.sleep(0.15)
+    return out
+
+
 # ------------------------------------------------------------------ loop
 def sweep_once() -> None:
     t_start = time.time()
@@ -753,7 +841,16 @@ def sweep_once() -> None:
     now = time.time()
     reasons: list[str] = []
     candidates: list[tuple[dict, dict, dict]] = []
+    promo = harvest_promoted(now)
+    log(f"promoted harvest: {sum(len(v) for v in promo.values())} (DEEPSTUDY-AREJ + BOS-LQR)")
     for m in m_list:
+        # Promoted setups (deep-study AREJ verdicts / BOS-radar LQR reclaims) bypass
+        # the 1H-EMA89 pullback-zone lock; the full battery still gates them.
+        for side, tag in (promo.get(m["sym"]) or [])[:1]:
+            cd_key = f"{m['sym']}:{side}"
+            if (state.get("cooldown", {}).get(cd_key, 0) or 0) > now:
+                continue
+            candidates.append((m, side, {tag: True}))
         if m["stack"] == "MIXED" or m["n1h"] < 233:
             continue
         zone = abs(m["d89_atr"]) <= 1.25
@@ -769,7 +866,7 @@ def sweep_once() -> None:
         candidates.append((m, direction, {"zone": zone, "ofb": ofb}))
 
     proposals = []
-    for m, direction, trig in candidates[:10]:
+    for m, direction, trig in candidates[:14]:
         try:
             t2 = tier2(m["sym"], direction)
             v, verdict = evaluate(m, direction, t2)
@@ -786,9 +883,14 @@ def sweep_once() -> None:
                 f"MC={v.get('mc', {}).get('ev')}, HACt={v.get('hac_t')}, DSR={v.get('dsr')}, flow={v.get('flow_confirmations')})")
 
     elapsed = int(time.time() - t_start)
+    BOOK_DIR = {"BTC": "SHORT", "ETH": "SHORT", "EURUSD": "SHORT"}  # published open book (propose-only)
     if proposals:
         for m, v, t2 in proposals:
             blk = confirmed_block(m, v, t2)
+            bd = BOOK_DIR.get(m["sym"])
+            if bd and v.get("direction") != bd:
+                blk += (f"- **BOOK RISK WARNING**: {m['sym']} proposal **{v.get('direction')}** vs open MT5 book **{bd}** "
+                        f"— hedge/management decision for Antigravity (propose-only)\n")
             if append_channel(blk):
                 key = f"{m['sym']}:{v['direction']}"
                 state.setdefault("cooldown", {})[key] = time.time() + COOLDOWN_S
