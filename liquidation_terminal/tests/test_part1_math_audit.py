@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import time
 from typing import Any, Dict, List, Tuple
 from unittest.mock import patch
 
@@ -338,3 +339,38 @@ def test_iceberg_reload_threshold_parity_and_gex_markiv_normalization() -> None:
     assert gex["gammaFlipPrice"] is not None
     assert 98000.0 <= gex["gammaFlipPrice"] <= 102000.0
     assert 101500.0 <= gex["oneDMax"] <= 106000.0
+
+
+def test_fp_fetch_state_pollution_is_reset_between_tests() -> None:
+    """HOTFIX regression (Q-906-R2): module-global fp fetch state must not leak between tests.
+
+    A prior test (or real upstream response) tripping the 429/451 paths leaves
+    `_FP_COOLDOWN_UNTIL` / `_FP_FAPI_GEO_BLOCKED_UNTIL` set for up to 65s/300s, which
+    short-circuits `_fetch_live_agg_trades` to `[]` and broke the dedup/incremental
+    assertions on some in-suite orderings. The conftest autouse reset eliminates the leak.
+    """
+    from liquidation_terminal.server import inhouse_fp_signals as fps
+    from liquidation_terminal.tests.conftest import reset_fp_fetch_state
+
+    batch = [{"a": 500 + k, "T": 500 + k, "p": "150.0", "q": "1.0", "m": (k % 2 == 0)} for k in range(3)]
+
+    # 1. Simulate pollution: active cooldown must short-circuit the fetcher to [].
+    fps._FP_COOLDOWN_UNTIL = time.time() + 999.0
+    with patch("urllib.request.urlopen", side_effect=lambda req, timeout=5.0: _DummyResp(batch)):
+        assert _fetch_live_agg_trades("SOLUSDT", start_ms=100, end_ms=5000) == []
+
+    # 2. Reset must restore the pristine surface.
+    reset_fp_fetch_state()
+    assert fps._FP_COOLDOWN_UNTIL == 0.0
+    assert fps._is_fp_fapi_geo_blocked() is False
+
+    # 3. Same fetch now succeeds: backward pagination returns the sorted batch.
+    with patch("urllib.request.urlopen", side_effect=lambda req, timeout=5.0: _DummyResp(batch)):
+        trades = _fetch_live_agg_trades("SOLUSDT", start_ms=100, end_ms=5000)
+    assert [int(t["a"]) for t in trades] == [500, 501, 502]
+
+    # 4. Geo-block pollution changes the venue path; reset must clear it too.
+    fps._mark_fp_fapi_geo_blocked()
+    assert fps._is_fp_fapi_geo_blocked() is True
+    reset_fp_fetch_state()
+    assert fps._is_fp_fapi_geo_blocked() is False

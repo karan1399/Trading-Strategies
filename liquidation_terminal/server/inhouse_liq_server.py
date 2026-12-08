@@ -31,6 +31,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from liquidation_terminal.server import institutional_flows
+from liquidation_terminal.contracts.freshness import FreshnessGuard  # noqa: E402
 from liquidation_terminal.server.cache import TTLCache
 from liquidation_terminal.server.feed_health import summarize_feed_health
 from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
@@ -188,15 +189,72 @@ def _get_htf_bos_context(
     return h1_c, h4_c
 
 
+def bos_signal_is_fresh(
+    sg: Dict[str, Any],
+    *,
+    bar_minutes: int,
+    max_age: int,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Wall-clock freshness gate for BOS-radar confirmed signals (HOTFIX, Q-906).
+
+    The legacy gate `(total_b - 2 - i) <= max_age` is bar-index distance only and
+    leaks historical artifacts on cold/post-restart caches (Nov-22 spike rows served
+    on Dec-08). This adds the missing wall-clock check on `sg["ts"]` (bar open time,
+    epoch seconds) while preserving the index gate. Fail-closed: a missing/invalid
+    `ts` is never fresh.
+
+    Returns (is_fresh, reason) where reason is None when fresh.
+    """
+    s_type = sg.get("t")
+    if s_type not in ("lqb", "lqr", "krj", "ofb"):
+        return False, "type_not_radar_eligible"
+    if not sg.get("isClosed"):
+        return False, "not_closed"
+    bar_sec = max(60, int(bar_minutes) * 60)
+    # Bar-open ts; the signal bar closes at ts + bar_sec. Tolerance 1.5x covers
+    # clock skew between the feed source and the server.
+    max_age_s = max_age * bar_sec * 1.5
+    guard = FreshnessGuard()
+    verdict = guard.check(sg.get("ts"), max_age_s=max_age_s, source="bos-radar/signal", now=now_ts)
+    if not verdict.fresh:
+        return False, f"stale_signal_ts:{verdict.reason}"
+    return True, None
+
+
+def bos_watch_is_fresh(
+    w: Dict[str, Any],
+    *,
+    bar_minutes: int,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Wall-clock freshness gate for BOS-radar watch rows (HOTFIX, Q-906).
+
+    Watch rows carry `spikeTs` (epoch seconds of the spike bar). Watches are
+    structurally longer-lived than confirmed signals, so the TTL is generous
+    (>= 4x the signal window, floor 6h) — but a 16-day-old Nov-22 watch served
+    after a restart is still unambiguously stale. Fail-closed on missing ts.
+    """
+    bar_sec = max(60, int(bar_minutes) * 60)
+    ttl_s = max(4 * 16 * bar_sec, 21600.0)
+    ts_raw = w.get("spikeTs", w.get("ts"))
+    guard = FreshnessGuard()
+    verdict = guard.check(ts_raw, max_age_s=ttl_s, source="bos-radar/watch", now=now_ts)
+    if not verdict.fresh:
+        return False, f"stale_watch_ts:{verdict.reason}"
+    return True, None
+
+
 def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: str) -> Dict[str, Any]:
     """Scan core symbols in bounded parallel using warm signals cache or 7d Dual-TF kline+liq overlay (<4s cold)."""
     watches: List[Dict[str, Any]] = []
     confirmed: List[Dict[str, Any]] = []
     scanned = 0
+    stale_filtered_total = 0
     sources: Dict[str, Optional[str]] = {}
     radar_win = "7d" if (TF_MINUTES.get(tf, 15) < 60 and win in ("12h", "24h", "1d", "3d")) else win
 
-    def _scan_one(rs: str) -> Tuple[str, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    def _scan_one(rs: str) -> Tuple[str, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]], int]:
         try:
             sig_p = None
             with CACHE._lock:
@@ -220,17 +278,33 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
                 sig_p = scan_bos_only(rs, candles_r, light["barMinutes"], h1_candles=h1_c, h4_candles=h4_c)
             if sig_p.get("ok") is not True or int(sig_p.get("totalBars") or 0) < 52:
                 raise ValueError("Insufficient candle data for BOS radar")
-            sym_w = [{**w, "sym": rs, "tf": w.get("tf") or tf} for w in (sig_p.get("activeBosWatches") or [])]
+            bar_minutes = int(sig_p.get("barMinutes") or TF_MINUTES.get(tf, 15))
+            now_ts = time.time()
+            n_stale = 0
+            sym_w: List[Dict[str, Any]] = []
+            for w in (sig_p.get("activeBosWatches") or []):
+                ok_w, _reason_w = bos_watch_is_fresh(w, bar_minutes=bar_minutes, now_ts=now_ts)
+                if ok_w:
+                    sym_w.append({**w, "sym": rs, "tf": w.get("tf") or tf})
+                else:
+                    n_stale += 1
             sym_c: List[Dict[str, Any]] = []
             total_b = int(sig_p.get("totalBars") or 0)
             for sg in sig_p.get("signals") or []:
                 s_type = sg.get("t")
                 max_age = 16 if (s_type in ("krj", "ofb") and sg.get("signalTf") == "1h") else 8
-                if s_type in ("lqb", "lqr", "krj", "ofb") and sg.get("isClosed") and (total_b - 2 - int(sg.get("i") or 0)) <= max_age:
-                    sym_c.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
-            return rs, None, sym_w, sym_c
+                if s_type not in ("lqb", "lqr", "krj", "ofb") or not sg.get("isClosed"):
+                    continue
+                if (total_b - 2 - int(sg.get("i") or 0)) > max_age:
+                    continue
+                ok_s, _reason_s = bos_signal_is_fresh(sg, bar_minutes=bar_minutes, max_age=max_age, now_ts=now_ts)
+                if not ok_s:
+                    n_stale += 1
+                    continue
+                sym_c.append({**sg, "sym": rs, "tf": sg.get("signalTf") or tf})
+            return rs, None, sym_w, sym_c, n_stale
         except Exception as exc:
-            return rs, str(exc), [], []
+            return rs, str(exc), [], [], 0
 
     if len(syms_list) <= 1:
         rows = [_scan_one(rs) for rs in syms_list]
@@ -238,8 +312,9 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(syms_list))) as pool:
             rows = list(pool.map(_scan_one, syms_list))
 
-    for rs, err, sym_w, sym_c in rows:
+    for rs, err, sym_w, sym_c, n_stale in rows:
         sources[rs] = err
+        stale_filtered_total += n_stale
         if err is None:
             scanned += 1
             watches.extend(sym_w)
@@ -253,6 +328,7 @@ def _build_bos_radar(syms_list: List[str], tf: str, win: str, model: int, mode: 
         "tf": tf,
         "window": win,
         "scanned": scanned,
+        "staleFiltered": stale_filtered_total,
         "watches": watches[:20],
         "confirmed": confirmed[:20],
         "ts": int(time.time() * 1000),
