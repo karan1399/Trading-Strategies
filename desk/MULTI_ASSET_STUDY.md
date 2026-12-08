@@ -57,3 +57,13 @@ which book is allowed — trading a book without its matching live stack is stat
   their own measured params (1h system for metals/FX, 15m for BTC/ETH) — all ARMED-B pending gates.
 - USDJPY dual-book noted but **stays MANAGEMENT-ONLY for entries** (MoF intervention zone veto stands).
 - Per-symbol entry verdicts (baseline vs confirmed) as measured per table; one $6 tranche per symbol.
+
+## LABEL CORRECTION (v2.2, 2026-12-08 ~17:40Z)
+- v2.1's "A" cells were computed with inverted sides = **knife-catch LONG reversals (RA0)**, and v2.1's "C"
+  cells = **flush-fade SHORT reversals**; neither was a continuation book. The TRUE Book A (flush+bear → SHORT
+  continuation) was missing from v2.1 and is now computed in BEST_SETUPS_PER_ASSET.md — it is the strongest,
+  broadest family on the board (9 assets, DSR 0.86–0.93). v2.1's B and D cells were correct (B matches this
+  run exactly; D = bull+squeeze LONG confirmed). Reversal doctrine replicates at 1h: RA0/RS0 negative in 11/13.
+- Finding 1 (regime-dependence) stands via the B-book comparison; Finding 2 families stand; CL "D1 +0.31" in
+  v2.1 = the counter-trend squeeze-fade — the true CL trend-join books are D1 squeeze-join LONG (+0.31, same N)
+  and B0 flat. See BEST_SETUPS_PER_ASSET.md for the definitive matrix.
