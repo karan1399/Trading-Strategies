@@ -5666,3 +5666,44 @@ fresh stack, blackout-clear); XAG sweep-zone long = highest-conviction WATCH->LI
 BLACKOUT: FOMC Dec 9 16:00-21:00, NVDA 09:30-23:30, CPI Dec 10 12:30-14:30, BoJ Dec 17-22:00->07:00; NO-TRADE:
 new entries (breaker), XAU non-event, SOL pre-sweep, BTC zone shorts without post-sweep reaction.
 - **Status**: `V3-HUNT-ALLSKILLS-14:27` (propose-only; operator executes)
+
+### [2026-12-08 14:39:08 UTC] | STRATEGY-LAYER AUDIT (operator: "what is missing — check strategies") | 3 HIDDEN LAYERS CONSUMED
+- **Author**: Arena.ai
+**WHAT WAS MISSING (found + consumed this cycle)**: three strategy layers the hunt never audited —
+(A) 12-sleeve ensemble, (B) P3 execution engine's own dry track record (DB at engine/data/live_trades.db),
+(C) live-engine ALL_V3 profile state.
+**A. 12-SLEEVE ENSEMBLE (OOS PF 1.386, CAGR 77.3% OOS / 59.4% 6y, Sharpe 2.44, MaxDD 24.7%, MC probLoss 0%)**:
+full table consumed — S20 Bear-Rally Fade PF 3.061 WR 84.3% GATED(2/5); S27 VPIN Exhaustion Reclaim 2.01/72.7%
+GATED(2/4); S23 Turtle Soup Stop-Hunt 1.682/69.4% GATED(1/3); S24 TD-Seq+CCI 1.54/76.1% GATED(1/3); S22 Funding
+Carry+CVD 1.492/54.2% ARMED(2/3); S26 Dual-Thrust 4D 1.488/63.4% SIGNAL_ACTIVE(3/3); S21 Top-Trader L/S Breakout
+1.334/51.8% ARMED(3/3); S17 Triple-Bar RSI Dip 1.21/62.2% GATED; S25 EMA200 Hysteresis 1.191/57.8% ARMED; S04
+Vol-Contraction+VPM 1.18/60.4% ARMED; S19/S28 CS baskets NEUTRAL_RANK. **60 confirmed signals: ALL SHORT, 25
+symbols** (S26 x23, S04 x16, S21 x7, S22 x4, S20 x4, S23 x4, S27 x2). CS baskets: long TRX/ZRX/ADA/GRT/AVAX legs
+vs SHORT BTC/ETH/LTC/XMR/NEO/AAVE/XRP/DASH legs (market-neutral carry/quality). KEY STRUCTURAL FACT: the
+HIGHEST-PF sleeves are GATED — the ensemble currently fires its MID-TIER members. Signals asOf Dec 5 4H close
+(72h cadence) — freshness-labeled.
+**B. P3 DRY ENGINE ATTRIBUTION (41 closed, $925.17, net after costs $1,042.53, 6 open)**: WT_LIQ_TREND_CONT 4H
+12/12 WIN +$294.04; WT_LIQ_1H_CONT 10 n 60% +$234.30; PILLAR_CASCADE_MOM 4H 7 n 71% +$155.93; FP_CONFLUENCE_REV
+4H 2/2 +$150.00; FP_TRAP_SCALP 1H 6 n 50% +$112.50; **PILLAR_CASCADE_MOM 1H is the only losing combo (4 n 50%
+-$21.60)**. Open dry shorts: DOGE/XLM/LINK/LTC (TREND_CONT) + XLM/XMR (PILLAR_CASCADE). Caveats (honest): 0.01-lot
+dry fills, Binance-symbol universe (not MT5 fills), FP setups fire on kline-only proxy footprint, costs modeled
+$36.08. WT_LIQ_TREND_CONT 4H = 100% WR is the standout (n=12 too small for significance — labeled).
+**C. LIVE-ENGINE**: v3_active TRUE, mode DRY, strategy_profile **ALL_V3** (a third strategy roster not yet
+enumerated — registered as open item), shadow_symbols [XAUUSDT], breaker disarmed, execution disabled.
+**RACE CROSS-CHECK (timing conflicts printed)**: BTC is a SHORT leg in both CS baskets while BTC race favors
+UPSIDE sweep of 48,364 first (fShort 0.224 falling) -> basket short legs face sweep-first risk; S26 breakdown
+shorts on 23 symbols are 3 days stale on 4H cadence -> require per-symbol fresh-lane re-verification before any
+use. ETH short-first odds RISING (0.581) = timing ALIGNED with the ensemble's short bias on ETH/LINK/ADA.
+**STILL MISSING (honest register)**: (1) ALL_V3 roster + its track record; (2) per-sleeve FAILED-GATE reasons
+(S20 3/5 gates blocking — which?); (3) per-signal asOf freshness join; (4) systematic 25-symbol confirmed x
+race-odds table (manual spot-checks done); (5) MT5-fill reality for P3 setups (dry-universe mismatch).
+**INTEGRATION (propose-only)**: NEW strategy family surfaced — market-neutral RV baskets (long TRX/GRT/AVAX
+quality legs vs short BTC/ETH/LTC/XMR carry legs) = NONUSD-market-agnostic relative-value candidate family,
+WATCH until breaker off; sleeve-confirmed shorts corroborate REG-001 direction (independent-layer agreement);
+P3 WT_LIQ_TREND_CONT 4H 12/12 dry WR -> monitor live cross-confirm for LINK/LTC/DOGE/XLM shorts vs our REG-001
+universe. No escalations: breaker 3.0x over + blackout Dec 9.
+- Skills cited: backtest-expert (attribution robustness, n-small labeling), data-quality-checker (dry-vs-live
+  universe mismatch flagged), crypto-regime-analyzer (ensemble short-bias corroboration), trader-risk,
+  pre-trade-discipline-gate, drawdown-circuit-breaker, contrarian-setup-gate, market-top-detector,
+  llmquant-crypto, breakout-trade-planner.
+- **Status**: `STRATEGY-AUDIT-14:31` (propose-only; operator executes)
