@@ -28,6 +28,7 @@ from pathlib import Path
 REPO = Path("/home/user/Trading-Strategies")
 BASE = "http://localhost:3057"
 OUT = Path("/tmp/arena_deep_study")
+CBREAK_CONSEC_UNAVAILABLE = 12  # pack-level circuit breaker: N consecutive UNAVAILABLE -> skip rest of pack honestly
 LOG = Path("/tmp/arena_deep_study.log")
 STATE_PATH = Path("/tmp/arena_deep_state.json")
 LOCK = REPO / ".arena_scanner_git.lock"
@@ -718,6 +719,7 @@ def cycle(pack_name, syms, state):
     log(f"pack {pack_name}: {len(syms)} symbols")
     findings, armed, confirmed = [], [], []
     verdicts = {}
+    consec_unavail = 0
     for sym in syms:
         try:
             ev = deep_eval(sym, state)
@@ -728,7 +730,15 @@ def cycle(pack_name, syms, state):
         (OUT / f"deep_{sym}.json").write_text(json.dumps(ev, indent=1, default=str))
         if not ev.get("available"):
             findings.append(f"`{sym}` UNAVAILABLE ({ev.get('reason')}) — labeled, not assumed.")
+            consec_unavail += 1
+            if consec_unavail >= CBREAK_CONSEC_UNAVAILABLE:
+                remaining = len(syms) - len(verdicts)
+                findings.append(f"**PACK DEGRADED EARLY**: {consec_unavail} consecutive UNAVAILABLE (upstream throttle window) — "
+                                f"skipping remaining {remaining} symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.")
+                log(f"pack {pack_name}: CIRCUIT BREAKER {consec_unavail}x UNAVAILABLE — {remaining} skipped")
+                break
             continue
+        consec_unavail = 0
         v = verdict(ev)
         ev["verdict"] = dict(v) if v else None
         ev["ts"] = time.time()
@@ -771,16 +781,18 @@ def main():
             force = bool(confirmed)
             lines = confirmed + armed + warns + findings[:6]
             n_unavail = sum(1 for ln in findings if "UNAVAILABLE" in ln)
-            degraded = n_unavail >= max(1, len(findings) - 1)
+            breaker = [ln for ln in findings if "PACK DEGRADED EARLY" in ln]
+            degraded = n_unavail >= max(1, len(findings) - 1) or bool(breaker)
             # CONFIRMED/ARMED/BOOK-WARNING findings always publish, degraded window or not.
             priority = confirmed + armed + warns
             if priority:
-                git_publish(pk, (priority + findings[:6])[:12], force=True)
+                git_publish(pk, (priority + breaker + findings[:6])[:12], force=True)
                 state["last_heartbeat"] = time.time()
             elif degraded:
                 log(f"pack {pk}: DEGRADED WINDOW ({n_unavail}/{len(findings)} unavailable) - backing off 120s, round-robin advances")
-                if time.time() - state.get("last_heartbeat", 0) > 1500:
-                    git_publish(pk, [], force=True)
+                lines_dg = (breaker + findings[:4]) if breaker else []
+                if lines_dg or time.time() - state.get("last_heartbeat", 0) > 1500:
+                    git_publish(pk, lines_dg, force=True)
                     state["last_heartbeat"] = time.time()
                 time.sleep(120)
             else:
