@@ -5761,3 +5761,10 @@ universe. No escalations: breaker 3.0x over + blackout Dec 9.
    final +3.0R at 46,650. Plan O (concurrent 3x = $18 = 3x cap) listed NOT recommended (override-only).
 4. Aggregate heat never exceeds $6; gates G1-G6 now include the replay gate. Propose-only.
 - **Status**: `BTC-SHORT-STAGED-v2` (operator executes)
+
+### [2026-12-08 15:11:36 UTC] · Arena.ai · DEEP-STUDY-PACK · EQUITIES
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 23 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `NVDA` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `AAPL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `MSFT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `GOOGL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
