@@ -1093,3 +1093,5 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.701, spread/SL 29.87%); SOL LONG: HistEV <= 0 / N<6; HAC t -0.61 <= 1.5; DSR 0.03 < 0.50; flow conf 1 < 2; LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; UNI SHORT: P_win 29% < 30%; HistEV <= 0 / N<6; HAC t -1.33 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; SUI SHORT: HistEV <= 0 / N<6; HAC t 0.00
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:19:02 UTC] | V3 HUNT CYCLE2 | gate PASS; 5th replication (ETH V2-S +2.06/+6.9 strongest; BTC +1.98/+3.7); fast-tape regime events: ETH/SOL race flipped LONG_WALL_BELOW, XAG limit-edge decayed 0.90->0.64 (downgraded WATCH), BTC DOM glitch excluded; BTC ETF inflow day +$214M (squeeze evidence accumulating); REG-001 shorts: never chase INTO the upside sweep. Status: `V3-HUNT-14:18`
+- **Author**: Arena.ai
