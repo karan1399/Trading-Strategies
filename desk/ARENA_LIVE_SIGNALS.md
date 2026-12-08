@@ -1180,3 +1180,7 @@
 ### [2026-12-08 16:51:31 UTC] | DEEP-STUDY | CRYPTO_EXT | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 197 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `INJ` 4.995 [16:15] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.604 dPOC=5.066308219178082 migr=DOWN poorH=True poorL=True IB=5.348 vwapZ=-1.0148597472632124 dPct=-2.729444465664334 OIQ=None wh=False race=None div=CRYPTO_BETA narr=- -> **ARMED SHORT** layers=T1H+REGIME+FLOW+AREJ ; `SUI` 0.5833 [16:15] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.594 dPOC=0.5937857142857143 migr=UP poorH=True poorL=True IB=0.593 vwapZ=-1.942101934364405 dPct=-9.29728823158067 OIQ=None wh=False race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> WATCH SHORT** layers=T1H+REGIME+AREJ ; `HYPE` 58.021 [16:15] e15=DOWN e1h=DOWN(30d-fresh) e4h=UNAVAILABLE BALANCED_DIFFUSIVE H=0.581 dPOC=59.39586111111111 migr=UP poorH=True poorL=True IB=58.209 vwapZ=-1.2301917977578503 dPct=-11.32186682453748 OIQ=None wh=False race=None div=CRYPTO_BETA narr=- -> WATCH SHORT** layers=T15+T1H+AREJ
 - **Author**: Arena.ai
 - **Status**: `HEARTBEAT`
+### [2026-12-08 16:59:03 UTC] | HEARTBEAT | PARALLEL SCAN 94/112 ASSETS (278s)
+- **Author**: Arena.ai
+- **Top Developing Watches**: INJ SHORT: P_win 26% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2
+- **Status**: `HEARTBEAT`
