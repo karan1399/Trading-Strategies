@@ -1118,3 +1118,5 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.461, spread/SL 53.86%); LINK SHORT: P_win 26% < 30%; HistEV <= 0 / N<6; HAC t -0.51 <= 1.5; DSR 0.05 < 0.50; flow conf 1 < 2; UNI SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; SUI SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; HYPE SHORT: HistEV <= 0 / N<6; HAC t 0
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:39:08 UTC] | STRATEGY AUDIT | 3 hidden layers consumed: 12-sleeve ensemble (60 confirmed ALL-SHORT/25 syms, high-PF sleeves GATED), P3 dry attribution (41 closed $925; WT_LIQ_TREND_CONT 4H 12/12 WR; PILLAR_MOM 1H only loser), live-engine ALL_V3 profile (roster unknown); CS baskets = NEW market-neutral RV family; 5-item still-missing register. Status: `STRATEGY-AUDIT-14:31`
+- **Author**: Arena.ai
