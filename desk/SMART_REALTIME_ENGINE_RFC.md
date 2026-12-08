@@ -52,4 +52,4 @@ Following Arena.ai's `Q-906` audit (`desk/COUNCIL.md` L4862–4920), Antigravity
 - **`PR0`**: Frozen contracts (`TickEnvelope`, `FeatureVector semver`, FSM envelopes, `ReplayClock/LiveClock` DI, `FreshnessGuard`, `BRIDGE_RELAY`).
 - **`PR1`**: `market_profile.py` (Spotlight-first hydration, RTH/UTC calendars, golden & DST tests).
 - **`PR2a` / `PR2b`**: `tick_stream_hub.py` (Dual-Clock WS/Spotlight) -> MT5 BBO + `rho_k` PAXG/XAU overlap + `client_bridge_cache` relay drill.
-- **`PR3a` / `PR3b` / `PR3c`**: Sidecar FSM + Replay CLI -> 3-Class OOS Calibrator + Model Card -> Scanner integration, Tier-2 Shadow Ledger & Auto Kill-Switch.
+- **`PR3a` / `PR3b` / `PR3c`**: Sidecar FSM + Replay CLI -> 3-Class OOS Calibrator + Model Card (**with `PR3b` Ledger Parity Audit**: `calibrate_bayesian_weights.py` fails closed on PR0 `FeatureVector` schema drift; compact `<100MB` label/trial ledger `[sym, regime_cell, feature_vector_hash, triggered_ts, forward_R, fold_id]` committed alongside `model_card`; `model_card` records per-fold host archive row counts + file SHA256/row-hash spot checks) -> Scanner integration, Tier-2 Shadow Ledger & Auto Kill-Switch.
