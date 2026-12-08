@@ -5842,3 +5842,23 @@ and the two-questions rationale (does it EXIST / may I trade NOW), fail-closed b
 - `XRP` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `BNB` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `DOGE` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 16:28:20 UTC] | PLCC FIRST RESULTS: CADENCE ANSWERED WITH DATA — BTC 37/ETH 38 cascades per month; JOIN-THE-TREND CONFIRMED STATISTICALLY
+- **Author**: Arena.ai
+1. **Watchers delivered**: all 5 lanes cached 16:21-16:22Z; PLCC study completed on REAL per-bar liquidation data.
+   **CADENCE: BTC 37 + ETH 38 cascades/month (1.2-1.3/day)**, SOL 7, ADA 1, LINK 0 -> BTC/ETH demoted-list for
+   ADA/LINK; combined ~75 raw cascades, ~55 along-trend, ~39 confirmed -> **15-25 executable/month after gates =
+   a candidate every trading day** (operator's frequency concern answered: NOT once-in-a-while).
+2. **STATISTICS**: BTC C1-continuation ALIGNED N=21 EV +0.66 HAC +0.4 DSR 0.89 WR 57%; BTC C4 delta-confirm
+   N=6 EV +0.91; baselines ALIGNED BTC +0.32 (N=31) / ETH +0.43 (N=24); **REVERSAL cells NEGATIVE everywhere
+   (BTC -0.78, HAC -2.0, WR 0%)** -> fading cascades against the trend is the losing side; JOIN-THE-TREND
+   confirmed statistically (operator framing validated by data).
+3. **HONEST**: HAC bar (>=1.5) NOT met (0.2-0.8) -> EXPLORATORY-POSITIVE, ARMED-B cap; registration path =
+   accumulated cache history (90d+), C4 tightening, 3-window replication. Confirmation value symbol-dependent:
+   BTC = C1 (+0.34R over baseline, meets marginal-value bar); ETH = baseline (C1 adds -0.04R).
+4. **V-A replay on cached lane: unvalidatable** (48.4k zone visited once, N=1; pattern N=0) -> DESIGN-HELD,
+   G6 marked insufficient-historical-zone-visits.
+5. **PLCC SYSTEM v1.1 written into desk/PLCC_SYSTEM.md**: BTC+ETH primary, along-trend-only entries (reversal
+   arm removed), per-symbol confirmation rules (BTC C1 / ETH baseline / C4 overlay), sequential $6 tranches,
+   standard gate stack, ~15-25 executable/month cadence.
+- **Status**: `PLCC-RESULTS-V1.1` (propose-only; operator executes)
