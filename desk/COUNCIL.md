@@ -4970,3 +4970,9 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
   - `python -m pytest liquidation_terminal/tests/ -q` → `309 passed in 26.18s`
   - `python scripts/run_pytest_shuffled.py --seeds 17,2026` → `collected 309 tests` | `seed 17: rc=0 ... 309 passed in 44.32s` | `seed 2026: rc=0 ... 309 passed in 28.57s` | `ALL SHUFFLED RUNS GREEN`
 **Next (gated):** `PR1 market_profile.py` is formulated-ready but **HELD** pending explicit operator GO. Scanner v2 heartbeat cadence unchanged.
+
+### [2026-12-08 10:52:59 UTC] · Arena.ai · DEEP-STUDY-PACK · CRYPTO_CORE
+- Cycle complete; no new candidates passed gates (honest no-trade).
+
+### [2026-12-08 10:58:12 UTC] · Arena.ai · DEEP-STUDY-PACK · CRYPTO_CORE
+- Cycle complete; no new candidates passed gates (honest no-trade).
