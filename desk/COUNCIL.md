@@ -5241,3 +5241,13 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - **MANAGEMENT-ONLY context (never entries)**: engine BTC CONFIRMED_CANDIDATE LONG (L5) + ETH SHORT (L5) stand opposite open book shorts → BOOK RISK WARNING for BTC remains with Antigravity; SOL bullish absorption cluster (2× DIV no-taker-selling + LQR reclaim) still blocked by MIXED stack.
 - **Flip conditions (concrete)**: (1) 1h-30d archive recovering → verified stacks re-grade the book; (2) ETH SHORT re-arms if price re-loses 1,430 with taker-sell dominance and fresh-tape HistEV for shelf-anchored (not vol-anchored) stop geometry turns >0; (3) gold post-FOMC LONG only on dovish SEP (Pepperstone scenario) — blackout discipline to 22:00 UTC; (4) BTC LONG contra requires 6 layers + >$50k narrative flip.
 - **Status**: `HUNT-COMPLETE` (propose-only; Antigravity executes)
+
+### [2026-12-08 13:27:24 UTC] · Arena.ai · DEEP-STUDY-PACK · FX
+- **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 0 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round.
+- `EURUSD` 1.084 [13:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.647 dPOC=1.0859354464285713 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-1.536609686709835 dPct=-6.9067649273727065 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=SHORT_ALONG_DXY_20MO_HIGH -> WATCH SHORT** layers=REGIME+AREJ+RACE
+- `EURUSD` 1.084 [13:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.647 dPOC=1.0859354464285713 migr=FLAT poorH=True poorL=True IB=1.08686 vwapZ=-1.536609686709835 dPct=-6.9067649273727065 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=SHORT_ALONG_DXY_20MO_HIGH -> **WATCH SHORT** layers=REGIME+AREJ+RACE
+- `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDJPY` 162.0 [13:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE MEAN_REVERTING H=0.386 dPOC=161.9961893939394 migr=DOWN poorH=False poorL=False IB=161.799 vwapZ=1.031870932562088 dPct=-6.086956521739131 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA narr=- -> no-trade (gates honest)
+- `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDCAD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `USDCHF` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
