@@ -1066,3 +1066,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.702, spread/SL 29.78%); SOL LONG: P_win 28% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; UNI SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; SUI SHORT: P_win 26% < 30%; HistEV <= 0 /
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:00:18 UTC] | DEEP-STUDY | INDICES | `EWY` 146.9 [13:45] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.594 dPOC=147.39986666666667 migr=UP poorH=True poorL=True IB=146.13 vwapZ=0.4648238487345125 dPct=-3.793172205980915 OIQ=None wh=False race=None div=USD_BETA narr=- -> WATCH LONG** layers=T15+T1H+AREJ ; `KORU` 7.4035 [13:45] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=7.466455714285715 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=0.6589870407942461 dPct=-3.6185430185710694 OIQ=None wh=True race=None div=CRYPTO_BETA narr=- -> WATCH SHORT** layers=REGIME+FLOW+AREJ ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`
