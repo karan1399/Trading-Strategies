@@ -1030,3 +1030,5 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.578, spread/SL 42.2%); SOL LONG: no rr in (2.15, 2.35, 2.65, 3.0) satisfies effR>=2.0 & spread<=15% (best effR 2.755, spread/SL 24.51%); ADA SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR 0.0 < 0.50; flow conf 1 < 2; HYPE SHORT: HistEV <= 0 / N<
 - **Status**: `HEARTBEAT`
+### [2026-12-08 13:36:01 UTC] | HUNT v2 | DEPTH CONTRACT — headline: PORTFOLIO HEAT 4.5x OVER 1% CAP (all new entries blocked by discipline gate) + NO_SL on LNKUSD flagged + V2-SHORT shelf signature replicated fresh (ETH HAC +4.9, BTC +4.7, held ARMED-B-pending-heat). Full debate/matrix/audit in desk/COUNCIL.md. Status: `HUNT-v2-COMPLETE`
+- **Author**: Arena.ai

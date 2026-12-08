@@ -5265,3 +5265,35 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `XRP` 0.8005 [13:15] e15=UP e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.572 dPOC=0.7895953488372093 migr=FLAT poorH=True poorL=True IB=0.791 vwapZ=1.3761698372699285 dPct=0.22566076803223367 OIQ=None wh=True race=SHORT_WALL_ABOVE div=CRYPTO_BETA narr=- -> **WATCH LONG** layers=T15+LIQSPIKE+AREJ
 - `BNB` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `DOGE` 0.04894 [13:15] e15=UP e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.565 dPOC=0.048947906976744185 migr=FLAT poorH=True poorL=True IB=0.04868 vwapZ=0.5751050281213707 dPct=0.9836145900856947 OIQ=None wh=True race=SHORT_WALL_ABOVE div=CRYPTO_BETA narr=- -> **WATCH SHORT** layers=REGIME+AREJ+RACE
+
+### [2026-12-08 13:36:01 UTC] | HIGH-POTENTIAL ASSET HUNT v2 | DEPTH CONTRACT · DEBATE → MATRIX → MT5 AUDIT → GRADED OUTPUT
+- **Author**: Arena.ai
+
+**1) DEBATE (evidence-weighted; lenses cited)**
+- CRYPTO — Bull 25%: ETF rotation +$214M Monday (FBTC +$340M); price holding 47k, 16% off low; CZ buying. Bear 60%: IBIT −$1.54bn largest weekly outflow on record, 6-wk streak, Ether ETFs −$364.6M 10th wk; whales shed 220k BTC/5wk (Santiment); $120M net spot-exchange outflow; Jan-27 hike odds FIRMED 65%→67% (FedWatch). Event 15%: ETH post-quantum EIP-8483/8530 both-ways risk; NVDA-10Q binary Dec 9 21:30. *contrarian-setup-gate*: crowd is short-side narrative-heavy + bearish news saturation + price FAILING to make new lows = step-2 reaction-failure confirmed; step-3 weekly PA confirmation pending → contrarian LONG is a WATCH, not an entry. *crypto-regime-analyzer*: posture risk-off (funding normalized post-squeeze, dominance up). VERDICT: short-along-trend or stand aside; squeeze risk caps short adds.
+- GOLD — Bear 55% (desk sell-rallies 3,780-3,830; hawkish 25bp priced 93-96%); Bull 40% (Pepperstone dovish-SEP scenario → USD sellers, gold upside; TD $5,000/60$ silver targets); Event 5% (CPI Thu). *llmquant-macro lens*: gold is the SEP-reaction trade — blackout discipline to 22:00 UTC, post-FOMC only.
+- OIL — Bear 70% (Brent 4th down day → $89.60; IEA + banks surplus warnings; diesel lowest since July = disinflation tailwind; regional flows 80% of pre-war). Bull 30% (Hormuz tanker strikes accumulating tail risk). VERDICT: bearish persistence, no entry (heat gate).
+- FX — USD hawkish dominant (DXY 21-mo high zone; EURUSD 20-mo low Friday); EURUSD SHORT aligned-but-blackout; USDJPY MoF 162-163 veto stands. *llmquant-rates-fx lens*.
+- EQUITIES — Bear 60% (Nasdaq −1.49%, S&P −1% Monday; NVDA-10Q "material weaknesses" + Huang testimony Thu; *market-top-detector*: distribution evidence accumulating); Bull 40% (analysts still hiking NVDA estimates). Open FRA40/UK100 LONGs = contra → tighten SLs into event.
+
+**2) FORMULATION MATRIX (fresh 30d lanes, deterministic replay, N/HistEV-R/HAC-t)**
+- ETH: V1-S 19/+2.14/0.0 · **V2-S 19/+2.02/+4.9** · V3-S 217/+0.61 · V4-S 311/+0.36 | LONG negative all (V1-L 107/−0.86, V2-L 107/−0.80, V3-L 135/−0.66)
+- BTC: V1-S 12/+2.14/0.0 · **V2-S 12/+2.01/+4.7** · V3-S 183/+0.66 · V4-S 334/+0.31 | LONG negative all
+- SOL/ADA/LINK/XAG: lanes flapped mid-hunt → UNAVAILABLE (honest, no fabrication)
+- **REPLICATION CONFIRMED**: shelf-geometry V2-SHORT (2.2× stop, no BE-lock) passes HAC≥1.5 on two independent fresh samples (earlier +4.9/+4.7 vs earlier +6.4/+4.3). V1 tight-stop positive but HAC 0 (low-N). LONG side dead = bear regime confirmed by the tape itself. *breakout-trade-planner lens*: V3 contraction quality mediocre (HAC 0.2) — no breakout-grade structures. DSR-with-burden: ~64 tests this round → V2 lane stays EXPLORATORY ARMED-B, never CONFIRMED_PROPOSAL until pre-registered + longer fresh sample.
+
+**3) MT5 RUNNING-TRADE & LIMIT AUDIT (book snapshot 13:32:47 UTC, 18 positions, 0 pending)**
+- ⚠️ **NO_SL FLAG (immediate)**: LNKUSD SELL 0.10 @ 7.510 (opened 13:32 TODAY, TP 7.378) — **no stop-loss**. Proposal to Antigravity: SL 7.565 (above PD-VAH reclaim zone; MT5 LNK spread 0.762% — factor into fills) → risk ≈ $5.5 ≤ $6 cap. Propose-only.
+- 🚨 **PORTFOLIO HEAT BREACH**: open SL risk $222.64 vs 1.0% equity cap $49.42 = **4.5× over**; margin level 107.9% (elevated). *pre-trade-discipline-gate + trader-risk lenses*: ALL NEW ENTRIES BLOCKED until heat ≤ cap. Reduction candidates: BE-locks below (risk → $0) and/or trim one contra loser.
+- **BE-LOCK / management proposals** (each ≤ +1.0R leg): ETHUSD #214904026 +1.84R → BE @ 1470.52; ETHUSD #214942610 +1.36R → BE @ 1470.06; ETHUSD #214735509 +1.05R → BE @ 1465.85; USDCHF +1.17R → BE @ 0.85223; CHFJPY +1.66R → BE @ 188.281; AUDUSD +0.89R → BE at +1R (0.65258); XAUUSD +0.87R → BE at +1R (3755.98); BTCUSD +0.15R → hold SL.
+- **OPPOSING-SHELF TRAP**: BTCUSD SHORT TP 46300 sits THROUGH the $89M long-liquidation shelf ~46,940 (liq map; race favored sweeping it first). Proposal: TP1 47,000 (in front of shelf), then trail; ETH TP 1420 has no large shelf conflict per engine walls.
+- **STRUCTURE-SHIFT LIMIT RE-ANCHORING**: none applicable (0 pending orders).
+- **CONTRA-NARRATIVE OPEN RISK**: FRA40 LONG −0.20R / UK100 LONG −0.52R into a 93-96% hike + distribution tape → tighten SLs before 17:00 UTC blackout (gap risk both ways at 19:00/19:30).
+- **Aligned book (hold)**: ETH SHORT ×4 legs (~1.8 lots, engine ARMED SHORT agrees), GBPUSD ×3, EURUSD, AUDUSD, USDCHF, CHFJPY, XAU SELL (sell-rallies narrative) — no adds inside blackout.
+
+**4) A-GRADE**: NONE — no verified 1H stack (1h-30d archive 375.6h stale) AND portfolio heat 4.5× cap (discipline gate blocks regardless).
+**5) ARMED-B**: ETH SHORT / BTC SHORT shelf-geometry V2 signature (HAC +4.9/+4.7 fresh-replicated) — **held at ARMED-B-pending-heat**; publish only when heat ≤ cap AND stacks verify. Explicit missing-verification: 1H stack (archive stale), portfolio heat, pre-registration.
+**6) BLACKOUT-HELD**: all escalations from 17:00 UTC (FOMC 19:00 + Warsh 19:30) through 22:00 UTC; CPI window 12:30-14:30 Dec 10. Engine + scanner gates armed.
+**7) NO-TRADE (binding reason each)**: every new entry — portfolio heat 4.5× over the 1% cap (pre-trade-discipline-gate); A-grade specifically — no verified 1H stack; SOL bullish cluster — MIXED stack; BTC contrarian LONG — contra-narrative + needs 6 layers + >$50k flip; gold LONG — pre-FOMC window + sell-rallies bias; XAG LONG — post-FOMC-only rule.
+- Skills cited: contrarian-setup-gate, crypto-regime-analyzer, market-top-detector, breakout-trade-planner, llmquant-macro/rates-fx, pre-trade-discipline-gate, trader-risk.
+- **Status**: `HUNT-v2-COMPLETE` (propose-only; Antigravity executes; heat reduction proposals above are management, not entries)
