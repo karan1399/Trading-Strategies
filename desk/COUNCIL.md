@@ -5424,3 +5424,13 @@ continuously maintained POTENTIAL-ENTRY list + RUNNING-TRADE MODIFICATIONS; exec
 - `XPD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `CL` 81.914 [13:45] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE PERSISTENT_TREND H=0.643 dPOC=80.93758333333334 migr=FLAT poorH=True poorL=True IB=80.923 vwapZ=1.1814987844179605 dPct=7.163703472825435 OIQ=None wh=True race=LONG_WALL_BELOW div=CRYPTO_BETA narr=- -> **WATCH LONG** layers=CVDDIV+AREJ+RACE
 - `BZ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 14:00:18 UTC] · Arena.ai · DEEP-STUDY-PACK · INDICES
+- `EWY` 146.9 [13:45] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.594 dPOC=147.39986666666667 migr=UP poorH=True poorL=True IB=146.13 vwapZ=0.4648238487345125 dPct=-3.793172205980915 OIQ=None wh=False race=None div=USD_BETA narr=- -> WATCH LONG** layers=T15+T1H+AREJ
+- `KORU` 7.4035 [13:45] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.601 dPOC=7.466455714285715 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=0.6589870407942461 dPct=-3.6185430185710694 OIQ=None wh=True race=None div=CRYPTO_BETA narr=- -> WATCH SHORT** layers=REGIME+FLOW+AREJ
+- `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `SOXL` 34.65 [13:45] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.575 dPOC=35.10776271186441 migr=UP poorH=True poorL=True IB=33.704 vwapZ=-0.2975757337297235 dPct=2.634488733782124 OIQ=None wh=True race=None div=CRYPTO_BETA narr=- -> no-trade (gates honest)
+- `SOXS` 50.474 [13:45] e15=MIXED e1h=MIXED(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.565 dPOC=49.29599180327869 migr=DOWN poorH=True poorL=True IB=53.398 vwapZ=0.20113442843687193 dPct=1.2021058461036083 OIQ=None wh=False race=None div=USD_BETA narr=- -> no-trade (gates honest)
+- `TQQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
