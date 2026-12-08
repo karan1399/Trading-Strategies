@@ -5991,3 +5991,16 @@ EXPLORATORY-POSITIVE ARMED-B, promotes at pooled N>=30/side.
 - `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `USDJPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 18:02:32 UTC] | FLUSH DYNAMICS (operator question): post-flush POC trajectory + close-below-flush-candle TFs
+- **Author**: Arena.ai
+desk/FLUSH_POC_DYNAMICS.md: (1) POC DOES follow price down after flush — median -0.54 ATR within 12h, P(POC
+down >=0.5ATR within 12 bars) 50% vs 41% baseline -> flushes accelerate value migration; forensic post-flush
+follow-split pooled +0.24 vs +0.01 but per-asset unstable (ETH/XAU inverted) -> context only, pre-flush
+value-intact filter stays the POC lens. (2) Close-below-flush-candle confirmation is ASSET-SPECIFIC: pays on
+XRP (3-bar-low +1.00/WR73), XAU (+1.41/WR82), BTC next-close (+0.28 vs +0.08), RESCUES ETH (+0.40 vs -0.01)
+and FX; HURTS XAG/XPT/SOL (immediate entry correct). (3) TF dial: 30m = immediate entry fine board-wide
+(XAG +1.03, ETH +0.65, BTC +0.54); 1h = confirmation adds value; 4h insufficient N. REGISTER UPDATE: archive
+lanes RE-RENDER between fetches (BTC A0 N17->N42 across runs) -> studies must pin cached renders, execution
+verifies live render at trade time; render disclosure added to broken-equipment register.
+- **Status**: `FLUSH-DYNAMICS-V1` (propose-only; operator executes)
