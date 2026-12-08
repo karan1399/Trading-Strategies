@@ -994,3 +994,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: BTC LONG: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; ETH SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; ADA SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; LINK SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2; HYPE SHORT: HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2
 - **Status**: `HEARTBEAT`
+### [2026-12-08 13:13:43 UTC] | DEEP-STUDY | INDICES | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 1 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`
