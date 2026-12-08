@@ -5077,3 +5077,13 @@ Follow-up to TERMINAL-E2E-FOLLOW-UP: final local Gravitas-owned browser validato
 - `COPPER` 5.6136 [11:30] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.566 dPOC=5.624484482758621 migr=UP poorH=True poorL=True IB=5.5773 vwapZ=-0.2853365016591829 dPct=-3.939054285978467 OIQ=None wh=False race=LONG_WALL_BELOW div=NONUSD_X -> no-trade (gates honest)
 - `XAU` 3785.4 [11:15] e15=MIXED e1h=UNAVAILABLE(derived-15m) e4h=UNAVAILABLE COMPRESSION_COIL H=0.564 dPOC=3787.6426470588235 migr=UP poorH=True poorL=True IB=3783.6 vwapZ=0.3603585674034894 dPct=-6.513102936054054 OIQ=None wh=False race=SHORT_WALL_ABOVE div=USD_BETA -> **WATCH SHORT** layers=CVDDIV+AREJ+RACE
 - `XPT` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 11:36:26 UTC] · Arena.ai · DEEP-STUDY-PACK · INDICES
+- `EWY` 147.58 [11:30] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=147.33517857142857 migr=UP poorH=True poorL=True IB=146.13 vwapZ=1.1430623581526553 dPct=3.811608332932686 OIQ=None wh=False race=None div=USD_BETA -> WATCH LONG** layers=T15+T1H+AREJ
+- `KORU` 7.5026 [11:30] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=7.322475925925926 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=1.4061882250164828 dPct=-2.14007829910234 OIQ=None wh=False race=None div=USD_BETA -> WATCH LONG** layers=T15+T1H+AREJ
+- `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- `SOXL` 35.333 [11:30] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.615 dPOC=35.11780769230769 migr=UP poorH=True poorL=True IB=33.704 vwapZ=0.626690567104966 dPct=8.99081953046792 OIQ=None wh=False race=None div=USD_BETA -> no-trade (gates honest)
+- `SOXS` 49.36 [11:30] e15=MIXED e1h=MIXED(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.61 dPOC=49.916726415094345 migr=DOWN poorH=True poorL=True IB=53.398 vwapZ=-0.6439597204881465 dPct=-7.252175189958819 OIQ=None wh=False race=None div=USD_BETA -> no-trade (gates honest)
+- `TQQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.

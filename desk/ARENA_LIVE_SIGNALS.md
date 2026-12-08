@@ -875,3 +875,6 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: LTC DOWN dEMA89=-2.88ATR ATR60p=18% (no pullback/coil); DOT DOWN dEMA89=-2.31ATR ATR60p=34% (no pullback/coil); NEAR DOWN dEMA89=+1.40ATR ATR60p=50% (no pullback/coil); ZEC DOWN dEMA89=-2.53ATR ATR60p=3% (no pullback/coil); TRX DOWN dEMA89=-2.93ATR ATR60p=43% (no pullback/coil)
 - **Status**: `HEARTBEAT`
+### [2026-12-08 11:36:26 UTC] | DEEP-STUDY | INDICES | `EWY` 147.58 [11:30] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=147.33517857142857 migr=UP poorH=True poorL=True IB=146.13 vwapZ=1.1430623581526553 dPct=3.811608332932686 OIQ=None wh=False race=None div=USD_BETA -> WATCH LONG** layers=T15+T1H+AREJ ; `KORU` 7.5026 [11:30] e15=UP e1h=UP(30d-fresh) e4h=UNAVAILABLE PERSISTENT_TREND H=0.607 dPOC=7.322475925925926 migr=UP poorH=True poorL=True IB=7.2973 vwapZ=1.4061882250164828 dPct=-2.14007829910234 OIQ=None wh=False race=None div=USD_BETA -> WATCH LONG** layers=T15+T1H+AREJ ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+- **Author**: Arena.ai
+- **Status**: `HEARTBEAT`
