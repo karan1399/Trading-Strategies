@@ -5434,3 +5434,42 @@ continuously maintained POTENTIAL-ENTRY list + RUNNING-TRADE MODIFICATIONS; exec
 - `SOXL` 34.65 [13:45] e15=MIXED e1h=DOWN(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.575 dPOC=35.10776271186441 migr=UP poorH=True poorL=True IB=33.704 vwapZ=-0.2975757337297235 dPct=2.634488733782124 OIQ=None wh=True race=None div=CRYPTO_BETA narr=- -> no-trade (gates honest)
 - `SOXS` 50.474 [13:45] e15=MIXED e1h=MIXED(30d-fresh) e4h=UNAVAILABLE COMPRESSION_COIL H=0.565 dPOC=49.29599180327869 migr=DOWN poorH=True poorL=True IB=53.398 vwapZ=0.20113442843687193 dPct=1.2021058461036083 OIQ=None wh=False race=None div=USD_BETA narr=- -> no-trade (gates honest)
 - `TQQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 14:00:24 UTC] | TERMINAL FULL-SURFACE AUDIT (24 endpoints) | EVERY DATA POINT INTEGRATED
+- **Author**: Arena.ai
+**AUDIT**: :3057 serves 24 endpoints; hunt previously consumed 1 (/api/liq/chart). All 21 read endpoints probed.
+LIVE via bridge (outbound_exchange_reachable=False, bridge_recent=True — explains lane flapping): sweep-timing,
+sweep-radar, DOM, tape, icebergs, deep-trades, gex, quant, signals, bos-radar, confluence, strategy-sleeves,
+institutions, dry-tick, spike-feed, live. STILL kline-only/proxy: footprint (fpSource=kline-only, coveredBars=0).
+Honest gaps: institutional-flows HTTP 400 (param schema TBD), whales BTC unsupported (Hyperliquid-scoped),
+confluence lastPrice stale-cache (45,474 vs live 47,599 — flagged, use /api/liq/live for price).
+**CARD UPDATES FROM THE NEW FEEDS**:
+1. BTC range-short: shelf wall 48,364 zone 48,184-48,546 ($925k) sits INSIDE the band -> zone tightened
+   48,350-48,600; stop 49,000+ clears 48,972 wall (24h odds 0.36); TP1 46,937: race models DISAGREE (forensic
+   long-first 0.682 favors TP1 touch; martingale short-first 0.467) — both printed. Micro: DOM bid-heavy 2.14
+   ($431k/$202k) + deep-trades $259k buys = squeeze fuel into the zone -> wait for the sweep, never front-run.
+2. ETH REG-001: stop must clear 1,409.4/1,398.9 long walls (race long-first 0.571); book TP 1,420 sits ABOVE
+   the 1,409 wall (correct placement); ETH tape 2.98 long-dominant vs BTC 0.72 = stronger squeeze risk flag.
+3. SOL: BOTH race models favor short-wall 60.63 first (0.556-0.594; 24h odds 0.613) + $3.18M long-shelf zone
+   58.92-59.36 (largest on radar) -> any SOL short waits for the 60.6 sweep; sleeve S26 dual-thrust SOL
+   confirmed CONFLICTS with squeeze-first timing — conflict printed.
+4. XAG long (post-FOMC): race forensic 0.896 LONG-WALL-FIRST -> refined entry = sweep zone 44.55-44.88
+   (wall 44.71), never chase 45.27; server quant long SL 44.87 sits INSIDE the wall zone (would be swept) ->
+   shelf-adjusted SL 44.20 below the 44.43 wall.
+5. Server /api/liq/quant live candidates (unit-tested server code): BTC short 47,622/SL 48,191/TP 46,254 effR
+   2.4 pFill24h 1.0 preferred=short; ETH short 1,447/1,464/1,406 preferred=short; SOL short 59.8/60.59/57.91
+   preferred=short; XAG long 45.27/44.87/46.22 + short, preferred=null. NOTE: server SLs are TIGHT geometry —
+   the matrix (3 replications) shows tight σ-stops scratch winners in this diffusive tape; use server entries
+   with shelf-width stops (REG-001 construction).
+6. BTC GEX: NEGATIVE_GAMMA_EXPANSION, netGex -33.6M/1%, flip 52,886 (far above) -> whipsaw regime through FOMC,
+   supports blackout discipline. NVDA: long-shelf zone 130.67-131.65 below spot 132.15 ($414k) — 10-Q binary
+   tomorrow: breaking that shelf cascades; relevant to FRA40/UK100 contra legs. XAU long-wall zone 3,727-3,746
+   (wall 3,741) = refined post-FOMC gold-long entry on sweep-reaction. TSLA long-wall 354.3 zone below spot 362.
+7. Sleeves (12-sleeve institutional ensemble, OOS PF 1.386, 6y CAGR 59.4%, MaxDD 24.7%): 60 confirmed / 30 armed;
+   confirmed = S22 funding-carry XMR short + S26 dual-thrust 4D DOT/SOL/DOGE/LTC — cross-checks against
+   sweep-timing timing rules before any use.
+**GRADES**: unchanged caps (heat 4.5x cap + no fresh 1H stack + blackout 17:00-22:00 UTC); ARMED-B = REG-001
+(ETH/BTC shelf-geometry SHORT, now with shelf-wall-verified stops via sweep-timing). Propose-only.
+- Skills cited: crypto-regime-analyzer, contrarian-setup-gate, breakout-trade-planner, trader-risk,
+  pre-trade-discipline-gate, llmquant-crypto, llmquant-market-intelligence, market-top-detector.
+- **Status**: `TERMINAL-AUDIT-14:01` (operator executes)
