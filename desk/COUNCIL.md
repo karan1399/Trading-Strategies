@@ -5728,3 +5728,18 @@ universe. No escalations: breaker 3.0x over + blackout Dec 9.
 - `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `SOXL` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 14:53:46 UTC] | BTC SHORT DESIGN ISSUED (operator request) | + AUDIT PATCH: as_of STALENESS GUARD
+- **Author**: Arena.ai
+1. **desk/BTC_SHORT_DESIGN.md** created: V-A resistance sweep-reaction short (zone 48,400-48,750 from triple-desk
+   confluence + carried fresh shelf wall 48,364; trigger = 15m close <48,300 after tag; SL 49,050 above the 48,972
+   2nd wall; TP ladder 47,160/47,040/46,860/46,650 at 2.15/2.35/2.65/3.0R with T1 in front of the 46,937 shelf;
+   size 0.01 lots = $6.00 cap-exact; spread/SL 3.9%), V-B REG-001 pullback shelf short (6x replication, geometry
+   recomputed at trigger), V-C rejected (V4 weak). Full gates + contradiction scan + data-quality register.
+2. **DESIGN-HELD status**: breaker ENGAGED ($146.79 vs $49.40), no fresh 1H stack, blackout Dec 9. Drawable
+   executable windows: today <Dec 9 09:30Z or post-CPI Dec 10 14:30Z.
+3. **DATA-QUALITY CATCH**: sweep-timing as_of 2026-11-22 = 16d STALE (walls 25-37% from spot -> REJECTED); server
+   quant candidates on stale archive lanes -> REJECTED (entry 28% off spot); DOM flipped bid-heavy 2.33 -> ask-heavy
+   0.51 (short-favoring); OI +$1.96B jump sanity-flagged. **Audit patched**: sweep-timing as_of age now recorded per
+   snapshot (sweep_as_of_age_min / sweep_stale flags) — walls/race auto-invalidated when as_of >6h. Gate re-run PASS.
+- **Status**: `BTC-SHORT-DESIGN-HELD` (propose-only; operator executes)

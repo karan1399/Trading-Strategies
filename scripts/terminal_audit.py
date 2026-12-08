@@ -68,6 +68,13 @@ def _num(x):
     return x if isinstance(x, (int, float)) else None
 
 
+def _as_of_age_min(st: dict) -> float | None:
+    ts = st.get("as_of_ts") or st.get("computed_at_ms")
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    return round((time.time() * 1000 - ts) / 60000, 1)
+
+
 def build_snapshot(sym: str) -> dict:
     def g(p):
         d = probe(p)
@@ -82,6 +89,11 @@ def build_snapshot(sym: str) -> dict:
     race = st.get("dual_wall_first_passage_race") or {}
     sw = (st.get("short_walls_above") or [{}])[0]
     lw = (st.get("long_walls_below") or [{}])[0]
+    # P4 feed-sanity: stale sweep-timing (as_of older than 6h) invalidates walls/race
+    age = _as_of_age_min(st)
+    stale_sweep = age is None or age > 360
+    if stale_sweep:
+        race, sw, lw = {}, {}, {}
     swodds = sw.get("sweep_prob") if isinstance(sw.get("sweep_prob"), dict) else {}
     lwodds = lw.get("sweep_prob") if isinstance(lw.get("sweep_prob"), dict) else {}
     db, da = _num(dom.get("bidTotalUsd")) or 0, _num(dom.get("askTotalUsd")) or 0
@@ -90,6 +102,7 @@ def build_snapshot(sym: str) -> dict:
     cands = q.get("candidates") if isinstance(q.get("candidates"), dict) else {}
     return {
         "ts": time.time(), "sym": sym,
+        "sweep_as_of_age_min": age, "sweep_stale": stale_sweep,
         "spot": _num(live.get("lastPrice")) or _num(st.get("spot_price")),
         "funding_pct": _num(live.get("fundingRatePct")),
         "oi_usd": _num(live.get("liveOiUsd")),

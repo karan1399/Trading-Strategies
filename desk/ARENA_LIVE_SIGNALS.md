@@ -1134,3 +1134,5 @@
 ### [2026-12-08 14:51:50 UTC] | DEEP-STUDY | INDICES | **PACK DEGRADED EARLY**: 12 consecutive UNAVAILABLE (upstream throttle window) — skipping remaining 1 symbols this round (NOT evaluated, honest); round-robin advances, re-poll next round. ; `SPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `QQQ` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed. ; `IWM` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - **Author**: Arena.ai
 - **Status**: `HEARTBEAT`
+### [2026-12-08 14:53:46 UTC] | BTC SHORT DESIGN | desk/BTC_SHORT_DESIGN.md issued (V-A sweep-reaction 48,400-48,750/SL 49,050/T1 47,160/0.01 lots $6 cap-exact; V-B REG-001; DESIGN-HELD on breaker+stack+blackout); sweep-timing staleness caught (as_of Nov 22) -> audit patched with as_of guard. Status: `BTC-SHORT-DESIGN-HELD`
+- **Author**: Arena.ai
