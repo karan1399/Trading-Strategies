@@ -1209,3 +1209,4 @@
 - **Author**: Arena.ai
 - **Top Developing Watches**: INJ SHORT: P_win 25% < 30%; HistEV <= 0 / N<6; HAC t 0.00 <= 1.5; DSR None < 0.50; flow conf 1 < 2
 - **Status**: `HEARTBEAT`
+- **[2026-12-08 18:02:40 UTC] DEEP-STUDY HEARTBEAT**: CRYPTO_CORE cycle complete, no new candidates (gates honest). Status: `HEARTBEAT`
