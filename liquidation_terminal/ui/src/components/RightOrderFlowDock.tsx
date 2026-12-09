@@ -272,33 +272,33 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
       </div>}
       {/* Top: Footprint Bid x Ask Ladder */}
       {s.showFpDrawer && s.sideTab !== "trade" && s.sideTab !== "institutions" && (
-        <div className="footprint-ladder flex flex-col border-b border-sky-400/[0.14] shrink-0">
-          <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#0f172a]/90 border-b border-sky-400/[0.10]">
+        <div className="footprint-ladder flex flex-col border-b border-white/[0.06] shrink-0">
+          <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#0a0d13] border-b border-white/[0.05]">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-[11px] font-semibold text-[#eef4ff] tracking-tight">Bid × ask ladder</span>
-                <span className={`px-1.5 py-[1px] rounded text-[9px] font-bold ${
+                <span className="text-[11px] font-semibold text-[#f1f3f8] tracking-tight">Bid × ask ladder</span>
+                <span className={`px-1.5 py-[1px] rounded text-[8.5px] font-semibold ${
                   s.ladderView.modeLbl === "LIVE BAR"
-                    ? "bg-[#00e5a8]/15 text-[#00e5a8] border border-[#00e5a8]/30"
-                    : "bg-sky-400/15 text-sky-300 border border-sky-400/30"
+                    ? "bg-[#089981]/18 tone-up border border-[#089981]/30"
+                    : "bg-white/[0.06] text-[#cbd5e1] border border-white/[0.10]"
                 }`}>
                   {s.ladderView.rows.length ? s.ladderView.modeLbl : "NO DATA"}
                 </span>
                 {s.ladderView.vah != null && s.ladderView.val != null && (
-                  <span className="text-[9px] font-mono text-sky-300/85 tab-num truncate" title="70% Value Area [VAL — VAH]">
+                  <span className="text-[9px] font-mono text-[#8b94a8] tab-num truncate" title="70% Value Area [VAL — VAH]">
                     VA {fmtPx(s.ladderView.val, pxStep, pxDec)}–{fmtPx(s.ladderView.vah, pxStep, pxDec)}
                   </span>
                 )}
               </div>
-              <div className="text-[10px] text-[#64789c] truncate tab-num">{s.ladderView.subtitle}</div>
+              <div className="text-[10px] text-[#646e82] truncate tab-num">{s.ladderView.subtitle}</div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <span className={`font-mono text-[10.5px] font-bold tab-num ${s.liveDelta >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
+              <span className={`font-mono text-[10.5px] font-bold tab-num ${s.liveDelta >= 0 ? "tone-up" : "tone-down"}`}>
                 Δ {s.liveDelta >= 0 ? "+" : ""}{fmtQtyCompact(s.liveDelta)}
               </span>
               <button
                 onClick={() => s.toggleFlag("showFpDrawer")}
-                className="text-[#64789c] hover:text-[#eef4ff] p-0.5 rounded"
+                className="text-[#646e82] hover:text-white p-0.5 rounded"
                 title="Hide Footprint Ladder"
               >
                 <X className="w-3.5 h-3.5" />
@@ -383,7 +383,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         </div>
       )}
 
-      {/* Side Dock views — horizontally scrollable on narrow screens */}
+      {/* Side Dock views — clean Obsidian matte navigation */}
       <div className="orderflow-tabs" role="group" aria-label="Order flow views">
         <button
           id="sideTabTradeBtn"
@@ -392,8 +392,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           onClick={() => s.setSideTab("trade")}
           className={`orderflow-tab-btn ${
             s.sideTab === "trade"
-              ? "bg-[#b6a7ff]/18 text-[#efeaff] border-[#7b67b5] shadow-[0_0_10px_rgba(182,167,255,0.16)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
         >
           <span>Signals</span>
@@ -407,8 +407,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           onClick={() => s.setSideTab("liq")}
           className={`orderflow-tab-btn ${
             s.sideTab === "liq"
-              ? "bg-[#ff3b6b]/15 text-[#ff8aa6] border-[#ff3b6b]/45 shadow-[0_0_10px_rgba(255,59,107,0.16)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
         >
           <span>Tape</span>
@@ -420,8 +420,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           onClick={() => s.setSideTab("ice")}
           className={`orderflow-tab-btn ${
             s.sideTab === "ice"
-              ? "bg-cyan-400/15 text-cyan-200 border-cyan-400/45 shadow-[0_0_10px_rgba(34,211,238,0.18)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
         >
           <span>Ice</span>
@@ -433,8 +433,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           onClick={() => s.setSideTab("dom")}
           className={`orderflow-tab-btn ${
             s.sideTab === "dom"
-              ? "bg-sky-500/20 text-sky-200 border-sky-400/45 shadow-[0_0_10px_rgba(56,189,248,0.16)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
         >
           <span>DOM</span>
@@ -449,8 +449,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           }}
           className={`orderflow-tab-btn ${
             s.sideTab === "whales"
-              ? "bg-teal-400/15 text-teal-200 border-teal-400/45 shadow-[0_0_10px_rgba(0,245,212,0.16)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
         >
           <span>Whales</span>
@@ -460,9 +460,9 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           id="sideTabInstitutionsBtn"
           aria-pressed={s.sideTab === "institutions"}
           onClick={() => s.setSideTab("institutions")}
-          className={`orderflow-tab-btn ${s.sideTab === "institutions" ? "bg-sky-500/20 text-sky-200 border-sky-400/45" : "text-[#9db0d1]"}`}
+          className={`orderflow-tab-btn ${s.sideTab === "institutions" ? "bg-white/[0.10] text-white border-white/[0.16]" : "text-[#8b94a8]"}`}
           title="Evidence-backed public institutional addresses; transfers are not trades"
-        >Institutions</button>
+        >Inst.</button>
 
         <button
           id="sideTabSweepBtn"
@@ -471,13 +471,14 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             s.setSideTab("sweep");
             if (!s.sweepTiming) void loadSweepTiming();
             if (!s.sweepRadar) void loadSweepRadar();
+            if (!useTerminalStore.getState().deepTradesSeeded) void loadDeepTrades();
           }}
           className={`orderflow-tab-btn ${
             s.sideTab === "sweep"
-              ? "bg-amber-400/20 text-amber-200 border-amber-400/50 shadow-[0_0_10px_rgba(251,191,36,0.18)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
-          title="Multi-Asset Heatmap Sweep Predictor & Live Reverse Countdown Timer"
+          title="Multi-Asset Heatmap Sweep Predictor, Live Countdown Timers & Z-Score > 2 Sweep Records"
         >
           <span>Sweep</span>
         </button>
@@ -488,8 +489,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           onClick={() => s.setSideTab("risk")}
           className={`orderflow-tab-btn ${
             s.sideTab === "risk"
-              ? "bg-emerald-400/20 text-emerald-200 border-emerald-400/45 shadow-[0_0_10px_rgba(0,229,168,0.16)]"
-              : "text-[#9db0d1]"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
           }`}
           title="ATR Structural Position Sizer & Risk Desk"
         >

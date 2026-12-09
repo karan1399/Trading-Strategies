@@ -16,27 +16,92 @@ import {
 } from "../utils/formatters";
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
-import { computeSeparateLiqZScores } from "../utils/liqZScore";
+import { computeSeparateLiqZScoresWithMode } from "../utils/liqZScore";
 
 import * as chartLibrary from "lightweight-charts";
 
 // The chart controller progressively types its v4 pane/series integration.
 const LightweightCharts: any = chartLibrary;
 
-function bidHeatFill(t: number): string {
-  const c = Math.max(0, Math.min(1, t));
-  const r = Math.round(58 + c * 185);
-  const g = Math.round(16 + c * 46);
-  const b = Math.round(36 + c * 70);
-  return `rgba(${r},${g},${b},${(0.42 + c * 0.48).toFixed(2)})`;
+type ChartThemeKey = "obsidian" | "legend" | "emerald";
+
+interface ThemePalette {
+  bg: string;
+  subBg: string;
+  border: string;
+  grid: string;
+  text: string;
+  crosshair: string;
+  crosshairBg: string;
+  up: string;
+  down: string;
+  upRgb: string;
+  downRgb: string;
+  poc: string;
+  footBg: string;
 }
 
-function askHeatFill(t: number): string {
+const THEME_PALETTES: Record<ChartThemeKey, ThemePalette> = {
+  obsidian: {
+    bg: "#0b0e14",
+    subBg: "#090c11",
+    border: "rgba(255, 255, 255, 0.08)",
+    grid: "rgba(255, 255, 255, 0.028)",
+    text: "#8b94a8",
+    crosshair: "rgba(255, 255, 255, 0.28)",
+    crosshairBg: "#181d28",
+    up: "#089981",
+    down: "#f23645",
+    upRgb: "8, 153, 129",
+    downRgb: "242, 54, 69",
+    poc: "#f8fafc",
+    footBg: "rgba(11, 14, 20, 0.96)",
+  },
+  legend: {
+    bg: "#0e0e10",
+    subBg: "#0b0b0d",
+    border: "rgba(255, 255, 255, 0.14)",
+    grid: "rgba(255, 255, 255, 0.022)",
+    text: "#a1a1aa",
+    crosshair: "#71717c",
+    crosshairBg: "#1c1c21",
+    up: "#00ff06",
+    down: "#5d5fe0",
+    upRgb: "0, 255, 6",
+    downRgb: "93, 95, 224",
+    poc: "#ffffff",
+    footBg: "rgba(14, 14, 16, 0.96)",
+  },
+  emerald: {
+    bg: "#10141c",
+    subBg: "#0d1017",
+    border: "rgba(255, 255, 255, 0.09)",
+    grid: "rgba(255, 255, 255, 0.03)",
+    text: "#94a3b8",
+    crosshair: "rgba(148, 163, 184, 0.40)",
+    crosshairBg: "#1a2232",
+    up: "#26a69a",
+    down: "#ef5350",
+    upRgb: "38, 166, 154",
+    downRgb: "239, 83, 80",
+    poc: "#fbbf24",
+    footBg: "rgba(16, 20, 28, 0.96)",
+  },
+};
+
+function getThemePalette(key?: string): ThemePalette {
+  if (key === "legend" || key === "emerald") return THEME_PALETTES[key];
+  return THEME_PALETTES.obsidian;
+}
+
+function bidHeatFill(t: number, th: ThemePalette): string {
   const c = Math.max(0, Math.min(1, t));
-  const r = Math.round(8 + c * 10);
-  const g = Math.round(45 + c * 175);
-  const b = Math.round(42 + c * 125);
-  return `rgba(${r},${g},${b},${(0.42 + c * 0.48).toFixed(2)})`;
+  return `rgba(${th.downRgb}, ${(0.18 + c * 0.56).toFixed(2)})`;
+}
+
+function askHeatFill(t: number, th: ThemePalette): string {
+  const c = Math.max(0, Math.min(1, t));
+  return `rgba(${th.upRgb}, ${(0.18 + c * 0.56).toFixed(2)})`;
 }
 
 function thermalRgba(t: number, alpha: number, palette: "deepcharts" | "neon" | "classic"): string {
@@ -119,6 +184,8 @@ export interface HoverHudPayload {
 export interface ChartController {
   resetAllScales: (fitTime?: boolean) => void;
   focusRange: (fromTs: number, toTs: number) => void;
+  zoomStep: (factor: number) => void;
+  panStep: (bars: number) => void;
   getPriceY: (price: number) => number | null;
   getPriceScaleWidth: () => number;
   resize: () => void;
@@ -133,48 +200,50 @@ export function mountLegendCharts(
   onHoverWall: (w: HoverWallState) => void,
   onCrosshairHud: (h: HoverHudPayload | null) => void,
 ): ChartController {
-  const dcLayout = { background: { color: "#070b12" }, textColor: "#94a3b8", fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
-  const gridCol = "rgba(148, 163, 184, 0.045)";
-  const dcGrid = { vertLines: { visible: true, color: gridCol }, horzLines: { visible: true, color: gridCol } };
-  const borderCol = "#1e293b";
+  const initTh = getThemePalette(useTerminalStore.getState().chartTheme);
+  const dcLayout = { background: { color: initTh.bg }, textColor: initTh.text, fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false };
+  const dcGrid = { vertLines: { visible: true, color: initTh.grid }, horzLines: { visible: true, color: initTh.grid } };
+  const borderCol = initTh.border;
 
   const mainChart = LightweightCharts.createChart(mainEl, {
     layout: { ...dcLayout, fontSize: 11 },
     grid: dcGrid,
     crosshair: {
       mode: LightweightCharts.CrosshairMode.Normal,
-      vertLine: { color: "rgba(56, 189, 248, 0.42)", labelBackgroundColor: "#0f172a" },
-      horzLine: { color: "rgba(56, 189, 248, 0.42)", labelBackgroundColor: "#0f172a" },
+      vertLine: { color: initTh.crosshair, labelBackgroundColor: initTh.crosshairBg },
+      horzLine: { color: initTh.crosshair, labelBackgroundColor: initTh.crosshairBg },
     },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22, kineticScroll: { mouse: true, touch: true } },
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+    handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: { time: true, price: true } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 16, minBarSpacing: 1.5, kineticScroll: { mouse: true, touch: true } },
     rightPriceScale: {
-      visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol,
-      entireTextOnly: true, alignLabels: true, scaleMargins: { top: 0.14, bottom: 0.10 },
+      visible: true, autoScale: true, minimumWidth: 80, borderColor: borderCol,
+      entireTextOnly: true, alignLabels: true, scaleMargins: { top: 0.14, bottom: 0.12 },
     },
   });
 
   const subChart = LightweightCharts.createChart(subEl, {
-    layout: { ...dcLayout, fontSize: 10 },
-    grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
-    rightPriceScale: { visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol, entireTextOnly: true },
+    layout: { background: { color: initTh.subBg }, textColor: initTh.text, fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false, fontSize: 10 },
+    grid: { vertLines: { visible: true, color: initTh.grid }, horzLines: { visible: false } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 16, minBarSpacing: 1.5 },
+    rightPriceScale: { visible: true, autoScale: true, minimumWidth: 80, borderColor: borderCol, entireTextOnly: true },
     leftPriceScale: { visible: false, autoScale: true, minimumWidth: 64, borderColor: borderCol },
   });
 
   const wtChart = LightweightCharts.createChart(wtEl, {
-    layout: { ...dcLayout, fontSize: 10 },
-    grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 22 },
-    rightPriceScale: { visible: true, autoScale: true, minimumWidth: 84, borderColor: borderCol, entireTextOnly: true, scaleMargins: { top: 0.28, bottom: 0.14 } },
+    layout: { background: { color: initTh.subBg }, textColor: initTh.text, fontFamily: "Inter, system-ui, sans-serif", attributionLogo: false, fontSize: 10 },
+    grid: { vertLines: { visible: true, color: initTh.grid }, horzLines: { visible: false } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: borderCol, rightOffset: 16, minBarSpacing: 1.5 },
+    rightPriceScale: { visible: true, autoScale: true, minimumWidth: 80, borderColor: borderCol, entireTextOnly: true, scaleMargins: { top: 0.24, bottom: 0.14 } },
     leftPriceScale: { visible: false },
   });
 
   const candleSeries = mainChart.addCandlestickSeries({
-    upColor: "#00e5a8",
-    downColor: "#f43f5e",
+    upColor: initTh.up,
+    downColor: initTh.down,
     borderVisible: false,
-    wickUpColor: "#00e5a8",
-    wickDownColor: "#f43f5e",
+    wickUpColor: initTh.up,
+    wickDownColor: initTh.down,
   });
   const ema89Series = mainChart.addLineSeries({
     color: "rgba(56, 189, 248, 0.85)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
@@ -297,9 +366,10 @@ export function mountLegendCharts(
                   }
                 }
 
+                const th = getThemePalette(s.chartTheme);
                 // 2. Liquidation Walls (Clean Forward Liquidity Magnets in Compact Mode, Full Span in Detailed Mode)
-                const profW = s.showProfile ? Math.min(96, W * 0.11) : 0;
-                const wallMaxX = s.showProfile ? W - profW - 60 : W - 12;
+                const profW = s.showProfile ? Math.min(64, W * 0.075) : 0;
+                const wallMaxX = s.showProfile ? W - profW - 44 : W - 12;
                 const detailed = s.chartLabels === "detailed";
                 const labelYs: number[] = [];
                 if (showWalls && d.walls?.length) {
@@ -458,13 +528,12 @@ export function mountLegendCharts(
                   const rawRowPx = yA !== null && yB !== null ? Math.abs(yB - yA) : 4;
                   const cellW = Math.max(6, barW * 0.86);
 
-                  // In Auto mode (fpTickMult === 0), adaptively group ticks for crisp 13.5px+ cells;
-                  // in explicit manual mode (0.5x..10x), preserve exact requested server tick unless cells collapse below 2.5px.
+                  // Smooth 4-stage Footprint tick grouping across ALL zoom widths to eliminate vertical snapping
                   let visualGroupMult = 1;
                   if (s.fpTickMult === 0) {
-                    if (rawRowPx > 0.05 && cellW >= 20) {
-                      for (const m of [1, 2, 3, 4, 5, 8, 10, 15, 20]) {
-                        if (rawRowPx * m >= 13.5) { visualGroupMult = m; break; }
+                    if (rawRowPx > 0.05) {
+                      for (const m of [1, 2, 3, 4, 5, 8, 10, 15, 20, 25, 40, 50]) {
+                        if (rawRowPx * m >= 13.0) { visualGroupMult = m; break; }
                         visualGroupMult = m;
                       }
                     }
@@ -559,16 +628,30 @@ export function mountLegendCharts(
                     const yHi = p2y(c.high), yLo = p2y(c.low), yOp = p2y(c.open), yCl = p2y(c.close);
 
                     if (yHi !== null && yLo !== null) {
-                      ctx.strokeStyle = isUp ? "rgba(0,229,168,0.58)" : "rgba(255,59,107,0.58)";
-                      ctx.lineWidth = 1.0;
+                      ctx.strokeStyle = isUp ? th.up : th.down;
+                      ctx.globalAlpha = barW < 11 ? 0.92 : 0.62;
+                      ctx.lineWidth = barW < 11 ? 1.15 : 1.0;
                       const crispCx = Math.round(cx) + 0.5;
                       ctx.beginPath(); ctx.moveTo(crispCx, yHi); ctx.lineTo(crispCx, yLo); ctx.stroke();
+                      ctx.globalAlpha = 1.0;
                     }
 
-                    if (!rows.length) {
+                    // Stage 4 (Full Zoom-Out LOD < 11px): Collapse smoothly into crisp OHLC candles + POC line
+                    if (!rows.length || barW < 11) {
                       if (yOp !== null && yCl !== null) {
-                        ctx.fillStyle = isUp ? "rgba(0,229,168,0.35)" : "rgba(255,59,107,0.35)";
-                        ctx.fillRect(cx - cellW * 0.35, Math.min(yOp, yCl), cellW * 0.7, Math.max(2, Math.abs(yCl - yOp)));
+                        const bw = Math.max(2, Math.min(cellW * 0.72, barW * 0.74));
+                        ctx.fillStyle = isUp ? th.up : th.down;
+                        ctx.globalAlpha = !rows.length ? 0.75 : 0.92;
+                        ctx.fillRect(cx - bw / 2, Math.min(yOp, yCl), bw, Math.max(2, Math.abs(yCl - yOp)));
+                        ctx.globalAlpha = 1.0;
+                      }
+                      if (rows.length > 0 && metrics.poc > 0) {
+                        const yPoc = p2y(metrics.poc);
+                        if (yPoc !== null) {
+                          const bw = Math.max(3, Math.min(cellW * 0.85, barW * 0.82));
+                          ctx.fillStyle = th.poc;
+                          ctx.fillRect(cx - bw / 2, Math.round(yPoc) - 0.5, bw, 1.5);
+                        }
                       }
                       continue;
                     }
@@ -702,34 +785,37 @@ export function mountLegendCharts(
                         const tAsk = Math.pow(Math.min(1, ask / Math.max(maxSide, 1e-9)), 0.58);
                         const vaAlpha = inVa ? 1.0 : 0.72;
                         ctx.globalAlpha = vaAlpha;
-                        ctx.fillStyle = isSellImb ? "rgba(255, 59, 107, 0.78)" : bidHeatFill(tBid);
+                        ctx.fillStyle = isSellImb ? th.down : bidHeatFill(tBid, th);
                         ctx.fillRect(leftX, rowTop, sideColW, rowH);
-                        ctx.fillStyle = isBuyImb ? "rgba(0, 229, 168, 0.78)" : askHeatFill(tAsk);
+                        ctx.fillStyle = isBuyImb ? th.up : askHeatFill(tAsk, th);
                         ctx.fillRect(rightX, rowTop, sideColW, rowH);
                         ctx.globalAlpha = 1.0;
 
-                        if (sideColW >= 15 && rowH >= 9.5) {
+                        if (cellW >= 30 && sideColW >= 15 && rowH >= 9.5) {
                           const fs = sideColW >= 36 ? 9.5 : sideColW >= 25 ? 8.5 : 7.5;
                           const maxCellW = Math.max(8, sideColW - 3), tight = sideColW < 36;
                           ctx.textBaseline = "middle";
                           const midRowY = rowTop + rowH / 2 + 0.5;
+                          const isTopBot = ri === 0 || ri === rows.length - 1;
 
-                          ctx.font = `${isSellImb || bid === 0 ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.font = `${isSellImb ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
                           ctx.textAlign = "right";
-                          ctx.fillStyle = bid === 0 ? "#fbbf24" : isSellImb ? "#fff1f2" : "#f8fafc";
-                          ctx.fillText(fmtFpCell(bid, tight), leftX + sideColW - 2, midRowY, maxCellW);
+                          ctx.fillStyle = bid === 0 ? (isTopBot ? "#fbbf24" : "rgba(255,255,255,0.28)") : isSellImb ? "#ffffff" : "rgba(255,255,255,0.78)";
+                          ctx.fillText(bid === 0 ? (isTopBot ? "0" : "·") : fmtFpCell(bid, tight), leftX + sideColW - 2, midRowY, maxCellW);
 
-                          ctx.font = `${isBuyImb || ask === 0 ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+                          ctx.font = `${isBuyImb ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
                           ctx.textAlign = "left";
-                          ctx.fillStyle = ask === 0 ? "#fbbf24" : isBuyImb ? "#ecfdf5" : "#f8fafc";
-                          ctx.fillText(fmtFpCell(ask, tight), rightX + 2, midRowY, maxCellW);
+                          ctx.fillStyle = ask === 0 ? (isTopBot ? "#fbbf24" : "rgba(255,255,255,0.28)") : isBuyImb ? "#0b0d12" : "rgba(255,255,255,0.78)";
+                          if (isBuyImb && th.up === "#00ff06") ctx.fillStyle = "#0b0b0d";
+                          else if (isBuyImb) ctx.fillStyle = "#ffffff";
+                          ctx.fillText(ask === 0 ? (isTopBot ? "0" : "·") : fmtFpCell(ask, tight), rightX + 2, midRowY, maxCellW);
                         }
                       }
 
-                      // POC Golden Box across all cluster modes
+                      // Crisp POC Frame across all cluster modes (CoinGlass Legend white frame / theme accent)
                       if (isPoc) {
-                        ctx.strokeStyle = "#fbbf24";
-                        ctx.lineWidth = 1.25;
+                        ctx.strokeStyle = th.poc;
+                        ctx.lineWidth = 1.15;
                         ctx.strokeRect(leftX + 0.5, rowTop + 0.5, fullW - 1, Math.max(1, rowH - 1));
                       }
                     }
@@ -739,7 +825,7 @@ export function mountLegendCharts(
 
                     // Open-Close Directional Spine
                     if (yOp !== null && yCl !== null) {
-                      ctx.fillStyle = isUp ? "#00e5a8" : "#ff3b6b";
+                      ctx.fillStyle = isUp ? th.up : th.down;
                       ctx.fillRect(Math.round(cx - spineHalf * 0.8), Math.min(yOp, yCl), Math.max(1.5, spineHalf * 1.6), Math.max(2, Math.abs(yCl - yOp)));
                     }
 
@@ -773,7 +859,7 @@ export function mountLegendCharts(
                       const dStr = `${metrics.delta >= 0 ? "+" : ""}${fmtQtyCompact(metrics.delta)}`;
                       ctx.font = `700 ${cellW >= 44 ? 9.5 : 8.5}px "JetBrains Mono", monospace`;
                       ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-                      ctx.fillStyle = metrics.delta >= 0 ? "#00e5a8" : "#ff3b6b";
+                      ctx.fillStyle = metrics.delta >= 0 ? th.up : th.down;
                       ctx.fillText(dStr, cx, topAnchor - 5);
                     }
                   }
@@ -785,9 +871,9 @@ export function mountLegendCharts(
                     const hdrW = 58;
                     const rowH = (footerMatrixH - 2) / 5;
                     ctx.save();
-                    ctx.fillStyle = "rgba(6, 9, 19, 0.95)";
+                    ctx.fillStyle = th.footBg;
                     ctx.fillRect(0, mTop, W, footerMatrixH);
-                    ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
+                    ctx.strokeStyle = th.border;
                     ctx.lineWidth = 1;
                     ctx.beginPath();
                     ctx.moveTo(0, mTop);
@@ -928,30 +1014,30 @@ export function mountLegendCharts(
                       const bw = Math.max(2, (b.val / pMax) * profW);
                       const grad = ctx.createLinearGradient(W, 0, W - bw, 0);
                       if (b.isShort) {
-                        grad.addColorStop(0, "rgba(0, 229, 168, 0.14)");
-                        grad.addColorStop(1, "rgba(0, 229, 168, 0.90)");
+                        grad.addColorStop(0, `rgba(${th.upRgb}, 0.08)`);
+                        grad.addColorStop(1, `rgba(${th.upRgb}, 0.56)`);
                       } else {
-                        grad.addColorStop(0, "rgba(255, 59, 107, 0.14)");
-                        grad.addColorStop(1, "rgba(255, 59, 107, 0.90)");
+                        grad.addColorStop(0, `rgba(${th.downRgb}, 0.08)`);
+                        grad.addColorStop(1, `rgba(${th.downRgb}, 0.56)`);
                       }
                       ctx.fillStyle = grad;
                       ctx.fillRect(W - bw - 2, b.top, bw, b.h);
-                      ctx.fillStyle = b.isShort ? "#00e5a8" : "#ff3b6b";
-                      ctx.fillRect(W - bw - 2, b.top, 2, b.h);
+                      ctx.fillStyle = b.isShort ? th.up : th.down;
+                      ctx.fillRect(W - bw - 2, b.top, 1.5, b.h);
                     }
-                    ctx.font = "700 10px ui-monospace, Menlo, Consolas, monospace";
+                    ctx.font = "600 9.5px ui-monospace, Menlo, Consolas, monospace";
                     ctx.textAlign = "right"; ctx.textBaseline = "middle";
                     const usedY: number[] = [];
-                    for (const b of detailed ? [...visibleBins].sort((a, b) => b.val - a.val).slice(0, 8) : []) {
+                    for (const b of [...visibleBins].sort((a, b) => b.val - a.val).slice(0, detailed ? 6 : 4)) {
                       const cy = b.top + b.h / 2;
-                      if (cy < 28 || cy > overlayMaxY - 12 || usedY.some((py) => Math.abs(py - cy) < 16)) continue;
+                      if (cy < 28 || cy > overlayMaxY - 12 || usedY.some((py) => Math.abs(py - cy) < 18)) continue;
                       usedY.push(cy);
                       const lbl = fmtUsd(b.val);
                       const bw = Math.max(2, (b.val / pMax) * profW);
                       const tw = ctx.measureText(lbl).width;
-                      ctx.fillStyle = "rgba(6, 9, 19, 0.88)";
-                      ctx.fillRect(W - bw - tw - 10, cy - 6.5, tw + 6, 13);
-                      ctx.fillStyle = "#eef4ff";
+                      ctx.fillStyle = "rgba(11, 14, 20, 0.86)";
+                      ctx.beginPath(); ctx.roundRect(W - bw - tw - 11, cy - 6.5, tw + 7, 13, 3); ctx.fill();
+                      ctx.fillStyle = "#e2e8f0";
                       ctx.fillText(lbl, W - bw - 7, cy + 0.5);
                     }
                     ctx.restore();
@@ -1240,8 +1326,9 @@ export function mountLegendCharts(
                       const bandTop = Math.max(4, Math.min(yHi, yLo));
                       const bandBot = Math.min(overlayMaxY - 4, Math.max(yHi, yLo));
                       const bandH = Math.max(5, bandBot - bandTop);
-                      const bandX0 = Math.max(14, Math.round(wallMaxX * 0.54));
-                      const bandW = Math.max(40, wallMaxX - bandX0);
+                      // Right-edge sleek zone accent instead of giant candle-covering box
+                      const bandX0 = Math.max(14, wallMaxX - 36);
+                      const bandW = Math.max(18, wallMaxX - bandX0);
 
                       const remSec = computeLiveZoneCountdownSec(
                         z,
@@ -1253,50 +1340,45 @@ export function mountLegendCharts(
                       );
                       const isShort = z.side === "short";
                       const isUrgent = remSec <= 1800 || z.hazard_regime === "IMMINENT_SWEEP" || z.hazard_regime === "RED_ALERT_IGNITED";
-                      const mainCol = remSec === 0 ? "#fbbf24" : isUrgent ? "#f59e0b" : isShort ? "#00e5a8" : "#ff3b6b";
+                      const mainCol = remSec === 0 ? "#fbbf24" : isUrgent ? "#f59e0b" : isShort ? th.up : th.down;
                       const fillRgba = remSec === 0
-                        ? "rgba(251, 191, 36, 0.20)"
+                        ? "rgba(251, 191, 36, 0.16)"
                         : isShort
-                          ? "rgba(0, 229, 168, 0.09)"
-                          : "rgba(255, 59, 107, 0.09)";
+                          ? `rgba(${th.upRgb}, 0.08)`
+                          : `rgba(${th.downRgb}, 0.08)`;
                       const borderRgba = remSec === 0
-                        ? "rgba(251, 191, 36, 0.85)"
+                        ? "rgba(251, 191, 36, 0.65)"
                         : isUrgent
-                          ? "rgba(245, 158, 11, 0.72)"
+                          ? "rgba(245, 158, 11, 0.55)"
                           : isShort
-                            ? "rgba(0, 229, 168, 0.52)"
-                            : "rgba(255, 59, 107, 0.52)";
+                            ? `rgba(${th.upRgb}, 0.40)`
+                            : `rgba(${th.downRgb}, 0.40)`;
 
-                      // Shaded heatmap sweep zone band + centroid target beam
                       ctx.fillStyle = fillRgba;
                       ctx.fillRect(bandX0, bandTop, bandW, bandH);
-                      ctx.strokeStyle = borderRgba;
-                      ctx.lineWidth = isUrgent ? 1.2 : 0.9;
-                      ctx.strokeRect(bandX0, bandTop, bandW, bandH);
+                      ctx.fillStyle = borderRgba;
+                      ctx.fillRect(wallMaxX - 2, bandTop, 2, bandH);
 
-                      ctx.setLineDash([5, 3]);
+                      ctx.strokeStyle = borderRgba;
+                      ctx.lineWidth = isUrgent ? 1.0 : 0.75;
+                      ctx.setLineDash([4, 4]);
                       ctx.beginPath();
-                      ctx.moveTo(bandX0, yCent);
+                      ctx.moveTo(Math.max(14, wallMaxX - 140), yCent);
                       ctx.lineTo(wallMaxX, yCent);
                       ctx.stroke();
                       ctx.setLineDash([]);
 
                       const cdTxt = fmtReverseTimer(remSec);
                       const p4Pct = Math.round((z.sweep_prob?.["4h"] ?? 0) * 100);
-                      const firstTag = z.first_sweep_win_prob != null && z.first_sweep_win_prob >= 0.55
-                        ? ` · ${Math.round(z.first_sweep_win_prob * 100)}% 1ST`
-                        : "";
-                      if (!detailed) continue;
-                      const compact = wallMaxX < 520;
                       const pxPfx = isFxSym(useTerminalStore.getState().sym) ? "" : "$";
-                      const lbl = compact
-                        ? `⏱ ${isShort ? "S-SWEEP" : "L-SWEEP"} ${pxPfx}${fmtPx(z.wall_price)} · ${cdTxt}`
-                        : `⏱ ${isShort ? "SHORT" : "LONG"} SWEEP ${pxPfx}${fmtPx(z.wall_price)} · ${cdTxt} · P4h ${p4Pct}%${firstTag}`;
+                      const lbl = detailed
+                        ? `${isShort ? "S↑" : "L↓"} ${pxPfx}${fmtPx(z.wall_price)} · ${cdTxt} · ${p4Pct}%`
+                        : `${isShort ? "S↑" : "L↓"} ${cdTxt}`;
 
                       const tw = ctx.measureText(lbl).width;
-                      const boxW = tw + 14;
-                      const boxH = 17;
-                      const tx = Math.max(12, Math.min(wallMaxX - boxW - 12, bandX0 + 6));
+                      const boxW = tw + 10;
+                      const boxH = 16;
+                      const tx = Math.max(12, wallMaxX - boxW - 6);
 
                       let pillY = yCent;
                       for (let stepTry = 0; stepTry < 8; stepTry++) {
@@ -1896,18 +1978,19 @@ export function mountLegendCharts(
   function applySubPaneData(d: any) {
     if (!d) return;
     const s = useTerminalStore.getState();
+    const th = getThemePalette(s.chartTheme);
     const showLiqs = s.subMode === "all" || s.subMode === "liqs";
     const showOi = s.subMode === "oicvd";
     const showWt = s.subMode === "all" || s.subMode === "wt";
-    sweptLongSeries.setData(showLiqs ? d.candles.map((c: any) => ({ time: c.time, value: c.synthLongLiqUsd ?? c.sweptLongUsd ?? 0, color: "#00e5a8" })) : []);
-    sweptShortSeries.setData(showLiqs ? d.candles.map((c: any) => ({ time: c.time, value: -(c.synthShortLiqUsd ?? c.sweptShortUsd ?? 0), color: "#fb923c" })) : []);
+    sweptLongSeries.setData(showLiqs ? d.candles.map((c: any) => ({ time: c.time, value: c.synthLongLiqUsd ?? c.sweptLongUsd ?? 0, color: th.up })) : []);
+    sweptShortSeries.setData(showLiqs ? d.candles.map((c: any) => ({ time: c.time, value: -(c.synthShortLiqUsd ?? c.sweptShortUsd ?? 0), color: th.down })) : []);
     doiSeries.setData(showOi ? d.candles.map((c: any) => ({
       time: c.time, value: c.doiUsd, color: c.isBirth ? "#fbbf24" : c.doiUsd >= 0 ? "rgba(56,189,248,0.45)" : "rgba(148,163,184,0.28)",
     })) : []);
     cvdSeries.setData(showOi ? d.candles.map((c: any) => ({ time: c.time, value: c.cvd })) : []);
     wtHistSeries.setData(showWt ? d.candles.map((c: any) => {
       const h = Number(c.wtHist ?? 0);
-      return { time: c.time, value: h, color: h >= 0 ? "rgba(0, 229, 168, 0.72)" : "rgba(255, 59, 107, 0.72)" };
+      return { time: c.time, value: h, color: h >= 0 ? `rgba(${th.upRgb}, 0.65)` : `rgba(${th.downRgb}, 0.65)` };
     }) : []);
     wt1Series.setData(showWt ? d.candles.map((c: any) => ({ time: c.time, value: Number(c.wt1 ?? 0) })) : []);
     wt2Series.setData(showWt ? d.candles.map((c: any) => ({ time: c.time, value: Number(c.wt2 ?? 0) })) : []);
@@ -1993,6 +2076,7 @@ export function mountLegendCharts(
     }
 
     // Live Options GEX Levels (Flip, P1 Call Wall, N1/Abs GEX, N2, 1D +-Move, Max Pain)
+    // Suppress wide canvas text in Compact mode so labels never collide with Right Liq Profile bars
     if (s.showGex && s.gexData?.available && Array.isArray(s.gexData.levels)) {
       for (const gl of s.gexData.levels) {
         if (!(gl.price > 0) || !inBand(gl.price)) continue;
@@ -2000,10 +2084,10 @@ export function mountLegendCharts(
         enginePriceLines.push(candleSeries.createPriceLine({
           price: gl.price,
           color: gl.color || "#38bdf8",
-          lineWidth: detailed && (gl.key === "FLIP" || gl.key === "N1" || gl.key === "P1") ? 2 : 1,
+          lineWidth: detailed && (gl.key === "FLIP" || gl.key === "N1" || gl.key === "P1") ? 1.5 : 1,
           lineStyle: lStyle,
-          axisLabelVisible: detailed || gl.key === "FLIP",
-          title: detailed ? gl.label : gl.key === "FLIP" ? "GEX flip" : "",
+          axisLabelVisible: detailed || gl.key === "FLIP" || gl.key === "P1" || gl.key === "N1",
+          title: detailed ? gl.key : "",
         }));
       }
     }
@@ -2017,15 +2101,14 @@ export function mountLegendCharts(
 
   function applyVisibilityFlags() {
     const s = useTerminalStore.getState();
+    const th = getThemePalette(s.chartTheme);
     const hideCandles = s.chartType !== "candles";
-    const bullCol = "#00e5a8";
-    const bearCol = "#f43f5e";
     candleSeries.applyOptions({
       visible: true,
-      upColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
-      downColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
-      wickUpColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
-      wickDownColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
+      upColor: hideCandles ? "rgba(0,0,0,0)" : th.up,
+      downColor: hideCandles ? "rgba(0,0,0,0)" : th.down,
+      wickUpColor: hideCandles ? "rgba(0,0,0,0)" : th.up,
+      wickDownColor: hideCandles ? "rgba(0,0,0,0)" : th.down,
     });
     mainChart.priceScale("right").applyOptions({
       scaleMargins: {
@@ -2059,9 +2142,8 @@ export function mountLegendCharts(
       colHeatMap = chMap;
 
       const s = useTerminalStore.getState();
+      const th = getThemePalette(s.chartTheme);
       const hideCandles = s.chartType !== "candles";
-      const bullCol = "#00e5a8";
-      const bearCol = "#f43f5e";
       const lp = Number(d.lastPrice || 0);
       const explicitDec = d.priceDecimals != null && d.priceDecimals !== "" ? Number(d.priceDecimals) : NaN;
       const pfPrec =
@@ -2083,10 +2165,10 @@ export function mountLegendCharts(
       const pfMinMove = Number((10 ** -pfPrec).toFixed(pfPrec));
       candleSeries.applyOptions({
         visible: true,
-        upColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
-        downColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
-        wickUpColor: hideCandles ? "rgba(0,0,0,0)" : bullCol,
-        wickDownColor: hideCandles ? "rgba(0,0,0,0)" : bearCol,
+        upColor: hideCandles ? "rgba(0,0,0,0)" : th.up,
+        downColor: hideCandles ? "rgba(0,0,0,0)" : th.down,
+        wickUpColor: hideCandles ? "rgba(0,0,0,0)" : th.up,
+        wickDownColor: hideCandles ? "rgba(0,0,0,0)" : th.down,
         priceFormat: { type: "price", precision: pfPrec, minMove: pfMinMove },
       });
       candleSeries.setData(d.candles.map((c: any) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
@@ -2185,24 +2267,26 @@ export function mountLegendCharts(
       }
     }
 
-    if (st.heatPalette !== prev.heatPalette) {
-      const isNeon = st.heatPalette === "neon";
-      const bgCol = "#070b12";
-      const bdCol = isNeon ? "rgba(56, 189, 248, 0.24)" : borderCol;
-      const themeOpt = {
-        layout: { background: { color: bgCol }, textColor: "#94a3b8" },
-        grid: { vertLines: { visible: true, color: gridCol }, horzLines: { visible: true, color: gridCol } },
-        timeScale: { borderColor: bdCol },
-        rightPriceScale: { borderColor: bdCol },
-      };
-      mainChart.applyOptions(themeOpt);
+    if (st.heatPalette !== prev.heatPalette || st.chartTheme !== prev.chartTheme) {
+      const th = getThemePalette(st.chartTheme);
+      mainChart.applyOptions({
+        layout: { background: { color: th.bg }, textColor: th.text },
+        grid: { vertLines: { visible: true, color: th.grid }, horzLines: { visible: true, color: th.grid } },
+        crosshair: { vertLine: { color: th.crosshair, labelBackgroundColor: th.crosshairBg }, horzLine: { color: th.crosshair, labelBackgroundColor: th.crosshairBg } },
+        timeScale: { borderColor: th.border },
+        rightPriceScale: { borderColor: th.border },
+      });
       subChart.applyOptions({
-        ...themeOpt,
-        grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
+        layout: { background: { color: th.subBg }, textColor: th.text },
+        grid: { vertLines: { visible: true, color: th.grid }, horzLines: { visible: false } },
+        timeScale: { borderColor: th.border },
+        rightPriceScale: { borderColor: th.border },
       });
       wtChart.applyOptions({
-        ...themeOpt,
-        grid: { vertLines: { visible: true, color: "rgba(148, 163, 184, 0.03)" }, horzLines: { visible: false } },
+        layout: { background: { color: th.subBg }, textColor: th.text },
+        grid: { vertLines: { visible: true, color: th.grid }, horzLines: { visible: false } },
+        timeScale: { borderColor: th.border },
+        rightPriceScale: { borderColor: th.border },
       });
       applyVisibilityFlags();
     }
@@ -2369,7 +2453,7 @@ export function mountLegendCharts(
       }
       const dbar = d.candles.find((c: any) => c.time === time);
       if (dbar) {
-        const sep = computeSeparateLiqZScores(d.candles, hoverIdx, 96);
+        const sep = computeSeparateLiqZScoresWithMode(d.candles, hoverIdx, s.liqZMode);
         const lzStr = sep ? ` (Z ${sep.long.z >= 0 ? "+" : ""}${sep.long.z.toFixed(2)}σ)` : "";
         const szStr = sep ? ` (Z ${sep.short.z >= 0 ? "+" : ""}${sep.short.z.toFixed(2)}σ)` : "";
         subLiqText = `Long ${fmtUsd(Number(dbar.synthLongLiqUsd ?? dbar.sweptLongUsd ?? 0))}${lzStr} · Short ${fmtUsd(Number(dbar.synthShortLiqUsd ?? dbar.sweptShortUsd ?? 0))}${szStr}`;
@@ -2436,6 +2520,19 @@ export function mountLegendCharts(
   return {
     resetAllScales,
     focusRange: (fromTs, toTs) => mainChart.timeScale().setVisibleRange({ from: fromTs, to: toTs }),
+    zoomStep: (factor: number) => {
+      const r = mainChart.timeScale().getVisibleLogicalRange();
+      if (!r) return;
+      const span = Math.max(6, r.to - r.from);
+      const nextSpan = Math.max(6, Math.min(800, span * factor));
+      const anchor = r.to;
+      mainChart.timeScale().setVisibleLogicalRange({ from: anchor - nextSpan, to: anchor });
+    },
+    panStep: (bars: number) => {
+      const r = mainChart.timeScale().getVisibleLogicalRange();
+      if (!r) return;
+      mainChart.timeScale().setVisibleLogicalRange({ from: r.from + bars, to: r.to + bars });
+    },
     getPriceY: (price: number) => {
       if (!Number.isFinite(price) || price <= 0) return null;
       try {

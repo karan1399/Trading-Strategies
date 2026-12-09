@@ -11,7 +11,7 @@ import {
 import { TerminalState, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
-import { computeSeparateLiqZScores } from "../utils/liqZScore";
+import { computeSeparateLiqZScoresWithMode, resolveLiqZConfig } from "../utils/liqZScore";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
@@ -149,7 +149,7 @@ export function MarketOverview() {
     sym: state.sym, tf: state.tf, data: state.data, livePrice: state.livePrice, liveStats: state.liveStats,
     liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
     nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
-    hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx,
+    hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx, liqZMode: state.liqZMode,
   })));
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -171,7 +171,8 @@ export function MarketOverview() {
   const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
   // Separate Long and Short Liquidation Z-Scores against each side's own trailing
-  // 96-candle history (hovered bar -> active replay bar -> last chart candle).
+  // history using the active per-asset Z-score mode (default 3d un-winsorized W=288).
+  const zModeSpec = resolveLiqZConfig(s.liqZMode);
   const sepLiqZ = useMemo(() => {
     const candles = s.data?.candles;
     if (!candles || candles.length < 2) return null;
@@ -181,8 +182,8 @@ export function MarketOverview() {
         : s.replayBarIdx >= 0 && s.replayBarIdx < candles.length
           ? s.replayBarIdx
           : candles.length - 1;
-    return computeSeparateLiqZScores(candles, targetIdx, 96);
-  }, [s.data, s.hoverIdx, s.replayBarIdx]);
+    return computeSeparateLiqZScoresWithMode(candles, targetIdx, s.liqZMode);
+  }, [s.data, s.hoverIdx, s.replayBarIdx, s.liqZMode]);
   const fmtZ = (z: number) => `${z >= 0 ? "+" : ""}${Math.abs(z) >= 10 ? z.toFixed(1) : z.toFixed(2)}σ`;
   const zSideTone = (z: number, side: "long" | "short") =>
     z > 2 ? (side === "long" ? "tone-up" : "tone-down") : z >= 1 ? "tone-warm" : "muted";
@@ -216,7 +217,7 @@ export function MarketOverview() {
               <span className={zSideTone(sepLiqZ.short.z, "short")}>S {fmtZ(sepLiqZ.short.z)}</span>
             </span>
           )}
-          detail={sepLiqZ == null ? undefined : `${s.hoverIdx >= 0 ? "Hov" : "Bar"} R${sepLiqZ.long.window} · ${fmtUsd(sepLiqZ.long.cur)} / ${fmtUsd(sepLiqZ.short.cur)}`}
+          detail={sepLiqZ == null ? undefined : `${s.hoverIdx >= 0 ? "Hov" : "Bar"} ${zModeSpec.badgeLabel}(${sepLiqZ.long.window}) · ${fmtUsd(sepLiqZ.long.cur)} / ${fmtUsd(sepLiqZ.short.cur)}`}
         />
         <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
           detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)}σ carry`) : fundingClock ? `In ${fundingClock}` : undefined} />
@@ -254,7 +255,7 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
 }) {
   const s = useTerminalStore(useShallow((state) => ({
     tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, sensitivity: state.sensitivity,
-    heatPalette: state.heatPalette, chartLabels: state.chartLabels, chartType: state.chartType, subMode: state.subMode, zenMode: state.zenMode,
+    heatPalette: state.heatPalette, chartTheme: state.chartTheme, chartLabels: state.chartLabels, chartType: state.chartType, subMode: state.subMode, zenMode: state.zenMode,
     showFpDrawer: state.showFpDrawer, fpClusterMode: state.fpClusterMode, fpTickMult: state.fpTickMult,
     fpShowVa: state.fpShowVa, fpShowImb: state.fpShowImb, fpShowFooterStats: state.fpShowFooterStats,
     globalMinUsd: state.globalMinUsd, linkThresholds: state.linkThresholds,
@@ -326,6 +327,7 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
               <label>Liquidation view<select id="lensGrp" value={s.lens} onChange={(e) => chart.setLens(e.target.value as TerminalState["lens"])}><option value="both">Walls + heatmap</option><option value="walls">Walls</option><option value="heat">Heatmap</option><option value="bands">Bands</option></select></label>
               <label>Sensitivity<select id="sensGrp" value={s.sensitivity} onChange={(e) => chart.setSens(e.target.value as TerminalState["sensitivity"])}><option value="low">Low</option><option value="med">Medium</option><option value="high">High</option></select></label>
               <label>Heatmap palette<select id="heatPaletteBtn" value={s.heatPalette} onChange={(e) => chart.setHeatPalette(e.target.value as TerminalState["heatPalette"])}><option value="deepcharts">DeepCharts</option><option value="neon">Neon</option><option value="classic">Classic</option></select></label>
+              <label>Color theme<select id="chartThemeGrp" value={s.chartTheme} onChange={(e) => chart.setChartTheme(e.target.value as TerminalState["chartTheme"])}><option value="obsidian">Obsidian Pro</option><option value="legend">Legend Electric</option><option value="emerald">Emerald Slate</option></select></label>
               <label>Chart labels<select value={s.chartLabels} onChange={(e) => chart.setChartLabels(e.target.value as TerminalState["chartLabels"])}><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>
               <label>Indicator panes<select id="subBtn" value={s.subMode} onChange={(e) => chart.setSubMode(e.target.value as TerminalState["subMode"])}>{PANES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
               <label>Global minimum<select id="globalThreshSel" value={s.globalMinUsd} onChange={(e) => { chart.setUnifiedThreshold(Number(e.target.value), "global"); refreshFilters(); }}>

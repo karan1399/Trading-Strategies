@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, Bell, Clock, Pause, Play, Radio, RotateCcw, SkipForward, X } from "lucide-react";
+import { Activity, Bell, ChevronLeft, ChevronRight, Clock, Pause, Play, Radio, RotateCcw, SkipForward, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
   ChartController,
@@ -67,7 +67,7 @@ function formatPopupUtc(sec: number): string {
 
 export const App: React.FC = () => {
   const s = useTerminalStore(useShallow((state) => ({
-    sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens,
+    sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, chartTheme: state.chartTheme,
     data: state.data, livePrice: state.livePrice, lastCandleOpen: state.lastCandleOpen,
     chartError: state.chartError, subMode: state.subMode, zenMode: state.zenMode, drawerOpen: state.drawerOpen,
     studioTab: state.studioTab, customHudText: state.customHudText,
@@ -98,6 +98,57 @@ export const App: React.FC = () => {
   const [candleCd, setCandleCd] = useState(() => formatCandleCountdown(s.tf));
   const [axisCdY, setAxisCdY] = useState<number | null>(null);
   const [axisW, setAxisW] = useState(84);
+  const [dockWidthPx, setDockWidthPx] = useState<number>(() => {
+    try { const n = Number(localStorage.getItem("dockWidthPx")); return Number.isFinite(n) && n >= 280 && n <= 560 ? n : 348; } catch { return 348; }
+  });
+  const [liqPaneH, setLiqPaneH] = useState<number>(() => {
+    try { const n = Number(localStorage.getItem("liqPaneH")); return Number.isFinite(n) && n >= 48 && n <= 240 ? n : 78; } catch { return 78; }
+  });
+  const [wtPaneH, setWtPaneH] = useState<number>(() => {
+    try { const n = Number(localStorage.getItem("wtPaneH")); return Number.isFinite(n) && n >= 44 && n <= 220 ? n : 68; } catch { return 68; }
+  });
+
+  const startDockResize = useCallback((ev: React.MouseEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = dockWidthPx;
+    const onMove = (me: MouseEvent) => {
+      const next = Math.max(280, Math.min(540, Math.round(startW + (startX - me.clientX))));
+      setDockWidthPx(next);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    const onUp = (ue: MouseEvent) => {
+      const finalW = Math.max(280, Math.min(540, Math.round(startW + (startX - ue.clientX))));
+      try { localStorage.setItem("dockWidthPx", String(finalW)); } catch {}
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, [dockWidthPx]);
+
+  const startPaneResize = useCallback((which: "liq" | "wt", ev: React.MouseEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    const startY = ev.clientY;
+    const startH = which === "liq" ? liqPaneH : wtPaneH;
+    const setter = which === "liq" ? setLiqPaneH : setWtPaneH;
+    const storageKey = which === "liq" ? "liqPaneH" : "wtPaneH";
+    const onMove = (me: MouseEvent) => {
+      const next = Math.max(44, Math.min(220, Math.round(startH + (startY - me.clientY))));
+      setter(next);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    const onUp = (ue: MouseEvent) => {
+      const finalH = Math.max(44, Math.min(220, Math.round(startH + (startY - ue.clientY))));
+      try { localStorage.setItem(storageKey, String(finalH)); } catch {}
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, [liqPaneH, wtPaneH]);
 
   const showOrderFlow = useCallback(() => {
     const st = useTerminalStore.getState();
@@ -582,9 +633,12 @@ export const App: React.FC = () => {
   const planPx = (price?: number) => fmtPx(price, s.data?.priceStep, s.data?.priceDecimals);
 
   return (
-    <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`}>
+    <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`} data-theme={s.chartTheme}>
       {!s.zenMode && <><WorkspaceHeader /><MarketOverview /></>}
-      <div className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}>
+      <div
+        className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}
+        style={!s.zenMode ? ({ "--dock-w": `${dockWidthPx}px` } as React.CSSProperties) : undefined}
+      >
         <main className="chart-panel" aria-label="Market chart workspace">
           <ApiHealthBanner />
           <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} onShowTradeSignals={showTradeSignals} />
@@ -771,7 +825,7 @@ export const App: React.FC = () => {
               <div className="chart-refresh-error" role="status">Chart refresh failed · {s.chartError}</div>
             )}
 
-            {/* TradingView-style Candle Close Countdown attached below Y-axis Live Price Badge */}
+            {/* TradingView / CoinGlass Legend-style Candle Close Countdown */}
             {axisCdY !== null && s.livePrice != null && s.replayBarIdx < 0 && (
               <div
                 id="axisCandleCountdown"
@@ -779,15 +833,34 @@ export const App: React.FC = () => {
                   top: Math.round(axisCdY + 9),
                   right: 2,
                   width: Math.max(66, axisW - 5),
+                  backgroundColor: (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0) ? "var(--up)" : "var(--down)",
+                  color: s.chartTheme === "legend" && (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0) ? "#0b0b0d" : "#ffffff",
                 }}
-                className={`pointer-events-none absolute z-20 h-[15px] rounded-b-[4px] flex items-center justify-center font-mono text-[9.5px] font-extrabold tab-num tracking-tight shadow-md border-t border-black/25 ${
-                  (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0)
-                    ? "bg-[#00b887] text-[#04130f]"
-                    : "bg-[#d92652] text-white"
-                }`}
+                className="pointer-events-none absolute z-20 h-[15px] rounded-b-[4px] flex items-center justify-center font-mono text-[9.5px] font-extrabold tab-num tracking-tight shadow-md border-t border-black/25"
                 title="Time remaining to close the current candle"
               >
                 {candleCd}
+              </div>
+            )}
+
+            {/* CoinGlass Legend-style Floating Bottom-Center Zoom & Pan Pill */}
+            {candlesLen > 0 && (
+              <div id="chartZoomOverlay" className="chart-zoom-pill" aria-label="Chart zoom controls">
+                <button type="button" onClick={() => chartCtrlRef.current?.panStep(-12)} title="Pan left" aria-label="Pan left">
+                  <ChevronLeft size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.zoomStep(1.32)} title="Zoom out" aria-label="Zoom out">
+                  <ZoomOut size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.zoomStep(0.75)} title="Zoom in (Footprint detail)" aria-label="Zoom in">
+                  <ZoomIn size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.panStep(12)} title="Pan right" aria-label="Pan right">
+                  <ChevronRight size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.resetAllScales(true)} title="Reset scale & fit" aria-label="Fit chart">
+                  <RotateCcw size={12} />
+                </button>
               </div>
             )}
 
@@ -798,31 +871,34 @@ export const App: React.FC = () => {
                   const nextWin = s.win === "7d" ? "14d" : s.win === "14d" ? "30d" : "90d";
                   s.setFilterState({ win: nextWin, leftEdgePrompt: false });
                 }}
-                className="absolute left-3 top-3 z-20 px-2.5 py-1 rounded-lg bg-[#0f172a]/90 border border-sky-400/40 text-[10.5px] font-semibold text-sky-200 shadow-lg hover:bg-sky-500/25"
+                className="absolute left-3 top-3 z-20 px-2.5 py-1 rounded-md bg-[#12161f]/95 border border-white/[0.12] text-[10.5px] font-medium text-[#e2e8f0] shadow-lg hover:bg-[#1a202e]"
               >
                 &larr; Load Earlier History
               </button>
             )}
 
-            {/* Floating Wall Hover Tooltip */}
+            {/* Floating Wall Hover Inspector Card (Obsidian / CoinGlass Legend styling) */}
             {hoverWall.wall && (
               <div
                 style={{
-                  left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 250) - 230, hoverWall.x + 16)),
+                  left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 250) - 224, hoverWall.x + 16)),
                   top: Math.max(12, hoverWall.y - 12),
                 }}
-                className="pointer-events-none absolute z-30 w-56 p-2.5 rounded-xl bg-[#0f172a]/95 border border-sky-400/35 shadow-2xl text-[10.5px] font-mono backdrop-blur-md"
+                className="pointer-events-none absolute z-30 w-52 p-2.5 rounded-lg bg-[#12161f]/95 border border-white/[0.12] shadow-2xl text-[10px] font-mono backdrop-blur-md space-y-1.5"
               >
-                <div className="flex items-center justify-between font-bold">
+                <div className="flex items-center justify-between font-bold pb-1 border-b border-white/[0.08]">
                   <span className={hoverWall.wall.side === "short" ? "tone-up" : "tone-down"}>
-                    {hoverWall.wall.side.toUpperCase()} LIQ EST. · {hoverWall.wall.tier}
+                    {hoverWall.wall.side.toUpperCase()} LIQ · {hoverWall.wall.tier}
                   </span>
-                  <span className="text-amber-300">{fmtUsd(hoverWall.wall.peak_usd)}</span>
+                  <span className="text-[#e2e8f0]">{fmtUsd(hoverWall.wall.peak_usd)}</span>
                 </div>
-                <div className="text-[#eef4ff] font-bold mt-0.5">{isFxSym(s.sym) ? "" : "$"}{fmtPx(hoverWall.wall.price)}</div>
-                <div className="text-[#9db0d1] text-[9.5px] mt-1 space-y-0.5">
-                  <div>Status: {hoverWall.wall.status} ({hoverWall.wall.dist_pct.toFixed(2)}%)</div>
-                  <div>Reaction: {hoverWall.wall.reaction} · Bounce {hoverWall.wall.bounce_pct.toFixed(2)}%</div>
+                <div className="grid grid-cols-2 gap-y-0.5 text-[9.5px] tab-num">
+                  <span className="text-[#8b94a8]">Level</span>
+                  <span className="text-right text-[#f1f3f8] font-semibold">{isFxSym(s.sym) ? "" : "$"}{fmtPx(hoverWall.wall.price)}</span>
+                  <span className="text-[#8b94a8]">Distance</span>
+                  <span className="text-right text-[#cbd5e1]">{hoverWall.wall.status} · {hoverWall.wall.dist_pct.toFixed(2)}%</span>
+                  <span className="text-[#8b94a8]">Reaction</span>
+                  <span className="text-right text-[#cbd5e1]">{hoverWall.wall.reaction || "—"} ({hoverWall.wall.bounce_pct.toFixed(1)}%)</span>
                 </div>
               </div>
             )}
@@ -908,32 +984,63 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Subpane 1: Aggregated Liquidations */}
+          {/* Resizable Subpane 1: Aggregated Liquidations */}
+          {!(s.subMode === "off" || s.subMode === "wt") && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize liquidations pane"
+              onMouseDown={(e) => startPaneResize("liq", e)}
+              className="pane-resizer"
+            />
+          )}
           <div
+            style={{ height: `${liqPaneH}px` }}
             className={`${
               s.subMode === "off" || s.subMode === "wt" ? "hidden" : "flex"
             } chart-subpane liq-subpane`}
           >
-            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#9db0d1] bg-[#0a101d]/60 flex items-center justify-between">
-              <span>{s.subMode === "oicvd" ? "Open interest / cumulative delta" : "Liquidation volume · observed & estimated"} {hoverHud?.subLiqText ? `· ${hoverHud.subLiqText}` : ""}</span>
+            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#8b94a8] flex items-center justify-between">
+              <span>{s.subMode === "oicvd" ? "Open interest · cumulative delta" : "Aggregated liquidations"} {hoverHud?.subLiqText ? `· ${hoverHud.subLiqText}` : ""}</span>
             </div>
             <div ref={subElRef} className="flex-1 min-h-0" />
           </div>
 
-          {/* Subpane 2: WaveTrend 10/21 */}
+          {/* Resizable Subpane 2: WaveTrend 10/21 */}
+          {(s.subMode === "all" || s.subMode === "wt") && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize WaveTrend pane"
+              onMouseDown={(e) => startPaneResize("wt", e)}
+              className="pane-resizer"
+            />
+          )}
           <div
+            style={{ height: `${wtPaneH}px` }}
             className={`${
               s.subMode === "all" || s.subMode === "wt" ? "flex" : "hidden"
             } chart-subpane wt-subpane`}
           >
-            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#9db0d1] bg-[#0a101d]/60 flex items-center justify-between">
-              <span>WaveTrend Oscillator (WT1 / WT2)</span>
+            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#8b94a8] flex items-center justify-between">
+              <span>WaveTrend (WT1 / WT2)</span>
             </div>
             <div ref={wtElRef} className="flex-1 min-h-0" />
           </div>
             </div>
           </div>
         </main>
+
+        {!s.zenMode && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize order flow panel"
+            onMouseDown={startDockResize}
+            className="dock-resizer"
+            title="Drag to resize Order Flow panel"
+          />
+        )}
 
         {!s.zenMode && (
           <RightOrderFlowDock

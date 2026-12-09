@@ -28,6 +28,7 @@ import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
 import { resolveLayoutDefault, sanitizeLayoutSnapshot } from "../utils/layoutSanitizer";
 import { playBigLiqChime } from "../services/audioAlerts";
 import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
+import type { LiqZMode } from "../utils/liqZScore";
 import type { TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
 const DISMISSED_SPIKE_KEY = "liquidationSpikeDismissed.v1";
@@ -46,6 +47,7 @@ export interface LayoutSnapshot {
   lens: "both" | "walls" | "heat" | "bands";
   sensitivity: "low" | "med" | "high";
   heatPalette: "deepcharts" | "neon" | "classic";
+  chartTheme: "obsidian" | "legend" | "emerald";
   chartLabels: "compact" | "detailed";
   chartType: "candles" | "footprint" | "fp_liq";
   fpClusterMode: FpClusterMode;
@@ -130,6 +132,7 @@ export interface TerminalState {
   lens: "both" | "walls" | "heat" | "bands";
   sensitivity: "low" | "med" | "high";
   heatPalette: "deepcharts" | "neon" | "classic";
+  chartTheme: "obsidian" | "legend" | "emerald";
   chartLabels: "compact" | "detailed";
   chartType: "candles" | "footprint" | "fp_liq";
   fpClusterMode: FpClusterMode;
@@ -210,6 +213,7 @@ export interface TerminalState {
   sweepAlertsOn: boolean;
   sweepAlertLeadMin: 15 | 30 | 60;
   sweepRadarPack: SweepRadarPack;
+  liqZMode: LiqZMode;
 
   livePrice: number | null;
   lastCandleOpen: number | null;
@@ -290,6 +294,7 @@ export interface TerminalState {
   setLens: (lens: "both" | "walls" | "heat" | "bands") => void;
   setSens: (sens: "low" | "med" | "high") => void;
   setHeatPalette: (p: "deepcharts" | "neon" | "classic") => void;
+  setChartTheme: (t: "obsidian" | "legend" | "emerald") => void;
   setChartLabels: (labels: TerminalState["chartLabels"]) => void;
   setChartType: (ct: "candles" | "footprint" | "fp_liq") => void;
   setFpClusterMode: (m: FpClusterMode) => void;
@@ -343,6 +348,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   lens: layoutDefault("walls", "lens"),
   sensitivity: layoutDefault("med", "sensitivity"),
   heatPalette: layoutDefault("deepcharts", "heatPalette"),
+  chartTheme: layoutDefault(
+    (["obsidian", "legend", "emerald"].includes(lsGet("chartTheme", "obsidian")) ? lsGet("chartTheme", "obsidian") : "obsidian") as TerminalState["chartTheme"],
+    "chartTheme",
+  ),
   chartLabels: layoutDefault("compact", "chartLabels"),
   chartType: layoutDefault("candles", "chartType"),
   fpClusterMode: layoutDefault("bid_ask", "fpClusterMode"),
@@ -432,6 +441,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   sweepAlertsOn: lsGet("sweepAlertsOn", "1") !== "0",
   sweepAlertLeadMin: (Number(lsGet("sweepAlertLeadMin", "30")) === 15 ? 15 : Number(lsGet("sweepAlertLeadMin", "30")) === 60 ? 60 : 30),
   sweepRadarPack: ((["core", "crypto", "commodities", "indices", "equities", "all"].includes(lsGet("sweepRadarPack", "core")) ? lsGet("sweepRadarPack", "core") : "core") as SweepRadarPack),
+  liqZMode: ((["w288_unwin", "w672_unwin", "dual_unwin", "w96_win90"].includes(lsGet("liqZMode", "w288_unwin")) ? lsGet("liqZMode", "w288_unwin") : "w288_unwin") as LiqZMode),
 
   livePrice: null,
   lastCandleOpen: null,
@@ -584,6 +594,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setLens: (lens) => set({ lens }),
   setSens: (sensitivity) => set({ sensitivity }),
   setHeatPalette: (heatPalette) => set({ heatPalette }),
+  setChartTheme: (chartTheme) => {
+    lsSet("chartTheme", chartTheme);
+    set({ chartTheme });
+  },
   setChartLabels: (chartLabels) => {
     lsSet("chartLabels", chartLabels);
     set({ chartLabels });
@@ -606,12 +620,16 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setDrawer: (drawerOpen, tab) => set((s) => ({ drawerOpen, studioTab: tab ?? s.studioTab })),
   setDrawerTall: (drawerTall) => set({ drawerTall }),
   setCommandOpen: (commandOpen) => set({ commandOpen }),
-  setFilterState: (patch) => set(patch),
+  setFilterState: (patch) => {
+    if (patch.liqZMode) lsSet("liqZMode", patch.liqZMode);
+    if (patch.chartTheme) lsSet("chartTheme", patch.chartTheme);
+    set(patch);
+  },
   saveLayout: () => {
     const s = get();
     const snap: LayoutSnapshot = {
       sym: s.sym, tf: s.tf, win: s.win, model: s.model, mode: s.mode,
-      lens: s.lens, sensitivity: s.sensitivity, heatPalette: s.heatPalette,
+      lens: s.lens, sensitivity: s.sensitivity, heatPalette: s.heatPalette, chartTheme: s.chartTheme,
       chartLabels: s.chartLabels, chartType: s.chartType, fpClusterMode: s.fpClusterMode,
       fpTickMult: s.fpTickMult, fpShowVa: s.fpShowVa, fpShowImb: s.fpShowImb,
       fpShowFooterStats: s.fpShowFooterStats, subMode: s.subMode,
@@ -932,7 +950,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 // Auto-persist the layout snapshot whenever any layout-relevant state changes,
 // so a tuned workspace survives reloads even without an explicit save.
 const _LAYOUT_KEYS: (keyof LayoutSnapshot)[] = [
-  "sym", "tf", "win", "model", "mode", "lens", "sensitivity", "heatPalette",
+  "sym", "tf", "win", "model", "mode", "lens", "sensitivity", "heatPalette", "chartTheme",
   "chartLabels", "chartType", "fpClusterMode", "fpTickMult", "fpShowVa", "fpShowImb",
   "fpShowFooterStats", "subMode", "showProfile", "showKeyLevels", "showSignals",
   "showIcebergs", "showWhaleOrders", "showSweepTimers", "showVwap", "showGex",
@@ -947,7 +965,7 @@ useTerminalStore.subscribe((state, prev) => {
   try {
     const snap: LayoutSnapshot = {
       sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode,
-      lens: state.lens, sensitivity: state.sensitivity, heatPalette: state.heatPalette,
+      lens: state.lens, sensitivity: state.sensitivity, heatPalette: state.heatPalette, chartTheme: state.chartTheme,
       chartLabels: state.chartLabels, chartType: state.chartType, fpClusterMode: state.fpClusterMode,
       fpTickMult: state.fpTickMult, fpShowVa: state.fpShowVa, fpShowImb: state.fpShowImb,
       fpShowFooterStats: state.fpShowFooterStats, subMode: state.subMode,

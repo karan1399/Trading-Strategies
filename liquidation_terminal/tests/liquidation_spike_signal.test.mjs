@@ -6,7 +6,13 @@ import {
   TREND_BAR_SECONDS,
   scanLiquidationSpikeSignals,
 } from "../ui/src/utils/liquidationSpikeSignal.ts";
-import { computeLiqZNeg, computeSeparateLiqZScores } from "../ui/src/utils/liqZScore.ts";
+import {
+  computeBarVwapZ,
+  computeLiqZNeg,
+  computeSeparateLiqZScores,
+  computeSeparateLiqZScoresWithMode,
+  extractZScoreSweepRecords,
+} from "../ui/src/utils/liqZScore.ts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll } from "../ui/src/utils/tradeSpikeFeed.ts";
 
 const firstBar = TREND_BAR_SECONDS * 300;
@@ -279,4 +285,100 @@ test("computeLiqZNeg preserves signed z alongside clamped negZ and suppression g
   assert.ok(shortGate && shortGate.z <= -1.0, `expected signed short z <= -1, got ${shortGate?.z}`);
   assert.equal(shortGate.negZ, shortGate.z);
   assert.equal(shortGate.suppressed, true);
+});
+
+test("extractZScoreSweepRecords captures Z > 2 sweeps newest-first with reaction and fwd4Pct", () => {
+  const rows = Array.from({ length: 40 }, (_, i) => ({
+    time: firstBar + i * SPIKE_BAR_SECONDS,
+    open: 100,
+    high: i === 25 || i === 32 ? 105 : 101,
+    low: i === 25 || i === 32 ? 96 : 99,
+    close: i === 25 ? 102 : i === 29 ? 99 : i === 32 ? 98 : 100,
+    synthLongLiqUsd: i === 32 ? 1_800_000 : 120_000 + (i % 4) * 10_000,
+    synthShortLiqUsd: i === 25 ? 2_200_000 : 110_000 + (i % 5) * 10_000,
+  }));
+  const fakeWalls = [
+    { status: "SWEPT", hit_bar: 32, reaction: "SWEEP_REVERSAL", price: 96.5, peak_usd: 500_000 },
+  ];
+  const recs = extractZScoreSweepRecords("BTC", rows, fakeWalls, 2.0, 96, 15);
+  assert.ok(recs.length >= 2, `expected >= 2 sweep records with Z > 2, got ${recs.length}`);
+  assert.ok(recs.every((r) => r.maxZ > 2.0));
+  // Sorted newest-first
+  assert.ok(recs[0].ts >= recs[1].ts);
+  assert.equal(recs[0].barIdx, 32);
+  assert.equal(recs[0].side, "long");
+  assert.equal(recs[0].wallReaction, "SWEEP_REVERSAL");
+  assert.equal(recs[0].wallPrice, 96.5);
+  assert.equal(recs[1].barIdx, 25);
+  assert.equal(recs[1].side, "short");
+  // fwd4Pct from close=102 to bar 29 close=99 => -2.94%
+  assert.equal(recs[1].fwd4Pct, -2.94);
+});
+
+test("computeSeparateLiqZScoresWithMode prevents 24h storm baseline inflation across w288_unwin, w672_unwin & dual_unwin", () => {
+  // 700 bars (~7.3 days): bars 0..649 calm ($100k), bars 650..698 recent 24h elevated storm ($8M-$22M),
+  // bar 699 fresh extreme spike ($25M). Under 24h W=96(win90), storm bars inflate 24h median/mu so $25M
+  // drops under +2.0σ; under 3d w288_unwin / 7d w672_unwin, the individual asset still detects Z > 2.0σ.
+  const rows = Array.from({ length: 700 }, (_, i) => {
+    let longUsd = 100_000 + (i % 5) * 15_000;
+    if (i >= 650 && i <= 698) {
+      longUsd = 8_000_000 + (i % 7) * 2_000_000;
+    } else if (i === 699) {
+      longUsd = 25_000_000;
+    }
+    return {
+      time: firstBar + i * SPIKE_BAR_SECONDS,
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100,
+      volume: 10_000,
+      synthLongLiqUsd: longUsd,
+      synthShortLiqUsd: 90_000 + (i % 4) * 10_000,
+    };
+  });
+
+  const legacy96 = computeSeparateLiqZScoresWithMode(rows, 699, "w96_win90");
+  const w288 = computeSeparateLiqZScoresWithMode(rows, 699, "w288_unwin");
+  const w672 = computeSeparateLiqZScoresWithMode(rows, 699, "w672_unwin");
+  const dual = computeSeparateLiqZScoresWithMode(rows, 699, "dual_unwin");
+
+  assert.ok(legacy96 && w288 && w672 && dual);
+  assert.ok(legacy96.long.z < 2.0, `expected 24h storm-inflated W=96 to dilute $25M below 2.0, got ${legacy96.long.z}`);
+  assert.ok(w288.long.z > 2.0, `expected 3d w288_unwin to flag > 2.0, got ${w288.long.z}`);
+  assert.ok(w672.long.z > 2.0, `expected 7d w672_unwin to flag > 2.0, got ${w672.long.z}`);
+  assert.equal(dual.long.z, Math.max(w288.long.z, w672.long.z));
+  assert.ok(dual.long.window === 288 || dual.long.window === 672);
+});
+
+test("extractZScoreSweepRecords computes causal per-asset vwzExt and mode metadata", () => {
+  const rows = Array.from({ length: 320 }, (_, i) => {
+    const flush = i === 314;
+    const close = flush ? 95.5 : i >= 311 && i <= 313 ? 98.5 : 100 + ((i % 3) - 1) * 0.15;
+    return {
+      time: firstBar + i * SPIKE_BAR_SECONDS,
+      open: close + 0.2,
+      high: close + 0.4,
+      low: close - 0.5,
+      close,
+      volume: flush ? 25_000 : 10_000,
+      synthLongLiqUsd: flush ? 4_500_000 : 110_000 + (i % 5) * 12_000,
+      synthShortLiqUsd: 95_000 + (i % 4) * 8_000,
+    };
+  });
+
+  const recs = extractZScoreSweepRecords("ETH", rows, [], 2.0, 288, 15, { mode: "w288_unwin" });
+  const r314 = recs.find((r) => r.barIdx === 314);
+  assert.ok(r314, "expected bar 314 sweep record under w288_unwin");
+  assert.equal(r314.liqZMode, "w288_unwin");
+  assert.equal(r314.usedWindow, 288);
+  assert.ok(r314.vwzExt !== null && r314.vwzExt <= -1.5, `expected causal VWZ <= -1.5, got ${r314.vwzExt}`);
+
+  // Causal invariance check: mutating future bar 315 cannot alter bar 314 vwzExt
+  const vwzBefore = computeBarVwapZ(rows, 314, 48);
+  rows[315].close = 999;
+  rows[315].high = 999;
+  const vwzAfter = computeBarVwapZ(rows, 314, 48);
+  assert.equal(vwzAfter, r314.vwzExt);
+  assert.equal(vwzBefore, vwzAfter);
 });
