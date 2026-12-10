@@ -11,7 +11,11 @@ import {
   TP_R_MULTIPLE,
   TREND_BAR_SECONDS,
   USE_FUNDING_GATE,
+  Z2_ALLOWLIST_ENABLED,
+  Z2_ALLOWLIST_SYMS,
   Z2_SETUP_TYPE,
+  isZ2AllowlistedPair,
+  isZ2AllowlistedSym,
   reconcileTradeAgainstCandles,
   scanLiquidationSpikeSignals,
 } from "../ui/src/utils/liquidationSpikeSignal.ts";
@@ -24,7 +28,10 @@ import {
   extractZScoreSweepRecords,
   robustLogLiqZ,
 } from "../ui/src/utils/liqZScore.ts";
-import { Z2_ELIGIBLE_CRYPTO_SYMS, isZ2EligibleCryptoSym } from "../ui/src/types/terminal.ts";
+import {
+  Z2_ELIGIBLE_CRYPTO_SYMS,
+  isZ2EligibleCryptoSym,
+} from "../ui/src/types/terminal.ts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll } from "../ui/src/utils/tradeSpikeFeed.ts";
 
 const firstBar = TREND_BAR_SECONDS * 300;
@@ -51,7 +58,7 @@ function fixture(side = "short") {
   return { candles, trend };
 }
 
-const scan = ({ candles, trend }, cutoff = Infinity) => scanLiquidationSpikeSignals("TEST", candles, trend, cutoff);
+const scan = ({ candles, trend }, cutoff = Infinity) => scanLiquidationSpikeSignals("TEST", candles, trend, cutoff, undefined, false);
 
 test("requires 30m close below latest Z>2 low, Price < 4H EMA89, no FR gate, SL = latest Z>2 + 1.25 ATR, and TP = 3.0R", () => {
   assert.equal(SPIKE_BAR_SECONDS, 1800);
@@ -575,10 +582,27 @@ test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals support all 112 catalo
   }
   const jpy = fixture("long");
   jpy.candles[97].close = 101.25;
-  const out = scanLiquidationSpikeSignals("USDJPY", jpy.candles, jpy.trend, Infinity);
+  // Unfiltered mode permits FX Long
+  const out = scanLiquidationSpikeSignals("USDJPY", jpy.candles, jpy.trend, Infinity, undefined, false);
   assert.equal(out.signals.length, 1);
   assert.equal(out.signals[0].side, "long");
   assert.equal(out.signals[0].sym, "USDJPY");
+
+  // Default Curated Allowlist blocks USDJPY Long, INJ Short & BTC Long while allowing AVAX/BTC Short & ZEC Long
+  assert.equal(Z2_ALLOWLIST_ENABLED, true);
+  assert.equal(Z2_ALLOWLIST_SYMS.length, 36);
+  assert.equal(isZ2AllowlistedSym("AVAX"), true);
+  assert.equal(isZ2AllowlistedSym("USDJPY"), false);
+  assert.equal(isZ2AllowlistedPair("BTC", "short"), true);
+  assert.equal(isZ2AllowlistedPair("BTC", "long"), false);
+  assert.equal(isZ2AllowlistedPair("ZEC", "long"), true);
+  assert.equal(isZ2AllowlistedPair("INJ", "short"), false);
+  assert.equal(scanLiquidationSpikeSignals("USDJPY", jpy.candles, jpy.trend, Infinity).signals.length, 0);
+  const zecOut = scanLiquidationSpikeSignals("ZEC", jpy.candles, jpy.trend, Infinity);
+  assert.equal(zecOut.signals.length, 1);
+  assert.equal(zecOut.signals[0].side, "long");
+  const btcLong = scanLiquidationSpikeSignals("BTC", jpy.candles, jpy.trend, Infinity);
+  assert.equal(btcLong.signals.length, 0);
 });
 
 test("E0_POSMED_W288 scales log1p by positive median (zero $1k floor) and catches major $14.98M BTC surges", () => {

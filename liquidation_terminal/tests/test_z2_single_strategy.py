@@ -425,6 +425,15 @@ def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch)
     assert len(z2_mod.DEFAULT_Z2_CRYPTO_SYMS) == 112
     assert z2_mod.Z2_SETUP_TYPE == "30M_LIQ_Z2_SH"
     assert z2_mod.Z2_SHORT_ONLY is False
+    assert z2_mod.Z2_ALLOWLIST_ENABLED is True
+    assert len(z2_mod.Z2_ALLOWLIST_SYMBOLS) == 36
+    assert len(z2_mod.Z2_ALLOWLIST_PAIRS) == 36
+    assert z2_mod.is_z2_allowlisted("AVAX", "short") is True
+    assert z2_mod.is_z2_allowlisted("BTC", "short") is True
+    assert z2_mod.is_z2_allowlisted("BTC", "long") is False
+    assert z2_mod.is_z2_allowlisted("ZEC", "long") is True
+    assert z2_mod.is_z2_allowlisted("USDJPY", "long") is False
+    assert z2_mod.is_z2_allowlisted("INJ", "short") is False
     assert z2_mod.Z2_SL_ATR_MULT == 1.25
     assert z2_mod.Z2_TP_R == 3.0
     assert z2_mod.Z2_USE_FUNDING_GATE is False
@@ -443,7 +452,27 @@ def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch)
     store = LiveTradeStore(tmp_path / "tracker.db")
     try:
         tr = z2_mod.LiqZ2DryTracker(store)
-        assert tr.symbols == list(z2_mod.ALL_Z2_SYMBOLS)
+        assert tr.symbols == list(z2_mod.Z2_ALLOWLIST_SYMBOLS)
+
+        # Verify sync_z2_trades(allowed_pairs) & archive_disallowed_z2_trades enforce the curated 36-pair allowlist
+        t_bar = 1_760_000_000 - (1_760_000_000 % 1800)
+        raw_sigs = [
+            {"sym": "AVAX", "side": "short", "spikeAt": t_bar, "confirmBarAt": t_bar + 1800, "confirmedAt": t_bar + 3600, "confirmClose": 25.0, "sl": 26.0, "tp2r": 22.0, "liquidationUsd": 1e6},
+            {"sym": "ZEC", "side": "long", "spikeAt": t_bar, "confirmBarAt": t_bar + 1800, "confirmedAt": t_bar + 3600, "confirmClose": 50.0, "sl": 48.0, "tp2r": 56.0, "liquidationUsd": 8e5},
+            {"sym": "EURUSD", "side": "long", "spikeAt": t_bar, "confirmBarAt": t_bar + 1800, "confirmedAt": t_bar + 3600, "confirmClose": 1.05, "sl": 1.04, "tp2r": 1.08, "liquidationUsd": 5e5},
+            {"sym": "BTC", "side": "long", "spikeAt": t_bar, "confirmBarAt": t_bar + 1800, "confirmedAt": t_bar + 3600, "confirmClose": 50000.0, "sl": 49000.0, "tp2r": 53000.0, "liquidationUsd": 9e5},
+        ]
+        # Insert all 4 unfiltered first, then apply archive_disallowed_z2_trades
+        store.sync_z2_trades(raw_sigs, setup_type=z2_mod.Z2_SETUP_TYPE, now_ts=t_bar + 4000)
+        assert len(store.get_z2_state_snapshot()["z2_trades"]) == 4
+        archived = store.archive_disallowed_z2_trades(z2_mod.Z2_ALLOWLIST_PAIRS, keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=t_bar + 4100)
+        assert archived == 2
+        kept = {(r["sym"], r["side"]) for r in store.get_z2_state_snapshot()["z2_trades"]}
+        assert kept == {("AVAX", "short"), ("ZEC", "long")}
+
+        # Subsequent allowlisted sync ignores disallowed signals
+        store.sync_z2_trades(raw_sigs, setup_type=z2_mod.Z2_SETUP_TYPE, allowed_pairs=z2_mod.Z2_ALLOWLIST_PAIRS, now_ts=t_bar + 4200)
+        assert {(r["sym"], r["side"]) for r in store.get_z2_state_snapshot()["z2_trades"]} == {("AVAX", "short"), ("ZEC", "long")}
     finally:
         store.close()
 
@@ -539,7 +568,12 @@ def test_f3_dual_side_higher_z_reset_causal_fr_gate_and_geometry(monkeypatch) ->
         "build_spike_feed_payload",
         lambda sym, tf="30m", window="14d": {"ok": True, "sym": sym, "generatedAt": cutoff_b, "candles": c30_bull, "trendCandles": trend_bull},
     )
-    bull_sigs = z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b)
+    # Unfiltered scan confirms LONG on USDJPY when allowlist disabled; default allowlist blocks USDJPY and permits curated Long ZEC!
+    assert z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b) == []
+    zec_sigs = z2_mod.scan_symbol_z2_signals("ZEC", now_ts=cutoff_b)
+    assert len(zec_sigs) == 1 and zec_sigs[0]["side"] == "long"
+
+    bull_sigs = z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b, apply_allowlist=False)
     assert len(bull_sigs) == 1
     bs = bull_sigs[0]
     assert bs["sym"] == "USDJPY"

@@ -41,6 +41,7 @@ log = logging.getLogger(__name__)
 
 Z2_SETUP_TYPE = "30M_LIQ_Z2_SH"
 Z2_SHORT_ONLY = False
+Z2_ALLOWLIST_ENABLED = True
 Z2_SPIKE_BAR_SEC = 1800
 Z2_TREND_BAR_SEC = 14400
 Z2_TREND_EMA_PERIOD = 89
@@ -80,6 +81,56 @@ ALL_Z2_SYMBOLS: tuple[str, ...] = (
 )
 DEFAULT_Z2_CRYPTO_SYMS: tuple[str, ...] = ALL_Z2_SYMBOLS
 
+# Curated 36-(sym, side) Allowlist derived from Arena 4H multi-year OOS (233d) + Local DuckDB 30m OOS (100d):
+#   - Keeps 21 Crypto Shorts + 5 Metals/Commodity Shorts + 6 Equity/Index Shorts + 4 Dual-Panel Proven Crypto Longs.
+#   - Excludes FX (both sides negative: -0.37R/-0.53R), Equity/Index/Commodity Longs, and 44 multi-year KILL cells.
+Z2_CURATED_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    # Crypto Short (21)
+    "AVAX": ("short",),
+    "BNB": ("short",),
+    "LTC": ("short",),
+    "ETH": ("short",),
+    "SOL": ("short",),
+    "LINK": ("short",),
+    "XLM": ("short",),
+    "AAVE": ("short",),
+    "DOT": ("short",),
+    "BTC": ("short",),
+    "ADA": ("short",),
+    "XRP": ("short",),
+    "DOGE": ("short",),
+    "1000PEPE": ("short",),
+    "1000SHIB": ("short",),
+    "1000BONK": ("short",),
+    "APT": ("short",),
+    "SEI": ("short",),
+    "PENDLE": ("short",),
+    "FARTCOIN": ("short",),
+    "PAXG": ("short",),
+    # Metals / Commodity Short (5)
+    "XAG": ("short",),
+    "XAU": ("short",),
+    "XPD": ("short",),
+    "XPT": ("short",),
+    "COPPER": ("short",),
+    # Vetted Equity / Index Short (6)
+    "NVDA": ("short",),
+    "COIN": ("short",),
+    "PLTR": ("short",),
+    "CRCL": ("short",),
+    "SNDK": ("short",),
+    "QQQ": ("short",),
+    # Dual-Panel Proven Crypto Long (4)
+    "ZEC": ("long",),
+    "UNI": ("long",),
+    "XMR": ("long",),
+    "NEAR": ("long",),
+}
+Z2_ALLOWLIST_SYMBOLS: tuple[str, ...] = tuple(Z2_CURATED_ALLOWLIST.keys())
+Z2_ALLOWLIST_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    (sym, side) for sym, sides in Z2_CURATED_ALLOWLIST.items() for side in sides
+)
+
 _SPIKE_SOURCES = {"legend", "synth_mv", "synth_of", "synth_wt"}
 
 
@@ -102,6 +153,29 @@ def is_z2_eligible_symbol(sym: str) -> bool:
 def is_z2_crypto_symbol(sym: str) -> bool:
     """Backward-compatible alias: all valid assets are now eligible for 30m Liq Z>2 scanning."""
     return is_z2_eligible_symbol(sym)
+
+
+def allowed_z2_sides(sym: str, *, apply_allowlist: bool | None = None) -> tuple[str, ...]:
+    """Return allowed signal sides ('short'/'long') for `sym` under current mode & curated allowlist."""
+    sym_u = _clean_z2_symbol(sym)
+    if not sym_u:
+        return ()
+    base = ("short",) if Z2_SHORT_ONLY else ("short", "long")
+    use_allow = Z2_ALLOWLIST_ENABLED if apply_allowlist is None else bool(apply_allowlist)
+    if not use_allow:
+        return base
+    allow = Z2_CURATED_ALLOWLIST.get(sym_u, ())
+    return tuple(s for s in base if s in allow)
+
+
+def is_z2_allowlisted(sym: str, side: str | None = None) -> bool:
+    """True when `sym` (and optional `side`) belongs to the vetted curated allowlist."""
+    sym_u = _clean_z2_symbol(sym)
+    if not sym_u or sym_u not in Z2_CURATED_ALLOWLIST:
+        return False
+    if side is None:
+        return True
+    return str(side).lower().strip() in Z2_CURATED_ALLOWLIST[sym_u]
 
 
 def _percentile_linear(sorted_vals: list[float], fraction: float) -> float:
@@ -462,10 +536,18 @@ def reconcile_open_z2_trades(
     }
 
 
-def scan_symbol_z2_signals(sym: str, now_ts: int | None = None) -> list[dict[str, Any]]:
+def scan_symbol_z2_signals(
+    sym: str,
+    now_ts: int | None = None,
+    *,
+    apply_allowlist: bool | None = None,
+) -> list[dict[str, Any]]:
     """Scan closed 30m candles vs 4H EMA89 for confirmed 30m Liq Z>2 signals (Short < E89, Long > E89)."""
     sym_u = _clean_z2_symbol(sym)
     if not is_z2_eligible_symbol(sym_u):
+        return []
+    scan_sides: tuple[str, ...] = allowed_z2_sides(sym_u, apply_allowlist=apply_allowlist)
+    if not scan_sides:
         return []
     now_i = int(time.time() if now_ts is None else now_ts)
     feed = build_spike_feed_payload(sym_u, tf="30m", window="14d")
@@ -483,7 +565,6 @@ def scan_symbol_z2_signals(sym: str, now_ts: int | None = None) -> list[dict[str
     open_indices: list[int] = []
     trend_idx = -1
     last_closed_at: int | None = None
-    scan_sides: tuple[str, ...] = ("short",) if Z2_SHORT_ONLY else ("short", "long")
 
     for idx in range(len(candles) - 1):
         bar = candles[idx]
@@ -708,18 +789,23 @@ class LiqZ2DryTracker:
         risk_usd: float = Z2_CLUSTER_CAP_USD,
     ) -> None:
         self.store = store
-        self.symbols = list(symbols or ALL_Z2_SYMBOLS)
+        default_syms = Z2_ALLOWLIST_SYMBOLS if Z2_ALLOWLIST_ENABLED else ALL_Z2_SYMBOLS
+        self.symbols = list(symbols or default_syms)
         self.risk_usd = float(risk_usd)
         self._last_scan_bar: int = 0
 
     def catch_up_only(self, now_ts: int | None = None) -> dict[str, Any]:
         self.store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE, now_ts=now_ts)
+        if Z2_ALLOWLIST_ENABLED:
+            self.store.archive_disallowed_z2_trades(Z2_ALLOWLIST_PAIRS, keep_setup=Z2_SETUP_TYPE, now_ts=now_ts)
         return reconcile_open_z2_trades(self.store, now_ts=now_ts)
 
     def step_once(self, now_ts: int | None = None, force_scan: bool = False) -> dict[str, Any]:
         t0 = time.perf_counter()
         now_i = int(time.time() if now_ts is None else now_ts)
         self.store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE, now_ts=now_i)
+        if Z2_ALLOWLIST_ENABLED:
+            self.store.archive_disallowed_z2_trades(Z2_ALLOWLIST_PAIRS, keep_setup=Z2_SETUP_TYPE, now_ts=now_i)
         catchup = reconcile_open_z2_trades(self.store, now_ts=now_i)
 
         cur_bar = now_i // Z2_SPIKE_BAR_SEC
@@ -738,6 +824,7 @@ class LiqZ2DryTracker:
                     risk_usd=self.risk_usd,
                     sudo_tp_r=Z2_SUDO_TP_R,
                     cluster_max_trades=Z2_CLUSTER_MAX_TRADES,
+                    allowed_pairs=Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None,
                     now_ts=now_i,
                 )
             self._last_scan_bar = cur_bar

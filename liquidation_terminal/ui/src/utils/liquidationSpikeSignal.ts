@@ -1,3 +1,71 @@
+export const Z2_ALLOWLIST_ENABLED = true;
+
+// Curated 36-(sym, side) Allowlist from multi-year 4H OOS (233d) + local DuckDB 30m OOS (100d):
+// 21 Crypto Shorts + 5 Metals/Commodity Shorts + 6 Equity/Index Shorts + 4 Dual-Panel Proven Crypto Longs.
+export const Z2_CURATED_ALLOWLIST: Record<string, readonly ("short" | "long")[]> = {
+  // Crypto Short (21)
+  AVAX: ["short"],
+  BNB: ["short"],
+  LTC: ["short"],
+  ETH: ["short"],
+  SOL: ["short"],
+  LINK: ["short"],
+  XLM: ["short"],
+  AAVE: ["short"],
+  DOT: ["short"],
+  BTC: ["short"],
+  ADA: ["short"],
+  XRP: ["short"],
+  DOGE: ["short"],
+  "1000PEPE": ["short"],
+  "1000SHIB": ["short"],
+  "1000BONK": ["short"],
+  APT: ["short"],
+  SEI: ["short"],
+  PENDLE: ["short"],
+  FARTCOIN: ["short"],
+  PAXG: ["short"],
+  // Metals / Commodity Short (5)
+  XAG: ["short"],
+  XAU: ["short"],
+  XPD: ["short"],
+  XPT: ["short"],
+  COPPER: ["short"],
+  // Vetted Equity / Index Short (6)
+  NVDA: ["short"],
+  COIN: ["short"],
+  PLTR: ["short"],
+  CRCL: ["short"],
+  SNDK: ["short"],
+  QQQ: ["short"],
+  // Dual-Panel Proven Crypto Long (4)
+  ZEC: ["long"],
+  UNI: ["long"],
+  XMR: ["long"],
+  NEAR: ["long"],
+};
+
+export const Z2_ALLOWLIST_SYMS: string[] = Object.keys(Z2_CURATED_ALLOWLIST);
+
+function normAllowSym(sym: string): string {
+  const raw = String(sym || "").trim().toUpperCase().replace(/\.[A-Z]+$/, "");
+  if (raw.endsWith("USDT") && raw.length > 4) return raw.slice(0, -4);
+  return raw;
+}
+
+export function isZ2AllowlistedSym(sym: string): boolean {
+  const clean = normAllowSym(sym);
+  return Boolean(clean && Object.hasOwn(Z2_CURATED_ALLOWLIST, clean));
+}
+
+export function isZ2AllowlistedPair(sym: string, side: string): boolean {
+  const clean = normAllowSym(sym);
+  const sd = String(side || "").toLowerCase().trim();
+  if (!clean || (sd !== "short" && sd !== "long")) return false;
+  const sides = Z2_CURATED_ALLOWLIST[clean];
+  return Array.isArray(sides) && sides.includes(sd as "short" | "long");
+}
+
 export const SPIKE_BAR_SECONDS = 30 * 60;
 export const TREND_BAR_SECONDS = 4 * 60 * 60;
 export const SPIKE_LOOKBACK = 96;
@@ -11,6 +79,7 @@ export const SHORT_ONLY_MODE = false;
 export const USE_FUNDING_GATE = false;
 export const MIN_FUNDING_RATE: number | null = null;
 export const LOG1P_SD_FLOOR = 0.15;
+export const ALLOWLIST_MODE = Z2_ALLOWLIST_ENABLED;
 export const Z2_SETUP_TYPE = "30M_LIQ_Z2_SH";
 export const TRADE_LOG_STORAGE_KEY = "liquidationSpikeTradeLog.v11";
 
@@ -398,8 +467,25 @@ export function scanLiquidationSpikeSignals(
   oneHourCandles: readonly PriceCandle[],
   cutoff: number,
   liqZSpec: LiqZScanSpec = DEFAULT_LIQ_Z_SPEC,
+  respectAllowlist = ALLOWLIST_MODE,
 ) {
-  if (!isZ2CryptoEligible(sym)) {
+  if (!isZ2CryptoEligible(sym) || (respectAllowlist && !isZ2AllowlistedSym(sym))) {
+    return {
+      signals: [] as TradeSpikeSignal[],
+      watches: [] as LiquidationSpike[],
+      eligibleBars: 0,
+      trendReady: false,
+      lastClosedAt: null as number | null,
+      allowedSide: null as SpikeSide | null,
+      latestEma233: 0,
+      latestPrice: 0,
+      latestFrBps: null as number | null,
+    };
+  }
+  const allowedScanSides = (["short", "long"] as const).filter(
+    (s) => (!SHORT_ONLY_MODE || s === "short") && (!respectAllowlist || isZ2AllowlistedPair(sym, s)),
+  );
+  if (!allowedScanSides.length) {
     return {
       signals: [] as TradeSpikeSignal[],
       watches: [] as LiquidationSpike[],
@@ -484,7 +570,7 @@ export function scanLiquidationSpikeSignals(
         const turnover = recent96.map((previous) => previous.qvol).sort((a, b) => a - b);
         const minNotional = 0.0025 * percentile(turnover, 0.50);
         let hasBaseline = false;
-        const scanSides = SHORT_ONLY_MODE ? (["short"] as const) : (["short", "long"] as const);
+        const scanSides = allowedScanSides;
         for (const sSide of scanSides) {
           const field = liqField[sSide];
           const recentVals = recent96.map((previous) => previous[field as keyof LiquidationCandle])
@@ -521,7 +607,7 @@ export function scanLiquidationSpikeSignals(
     // Step 1: Check pending watches for closed-candle breakdown entry (30m Liq Z>2 Short-Only < 4H EMA89, no FR gate)
     // SHORT: Price < 4H EMA89 AND closed below low of latest 30m Short-Liq Z>2 candle
     //        Entry = bar.close | SL = latest S-Liq Z>2 candle high + 1.25*ATR | TP = 3.0R
-    const activeSides = SHORT_ONLY_MODE ? (["short"] as const) : (["short", "long"] as const);
+    const activeSides = allowedScanSides;
     for (const side of activeSides) {
       const watch = watches[side];
       if (!watch) continue;
@@ -589,9 +675,9 @@ export function scanLiquidationSpikeSignals(
       }
     }
 
-    // Step 2: Shift active watch to the latest closed 30m Short-Liq Z>2 candle while below 4H EMA89.
+    // Step 2: Shift active watch to the latest closed 30m trend-aligned Z>2 candle.
     const watchFrBps = typeof bar.fr === "number" && Number.isFinite(bar.fr) ? Number((bar.fr * 10000).toFixed(3)) : null;
-    if (isBearTrend && curZ2BySide.short) {
+    if (allowedScanSides.includes("short") && isBearTrend && curZ2BySide.short) {
       const z2 = curZ2BySide.short;
       latestZ2BySide.short = z2;
       {
@@ -623,7 +709,7 @@ export function scanLiquidationSpikeSignals(
         };
       }
     }
-    if (!SHORT_ONLY_MODE && isBullTrend && curZ2BySide.long) {
+    if (allowedScanSides.includes("long") && isBullTrend && curZ2BySide.long) {
       const z2 = curZ2BySide.long;
       latestZ2BySide.long = z2;
       {
@@ -682,15 +768,17 @@ export function scanLiquidationSpikeSignals(
     typeof lastEvalBar?.fr === "number" && Number.isFinite(lastEvalBar.fr)
       ? Number((lastEvalBar.fr * 10000).toFixed(3))
       : null;
-  const allowedSide: SpikeSide | null =
+  const rawAllowedSide: SpikeSide | null =
     trendReady && latestEma233 > 0 && latestPrice > 0
       ? (latestPrice < latestEma233 ? "short" : latestPrice > latestEma233 ? "long" : null)
       : null;
+  const allowedSide: SpikeSide | null =
+    rawAllowedSide && allowedScanSides.includes(rawAllowedSide) ? rawAllowedSide : null;
 
   const cleanWatches: LiquidationSpike[] = Object.values(watches)
     .map(({ _conf: _c, _hasFeat: _f, ...w }) => w)
-    .filter((w) => (!w.liqSide || w.liqSide === w.side) && (!SHORT_ONLY_MODE || w.side === "short") && (!allowedSide || w.side === allowedSide));
-  const alignedSignals = signals.filter((s) => (!s.liqSide || s.liqSide === s.side) && (!SHORT_ONLY_MODE || s.side === "short"));
+    .filter((w) => (!w.liqSide || w.liqSide === w.side) && allowedScanSides.includes(w.side) && (!allowedSide || w.side === allowedSide));
+  const alignedSignals = signals.filter((s) => (!s.liqSide || s.liqSide === s.side) && allowedScanSides.includes(s.side));
   return {
     signals: alignedSignals,
     watches: cleanWatches,

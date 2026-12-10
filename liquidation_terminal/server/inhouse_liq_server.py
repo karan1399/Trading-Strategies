@@ -68,7 +68,11 @@ from liquidation_terminal.engine.liq_fp_live_engine import (  # noqa: E402
     build_expanded_universe,
     run_dry_replay_to_store,
 )
-from liquidation_terminal.engine.liq_z2_tracker import Z2_SETUP_TYPE  # noqa: E402
+from liquidation_terminal.engine.liq_z2_tracker import (  # noqa: E402
+    Z2_ALLOWLIST_ENABLED,
+    Z2_ALLOWLIST_PAIRS,
+    Z2_SETUP_TYPE,
+)
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 
 _LIVE_STORE: LiveTradeStore | None = None
@@ -1714,7 +1718,13 @@ class LiqHandler(BaseHTTPRequestHandler):
                     return
                 with _DRY_ACTION_LOCK:
                     store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE)
-                    sync_res = store.sync_z2_trades(sigs[:500], setup_type=Z2_SETUP_TYPE)
+                    if Z2_ALLOWLIST_ENABLED:
+                        store.archive_disallowed_z2_trades(Z2_ALLOWLIST_PAIRS, keep_setup=Z2_SETUP_TYPE)
+                    sync_res = store.sync_z2_trades(
+                        sigs[:500],
+                        setup_type=Z2_SETUP_TYPE,
+                        allowed_pairs=Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None,
+                    )
                 marks = _resolve_dry_marks(store)
                 tick_trades = store.mark_dry_ticks(marks)
                 z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE)

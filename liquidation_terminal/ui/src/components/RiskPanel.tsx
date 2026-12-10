@@ -3,7 +3,7 @@ import { AlertTriangle, Gauge, ShieldCheck, TrendingDown, Wallet, Activity } fro
 import { useShallow } from "zustand/react/shallow";
 import { useTerminalStore } from "../store/terminalStore";
 import { isZ2EligibleCryptoSym } from "../types/terminal";
-import { SL_ATR_MULT, SUDO_TP_R_MULTIPLE, TP_R_MULTIPLE } from "../utils/liquidationSpikeSignal";
+import { isZ2AllowlistedPair, SL_ATR_MULT, SUDO_TP_R_MULTIPLE, TP_R_MULTIPLE, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
 import { DEFAULT_RISK_CONFIG, RiskConfig, riskState, sizeSignal, SignalRisk } from "../utils/riskCalc";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
@@ -48,7 +48,8 @@ export const RiskPanel = React.memo(function RiskPanel() {
   const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {
     if (!activeF3Eligible) return null;
     const cleanSym = sym.toUpperCase();
-    const w = tradeSpikeWatches.find((item) => item.sym === cleanSym && (item.side === "short" || item.side === "long"));
+    const pairOk = (sd: string) => (sd === "short" || sd === "long") && (!Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(cleanSym, sd));
+    const w = tradeSpikeWatches.find((item) => item.sym === cleanSym && pairOk(item.side));
     if (w && Number(w.estSl || 0) > 0 && Number(w.estTp2r || 0) > 0) {
       const isLong = w.side === "long";
       return {
@@ -60,8 +61,8 @@ export const RiskPanel = React.memo(function RiskPanel() {
         prob: 0.45,
       };
     }
-    const sig = tradeSpikeSignals.find((s) => s.sym === cleanSym && s.tradeStatus === "RUNNING")
-      || tradeSpikeSignals.find((s) => s.sym === cleanSym);
+    const sig = tradeSpikeSignals.find((s) => s.sym === cleanSym && pairOk(s.side) && s.tradeStatus === "RUNNING")
+      || tradeSpikeSignals.find((s) => s.sym === cleanSym && pairOk(s.side));
     if (sig && Number(sig.confirmClose || 0) > 0 && Number(sig.sl || 0) > 0) {
       const isLong = sig.side === "long";
       const dSign = isLong ? 1 : -1;

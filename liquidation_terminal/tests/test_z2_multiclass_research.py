@@ -483,7 +483,7 @@ def test_signal_generation_matches_production_scanner():
         "klineVenue": "test", "klineFallback": False,
     }
     try:
-        prod = tracker.scan_symbol_z2_signals("BTC", now_ts=cutoff)
+        prod = tracker.scan_symbol_z2_signals("BTC", now_ts=cutoff, apply_allowlist=False)
     finally:
         tracker.build_spike_feed_payload = orig
 

@@ -1,8 +1,11 @@
 import { readDismissedTradeSpikes, rememberDismissedTradeSpike, useTerminalStore } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isZ2EligibleCryptoSym, RADAR_PACK_OPTIONS, SYMBOLS } from "../types/terminal";
 import {
+  isZ2AllowlistedPair,
+  isZ2AllowlistedSym,
   LiquidationCandle, PriceCandle, SPIKE_BAR_SECONDS, TREND_BAR_SECONDS, TREND_EMA_PERIOD, SPIKE_SOURCES,
   TRADE_LOG_STORAGE_KEY, TradeSpikeSignal, reconcileTradeAgainstCandles, scanLiquidationSpikeSignals,
+  Z2_ALLOWLIST_ENABLED, Z2_ALLOWLIST_SYMS,
 } from "../utils/liquidationSpikeSignal";
 import { fetchTerminal } from "./terminalApi";
 import { syncZ2SignalsToBackend } from "./wsManager";
@@ -53,6 +56,7 @@ function hydrateLog() {
     const rows = saved.filter((item) => typeof item?.id === "string" && typeof item.sym === "string" &&
       isZ2EligibleCryptoSym(item.sym) &&
       (item.side === "short" || item.side === "long") &&
+      (!Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(item.sym, item.side)) &&
       (!item.liqSide || item.liqSide === item.side) &&
       Number.isFinite(item.confirmedAt) &&
       Number.isFinite(item.sl) && Number.isFinite(item.tp2r) &&
@@ -136,7 +140,8 @@ export function monitorTradeSpikes() {
   hydrateLog();
   const lifecycle = new AbortController();
   const startedAt = Math.floor(Date.now() / 1000);
-  const catalog = new Set([...CORE, ...SYMBOLS].filter((sym) => isZ2EligibleCryptoSym(sym)));
+  const baseCatalog = Z2_ALLOWLIST_ENABLED ? Z2_ALLOWLIST_SYMS : [...CORE, ...SYMBOLS];
+  const catalog = new Set(baseCatalog.filter((sym) => isZ2EligibleCryptoSym(sym)));
   const markets = new Map<string, MarketScan>();
   let inFlight = 0;
 
@@ -261,7 +266,7 @@ export function monitorTradeSpikes() {
     // Yield browser HTTP/1.1 sockets while primary chart + panel waves are syncing.
     if (st.syncing) return;
     const active = st.sym;
-    if (!markets.has(active) && isZ2EligibleCryptoSym(active)) {
+    if (!markets.has(active) && (Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(active) : isZ2EligibleCryptoSym(active))) {
       addMarket(active);
       publish();
     }
@@ -290,7 +295,7 @@ export function monitorTradeSpikes() {
       pump();
       return;
     }
-    if (st.sym !== prev.sym && isZ2EligibleCryptoSym(st.sym)) {
+    if (st.sym !== prev.sym && (Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(st.sym) : isZ2EligibleCryptoSym(st.sym))) {
       const m = markets.get(st.sym);
       const now = Math.floor(Date.now() / 1000);
       if (!m) {

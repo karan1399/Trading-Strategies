@@ -1238,6 +1238,49 @@ class LiveTradeStore:
             )
         return moved
 
+    def archive_disallowed_z2_trades(
+        self,
+        allowed_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]],
+        keep_setup: str = "30M_LIQ_Z2_SH",
+        now_ts: int | None = None,
+    ) -> int:
+        """Archive DRY 30M_LIQ_Z2_SH trades outside the curated (sym, side) allowlist."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, sym, side FROM trades
+                WHERE mode = 'DRY' AND setup_type = ? AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
+                """,
+                (keep_setup,),
+            ).fetchall()
+            drop_ids = [
+                int(r["id"])
+                for r in rows
+                if (str(r["sym"] or "").upper().strip(), str(r["side"] or "").lower().strip()) not in allowed_pairs
+            ]
+            if not drop_ids:
+                return 0
+            ph = ",".join("?" for _ in drop_ids)
+            cur = self._conn.execute(
+                f"UPDATE trades SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0 WHERE id IN ({ph})",
+                drop_ids,
+            )
+            moved = int(cur.rowcount or 0)
+            self.set_kv("dry_profile", "Z2_CURATED_ALLOWLIST_36")
+            self._conn.commit()
+        if moved > 0:
+            self.append_log(
+                level="INFO",
+                mode="DRY",
+                event_type="ALLOWLIST_FILTER",
+                setup_type=keep_setup,
+                message=f"Archived {moved} non-allowlisted DRY trade(s); book filtered to curated {len(allowed_pairs)}-pair allowlist",
+                payload={"archived": moved, "allowlist_size": len(allowed_pairs)},
+                ts=now_i,
+            )
+        return moved
+
     @staticmethod
     def _calc_z2_notional_cost(entry_px: float, sl_px: float, risk_v: float) -> float:
         if risk_v <= 0.0:
@@ -1253,6 +1296,7 @@ class LiveTradeStore:
         risk_usd: float = 6.0,
         sudo_tp_r: float = 1.25,
         cluster_max_trades: int = 3,
+        allowed_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
         now_ts: int | None = None,
     ) -> dict[str, int]:
         """Upsert & synchronize Option B F3 Z2 signals with per-30m-cluster Top-3 risk cap."""
@@ -1275,6 +1319,8 @@ class LiveTradeStore:
                 sym = sym_raw[:-4] if sym_raw.endswith("USDT") and len(sym_raw) > 4 else sym_raw
                 side = str(sig.get("side") or "").lower().strip()
                 if side not in ("long", "short"):
+                    continue
+                if allowed_pairs is not None and (sym, side) not in allowed_pairs:
                     continue
                 confirm_bar_at = int(sig.get("confirmBarAt") or sig.get("confirm_bar_at") or 0)
                 confirmed_at = int(sig.get("confirmedAt") or sig.get("confirmed_at") or (confirm_bar_at + 1800 if confirm_bar_at else 0))

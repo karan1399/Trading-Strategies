@@ -4,14 +4,24 @@ import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
 import { runDryEngineAction } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { ActiveBosWatch, ASSET_CLASS_BY_SYM, AssetClassId, FpSignal, isZ2EligibleCryptoSym } from "../types/terminal";
 import {
+  ActiveBosWatch,
+  ASSET_CLASS_BY_SYM,
+  AssetClassId,
+  FpSignal,
+  isZ2EligibleCryptoSym,
+} from "../types/terminal";
+import {
+  isZ2AllowlistedPair,
+  isZ2AllowlistedSym,
   LiquidationSpike,
   SL_ATR_MULT,
   SPIKE_BAR_SECONDS,
   SUDO_TP_R_MULTIPLE,
   TP_R_MULTIPLE,
   TradeSpikeSignal,
+  Z2_ALLOWLIST_ENABLED,
+  Z2_ALLOWLIST_SYMS,
   Z2_SETUP_TYPE,
 } from "../utils/liquidationSpikeSignal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
@@ -165,6 +175,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
   const [viewTab, setViewTab] = useState<"all" | "wait" | "confirmed" | "assets">("all");
   const [marketOnly, setMarketOnly] = useState(false);
+  const [allowlistOnly, setAllowlistOnly] = useState(Z2_ALLOWLIST_ENABLED);
   const [sideFilter, setSideFilter] = useState<"both" | "short" | "long">("both");
   const [classFilter, setClassFilter] = useState<"all" | AssetClassId>("all");
   const [spikeWindow, setSpikeWindow] = useState<"24h" | "7d">("24h");
@@ -188,7 +199,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   };
 
   const SoundIcon = sound ? Bell : BellOff;
-  const activeEligible = isZ2EligibleCryptoSym(sym);
+  const activeEligible = allowlistOnly ? isZ2AllowlistedSym(sym) : isZ2EligibleCryptoSym(sym);
   const exclOnlySelected = marketOnly && !activeEligible;
 
   const dryTrades = dryPnlTick?.trades || [];
@@ -288,9 +299,12 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const latestSpikeTs = signals.reduce((mx, r) => Math.max(mx, Number(r.confirmedAt || 0)), 0);
   const spikeCutoffSec = spikeWindow === "24h" && latestSpikeTs > 0 ? latestSpikeTs - 86400 : 0;
 
-  // All 112 Catalog Assets L+S along 4H EMA89 (never apply final regime gate to historical confirmed signals!)
+  // Curated 36-Pair Allowlist (21 Crypto Short + 5 Metals Short + 6 Eq/Idx Short + 4 Crypto Long) vs All 112 toggle
+  const pairAllowed = (sName: string, sd: string) =>
+    (!allowlistOnly || isZ2AllowlistedPair(sName, sd));
   const scopedWatches = watches.filter((w) => {
     if (!isZ2EligibleCryptoSym(w.sym) || (w.side !== "short" && w.side !== "long")) return false;
+    if (!pairAllowed(w.sym, w.side)) return false;
     if (w.liqSide && w.liqSide !== w.side) return false;
     if (!matchSide(w.side)) return false;
     const gate = allowedSideFor(w.sym);
@@ -300,6 +314,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const eligibleSignals = signals.filter((sig) =>
     isZ2EligibleCryptoSym(sig.sym) &&
     (sig.side === "short" || sig.side === "long") &&
+    pairAllowed(sig.sym, sig.side) &&
     (!sig.liqSide || sig.liqSide === sig.side),
   );
 
@@ -313,6 +328,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
       const zSide = String(z.side || "").toLowerCase();
       if (!isZ2EligibleCryptoSym(zSym)) continue;
       if (zSide !== "short" && zSide !== "long") continue;
+      if (!pairAllowed(zSym, zSide)) continue;
       if (String(z.status || "") === "DRY_ARCHIVED") continue;
       const cb = Number(z.confirm_bar_at || 0);
       if (cb > 0) z2ByKey.set(`${zSym}:${zSide}:${cb}`, z);
@@ -488,7 +504,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
       let bNetUsd = 0;
       let bNetR = 0;
       const mapped = backendStats
-        .filter((z: any) => isZ2EligibleCryptoSym(String(z.sym || "")))
+        .filter((z: any) => isZ2EligibleCryptoSym(String(z.sym || "")) && (!allowlistOnly || isZ2AllowlistedSym(String(z.sym || ""))))
         .map((z: any) => {
           const sKey = String(z.sym || "").toUpperCase();
           const tCount = Number(z.trades || 0);
@@ -774,6 +790,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           <div className="trade-sound-controls">
             <button
               type="button"
+              className={`sig-mini-pill ${allowlistOnly ? "is-on" : ""}`}
+              onClick={() => setAllowlistOnly((v) => !v)}
+              title={`Filter active signals to Curated Allowlist (${Z2_ALLOWLIST_SYMS.length} pairs: 21 Crypto Short, 5 Metals Short, 6 Eq/Idx Short, 4 Dual-Panel Longs ZEC/UNI/XMR/NEAR)`}
+            >
+              {allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 112"}
+            </button>
+            <button
+              type="button"
               className={`sig-mini-pill ${marketOnly ? "is-on" : ""}`}
               onClick={() => setMarketOnly((v) => !v)}
               title={marketOnly ? `Showing ${sym} only — click for all markets` : `Filter to ${sym} only`}
@@ -885,7 +909,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
         <div className="px-2.5 py-1 bg-[#090d16] border-b border-white/[0.06] flex items-center justify-between gap-1.5 text-[10px] font-mono text-[#9db0d1]">
           <span className="font-semibold text-[#eef4ff] truncate">
-            30m Liq Z&gt;2 · 4H E89 {sideFilter === "both" ? "L+S" : sideFilter === "short" ? "Short" : "Long"}
+            30m Z&gt;2 · {allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 112"} · {sideFilter === "both" ? "L+S" : sideFilter === "short" ? "Short" : "Long"}
           </span>
           <span className="shrink-0 flex items-center gap-1.5">
             <b className="text-[#00e5a8]" title={`FULL TP HIT (+${TP_R_MULTIPLE.toFixed(1)}R)`}>F:{aggStats.fullTp}</b>
@@ -903,25 +927,30 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         </div>
         <div className="px-2.5 py-0.5 bg-[#070b12] border-b border-white/[0.06] flex items-center justify-between gap-1.5 text-[9.5px] font-mono">
           {!activeEligible ? (
-            <span className="px-1 py-0.5 rounded bg-slate-500/20 text-slate-300 font-semibold truncate">
-              {sym} unavailable
+            <span
+              className="px-1 py-0.5 rounded bg-slate-500/20 text-slate-300 font-semibold truncate"
+              title={`${sym} is excluded by the curated allowlist (FX, Equity/Index/Commodity Longs, or negative/KILL cells)`}
+            >
+              {sym} excluded by allowlist
             </span>
           ) : activeAllowedSide === "long" && activeRegime ? (
             <span
               className="px-1 py-0.5 rounded bg-[#00e5a8]/15 text-[#00e5a8] font-semibold truncate"
               title={`4H EMA89 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Long active via L-Liq Z>2)`}
             >
-              {sym} &gt; 4H E89 · LONG ACTIVE
+              {sym} &gt; 4H E89 · {allowlistOnly && !isZ2AllowlistedPair(sym, "long") ? "LONG BLOCKED (SHORT-ONLY ALLOW)" : "LONG ACTIVE"}
             </span>
           ) : activeAllowedSide === "short" && activeRegime ? (
             <span
               className="px-1 py-0.5 rounded bg-[#ff3b6b]/15 text-[#ff8aa6] font-semibold truncate"
               title={`4H EMA89 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Short active via S-Liq Z>2)`}
             >
-              {sym} &lt; 4H E89 · SHORT ACTIVE
+              {sym} &lt; 4H E89 · {allowlistOnly && !isZ2AllowlistedPair(sym, "short") ? "SHORT BLOCKED (LONG-ONLY ALLOW)" : "SHORT ACTIVE"}
             </span>
           ) : (
-            <span className="text-[#64789c] truncate">All 112 Assets · 4H E89 L+S Active</span>
+            <span className="text-[#64789c] truncate">
+              {allowlistOnly ? `Curated ${Z2_ALLOWLIST_SYMS.length} Allowlist · 4H E89` : "All 112 Assets · 4H E89 L+S Active"}
+            </span>
           )}
           {activeEligible && typeof activeFrBps === "number" && Number.isFinite(activeFrBps) && (
             <span
@@ -942,10 +971,10 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         {showRules && (
           <div className="trade-rule">
             <p>
-              <b>ALL 112 ASSETS · 4H E89 TREND-ALIGNED:</b> Price &gt; 4H E89 arms Longs on 30m L-Liq W288 Z&gt;2 (close &gt; High; SL Lo - {SL_ATR_MULT.toFixed(2)} ATR). Price &lt; 4H E89 arms Shorts on 30m S-Liq W288 Z&gt;2 (close &lt; Low; SL Hi + {SL_ATR_MULT.toFixed(2)} ATR). TP {TP_R_MULTIPLE.toFixed(1)}R.
+              <b>CURATED 36-PAIR ALLOWLIST · 4H E89 TREND-ALIGNED:</b> Active by default on 21 Crypto Shorts, 5 Metals Shorts (XAG/XAU/XPD/XPT/COPPER), 6 Eq/Idx Shorts (NVDA/COIN/PLTR/CRCL/SNDK/QQQ), and 4 Dual-Panel Proven Crypto Longs (ZEC/UNI/XMR/NEAR). Excludes FX, Equity/Index/Commodity Longs &amp; 44 KILL cells.
             </p>
             <p>
-              <b>CLUSTER &amp; UNIVERSE:</b> Covers Crypto (incl. PAXG), Forex G10, Commodities, Indices/ETFs &amp; Equities. Top 3 signals per 30m bar share $6 risk ($6 / $3 / $2; rank &gt;3 CAPPED).
+              <b>BRACKET &amp; CLUSTER CAP:</b> SL = Latest Z&gt;2 candle extreme +- {SL_ATR_MULT.toFixed(2)} ATR; TP = {TP_R_MULTIPLE.toFixed(1)}R. Top 3 signals per 30m bar share $6 risk ($6 / $3 / $2; rank &gt;3 CAPPED).
             </p>
           </div>
         )}

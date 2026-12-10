@@ -17,7 +17,14 @@ import {
 import { liveLadderMap, liveLadderStats, maybeFetchVisibleFootprint, registerChartHooks } from "../services/wsManager";
 import { bosConfirmedAt, displayedBosPlan } from "../utils/bosPlan";
 import { computeSeparateLiqZScoresWithMode } from "../utils/liqZScore";
-import { SL_ATR_MULT, TP_R_MULTIPLE, Z2_SETUP_TYPE } from "../utils/liquidationSpikeSignal";
+import {
+  isZ2AllowlistedPair,
+  isZ2AllowlistedSym,
+  SL_ATR_MULT,
+  TP_R_MULTIPLE,
+  Z2_ALLOWLIST_ENABLED,
+  Z2_SETUP_TYPE,
+} from "../utils/liquidationSpikeSignal";
 
 import * as chartLibrary from "lightweight-charts";
 
@@ -1516,7 +1523,7 @@ export function mountLegendCharts(
                 ctx.clip();
 
                 // 1. Active / Selected 30m Liq Z > 2 Projection Box (Entry / SL +-1.25 ATR / TP 3.0R)
-                const isF3Sym = isZ2EligibleCryptoSym(s.sym);
+                const isF3Sym = Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(s.sym) : isZ2EligibleCryptoSym(s.sym);
                 const regSym = s.tradeSpikeRegime?.[s.sym];
                 const chartLivePx = Number(s.livePrice ?? d.candles[d.candles.length - 1]?.close ?? 0);
                 const chartAllowedSide = isF3Sym && regSym?.ema233 > 0 && chartLivePx > 0
@@ -2106,23 +2113,26 @@ export function mountLegendCharts(
     }
 
     // 30m Liq Z > 2 Entry/SL/TP Price Lines (Long > 4H E89 & Short < 4H E89)
-    if (isZ2EligibleCryptoSym(s.sym) && s.showSignals && s.tf === "30m" && s.replayBarIdx < 0) {
+    const isF3LineSym = Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(s.sym) : isZ2EligibleCryptoSym(s.sym);
+    if (isF3LineSym && s.showSignals && s.tf === "30m" && s.replayBarIdx < 0) {
       const regSym = s.tradeSpikeRegime?.[s.sym];
       const livePx = Number(s.livePrice ?? d.candles[d.candles.length - 1]?.close ?? 0);
-      const allowedSide = regSym?.ema233 > 0 && livePx > 0
+      const rawSide = regSym?.ema233 > 0 && livePx > 0
         ? (livePx < regSym.ema233 ? "short" : livePx > regSym.ema233 ? "long" : null)
         : null;
-      const runningSig = s.tradeSpikeSignals.find((r) => r.sym === s.sym && (r.side === "short" || r.side === "long") && r.tradeStatus === "RUNNING");
+      const allowedSide = rawSide && (!Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(s.sym, rawSide)) ? rawSide : null;
+      const sideAllowed = (sd: string) => (sd === "short" || sd === "long") && (!Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(s.sym, sd));
+      const runningSig = s.tradeSpikeSignals.find((r) => r.sym === s.sym && sideAllowed(r.side) && r.tradeStatus === "RUNNING");
       const selSig = s.selectedTradeSpikeId
-        ? s.tradeSpikeSignals.find((r) => r.id === s.selectedTradeSpikeId && r.sym === s.sym && (r.side === "short" || r.side === "long"))
+        ? s.tradeSpikeSignals.find((r) => r.id === s.selectedTradeSpikeId && r.sym === s.sym && sideAllowed(r.side))
         : null;
-      const selWatchLive = s.selectedTradeWatch && s.selectedTradeWatch.sym === s.sym && (!allowedSide || s.selectedTradeWatch.side === allowedSide)
+      const selWatchLive = s.selectedTradeWatch && s.selectedTradeWatch.sym === s.sym && sideAllowed(s.selectedTradeWatch.side) && (!allowedSide || s.selectedTradeWatch.side === allowedSide)
         ? s.tradeSpikeWatches.find((rw) =>
             rw.sym === s.sym &&
             rw.side === s.selectedTradeWatch!.side &&
             rw.spikeAt === s.selectedTradeWatch!.spikeAt)
         : null;
-      const activeWatch = selWatchLive ?? s.tradeSpikeWatches.find((rw) => rw.sym === s.sym && (!allowedSide || rw.side === allowedSide));
+      const activeWatch = selWatchLive ?? s.tradeSpikeWatches.find((rw) => rw.sym === s.sym && sideAllowed(rw.side) && (!allowedSide || rw.side === allowedSide));
       const drawSig = selSig ?? (activeWatch ? null : runningSig);
       if (drawSig) {
         const isLongSig = drawSig.side === "long";
