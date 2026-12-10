@@ -15,6 +15,7 @@ with zero dependency on CoinGlass APIs. Supports:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import json
 import math
 import os
@@ -39,6 +40,109 @@ _HTTP_SEM = threading.Semaphore(16)
 _FAPI_SEM = threading.Semaphore(6)
 _ORIG_ENG_URLOPEN = urllib.request.urlopen
 _ENG_HTTP_TLS = threading.local()
+
+_PINNED_FAPI_KLINES_MAX_KEYS = 256
+_PINNED_FAPI_KLINES_MAX_BARS = 3200
+_PINNED_FAPI_KLINES: Dict[Tuple[str, str], Dict[int, Dict[str, float]]] = {}
+_LAST_KLINE_FETCH_TLS = threading.local()
+
+
+def _set_last_kline_fetch_meta(venue: str, fallback: bool = False, pinned_bars: int = 0) -> None:
+    _LAST_KLINE_FETCH_TLS.info = {
+        "venue": str(venue),
+        "fallback": bool(fallback),
+        "pinnedBars": int(pinned_bars),
+    }
+
+
+def clear_last_kline_fetch_meta() -> None:
+    _LAST_KLINE_FETCH_TLS.info = None
+
+
+def get_last_kline_fetch_meta() -> Dict[str, Any]:
+    info = getattr(_LAST_KLINE_FETCH_TLS, "info", None)
+    return dict(info) if isinstance(info, dict) else {"venue": "unknown", "fallback": False, "pinnedBars": 0}
+
+
+def _pin_fapi_klines(
+    bsym: str,
+    interval: str,
+    rows: List[Dict[str, float]],
+    *,
+    now_s: Optional[int] = None,
+) -> None:
+    """Persist immutable closed Binance Futures bars in memory so transient failovers cannot overwrite them."""
+    bar_min = TF_MINUTES.get(interval)
+    if not bar_min or not rows:
+        return
+    bar_sec = bar_min * 60
+    cutoff = (int(time.time()) if now_s is None else int(now_s)) - bar_sec
+    closed = [
+        dict(r)
+        for r in rows
+        if int(r.get("ts") or 0) <= cutoff and float(r.get("c") or 0.0) > 0.0
+    ]
+    if not closed:
+        return
+    key = (bsym, interval)
+    with _HTTP_LOCK:
+        bucket = _PINNED_FAPI_KLINES.get(key)
+        if bucket is None:
+            if len(_PINNED_FAPI_KLINES) >= _PINNED_FAPI_KLINES_MAX_KEYS:
+                oldest_key = next(iter(_PINNED_FAPI_KLINES))
+                _PINNED_FAPI_KLINES.pop(oldest_key, None)
+            bucket = {}
+            _PINNED_FAPI_KLINES[key] = bucket
+        for r in closed:
+            bucket[int(r["ts"])] = r
+        if len(bucket) > _PINNED_FAPI_KLINES_MAX_BARS:
+            drop_ts = sorted(bucket.keys())[: len(bucket) - _PINNED_FAPI_KLINES_MAX_BARS]
+            for ts_old in drop_ts:
+                bucket.pop(ts_old, None)
+
+
+def _get_pinned_fapi_klines(
+    bsym: str,
+    interval: str,
+    *,
+    start_sec: Optional[int] = None,
+    end_sec: Optional[int] = None,
+) -> List[Dict[str, float]]:
+    """Return pinned closed Binance Futures bars ordered by ascending timestamp."""
+    key = (bsym, interval)
+    with _HTTP_LOCK:
+        bucket = _PINNED_FAPI_KLINES.get(key)
+        if not bucket:
+            return []
+        keys = sorted(bucket.keys())
+        if start_sec is not None:
+            keys = [k for k in keys if k >= start_sec]
+        if end_sec is not None:
+            keys = [k for k in keys if k <= end_sec]
+        return [dict(bucket[k]) for k in keys]
+
+
+def _contiguous_pinned_tail_sec(
+    pinned: List[Dict[str, float]],
+    bar_sec: int,
+    anchor_sec: int,
+) -> Optional[int]:
+    """Advance anchor_sec across contiguous pinned bars (tolerating <=1 missing bar only if strict step matches)."""
+    if not pinned or bar_sec <= 0:
+        return None
+    ts_list = [int(r["ts"]) for r in pinned]
+    # Locate the first pinned bar that connects seamlessly at or right before anchor_sec.
+    idx = 0
+    while idx < len(ts_list) and ts_list[idx] + bar_sec < anchor_sec:
+        idx += 1
+    if idx >= len(ts_list) or ts_list[idx] > anchor_sec + bar_sec:
+        return None
+    cur = ts_list[idx]
+    for nxt in ts_list[idx + 1 :]:
+        if nxt - cur != bar_sec:
+            break
+        cur = nxt
+    return cur
 
 
 def _eng_get_session():
@@ -168,12 +272,13 @@ def _record_transport_failure(url: str) -> None:
         return
     now = time.time()
     with _HTTP_LOCK:
-        stale_h = [h for h, ts_h in _OUTBOUND_FAILED_HOSTS.items() if (now - ts_h) > 15.0]
+        stale_h = [h for h, ts_h in _OUTBOUND_FAILED_HOSTS.items() if (now - ts_h) > 10.0]
         for h in stale_h:
             _OUTBOUND_FAILED_HOSTS.pop(h, None)
         _OUTBOUND_FAILED_HOSTS[host] = now
-        if len(_OUTBOUND_FAILED_HOSTS) >= 3:
-            _OUTBOUND_FIREWALLED_UNTIL = max(_OUTBOUND_FIREWALLED_UNTIL, now + 45.0)
+        if len(_OUTBOUND_FAILED_HOSTS) >= 4:
+            # Brief 8s backoff lets transient WARP/Wi-Fi flaps recover automatically without a 45s blackout.
+            _OUTBOUND_FIREWALLED_UNTIL = max(_OUTBOUND_FIREWALLED_UNTIL, now + 8.0)
 
 
 def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
@@ -194,7 +299,7 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
     if "://www.okx.com/" in url:
         urls_to_try.append(url.replace("://www.okx.com/", "://aws.okx.com/", 1))
     sem = _FAPI_SEM if "fapi.binance.com" in url else _HTTP_SEM
-    eff_timeout = min(timeout, 4.0) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout
+    eff_timeout = min(timeout, 3.8) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout
     for candidate_url in urls_to_try:
         max_attempts = 2 if urllib.request.urlopen is _ORIG_ENG_URLOPEN else (3 if len(urls_to_try) > 1 else 4)
         for attempt in range(max_attempts):
@@ -239,15 +344,16 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
                         else:
                             _FAPI_BACKOFF_UNTIL = max(_FAPI_BACKOFF_UNTIL, until)
                     raise
-                if err.code in (503, 502) and attempt < 2:
-                    delay = 0.7 * (2 ** attempt)
-                    time.sleep(min(delay, 3.0))
+                if err.code in (503, 502) and attempt < 1:
+                    delay = 0.35 * (2 ** attempt)
+                    time.sleep(min(delay, 1.0))
                     continue
                 break
             except Exception as err:
                 _record_transport_failure(candidate_url)
                 last_err = err
-                if attempt < (max_attempts - 1) and is_outbound_exchange_reachable():
+                # Fail fast on live connection/TLS timeouts so UI requests never exceed timeout budgets.
+                if urllib.request.urlopen is not _ORIG_ENG_URLOPEN and attempt < (max_attempts - 1) and is_outbound_exchange_reachable():
                     time.sleep(0.25 * (attempt + 1))
                     continue
                 break
@@ -450,6 +556,34 @@ def _fetch_hl_klines_fallback(
     return out
 
 
+def _resample_kline_rows(rows: List[Dict[str, float]], bucket_s: int) -> List[Dict[str, float]]:
+    if not rows or bucket_s <= 0:
+        return rows
+    buckets: Dict[int, Dict[str, float]] = {}
+    for row in sorted(rows, key=lambda r: int(r["ts"])):
+        bts = int(row["ts"]) - (int(row["ts"]) % bucket_s)
+        cur = buckets.get(bts)
+        if cur is None:
+            buckets[bts] = {
+                "ts": bts,
+                "o": float(row["o"]),
+                "h": float(row["h"]),
+                "l": float(row["l"]),
+                "c": float(row["c"]),
+                "vol_base": float(row.get("vol_base") or 0.0),
+                "qvol": float(row.get("qvol") or 0.0),
+                "taker_buy_qvol": float(row.get("taker_buy_qvol") or 0.0),
+            }
+        else:
+            cur["h"] = max(cur["h"], float(row["h"]))
+            cur["l"] = min(cur["l"], float(row["l"]))
+            cur["c"] = float(row["c"])
+            cur["vol_base"] += float(row.get("vol_base") or 0.0)
+            cur["qvol"] += float(row.get("qvol") or 0.0)
+            cur["taker_buy_qvol"] += float(row.get("taker_buy_qvol") or 0.0)
+    return [buckets[k] for k in sorted(buckets.keys())]
+
+
 def fetch_binance_klines(
     symbol: str,
     interval: str,
@@ -464,12 +598,14 @@ def fetch_binance_klines(
     out: List[Dict[str, float]] = []
 
     if base_u in _NON_BINANCE_PERP_BASES:
+        kline_venue = "non_binance"
         if (
             base_u not in _INDEX_CFD_ONLY_BASES
             and _http_get_json.__module__ == __name__
             and is_outbound_exchange_reachable()
             and not _is_fapi_geo_blocked()
         ):
+            kline_venue = "binance_fapi"
             cur_start_nb, cur_end_nb = orig_start, orig_end
             rem_nb = limit
             while rem_nb > 0:
@@ -517,6 +653,8 @@ def fetch_binance_klines(
         if not out and base_u not in _YAHOO_ONLY_ETFS:
             try:
                 out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
+                if out:
+                    kline_venue = "hyperliquid"
             except Exception:
                 out = []
         if not out and base_u in _YAHOO_FALLBACK_TICKERS and _http_get_json.__module__ == __name__:
@@ -524,7 +662,7 @@ def fetch_binance_klines(
                 from liquidation_terminal.server.inhouse_fx_engine import fetch_yahoo_series
                 yh_iv = interval if interval in ("5m", "15m", "30m", "1h", "1d") else "1h"
                 bar_m = TF_MINUTES.get(interval, 15)
-                yh_rng = "60d" if bar_m >= 60 else ("30d" if bar_m >= 15 else "5d")
+                yh_rng = "180d" if bar_m >= 240 else ("60d" if bar_m >= 60 else ("30d" if bar_m >= 15 else "5d"))
                 yh_rows = fetch_yahoo_series(base_u, interval=yh_iv, rng=yh_rng)
                 for r in yh_rows:
                     c_px = float(r["c"])
@@ -542,21 +680,55 @@ def fetch_binance_klines(
                         "qvol": qv,
                         "taker_buy_qvol": qv * tb_sh,
                     })
+                if yh_iv == "1h" and bar_m > 60:
+                    out = _resample_kline_rows(out, bar_m * 60)
+                if out:
+                    kline_venue = "yahoo"
             except Exception:
                 out = []
         if not out and base_u not in _YAHOO_FALLBACK_TICKERS:
             try:
                 out = _fetch_okx_klines_fallback(bsym, interval, limit, start_ms=orig_start, end_ms=orig_end)
+                if out:
+                    kline_venue = "okx"
             except Exception:
                 out = []
         if not out and _http_get_json.__module__ == __name__:
             from liquidation_terminal.server.client_bridge_cache import get_bridge_klines
             out = get_bridge_klines(base_u, interval)
+            if out:
+                kline_venue = "client_bridge"
         if not out:
             raise RuntimeError(f"No live kline venue available for {symbol}")
+        _set_last_kline_fetch_meta(kline_venue, fallback=False)
     else:
+        bar_min_k = TF_MINUTES.get(interval, 15)
+        bar_sec_k = bar_min_k * 60
+        orig_start_sec = (orig_start // 1000) if orig_start is not None else None
+        orig_end_sec = (orig_end // 1000) if orig_end is not None else None
+        pinned_rows = _get_pinned_fapi_klines(bsym, interval, start_sec=orig_start_sec, end_sec=orig_end_sec)
+
         cur_start, cur_end = start_ms, end_ms
         rem = limit
+        # When closed Binance Futures history is contiguously pinned in memory, request only the trailing tail
+        # from fapi.binance.com so frequent multi-symbol polls stay well within weight limits.
+        if (
+            not _is_fapi_geo_blocked()
+            and _http_get_json.__module__ == __name__
+            and cur_end is None
+            and limit > 30
+            and len(pinned_rows) >= 2
+        ):
+            now_s_k = int(time.time())
+            p_tail_ts: Optional[int] = None
+            if orig_start_sec is not None:
+                p_tail_ts = _contiguous_pinned_tail_sec(pinned_rows, bar_sec_k, orig_start_sec)
+            elif len(pinned_rows) >= limit and pinned_rows[-1]["ts"] >= now_s_k - 4 * bar_sec_k:
+                p_tail_ts = _contiguous_pinned_tail_sec(pinned_rows, bar_sec_k, int(pinned_rows[-limit]["ts"]))
+            if p_tail_ts is not None:
+                cur_start = max((orig_start_sec or 0), p_tail_ts - bar_sec_k) * 1000
+                rem = max(4, min(limit, int(math.ceil(max(0, now_s_k - (cur_start // 1000)) / max(1, bar_sec_k))) + 4))
+
         use_vision = _is_fapi_geo_blocked()
         primary_err: Optional[Exception] = None
         while rem > 0:
@@ -573,17 +745,13 @@ def fetch_binance_klines(
             try:
                 rows = _http_get_json(q)
             except urllib.error.HTTPError as herr:
-                if not use_vision and herr.code in (400, 403, 418, 429, 451):
-                    if herr.code in (451, 403):
-                        _mark_fapi_geo_blocked()
+                if not use_vision and herr.code in (451, 403):
+                    _mark_fapi_geo_blocked()
                     use_vision = True
                     continue
                 primary_err = herr
                 break
             except Exception as exc:
-                if not use_vision:
-                    use_vision = True
-                    continue
                 primary_err = exc
                 break
             if not rows:
@@ -614,23 +782,86 @@ def fetch_binance_klines(
             else:
                 cur_start = int(rows[-1][0]) + 1
 
+        kline_venue = "binance_vision" if (use_vision and out) else "binance_fapi"
+        used_fallback = bool(use_vision and out)
+        if out and not use_vision:
+            _pin_fapi_klines(bsym, interval, out)
+            if pinned_rows:
+                # Re-combine pinned closed Binance bars with newly fetched tail bars
+                merged_fapi = {c["ts"]: c for c in pinned_rows}
+                for c in out:
+                    merged_fapi[c["ts"]] = c
+                out = [merged_fapi[k] for k in sorted(merged_fapi.keys())]
+
+        # Prefer real perpetual futures fallbacks (OKX / Hyperliquid) before Spot Vision so volume matches perp liquidation models.
         if not out:
             try:
                 out = _fetch_okx_klines_fallback(bsym, interval, limit, start_ms=orig_start, end_ms=orig_end)
+                if out:
+                    kline_venue = "okx_fallback"
+                    used_fallback = True
             except Exception:
                 out = []
         if not out and _http_get_json.__module__ == __name__:
             try:
                 out = _fetch_hl_klines_fallback(base_u, interval, limit, start_ms=orig_start, end_ms=orig_end)
+                if out:
+                    kline_venue = "hl_fallback"
+                    used_fallback = True
+            except Exception:
+                out = []
+        if not out and not use_vision:
+            try:
+                vsym = _binance_vision_symbol(bsym)
+                vq = f"https://data-api.binance.vision/api/v3/klines?symbol={vsym}&interval={interval}&limit={min(1000, limit)}"
+                if orig_start is not None and orig_end is None:
+                    vq += f"&startTime={orig_start}"
+                if orig_end is not None:
+                    vq += f"&endTime={orig_end}"
+                vrows = _http_get_json(vq) or []
+                vscale = 0.001 if (bsym.startswith("1000") and not vsym.startswith("1000")) else 1.0
+                vinv = 1.0 / vscale
+                out = [
+                    {
+                        "ts": int(r[0]) // 1000,
+                        "o": float(r[1]) * vinv,
+                        "h": float(r[2]) * vinv,
+                        "l": float(r[3]) * vinv,
+                        "c": float(r[4]) * vinv,
+                        "vol_base": float(r[5]) * vscale,
+                        "qvol": float(r[7]),
+                        "taker_buy_qvol": float(r[10]),
+                    }
+                    for r in vrows
+                ]
+                if out:
+                    kline_venue = "vision_fallback"
+                    used_fallback = True
             except Exception:
                 out = []
         if not out and _http_get_json.__module__ == __name__:
             from liquidation_terminal.server.client_bridge_cache import get_bridge_klines
             out = get_bridge_klines(base_u, interval)
+            if out:
+                kline_venue = "bridge_fallback"
+                used_fallback = True
         if not out:
             if primary_err is not None:
                 raise primary_err
             return []
+
+        # Never let fallback venues overwrite closed Binance Futures bars that were already pinned.
+        if used_fallback and pinned_rows:
+            merged_fb = {c["ts"]: c for c in out}
+            for pc in pinned_rows:
+                merged_fb[pc["ts"]] = pc
+            out = [merged_fb[k] for k in sorted(merged_fb.keys())]
+
+        _set_last_kline_fetch_meta(
+            kline_venue,
+            fallback=(used_fallback and not _is_fapi_geo_blocked()),
+            pinned_bars=len(pinned_rows),
+        )
 
     by_ts = {c["ts"]: c for c in out}
     keys = sorted(by_ts.keys())
@@ -1163,14 +1394,32 @@ def load_hybrid_klines_and_oi(
     except Exception:
         pass
 
-    # 2. Stitch live Binance REST klines from parquet end (graceful fallback on 418/429 backoff if parquet loaded)
-    rest_k_start_ms = ((pq_k_max_sec - bar_sec) * 1000) if pq_k_max_sec else start_ms
+    base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
+
+    # 1b. Seed any closed Binance Futures bars already pinned in memory so transient 429s keep historical integrity.
+    pinned_prefix_max: Optional[int] = None
+    if base_u not in _NON_BINANCE_PERP_BASES:
+        pinned_hist = _get_pinned_fapi_klines(bsym, tf_k, start_sec=start_sec, end_sec=end_sec)
+        if pinned_hist:
+            for pc in pinned_hist:
+                by_ts[int(pc["ts"])] = pc
+            anchor_sec = pq_k_max_sec if pq_k_max_sec is not None else start_sec
+            pinned_prefix_max = _contiguous_pinned_tail_sec(pinned_hist, bar_sec, anchor_sec)
+
+    # 2. Stitch live Binance REST klines from parquet/pinned end (graceful fallback on 418/429 backoff if cached)
+    effective_max_sec = pinned_prefix_max or pq_k_max_sec
+    rest_k_start_ms = ((effective_max_sec - bar_sec) * 1000) if effective_max_sec else start_ms
     rest_k_start_ms = max(start_ms, rest_k_start_ms)
+    # Snap startTime down to a bar boundary so concurrent endpoint callers share _HTTP_CACHE entries cleanly.
+    rest_k_start_ms = (rest_k_start_ms // bar_ms) * bar_ms
     need_rest_bars = max(60, min(bars + 5, int(math.ceil((end_ms - rest_k_start_ms) / bar_ms)) + 16))
     live_k_failed = False
     live_k_err: Optional[str] = None
+    clear_last_kline_fetch_meta()
+    k_meta: Dict[str, Any] = {"venue": "binance_fapi", "fallback": False, "pinnedBars": 0}
     try:
         kl_rest = fetch_binance_klines(sym, tf_k, need_rest_bars, start_ms=rest_k_start_ms, end_ms=end_ms)
+        k_meta = get_last_kline_fetch_meta()
         for c in kl_rest:
             by_ts[int(c["ts"])] = c
     except Exception as exc:
@@ -1178,8 +1427,6 @@ def load_hybrid_klines_and_oi(
             raise
         live_k_failed = True
         live_k_err = str(exc)
-
-    base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
     candles = [by_ts[k] for k in sorted(by_ts.keys()) if k >= start_sec][-bars:]
     if (len(candles) < min(bars, 64) and base_u in _YAHOO_FALLBACK_TICKERS and by_ts) or (not candles and by_ts):
         candles = [by_ts[k] for k in sorted(by_ts.keys())][-bars:]
@@ -1206,16 +1453,21 @@ def load_hybrid_klines_and_oi(
         last_ts = int(candles[-1]["ts"])
         oi_map[last_ts + bar_sec] = float(live_stats["liveOiCoin"])
 
-    src_k = (
-        "parquet-fallback-stale"
-        if (used_pq_k and live_k_failed)
-        else ("parquet+live-binance-rest" if used_pq_k else "live-binance-rest")
-    )
+    kline_fallback = bool(k_meta.get("fallback"))
+    kline_venue = str(k_meta.get("venue") or "binance_fapi")
+    if used_pq_k and live_k_failed:
+        src_k = "parquet-fallback-stale"
+    elif kline_fallback:
+        src_k = f"parquet+{kline_venue}" if used_pq_k else kline_venue
+    else:
+        src_k = "parquet+live-binance-rest" if used_pq_k else "live-binance-rest"
     src_oi = "parquet+live-binance-rest" if used_pq_oi else ("live-binance-rest-30d" if bars * bar_min <= 43200 else "live-binance-rest-30d-only")
     span_end_ts = int(candles[-1]["ts"]) if candles else end_sec
     stale_age_sec = round(max(0.0, float(end_sec - (span_end_ts + bar_sec))), 1) if live_k_failed else 0.0
     meta: Dict[str, Any] = {
         "klineSource": src_k,
+        "klineVenue": kline_venue,
+        "klineFallback": kline_fallback,
         "oiSource": src_oi,
         "usedParquet": bool(used_pq_k or used_pq_oi),
         "liveFetchFailed": live_k_failed,
@@ -1730,7 +1982,7 @@ def _lookup_orderflow_liq_overlay(
     tf_duck_map = {"5m": "m5", "15m": "m15", "1h": "h1", "4h": "h4", "1d": "d1"}
     tf_duck = tf_duck_map.get(tf_k)
     ts_list = [int(c["ts"]) for c in kl]
-    ov_key = (sym_clean, tf_k, n, ts_list[0], ts_list[-1], bool(oi_map))
+    ov_key = (sym_clean, tf_k, n, ts_list[0], ts_list[-1], bool(oi_map), str(PKG_ROOT))
     if Path(HIST_FOOTPRINT_DIR) == (PKG_ROOT.parent / "historical_data" / "binance_footprint"):
         with _OF_OVERLAY_LOCK:
             hit_ov = _OF_OVERLAY_CACHE.get(ov_key)
@@ -1745,12 +1997,14 @@ def _lookup_orderflow_liq_overlay(
             import duckdb  # type: ignore
 
             con = duckdb.connect(str(duck_path), read_only=True)
-            rows = con.execute(
-                "SELECT ts, real_long_liq_usd, real_short_liq_usd, synth_algo_l, synth_algo_s "
-                "FROM orderflow_liq_bars WHERE symbol = ? AND tf = ? AND ts BETWEEN ? AND ?",
-                [sym_clean, tf_duck, min(ts_list), max(ts_list)],
-            ).fetchall()
-            con.close()
+            try:
+                rows = con.execute(
+                    "SELECT ts, real_long_liq_usd, real_short_liq_usd, synth_algo_l, synth_algo_s "
+                    "FROM orderflow_liq_bars WHERE symbol = ? AND tf = ? AND ts BETWEEN ? AND ?",
+                    [sym_clean, tf_duck, min(ts_list), max(ts_list)],
+                ).fetchall()
+            finally:
+                con.close()
             for ts_v, rl, rs, al, as_ in rows:
                 idx = ts_to_idx.get(int(ts_v))
                 if idx is None:
@@ -1760,6 +2014,58 @@ def _lookup_orderflow_liq_overlay(
                     out_s[idx] = max(0.0, float(rs))
                     src_l[idx] = "legend"
                 elif al is not None and as_ is not None and math.isfinite(float(al)) and math.isfinite(float(as_)):
+                    out_l[idx] = max(0.0, float(al))
+                    out_s[idx] = max(0.0, float(as_))
+                    src_l[idx] = "synth_mv"
+        except Exception:
+            pass
+    elif tf_k == "30m" and duck_path.exists():
+        try:
+            import duckdb  # type: ignore
+
+            con = duckdb.connect(str(duck_path), read_only=True)
+            try:
+                rows = con.execute(
+                    """
+                    SELECT
+                        CAST(FLOOR(ts / 1800) * 1800 AS BIGINT) AS bts,
+                        SUM(real_long_liq_usd) AS rl_sum,
+                        SUM(real_short_liq_usd) AS rs_sum,
+                        SUM(synth_algo_l) AS al_sum,
+                        SUM(synth_algo_s) AS as_sum,
+                        SUM(CASE WHEN real_long_liq_usd IS NOT NULL AND real_short_liq_usd IS NOT NULL THEN 1 ELSE 0 END) AS real_cnt,
+                        SUM(CASE WHEN synth_algo_l IS NOT NULL AND synth_algo_s IS NOT NULL THEN 1 ELSE 0 END) AS algo_cnt,
+                        COUNT(*) AS bar_cnt
+                    FROM orderflow_liq_bars
+                    WHERE symbol = ? AND tf = 'm15' AND ts BETWEEN ? AND ?
+                    GROUP BY 1
+                    HAVING COUNT(*) = 2
+                    """,
+                    [sym_clean, min(ts_list), max(ts_list) + 900],
+                ).fetchall()
+            finally:
+                con.close()
+            for bts_v, rl, rs, al, as_, real_cnt, algo_cnt, bar_cnt in rows:
+                idx = ts_to_idx.get(int(bts_v))
+                if idx is None or int(bar_cnt or 0) != 2:
+                    continue
+                if (
+                    int(real_cnt or 0) == 2
+                    and rl is not None
+                    and rs is not None
+                    and math.isfinite(float(rl))
+                    and math.isfinite(float(rs))
+                ):
+                    out_l[idx] = max(0.0, float(rl))
+                    out_s[idx] = max(0.0, float(rs))
+                    src_l[idx] = "legend"
+                elif (
+                    int(algo_cnt or 0) == 2
+                    and al is not None
+                    and as_ is not None
+                    and math.isfinite(float(al))
+                    and math.isfinite(float(as_))
+                ):
                     out_l[idx] = max(0.0, float(al))
                     out_s[idx] = max(0.0, float(as_))
                     src_l[idx] = "synth_mv"
@@ -3344,6 +3650,100 @@ def _enrich_orderflow_features(kl: List[Dict[str, Any]]) -> Tuple[List[Optional[
     return clv, atr, vwz, zero_top, zero_bot
 
 
+_TRADFI_FUNDING_SKIP_BASES = {
+    "XAU", "XAG", "XPT", "XPD", "CL", "USO", "WTI", "UKO", "BZ", "BRENT",
+    "NATGAS", "NG", "COPPER", "HG", "GOLD", "SILVER", "PLATINUM", "PALLADIUM",
+    "SPX500", "SP500", "NDX100", "XYZ100", "JP225",
+    "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
+    "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
+    "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
+    "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
+    "JPM", "GS", "XOM", "SNDK", "CRCL", "CRWV", "NBIS", "SPCX", "OPENAI", "ANT",
+}
+
+
+def _load_causal_funding_series(
+    sym: str,
+    start_sec: int,
+    end_sec: int,
+) -> List[Tuple[int, float]]:
+    """Load sorted (settled_ts_sec, funding_rate) series for crypto perps; skip FX/TradFi."""
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+
+    sym_u = str(sym or "").upper().strip()
+    if not sym_u or is_fx_symbol(sym_u):
+        return []
+    base_u = sym_u[:-4] if sym_u.endswith("USDT") and len(sym_u) > 4 else sym_u
+    if base_u in _TRADFI_FUNDING_SKIP_BASES:
+        return []
+    bsym = _binance_symbol(base_u)
+
+    rest_map: Dict[int, float] = {}
+    if not (_http_get_json.__module__ == __name__ and _is_fapi_geo_blocked()):
+        try:
+            q = f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={bsym}&limit=100"
+            rows_f = _http_get_json(q, timeout=4.0, ttl_s=120.0)
+            if isinstance(rows_f, list):
+                for item in rows_f:
+                    if not isinstance(item, dict):
+                        continue
+                    ft_raw = item.get("fundingTime")
+                    fr_raw = item.get("fundingRate")
+                    if ft_raw is None or fr_raw is None:
+                        continue
+                    fts = int(ft_raw) // 1000
+                    fr_f = float(fr_raw)
+                    if fts > 0 and math.isfinite(fr_f):
+                        rest_map[fts] = fr_f
+        except urllib.error.HTTPError as herr:
+            if herr.code in (451, 403):
+                _mark_fapi_geo_blocked()
+        except Exception:
+            pass
+
+    duck_map: Dict[int, float] = {}
+    duck_path = PKG_ROOT.parent / "data" / "orderflow_liq.duckdb"
+    need_duck = duck_path.exists() and (not rest_map or int(start_sec) < min(rest_map))
+    if need_duck:
+        try:
+            import duckdb  # type: ignore
+
+            con = duckdb.connect(str(duck_path), read_only=True)
+            try:
+                upper_ts = (min(rest_map) - 1) if rest_map else int(end_sec)
+                lower_ts = int(start_sec) - 86400
+                if upper_ts >= lower_ts:
+                    for tf_q in ("m15", "h1"):
+                        drows = con.execute(
+                            "SELECT ts, fr_o FROM orderflow_liq_bars "
+                            "WHERE symbol = ? AND tf = ? AND ts BETWEEN ? AND ? AND fr_o IS NOT NULL "
+                            "ORDER BY ts ASC",
+                            [base_u, tf_q, lower_ts, upper_ts],
+                        ).fetchall()
+                        if drows:
+                            for ts_v, fr_v in drows:
+                                fr_f = float(fr_v)
+                                if math.isfinite(fr_f):
+                                    duck_map[int(ts_v)] = fr_f
+                            break
+            finally:
+                con.close()
+        except Exception:
+            duck_map.clear()
+
+    if duck_map:
+        max_duck = max(duck_map)
+        if rest_map:
+            if min(rest_map) > max_duck + 86400:
+                duck_map.clear()
+        elif max_duck < int(end_sec) - 86400:
+            duck_map.clear()
+
+    combined = dict(duck_map)
+    combined.update(rest_map)
+    return sorted(combined.items())
+
+
 def build_light_bos_candles(
     sym: str,
     tf: str = "15m",
@@ -3363,10 +3763,28 @@ def build_light_bos_candles(
         kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
     )
     clv_arr, atr_arr, vwz_arr, zero_top, zero_bot = _enrich_orderflow_features(kl)
+    fr_series: List[Tuple[int, float]] = []
+    if kl:
+        try:
+            fr_series = _load_causal_funding_series(
+                sym,
+                int(kl[0]["ts"]),
+                int(kl[-1]["ts"]) + bar_min * 60,
+            )
+        except Exception:
+            fr_series = []
+    fr_times = [p[0] for p in fr_series]
+
     rows: List[Dict[str, Any]] = []
     for i, c in enumerate(kl):
         l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
         s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
+        confirm_at = int(c["ts"]) + bar_min * 60
+        fr_val: Optional[float] = None
+        if fr_times:
+            pos = bisect_right(fr_times, confirm_at) - 1
+            if pos >= 0:
+                fr_val = round(float(fr_series[pos][1]), 8)
         rows.append(
             {
                 "time": c["ts"],
@@ -3381,6 +3799,7 @@ def build_light_bos_candles(
                 "synthLongLiqUsd": round(l_val, 1),
                 "synthShortLiqUsd": round(s_val, 1),
                 "liqSource": of_src[i],
+                "fr": fr_val,
                 # Order-flow confirmation features for the confluence-gated Trade
                 # Signals upgrade (validated OOS on the 4h footprint cache).
                 "clv": _round_opt(clv_arr[i]),
@@ -3397,6 +3816,8 @@ def build_light_bos_candles(
         "generatedAt": int(time.time()),
         "candles": rows,
         "liqDivergence": _compute_liq_divergence(kl, synth_wt, of_l, of_s),
+        "klineVenue": src_meta.get("klineVenue", "binance_fapi"),
+        "klineFallback": bool(src_meta.get("klineFallback", False)),
     }
     if src_meta.get("stale"):
         out_light["stale"] = True
@@ -3446,23 +3867,29 @@ def _compute_liq_divergence(
 def build_spike_feed_payload(
     sym: str,
     trend_candles: Optional[List[Dict[str, float]]] = None,
+    tf: str = "30m",
+    window: str = "14d",
 ) -> Dict[str, Any]:
-    """Build lightweight 15m liq + 1h HTF EMA89/233 close feed for background multi-market spike scanning."""
+    """Build lightweight 30m liq+ATR + 4h HTF EMA89 close feed for background multi-market spike scanning."""
     from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
 
     if is_fx_symbol(sym):
         raise ValueError(f"Spot FX symbol {sym} has no exchange liquidation feed")
-    light = build_light_bos_candles(sym, tf="15m", window="7d")
+    light = build_light_bos_candles(sym, tf=tf, window=window)
     trend_stale = False
     trend_reason: Optional[str] = None
+    trend_fallback = False
     if trend_candles is None:
+        clear_last_kline_fetch_meta()
         try:
-            kl1 = fetch_binance_klines(sym, "1h", 320)
+            kl4 = fetch_binance_klines(sym, "4h", 300)
+            trend_fallback = bool(get_last_kline_fetch_meta().get("fallback", False))
         except Exception:
-            kl1, _oi1, meta1 = load_hybrid_klines_and_oi(sym, "1h", "30d", include_live_stats=False)
-            if meta1.get("stale"):
+            kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
+            trend_fallback = bool(meta4.get("klineFallback", False))
+            if meta4.get("stale"):
                 trend_stale = True
-                trend_reason = meta1.get("reason")
+                trend_reason = meta4.get("reason")
         trend_candles = [
             {
                 "time": int(c["ts"]),
@@ -3472,7 +3899,7 @@ def build_spike_feed_payload(
                 "close": float(c["c"]),
                 "qvol": float(c.get("qvol") or 0.0),
             }
-            for c in kl1
+            for c in kl4
             if float(c.get("c") or 0.0) > 0.0
         ]
     out_spike: Dict[str, Any] = {
@@ -3482,6 +3909,8 @@ def build_spike_feed_payload(
         "generatedAt": light["generatedAt"],
         "candles": light["candles"],
         "trendCandles": trend_candles,
+        "klineVenue": light.get("klineVenue", "binance_fapi"),
+        "klineFallback": bool(light.get("klineFallback") or trend_fallback),
     }
     if light.get("stale") or trend_stale:
         out_spike["stale"] = True

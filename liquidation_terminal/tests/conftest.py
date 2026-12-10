@@ -33,11 +33,17 @@ def reset_fp_fetch_state() -> None:
 
 
 def reset_engine_transport_state() -> None:
-    """Reset the outbound transport breaker state in `inhouse_liq_engine`."""
+    """Reset the outbound transport breaker and pinned closed-bar caches in `inhouse_liq_engine`."""
     from liquidation_terminal.server import inhouse_liq_engine as eng
 
     eng._OUTBOUND_FAILED_HOSTS.clear()
     eng._OUTBOUND_FIREWALLED_UNTIL = 0.0
+    eng._PINNED_FAPI_KLINES.clear()
+    eng._HTTP_CACHE.clear()
+    eng._FAPI_BACKOFF_UNTIL = 0.0
+    eng._FAPI_DATA_BACKOFF_UNTIL = 0.0
+    eng._FAPI_GEO_BLOCKED_UNTIL = 0.0
+    eng.clear_last_kline_fetch_meta()
 
 
 def reset_all_module_state() -> None:

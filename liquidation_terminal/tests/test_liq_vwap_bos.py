@@ -350,3 +350,161 @@ def test_build_spike_feed_payload_emits_liq_source_and_rejects_fx(monkeypatch: p
     assert len(payload["trendCandles"]) == 250
     with pytest.raises(ValueError):
         eng.build_spike_feed_payload("EURUSD")
+
+
+def test_build_spike_feed_requests_4h_trend_and_resamples_hourly_buckets(monkeypatch) -> None:
+    import time
+    from liquidation_terminal.server import inhouse_liq_engine as eng
+
+    seen_calls: list[tuple[str, int]] = []
+    now_s = (int(time.time()) // 14400) * 14400
+    fake_4h = [{"ts": now_s - i * 14400, "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "qvol": 1e6} for i in range(300, 0, -1)]
+    monkeypatch.setattr(eng, "build_light_bos_candles", lambda sym, tf="30m", window="14d": {
+        "sym": "BTC", "barMinutes": 30, "generatedAt": now_s, "candles": [],
+    })
+
+    def _fake_klines(sym, iv, lim, **kw):
+        seen_calls.append((iv, lim))
+        return fake_4h[-lim:]
+
+    monkeypatch.setattr(eng, "fetch_binance_klines", _fake_klines)
+    payload = eng.build_spike_feed_payload("BTC")
+    assert seen_calls == [("4h", 300)]
+    assert len(payload["trendCandles"]) == 300
+    assert payload["trendCandles"][1]["time"] - payload["trendCandles"][0]["time"] == 14400
+
+    hourly = [
+        {"ts": 14400 * 10 + 3600 * h, "o": 10.0 + h, "h": 15.0 if h == 2 else 12.0, "l": 8.0 if h == 1 else 9.5, "c": 11.0 + h, "vol_base": 100.0, "qvol": 1000.0, "taker_buy_qvol": 500.0}
+        for h in range(4)
+    ]
+    res4 = eng._resample_kline_rows(hourly, 14400)
+    assert len(res4) == 1
+    assert res4[0]["ts"] == 14400 * 10
+    assert res4[0]["o"] == 10.0 and res4[0]["h"] == 15.0 and res4[0]["l"] == 8.0 and res4[0]["c"] == 14.0 and res4[0]["qvol"] == 4000.0
+
+
+def test_lookup_orderflow_liq_overlay_30m_duckdb_pairing(tmp_path, monkeypatch) -> None:
+    """Bug 1 fix: 30m overlay groups exact 2x m15 DuckDB bars into legend/synth_mv and keeps synth_of gated."""
+    import duckdb
+    from liquidation_terminal.server import inhouse_liq_engine as eng
+
+    pkg_root = tmp_path / "pkg"
+    pkg_root.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    duck_p = data_dir / "orderflow_liq.duckdb"
+    t0 = 1_796_040_000
+    assert t0 % 1800 == 0
+
+    con = duckdb.connect(str(duck_p))
+    try:
+        con.execute(
+            """
+            CREATE TABLE orderflow_liq_bars (
+                symbol VARCHAR, tf VARCHAR, ts BIGINT,
+                real_long_liq_usd DOUBLE, real_short_liq_usd DOUBLE,
+                synth_algo_l DOUBLE, synth_algo_s DOUBLE, fr_o DOUBLE
+            )
+            """
+        )
+        # Bucket 0 (t0): 2 m15 bars both with real_liq -> legend sum
+        con.execute("INSERT INTO orderflow_liq_bars VALUES ('BTC', 'm15', ?, 100.0, 200.0, 90.0, 180.0, 0.0001)", [t0])
+        con.execute("INSERT INTO orderflow_liq_bars VALUES ('BTC', 'm15', ?, 150.0, 50.0, 140.0, 40.0, 0.0001)", [t0 + 900])
+        # Bucket 1 (t0 + 1800): 2 m15 bars where one lacks real_liq, both have synth_algo -> synth_mv sum
+        con.execute("INSERT INTO orderflow_liq_bars VALUES ('BTC', 'm15', ?, 50.0, 50.0, 300.0, 400.0, 0.0001)", [t0 + 1800])
+        con.execute("INSERT INTO orderflow_liq_bars VALUES ('BTC', 'm15', ?, NULL, NULL, 200.0, 100.0, 0.0001)", [t0 + 2700])
+        # Bucket 2 (t0 + 3600): incomplete (only 1 m15 bar) -> NOT matched (falls back to synth_wt)
+        con.execute("INSERT INTO orderflow_liq_bars VALUES ('BTC', 'm15', ?, 999.0, 999.0, 999.0, 999.0, 0.0001)", [t0 + 3600])
+    finally:
+        con.close()
+
+    monkeypatch.setattr(eng, "PKG_ROOT", pkg_root)
+    kl = [
+        {"ts": t0, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "qvol": 1e6},
+        {"ts": t0 + 1800, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "qvol": 1e6},
+        {"ts": t0 + 3600, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "qvol": 1e6},
+    ]
+    out_l, out_s, out_src = eng._lookup_orderflow_liq_overlay("BTC", "30m", kl)
+    assert out_src == ["legend", "synth_mv", "synth_wt"]
+    assert out_l[0] == pytest.approx(250.0)
+    assert out_s[0] == pytest.approx(250.0)
+    assert out_l[1] == pytest.approx(500.0)
+    assert out_s[1] == pytest.approx(500.0)
+    assert out_l[2] is None and out_s[2] is None
+
+
+def test_build_light_bos_candles_causal_fr_and_fail_safe(tmp_path, monkeypatch) -> None:
+    """Verify causal fts <= confirm_at funding attachment, DuckDB fallback, offline fail-safe, and FX/TradFi skip."""
+    import duckdb
+    from liquidation_terminal.server import inhouse_liq_engine as eng
+
+    pkg_root = tmp_path / "pkg"
+    pkg_root.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    duck_p = data_dir / "orderflow_liq.duckdb"
+    t0 = 1_796_342_400
+    con = duckdb.connect(str(duck_p))
+    try:
+        con.execute(
+            """
+            CREATE TABLE orderflow_liq_bars (
+                symbol VARCHAR, tf VARCHAR, ts BIGINT,
+                real_long_liq_usd DOUBLE, real_short_liq_usd DOUBLE,
+                synth_algo_l DOUBLE, synth_algo_s DOUBLE, fr_o DOUBLE
+            )
+            """
+        )
+        # Historical fr_o for bar 1 (t0 + 1800) before REST funding window starts
+        con.execute("INSERT INTO orderflow_liq_bars VALUES ('BTC', 'm15', ?, NULL, NULL, 100.0, 100.0, 0.00004)", [t0 + 1800])
+    finally:
+        con.close()
+
+    monkeypatch.setattr(eng, "PKG_ROOT", pkg_root)
+    kl_bars = [
+        {"ts": t0 + i * 1800, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.2, "qvol": 1e6, "vol": 1e4, "taker_buy_qvol": 5e5}
+        for i in range(6)
+    ]
+    monkeypatch.setattr(eng, "load_hybrid_klines_and_oi", lambda sym, tf_k, win_k, **kw: (kl_bars, {}, {}))
+    monkeypatch.setattr(eng, "_lookup_orderflow_liq_overlay", lambda sym, tf_k, kl, oi_map=None: ([100.0] * len(kl), [100.0] * len(kl), ["synth_of"] * len(kl)))
+
+    seen_urls: list[tuple[str, float]] = []
+
+    def fake_http(url: str, **kw):
+        seen_urls.append((url, float(kw.get("ttl_s", 0.0))))
+        if "fundingRate" in url:
+            # Bar 2 confirm_at = t0 + 5400; Bar 3 confirm_at = t0 + 7200; Bar 4 confirm_at = t0 + 9000
+            return [
+                {"fundingTime": (t0 + 5400) * 1000, "fundingRate": "0.00012"},
+                {"fundingTime": (t0 + 9000) * 1000, "fundingRate": "-0.00003"},
+            ]
+        return []
+
+    monkeypatch.setattr(eng, "_http_get_json", fake_http)
+    res = eng.build_light_bos_candles("BTC", tf="30m", window="3d")
+    assert any("/fapi/v1/fundingRate?symbol=BTCUSDT&limit=100" in u and ttl == 120.0 for u, ttl in seen_urls)
+    frs = [c["fr"] for c in res["candles"]]
+    # Bar 0 (confirm_at=t0+1800): DuckDB fr_o at t0+1800 -> 0.00004
+    assert frs[0] == pytest.approx(0.00004)
+    # Bar 1 (confirm_at=t0+3600 < t0+5400): must NOT leak future t0+5400 REST rate -> keeps 0.00004
+    assert frs[1] == pytest.approx(0.00004)
+    # Bar 2 (confirm_at=t0+5400): exact REST match -> 0.00012
+    assert frs[2] == pytest.approx(0.00012)
+    # Bar 3 (confirm_at=t0+7200): carries forward 0.00012 (does NOT peek at t0+9000)
+    assert frs[3] == pytest.approx(0.00012)
+    # Bar 4 (confirm_at=t0+9000): updates to -0.00003
+    assert frs[4] == pytest.approx(-0.00003)
+
+    # FX and TradFi skip funding HTTP calls cleanly
+    seen_urls.clear()
+    assert eng._load_causal_funding_series("EURUSD", t0, t0 + 10800) == []
+    assert eng._load_causal_funding_series("XAU", t0, t0 + 10800) == []
+    assert eng._load_causal_funding_series("NVDA", t0, t0 + 10800) == []
+    assert seen_urls == []
+
+    # Offline funding failure must NEVER fail build_light_bos_candles and sets fr=None when no fresh DuckDB exists
+    duck_p.unlink()
+    monkeypatch.setattr(eng, "_http_get_json", lambda *a, **kw: (_ for _ in ()).throw(OSError("offline")))
+    res_fail = eng.build_light_bos_candles("ETH", tf="30m", window="3d")
+    assert res_fail["ok"] is True
+    assert all(c["fr"] is None for c in res_fail["candles"])

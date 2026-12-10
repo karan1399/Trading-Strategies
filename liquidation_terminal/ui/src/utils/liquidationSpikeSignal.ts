@@ -1,18 +1,43 @@
-export const SPIKE_BAR_SECONDS = 15 * 60;
-export const TREND_BAR_SECONDS = 60 * 60;
+export const SPIKE_BAR_SECONDS = 30 * 60;
+export const TREND_BAR_SECONDS = 4 * 60 * 60;
 export const SPIKE_LOOKBACK = 96;
-export const CONFIRMATION_BARS = 6;
+export const CONFIRMATION_BARS = 48;
 export const TREND_FAST_EMA_PERIOD = 89;
-export const TREND_EMA_PERIOD = 233;
+export const TREND_EMA_PERIOD = 89;
+export const TP_R_MULTIPLE = 3.0;
+export const SUDO_TP_R_MULTIPLE = 1.25;
+export const SL_ATR_MULT = 1.25;
+export const SHORT_ONLY_MODE = true;
+export const USE_FUNDING_GATE = false;
+export const MIN_FUNDING_RATE: number | null = null;
+export const LOG1P_SD_FLOOR = 0.15;
+export const Z2_SETUP_TYPE = "30M_LIQ_Z2_SH";
 
-// Confluence-gated entry (validated OOS on the 4h footprint cache: the raw
-// liquidation-spike trigger alone is net-negative after costs; requiring >=2
-// order-flow confirmations flips it to a statistically significant positive
-// edge). When the server omits confirmation features the scanner degrades
-// gracefully to the original spike-only behaviour.
-export const CONFLUENCE_MIN = 2;
-export const CLV_GATE = 0.3;        // |CLV| threshold for directional alignment
-export const VWZ_GATE = 1.0;        // |VWZ48| threshold for value/extension
+export const CONFLUENCE_MIN = 0;
+export const CLV_GATE = 0.3;
+export const VWZ_GATE = 1.0;
+
+const _FX_PAIR_RE = /^(EUR|GBP|JPY|AUD|CAD|CHF|NZD|USD){2}$/;
+const _FX_ALIASES: Record<string, string> = {
+  EUR: "EURUSD", GBP: "GBPUSD", JPY: "USDJPY", AUD: "AUDUSD", CAD: "USDCAD", CHF: "USDCHF", NZD: "NZDUSD",
+};
+const _Z2_EXCLUDED_TRADFI_SYMS = new Set([
+  "PAXG",
+  "XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER",
+  "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
+  "SPX500", "NDX100", "JP225", "UKO",
+  "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "INTC", "MU",
+  "SNDK", "ARM", "ASML", "ORCL", "PLTR", "NFLX", "CRWD", "SMCI", "DELL", "MSTR", "COIN", "HOOD",
+  "CRCL", "JPM", "GS", "XOM", "LLY", "BABA", "CRWV", "NBIS", "SPCX", "OPENAI", "ANT",
+]);
+
+function isZ2CryptoEligible(sym: string): boolean {
+  const raw = String(sym || "").trim().toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
+  if (!raw) return false;
+  const clean = _FX_ALIASES[raw] || raw;
+  if (_FX_PAIR_RE.test(clean) && clean.slice(0, 3) !== clean.slice(3, 6)) return false;
+  return !_Z2_EXCLUDED_TRADFI_SYMS.has(clean);
+}
 
 export interface PriceCandle {
   time: number;
@@ -36,6 +61,7 @@ export interface LiquidationCandle extends PriceCandle {
   clv?: number;
   atr?: number;
   vwz?: number;
+  fr?: number | null;
   zeroTop?: boolean;
   zeroBot?: boolean;
 }
@@ -64,31 +90,61 @@ export const SPIKE_SOURCES: Record<LiquidationSource, string> = {
 export interface LiquidationSpike {
   sym: string;
   side: SpikeSide;
+  liqSide?: SpikeSide;
   spikeAt: number;
   spikeHigh: number;
   spikeLow: number;
+  latestZ2At?: number;
+  latestZ2High?: number;
+  latestZ2Low?: number;
+  atr?: number;
+  estSl?: number;
+  estTp2r?: number;
+  ema233?: number;
+  trendClose?: number;
   thresholdUsd: number;
   liquidationUsd: number;
   source: LiquidationSource;
   zScore?: number;
+  frBps?: number | null;
+  clusterRank?: number;
+  clusterSize?: number;
+  clusterCapped?: boolean;
+  riskUsd?: number;
+  estCostUsd?: number;
 }
+
+export type TradeOutcomeStatus = "RUNNING" | "TP" | "SUDO_TP" | "SL";
 
 export interface TradeSpikeSignal extends LiquidationSpike {
   id: string;
   confirmBarAt: number;
   confirmedAt: number;
   confirmClose: number;
+  sl: number;
+  tp2r: number;
+  riskUsdDist: number;
+  atr: number;
+  latestZ2At: number;
+  latestZ2High: number;
+  latestZ2Low: number;
   trendCloseAt: number;
   trendClose: number;
   ema89: number;
   ema233: number;
-  /** Number of order-flow confirmations that passed (0..3). */
+  tradeStatus: TradeOutcomeStatus;
+  sudoTpHit?: boolean;
+  sudoTpPrice?: number;
+  sudoTpAt?: number;
+  maxR?: number;
+  maeR?: number;
+  exitBarAt?: number;
+  exitAt?: number;
+  exitPrice?: number;
+  realizedR?: number;
   confluenceCount: number;
-  /** Which confirmations passed, for display. */
   confluence: ConfluenceKey[];
-  /** Composite conviction 0..3 derived from confluence + spike strength. */
   conviction: number;
-  /** A = highest conviction (confluence-complete), B = confluence-pass, C = baseline. */
   tier: ConvictionTier;
 }
 
@@ -188,18 +244,196 @@ function tierFor(confluenceCount: number, hasFeatures: boolean, liquidationUsd: 
   return { conviction, tier };
 }
 
+export interface LiqZScanSpec {
+  window: number;
+  secondaryWindow: number | null;
+  winQuantile: number | null;
+}
+
+const DEFAULT_LIQ_Z_SPEC: LiqZScanSpec = {
+  window: 288,
+  secondaryWindow: null,
+  winQuantile: null,
+};
+
+function computeSideRobustLogZ(
+  chronologicalValues: readonly number[],
+  cur: number,
+  win: number,
+  winQuantile: number | null,
+): number {
+  const slice = chronologicalValues.slice(-win).filter((v) => Number.isFinite(v) && v >= 0);
+  const n = slice.length;
+  if (n < 5) return 0;
+  const cleanCur = Math.max(0, Number.isFinite(cur) ? cur : 0);
+  if (winQuantile === null) {
+    // E0_POSMED_W288: keep parity with liqZScore.ts & liq_z2_tracker.py (self-contained for Node ESM tests)
+    const pos = slice.filter((v) => v > 0).sort((a, b) => a - b);
+    let posMed = 1;
+    if (pos.length > 0) {
+      const mid = (pos.length - 1) * 0.5;
+      const lo = Math.floor(mid);
+      const hi = Math.ceil(mid);
+      posMed = pos[lo] + (pos[hi] - pos[lo]) * (mid - lo);
+    }
+    const scale = Math.max(posMed, 1);
+    const yCur = Math.log1p(cleanCur / scale);
+    const yHist = slice.map((v) => Math.log1p(v / scale));
+    let sum = 0;
+    for (const y of yHist) sum += y;
+    const mu = sum / n;
+    let varSum = 0;
+    for (const y of yHist) varSum += (y - mu) ** 2;
+    const sd = Math.max(Math.sqrt(varSum / n), LOG1P_SD_FLOOR);
+    return (yCur - mu) / sd;
+  }
+  const sh = [...slice].sort((a, b) => a - b);
+  const p50 = sh[Math.floor(n / 2)];
+  const p75 = sh[Math.floor(0.75 * (n - 1))];
+  const scale = Math.max(p50 > 0 ? p50 : p75, 1000);
+  const yCur = Math.log1p(cleanCur / scale);
+  const yHist = sh.map((v) => Math.log1p(v / scale));
+  const useWinsor = winQuantile > 0 && winQuantile < 1;
+  const cap = useWinsor ? yHist[Math.floor(winQuantile * (n - 1))] : Infinity;
+  let sum = 0;
+  for (const y of yHist) sum += useWinsor ? Math.min(y, cap) : y;
+  const mu = sum / n;
+  let varSum = 0;
+  for (const y of yHist) {
+    const wy = useWinsor ? Math.min(y, cap) : y;
+    varSum += (wy - mu) ** 2;
+  }
+  const sd = Math.sqrt(varSum / n);
+  return (yCur - mu) / Math.max(sd, 0.06);
+}
+
+function computeLocalAtr14(candles: readonly LiquidationCandle[]): number[] {
+  const n = candles.length;
+  const out = new Array<number>(n).fill(0);
+  if (n === 0) return out;
+  const tr = new Array<number>(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const hi = Number(candles[i].high || 0);
+    const lo = Number(candles[i].low || 0);
+    const hl = Math.max(0, hi - lo);
+    if (i === 0) tr[i] = hl;
+    else {
+      const pc = Number(candles[i - 1].close || 0);
+      tr[i] = Math.max(hl, Math.abs(hi - pc), Math.abs(lo - pc));
+    }
+  }
+  const seedEnd = Math.min(n, 14);
+  let sum = 0;
+  for (let i = 0; i < seedEnd; i++) {
+    sum += tr[i];
+    out[i] = sum / (i + 1);
+  }
+  for (let i = 14; i < n; i++) {
+    out[i] = (out[i - 1] * 13 + tr[i]) / 14;
+  }
+  return out;
+}
+
+function advanceTradeOnBar(
+  active: TradeSpikeSignal,
+  bar: LiquidationCandle,
+  confirmAt: number,
+  sudoMultiple = SUDO_TP_R_MULTIPLE,
+): boolean {
+  const isLong = active.side === "long";
+  const dSign = isLong ? 1 : -1;
+  const dist = Math.max(Math.abs(active.confirmClose - active.sl), 1e-9);
+  const advPx = isLong ? bar.low : bar.high;
+  const advR = Math.min(0, ((advPx - active.confirmClose) * dSign) / dist);
+  active.maeR = Math.min(Number(active.maeR ?? 0), advR);
+
+  const hitSl = isLong ? bar.low <= active.sl : bar.high >= active.sl;
+  if (hitSl) {
+    active.tradeStatus = active.sudoTpHit ? "SUDO_TP" : "SL";
+    active.exitBarAt = bar.time;
+    active.exitAt = confirmAt;
+    active.exitPrice = active.sl;
+    active.realizedR = -1.0;
+    return true;
+  }
+
+  const favPx = isLong ? bar.high : bar.low;
+  const favR = ((favPx - active.confirmClose) * dSign) / dist;
+  if (favR > Number(active.maxR ?? 0)) {
+    active.maxR = favR;
+  }
+  if (!active.sudoTpHit && Number(active.maxR ?? 0) >= sudoMultiple) {
+    active.sudoTpHit = true;
+    active.sudoTpAt = confirmAt;
+  }
+
+  const hitTp = isLong ? bar.high >= active.tp2r : bar.low <= active.tp2r;
+  if (hitTp) {
+    active.tradeStatus = "TP";
+    active.sudoTpHit = true;
+    if (!active.sudoTpAt) active.sudoTpAt = confirmAt;
+    active.maxR = Math.max(Number(active.maxR ?? 0), TP_R_MULTIPLE);
+    active.exitBarAt = bar.time;
+    active.exitAt = confirmAt;
+    active.exitPrice = active.tp2r;
+    active.realizedR = TP_R_MULTIPLE;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Catch up a previously confirmed RUNNING signal across newer 30m bars (e.g. after localhost shutdown).
+ */
+export function reconcileTradeAgainstCandles(
+  signal: TradeSpikeSignal,
+  candles: readonly LiquidationCandle[],
+  cutoff: number,
+): TradeSpikeSignal {
+  if (signal.tradeStatus !== "RUNNING" || !candles.length) return signal;
+  const copy: TradeSpikeSignal = { ...signal };
+  const lastSeenBar = Number(copy.exitBarAt ?? copy.confirmBarAt ?? 0);
+  for (let i = 0; i < candles.length; i++) {
+    const bar = candles[i];
+    if (bar.time <= lastSeenBar || bar.time > cutoff) continue;
+    const isClosed = i + 1 < candles.length && bar.time + SPIKE_BAR_SECONDS <= cutoff;
+    const barTs = isClosed ? bar.time + SPIKE_BAR_SECONDS : cutoff;
+    if (advanceTradeOnBar(copy, bar, barTs)) break;
+  }
+  return copy;
+}
+
 export function scanLiquidationSpikeSignals(
   sym: string,
   candles: readonly LiquidationCandle[],
   oneHourCandles: readonly PriceCandle[],
   cutoff: number,
+  liqZSpec: LiqZScanSpec = DEFAULT_LIQ_Z_SPEC,
 ) {
+  if (!isZ2CryptoEligible(sym)) {
+    return {
+      signals: [] as TradeSpikeSignal[],
+      watches: [] as LiquidationSpike[],
+      eligibleBars: 0,
+      trendReady: false,
+      lastClosedAt: null as number | null,
+      allowedSide: null as SpikeSide | null,
+      latestEma233: 0,
+      latestPrice: 0,
+      latestFrBps: null as number | null,
+    };
+  }
   const signals: TradeSpikeSignal[] = [];
   const watches: Partial<Record<SpikeSide, LiquidationSpike & { _conf: ConfluenceKey[]; _hasFeat: boolean }>> = {};
   const trend = emaTrendSeries(oneHourCandles, cutoff);
+  const localAtr = computeLocalAtr14(candles);
   let trendIndex = -1;
   let lastClosedAt: number | null = null;
   let eligibleBars = 0;
+  type Z2Bar = { ts: number; high: number; low: number; z: number; liqSide: SpikeSide; usd: number; thr: number; source: LiquidationSource };
+  const latestZ2BySide: Partial<Record<SpikeSide, Z2Bar>> = {};
+  let openTradeIndices: number[] = [];
+
   // A successor provides an additional guard against consuming the API's forming candle.
   for (let index = 0; index + 1 < candles.length; index++) {
     const bar = candles[index];
@@ -208,95 +442,275 @@ export function scanLiquidationSpikeSignals(
     if (lastClosedAt !== null && bar.time !== lastClosedAt) {
       delete watches.short;
       delete watches.long;
+      delete latestZ2BySide.short;
+      delete latestZ2BySide.long;
+      openTradeIndices = [];
     }
     lastClosedAt = confirmAt;
     while (trendIndex + 1 < trend.length && trend[trendIndex + 1].closeAt <= confirmAt) trendIndex++;
     const htf = trend[trendIndex];
-    const hasFreshTrend = htf && confirmAt - htf.closeAt < TREND_BAR_SECONDS;
+    const hasFreshTrend = htf && confirmAt - htf.closeAt <= 2 * TREND_BAR_SECONDS;
+    const isBearTrend = Boolean(hasFreshTrend && htf.close < htf.ema && bar.close < htf.ema);
+    const isBullTrend = Boolean(hasFreshTrend && htf.close > htf.ema && bar.close > htf.ema);
 
-    for (const side of ["short", "long"] as const) {
+    // Track independent SL / SUDO TP (+1.25R) / FULL TP (3.0R) outcomes for all active RUNNING positions
+    // while still permitting fresh 30m Z>2 watches and entries to form concurrently.
+    if (openTradeIndices.length > 0) {
+      const stillOpen: number[] = [];
+      for (const idxPos of openTradeIndices) {
+        const active = signals[idxPos];
+        if (!active) continue;
+        if (!advanceTradeOnBar(active, bar, confirmAt)) {
+          stillOpen.push(idxPos);
+        }
+      }
+      openTradeIndices = stillOpen;
+    }
+    const barAtr = typeof bar.atr === "number" && Number.isFinite(bar.atr) && bar.atr > 0
+      ? bar.atr
+      : localAtr[index] > 0
+      ? localAtr[index]
+      : Math.max(bar.high - bar.low, bar.close * 0.002);
+
+    // Evaluate whether THIS closed 30m bar triggers Short-Liq Z > 2.0 (F3 Short-Only)
+    const curZ2BySide: Partial<Record<SpikeSide, Z2Bar>> = {};
+    if (Object.hasOwn(SPIKE_SOURCES, bar.liqSource) && Number.isFinite(bar.qvol) && bar.qvol > 0) {
+      const maxLookback = Math.max(SPIKE_LOOKBACK, liqZSpec.secondaryWindow ?? liqZSpec.window);
+      const earliest = bar.time - maxLookback * SPIKE_BAR_SECONDS;
+      const allHistory = candles.slice(Math.max(0, index - maxLookback), index)
+        .filter((previous) =>
+          previous.time >= earliest &&
+          Object.hasOwn(SPIKE_SOURCES, previous.liqSource) &&
+          Number.isFinite(previous.qvol) &&
+          previous.qvol > 0);
+      const sameSourceHistory = allHistory.filter((previous) => previous.liqSource === bar.liqSource);
+      const recent96Earliest = bar.time - SPIKE_LOOKBACK * SPIKE_BAR_SECONDS;
+      const sameRecent96 = sameSourceHistory.filter((previous) => previous.time >= recent96Earliest);
+      const useSameSource = sameRecent96.length >= 48;
+      const history = useSameSource ? sameSourceHistory : allHistory;
+      const recent96 = useSameSource
+        ? sameRecent96
+        : allHistory.filter((previous) => previous.time >= recent96Earliest);
+      if (recent96.length >= 48) {
+        const turnover = recent96.map((previous) => previous.qvol).sort((a, b) => a - b);
+        const minNotional = 0.0025 * percentile(turnover, 0.50);
+        let hasBaseline = false;
+        const scanSides = SHORT_ONLY_MODE ? (["short"] as const) : (["short", "long"] as const);
+        for (const sSide of scanSides) {
+          const field = liqField[sSide];
+          const recentVals = recent96.map((previous) => previous[field as keyof LiquidationCandle])
+            .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0)
+            .sort((a, b) => a - b);
+          if (recentVals.length < 48 || recentVals.filter((value) => value > 0).length < 10) continue;
+          hasBaseline = true;
+          const thresholdUsd = Math.max(percentile(recentVals, 0.95), minNotional);
+          const liquidationUsd = bar[field as keyof LiquidationCandle] as number;
+          if (!Number.isFinite(liquidationUsd) || liquidationUsd < minNotional) continue;
+          const rawSideVals = history.map((previous) => previous[field as keyof LiquidationCandle])
+            .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0);
+          const zPrimary = computeSideRobustLogZ(rawSideVals, liquidationUsd, liqZSpec.window, liqZSpec.winQuantile);
+          const sideZ = liqZSpec.secondaryWindow
+            ? Math.max(zPrimary, computeSideRobustLogZ(rawSideVals, liquidationUsd, liqZSpec.secondaryWindow, liqZSpec.winQuantile))
+            : zPrimary;
+          if (sideZ > 2.0) {
+            curZ2BySide[sSide] = {
+              ts: bar.time,
+              high: bar.high,
+              low: bar.low,
+              z: sideZ,
+              liqSide: sSide,
+              usd: liquidationUsd,
+              thr: thresholdUsd,
+              source: bar.liqSource as LiquidationSource,
+            };
+          }
+        }
+        if (hasBaseline) eligibleBars++;
+      }
+    }
+
+    // Step 1: Check pending watches for closed-candle breakdown entry (30m Liq Z>2 Short-Only < 4H EMA89, no FR gate)
+    // SHORT: Price < 4H EMA89 AND closed below low of latest 30m Short-Liq Z>2 candle
+    //        Entry = bar.close | SL = latest S-Liq Z>2 candle high + 1.25*ATR | TP = 3.0R
+    const activeSides = SHORT_ONLY_MODE ? (["short"] as const) : (["short", "long"] as const);
+    for (const side of activeSides) {
       const watch = watches[side];
       if (!watch) continue;
-      const short = side === "short";
+      const isShort = side === "short";
       const barsAgo = (bar.time - watch.spikeAt) / SPIKE_BAR_SECONDS;
-      const broke = short ? bar.close < watch.spikeLow : bar.close > watch.spikeHigh;
-      const invalidated = short ? bar.close > watch.spikeHigh : bar.close < watch.spikeLow;
-      const aligned = hasFreshTrend && (
-        short
-          ? (htf.close < htf.ema89 && htf.ema89 <= htf.ema * 1.0001)
-          : (htf.close > htf.ema89 && htf.ema89 >= htf.ema * 0.9999)
-      );
-      if (barsAgo <= CONFIRMATION_BARS && broke && aligned) {
-        const { conviction, tier } = tierFor(watch._conf.length, watch._hasFeat, watch.liquidationUsd, watch.thresholdUsd);
-        signals.push({
-          ...watch, id: `${sym}:${side}:${watch.spikeAt}`,
-          confirmBarAt: bar.time, confirmedAt: confirmAt, confirmClose: bar.close,
-          trendCloseAt: htf.closeAt, trendClose: htf.close, ema89: htf.ema89, ema233: htf.ema,
-          confluenceCount: watch._conf.length, confluence: watch._conf, conviction, tier,
-        } as TradeSpikeSignal);
+      const trendOk = isShort ? isBearTrend : isBullTrend;
+      const broke = isShort ? bar.close < watch.spikeLow : bar.close > watch.spikeHigh;
+
+      if (barsAgo <= CONFIRMATION_BARS && broke && trendOk) {
+        const hasCausalFr = typeof bar.fr === "number" && Number.isFinite(bar.fr);
+        const frBps = hasCausalFr ? Number((bar.fr! * 10000).toFixed(3)) : null;
+        const frPass = !USE_FUNDING_GATE || MIN_FUNDING_RATE === null ||
+          (hasCausalFr && (isShort ? bar.fr! > MIN_FUNDING_RATE : bar.fr! < -MIN_FUNDING_RATE));
+        if (frPass) {
+          const sideLatestZ2 = curZ2BySide[side] ?? latestZ2BySide[side];
+          const slZ2At = sideLatestZ2 ? sideLatestZ2.ts : watch.spikeAt;
+          const slZ2High = sideLatestZ2 ? sideLatestZ2.high : watch.spikeHigh;
+          const slZ2Low = sideLatestZ2 ? sideLatestZ2.low : watch.spikeLow;
+          const entry = bar.close;
+          const sl = isShort ? slZ2High + SL_ATR_MULT * barAtr : slZ2Low - SL_ATR_MULT * barAtr;
+          const risk = Math.abs(sl - entry);
+          const dSign = isShort ? -1 : 1;
+          const sudoTpPrice = entry + dSign * risk * SUDO_TP_R_MULTIPLE;
+          if (risk > 0) {
+            const tp2r = isShort ? entry - TP_R_MULTIPLE * risk : entry + TP_R_MULTIPLE * risk;
+            const conf = evaluateConfluence(bar, side);
+            const tier: ConvictionTier = (watch.zScore ?? 0) >= 3.0 ? "A" : "B";
+            signals.push({
+              ...watch,
+              id: `${sym}:${side}:${watch.spikeAt}`,
+              confirmBarAt: bar.time,
+              confirmedAt: confirmAt,
+              confirmClose: entry,
+              sl,
+              tp2r,
+              sudoTpHit: false,
+              sudoTpPrice,
+              maxR: 0,
+              maeR: 0,
+              riskUsdDist: risk,
+              atr: barAtr,
+              latestZ2At: slZ2At,
+              latestZ2High: slZ2High,
+              latestZ2Low: slZ2Low,
+              trendCloseAt: htf.closeAt,
+              trendClose: htf.close,
+              ema89: htf.ema89,
+              ema233: htf.ema,
+              frBps,
+              tradeStatus: "RUNNING",
+              confluenceCount: conf.keys.length,
+              confluence: conf.keys,
+              conviction: conf.keys.length,
+              tier,
+            } as TradeSpikeSignal);
+            openTradeIndices.push(signals.length - 1);
+          }
+        }
+        delete watches[side];
+        continue;
       }
-      if (broke || invalidated || barsAgo >= CONFIRMATION_BARS) delete watches[side];
+
+      if (!trendOk || barsAgo >= CONFIRMATION_BARS) {
+        delete watches[side];
+      }
     }
 
-    if (!Object.hasOwn(SPIKE_SOURCES, bar.liqSource) || !Number.isFinite(bar.qvol) || bar.qvol <= 0) continue;
-    const earliest = bar.time - SPIKE_LOOKBACK * SPIKE_BAR_SECONDS;
-    const history = candles.slice(Math.max(0, index - SPIKE_LOOKBACK), index)
-      .filter((previous) => previous.time >= earliest && previous.liqSource === bar.liqSource &&
-        Number.isFinite(previous.qvol) && previous.qvol > 0);
-    if (history.length < 48) continue;
-    const turnover = history.map((previous) => previous.qvol).sort((a, b) => a - b);
-    const minNotional = .0025 * percentile(turnover, .50);
-    let hasBaseline = false;
-    for (const side of ["short", "long"] as const) {
-      const field = liqField[side];
-      const values = history.map((previous) => previous[field as keyof LiquidationCandle])
-        .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0)
-        .sort((a, b) => a - b);
-      if (values.length < 48 || values.filter((value) => value > 0).length < 10) continue;
-      hasBaseline = true;
-      const thresholdUsd = Math.max(percentile(values, .95), 3 * percentile(values, .50), minNotional);
-      const liquidationUsd = bar[field as keyof LiquidationCandle] as number;
-      if (!Number.isFinite(liquidationUsd) || liquidationUsd <= 0 || liquidationUsd < thresholdUsd) continue;
-      // Separate per-side Z-score (96-bar rolling window of ONLY this side's liquidations):
-      // baseline-scaled log1p with p90 winsorization prevents prior cascade outliers from
-      // crushing subsequent real liquidation spikes down toward Z ≈ 0.
-      const vn = values.length;
-      const vp50 = values[Math.floor(vn / 2)];
-      const vp75 = values[Math.floor(0.75 * (vn - 1))];
-      const vScale = Math.max(vp50 > 0 ? vp50 : vp75, 1000);
-      const yCur = Math.log1p(liquidationUsd / vScale);
-      const yHist = values.map((v) => Math.log1p(v / vScale));
-      const yCap = yHist[Math.floor(0.9 * (vn - 1))];
-      let ySum = 0;
-      for (const y of yHist) ySum += Math.min(y, yCap);
-      const yMu = ySum / vn;
-      let yVar = 0;
-      for (const y of yHist) {
-        const wy = Math.min(y, yCap);
-        yVar += (wy - yMu) ** 2;
+    // Step 2: Shift active watch to the latest closed 30m Short-Liq Z>2 candle while below 4H EMA89.
+    const watchFrBps = typeof bar.fr === "number" && Number.isFinite(bar.fr) ? Number((bar.fr * 10000).toFixed(3)) : null;
+    if (isBearTrend && curZ2BySide.short) {
+      const z2 = curZ2BySide.short;
+      latestZ2BySide.short = z2;
+      {
+        const estSl = z2.high + SL_ATR_MULT * barAtr;
+        const estRisk = Math.max(1e-9, estSl - z2.low);
+        const conf = evaluateConfluence(bar, "short");
+        watches.short = {
+          sym,
+          side: "short",
+          liqSide: "short",
+          spikeAt: z2.ts,
+          spikeHigh: z2.high,
+          spikeLow: z2.low,
+          latestZ2At: z2.ts,
+          latestZ2High: z2.high,
+          latestZ2Low: z2.low,
+          atr: barAtr,
+          estSl,
+          estTp2r: z2.low - TP_R_MULTIPLE * estRisk,
+          ema233: htf.ema,
+          trendClose: htf.close,
+          thresholdUsd: z2.thr,
+          liquidationUsd: z2.usd,
+          source: z2.source,
+          zScore: Number.isFinite(z2.z) ? Number(z2.z.toFixed(2)) : 99,
+          frBps: watchFrBps,
+          _conf: conf.keys,
+          _hasFeat: conf.hasFeatures,
+        };
       }
-      const yStd = Math.sqrt(yVar / vn);
-      const sideZ = (yCur - yMu) / Math.max(yStd, 0.06);
-      if (!(sideZ > 2.0)) continue;
-
-      // Confluence gate: only arm a watch when enough order-flow confirmations
-      // line up with the setup side. Without features, arm unconditionally
-      // (legacy behaviour) but mark as baseline tier.
-      const conf = evaluateConfluence(bar, side);
-      if (conf.hasFeatures && conf.keys.length < CONFLUENCE_MIN) continue;
-      watches[side] = {
-        sym, side, spikeAt: bar.time, spikeHigh: bar.high, spikeLow: bar.low,
-        thresholdUsd, liquidationUsd, source: bar.liqSource as LiquidationSource,
-        zScore: Number.isFinite(sideZ) ? Number(sideZ.toFixed(2)) : 99,
-        _conf: conf.keys, _hasFeat: conf.hasFeatures,
-      };
     }
-    if (hasBaseline) eligibleBars++;
+    if (!SHORT_ONLY_MODE && isBullTrend && curZ2BySide.long) {
+      const z2 = curZ2BySide.long;
+      latestZ2BySide.long = z2;
+      {
+        const estSl = z2.low - SL_ATR_MULT * barAtr;
+        const estRisk = Math.max(1e-9, z2.high - estSl);
+        const conf = evaluateConfluence(bar, "long");
+        watches.long = {
+          sym,
+          side: "long",
+          liqSide: "long",
+          spikeAt: z2.ts,
+          spikeHigh: z2.high,
+          spikeLow: z2.low,
+          latestZ2At: z2.ts,
+          latestZ2High: z2.high,
+          latestZ2Low: z2.low,
+          atr: barAtr,
+          estSl,
+          estTp2r: z2.high + TP_R_MULTIPLE * estRisk,
+          ema233: htf.ema,
+          trendClose: htf.close,
+          thresholdUsd: z2.thr,
+          liquidationUsd: z2.usd,
+          source: z2.source,
+          zScore: Number.isFinite(z2.z) ? Number(z2.z.toFixed(2)) : 99,
+          frBps: watchFrBps,
+          _conf: conf.keys,
+          _hasFeat: conf.hasFeatures,
+        };
+      }
+    }
+  }
+  // Update still-running trades against the forming bar's intrabar range (never opening new entries intrabar)
+  if (openTradeIndices.length > 0 && candles.length > 0) {
+    const formingBar = candles[candles.length - 1];
+    if (formingBar && formingBar.time <= cutoff) {
+      for (const idxPos of openTradeIndices) {
+        const active = signals[idxPos];
+        if (!active) continue;
+        advanceTradeOnBar(active, formingBar, cutoff);
+      }
+    }
   }
   const latestTrend = trend[trendIndex];
-  const trendReady = latestTrend && lastClosedAt !== null && lastClosedAt - latestTrend.closeAt < TREND_BAR_SECONDS;
-  const cleanWatches: LiquidationSpike[] = Object.values(watches).map(
-    ({ _conf: _c, _hasFeat: _f, ...w }) => w,
-  );
-  return { signals, watches: cleanWatches, eligibleBars, trendReady: Boolean(trendReady), lastClosedAt };
+  const trendReady = latestTrend && lastClosedAt !== null && lastClosedAt - latestTrend.closeAt <= 2 * TREND_BAR_SECONDS;
+  let lastEvalBar: LiquidationCandle | null = null;
+  for (let i = candles.length - 1; i >= 0; i--) {
+    if (candles[i].time + SPIKE_BAR_SECONDS <= cutoff) {
+      lastEvalBar = candles[i];
+      break;
+    }
+  }
+  const latestEma233 = latestTrend?.ema ?? 0;
+  const latestPrice = lastEvalBar?.close ?? latestTrend?.close ?? 0;
+  const latestFrBps =
+    typeof lastEvalBar?.fr === "number" && Number.isFinite(lastEvalBar.fr)
+      ? Number((lastEvalBar.fr * 10000).toFixed(3))
+      : null;
+  const allowedSide: SpikeSide | null =
+    trendReady && latestEma233 > 0 && latestPrice > 0
+      ? (latestPrice < latestEma233 ? "short" : latestPrice > latestEma233 ? "long" : null)
+      : null;
+
+  const cleanWatches: LiquidationSpike[] = Object.values(watches)
+    .map(({ _conf: _c, _hasFeat: _f, ...w }) => w)
+    .filter((w) => (!w.liqSide || w.liqSide === w.side) && (!SHORT_ONLY_MODE || w.side === "short") && (!allowedSide || w.side === allowedSide));
+  const alignedSignals = signals.filter((s) => (!s.liqSide || s.liqSide === s.side) && (!SHORT_ONLY_MODE || s.side === "short"));
+  return {
+    signals: alignedSignals,
+    watches: cleanWatches,
+    eligibleBars,
+    trendReady: Boolean(trendReady),
+    lastClosedAt,
+    allowedSide,
+    latestEma233,
+    latestPrice,
+    latestFrBps,
+  };
 }

@@ -1,17 +1,19 @@
 import { readDismissedTradeSpikes, rememberDismissedTradeSpike, useTerminalStore } from "../store/terminalStore";
-import { ActiveBosWatch, FpSignal, isFxSym, RADAR_PACK_OPTIONS, SYMBOLS } from "../types/terminal";
+import { ActiveBosWatch, FpSignal, isZ2EligibleCryptoSym, RADAR_PACK_OPTIONS, SYMBOLS } from "../types/terminal";
 import {
   LiquidationCandle, PriceCandle, SPIKE_BAR_SECONDS, TREND_BAR_SECONDS, TREND_EMA_PERIOD, SPIKE_SOURCES,
-  TradeSpikeSignal, scanLiquidationSpikeSignals,
+  TradeSpikeSignal, reconcileTradeAgainstCandles, scanLiquidationSpikeSignals,
 } from "../utils/liquidationSpikeSignal";
 import { fetchTerminal } from "./terminalApi";
+import { syncZ2SignalsToBackend } from "./wsManager";
 import { ensureSpikeFeedBridged, probeAndDetectClientBridge, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll, TRADE_LOG_LIMIT, TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
+import { resolveLiqZConfig } from "../utils/liqZScore";
 
-const LOG_KEY = "liquidationSpikeTradeLog.v3";
-const PUMP_MS = 350;
-const MAX_IN_FLIGHT = 2;
+const LOG_KEY = "liquidationSpikeTradeLog.v10";
+const PUMP_MS = 650;
+const MAX_IN_FLIGHT = 1;
 const CORE = RADAR_PACK_OPTIONS.find((pack) => pack.id === "core")?.syms ?? [];
 
 type MarketStatus = "pending" | "ready" | "delayed" | "unavailable";
@@ -24,13 +26,18 @@ interface MarketScan {
   inFlight: boolean;
   watches: ReturnType<typeof scanLiquidationSpikeSignals>["watches"];
   kissWatches: (ActiveBosWatch & { sym: string })[];
+  regime?: { allowedSide: "short" | "long"; ema233: number; price: number; frBps?: number | null };
   trend?: { candles: PriceCandle[]; expiresAt: number };
+  lastClosedAt?: number;
+  lastWasFallback?: boolean;
 }
 
 interface ChartFeed<Candle> {
   candles: Candle[];
   generatedAt: number;
   trendCandles?: PriceCandle[];
+  klineFallback?: boolean;
+  klineVenue?: string;
 }
 
 let loadedLog = false;
@@ -39,12 +46,16 @@ function hydrateLog() {
   if (loadedLog) return;
   loadedLog = true;
   try {
+    localStorage.removeItem("liquidationSpikeTradeLog.v9");
     const saved = JSON.parse(localStorage.getItem(LOG_KEY) || "[]");
     if (!Array.isArray(saved)) return;
     const rows = saved.filter((item) => typeof item?.id === "string" && typeof item.sym === "string" &&
-      (item.side === "long" || item.side === "short") && Number.isFinite(item.confirmedAt) &&
-      Object.hasOwn(SPIKE_SOURCES, item.source) &&
-      Array.isArray(item.confluence) && item.confluence.length >= 2);
+      isZ2EligibleCryptoSym(item.sym) &&
+      item.side === "short" &&
+      (!item.liqSide || item.liqSide === item.side) &&
+      Number.isFinite(item.confirmedAt) &&
+      Number.isFinite(item.sl) && Number.isFinite(item.tp2r) &&
+      Object.hasOwn(SPIKE_SOURCES, item.source));
     useTerminalStore.setState({ tradeSpikeSignals: rows.slice(0, TRADE_LOG_LIMIT) });
   } catch {}
 }
@@ -74,15 +85,37 @@ function cacheTrend(market: MarketScan, rawTrend: readonly PriceCandle[], genera
 
 function readFreshWorkspaceFeed(sym: string, now: number): ChartFeed<LiquidationCandle> | null {
   const d = useTerminalStore.getState().data;
-  return !d?.stale && d?.sym === sym && d.tf === "15m" && d.window === "7d" && d.model === 1 && d.mode === "coin" &&
+  return !d?.stale && !d?.sources?.klineFallback && d?.sym === sym && d.tf === "30m" && d.window === "14d" && d.model === 1 && d.mode === "coin" &&
     Array.isArray(d.candles) && d.candles.length > 0 && now - d.generatedAt <= 10 ? d : null;
 }
 
-function updateLog(signals: TradeSpikeSignal[], startedAt: number, now: number, allowAlert: boolean) {
+let z2SyncTimer = 0;
+function scheduleBackendZ2Sync(signals: TradeSpikeSignal[]) {
+  if (!signals.length) return;
+  if (z2SyncTimer) window.clearTimeout(z2SyncTimer);
+  z2SyncTimer = window.setTimeout(() => {
+    z2SyncTimer = 0;
+    const latest = useTerminalStore.getState().tradeSpikeSignals;
+    if (latest.length) void syncZ2SignalsToBackend(latest);
+  }, 1200);
+}
+
+function updateLog(
+  signals: TradeSpikeSignal[],
+  startedAt: number,
+  now: number,
+  allowAlert: boolean,
+  sym?: string,
+  candles?: readonly LiquidationCandle[],
+  cutoff?: number,
+) {
   const state = useTerminalStore.getState();
   const dismissed = readDismissedTradeSpikes();
   const existingAlertIds = new Set(state.tradeSpikeAlerts.map((a) => a.signal.id));
-  const { log, fresh } = mergeTradeSpikeSignals(state.tradeSpikeSignals, signals, startedAt, now, dismissed);
+  const candleCtx = sym && candles?.length
+    ? { sym, candles, cutoff: cutoff ?? now, reconcile: reconcileTradeAgainstCandles }
+    : undefined;
+  const { log, fresh } = mergeTradeSpikeSignals(state.tradeSpikeSignals, signals, startedAt, now, dismissed, candleCtx);
   if (log === state.tradeSpikeSignals) return;
   const alerts = (allowAlert && state.replayBarIdx < 0 ? fresh : [])
     .filter((sig) => !existingAlertIds.has(sig.id));
@@ -92,6 +125,7 @@ function updateLog(signals: TradeSpikeSignal[], startedAt: number, now: number, 
     tradeSpikeAlerts: [...alerts.reverse().map((signal) => ({ signal, seenAt: now })), ...state.tradeSpikeAlerts].slice(0, 3),
   });
   try { localStorage.setItem(LOG_KEY, JSON.stringify(log)); } catch {}
+  scheduleBackendZ2Sync(log);
   if (alerts.length && state.tradeSpikeSound) {
     playBosSignalChime("confirm", alerts[0].side === "long" ? "buy" : "sell", true);
   }
@@ -101,7 +135,7 @@ export function monitorTradeSpikes() {
   hydrateLog();
   const lifecycle = new AbortController();
   const startedAt = Math.floor(Date.now() / 1000);
-  const catalog = new Set([...CORE, ...SYMBOLS].filter((sym) => !isFxSym(sym)));
+  const catalog = new Set([...CORE, ...SYMBOLS].filter((sym) => isZ2EligibleCryptoSym(sym)));
   const markets = new Map<string, MarketScan>();
   let inFlight = 0;
 
@@ -114,8 +148,10 @@ export function monitorTradeSpikes() {
     const coverage: TradeSpikeCoverage = { total: markets.size, ready: 0, pending: 0, delayed: 0, unavailable: 0 };
     const watches: MarketScan["watches"] = [];
     const kissWatches: (ActiveBosWatch & { sym: string })[] = [];
-    for (const market of markets.values()) {
+    const regimeMap: Record<string, { allowedSide: "short" | "long"; ema233: number; price: number; frBps?: number | null }> = {};
+    for (const [mktSym, market] of markets.entries()) {
       coverage[market.status]++;
+      if (market.regime) regimeMap[mktSym] = market.regime;
       if (market.status === "ready") {
         watches.push(...market.watches);
         kissWatches.push(...market.kissWatches);
@@ -123,7 +159,20 @@ export function monitorTradeSpikes() {
     }
     watches.sort((a, b) => b.spikeAt - a.spikeAt || b.liquidationUsd - a.liquidationUsd);
     kissWatches.sort((a, b) => (a.grade === "A+" ? -1 : 1) - (b.grade === "A+" ? -1 : 1) || (a.barsRemaining - b.barsRemaining));
-    useTerminalStore.setState({ tradeSpikeCoverage: coverage, tradeSpikeWatches: watches, liveKissWatches: kissWatches });
+    const sel = useTerminalStore.getState().selectedTradeWatch;
+    const patch: Record<string, any> = {
+      tradeSpikeCoverage: coverage,
+      tradeSpikeWatches: watches,
+      tradeSpikeRegime: regimeMap,
+      liveKissWatches: kissWatches,
+    };
+    if (sel && markets.get(sel.sym)?.status === "ready") {
+      const exact = watches.find((w) => w.sym === sel.sym && w.side === sel.side && w.spikeAt === sel.spikeAt);
+      if (!exact) {
+        patch.selectedTradeWatch = watches.find((w) => w.sym === sel.sym && w.side === sel.side) ?? null;
+      }
+    }
+    useTerminalStore.setState(patch);
   };
 
   const poll = async (sym: string, market: MarketScan, now: number) => {
@@ -155,22 +204,40 @@ export function monitorTradeSpikes() {
       if (lifecycle.signal.aborted) return;
       const checkedAt = Math.floor(Date.now() / 1000);
       market.lastCheckedAt = checkedAt;
-      const result = scanLiquidationSpikeSignals(sym, feed.candles, trend, Math.min(feed.generatedAt, checkedAt));
+      const liqSpec = resolveLiqZConfig(useTerminalStore.getState().liqZMode);
+      const result = scanLiquidationSpikeSignals(sym, feed.candles, trend, Math.min(feed.generatedAt, checkedAt), liqSpec);
       const expectedClose = Math.floor(checkedAt / SPIKE_BAR_SECONDS) * SPIKE_BAR_SECONDS;
       const delay = result.lastClosedAt == null ? Infinity : expectedClose - result.lastClosedAt;
       const hasMatureHistory = trend.length >= TREND_EMA_PERIOD && result.eligibleBars > 0;
       const ready = hasMatureHistory && result.trendReady && delay === 0;
-      market.status = ready ? "ready" : hasMatureHistory ? "delayed" : "unavailable";
-      market.watches = ready ? result.watches : [];
+      const keepPrimaryWatches = Boolean(
+        feed.klineFallback &&
+        !market.lastWasFallback &&
+        market.status === "ready" &&
+        market.lastClosedAt === result.lastClosedAt,
+      );
+      if (!keepPrimaryWatches) {
+        market.status = ready ? "ready" : hasMatureHistory ? "delayed" : "unavailable";
+        market.watches = ready ? result.watches : [];
+        market.regime = result.allowedSide && result.latestEma233 > 0
+          ? { allowedSide: result.allowedSide, ema233: result.latestEma233, price: result.latestPrice, frBps: result.latestFrBps }
+          : undefined;
+        market.lastClosedAt = result.lastClosedAt ?? undefined;
+        market.lastWasFallback = Boolean(feed.klineFallback);
+      }
       market.kissWatches = [];
       market.failures = 0;
       const nearClose = checkedAt - expectedClose < 120;
-      market.dueAt = !hasMatureHistory
-        ? checkedAt + 1800
-        : !ready && nearClose && delay <= SPIKE_BAR_SECONDS
-          ? checkedAt + 30
-          : nextTradeSpikePoll(checkedAt, market.position);
-      updateLog(result.signals, startedAt, checkedAt, ready);
+      market.dueAt = feed.klineFallback
+        ? checkedAt + 20
+        : !hasMatureHistory
+          ? checkedAt + 1800
+          : !ready && nearClose && delay <= SPIKE_BAR_SECONDS
+            ? checkedAt + 30
+            : nextTradeSpikePoll(checkedAt, market.position);
+      if (!keepPrimaryWatches) {
+        updateLog(result.signals, startedAt, checkedAt, ready, sym, feed.candles, Math.min(feed.generatedAt, checkedAt));
+      }
     } catch {
       if (lifecycle.signal.aborted) return;
       market.watches = [];
@@ -193,7 +260,7 @@ export function monitorTradeSpikes() {
     // Yield browser HTTP/1.1 sockets while primary chart + panel waves are syncing.
     if (st.syncing) return;
     const active = st.sym;
-    if (!markets.has(active) && !isFxSym(active)) {
+    if (!markets.has(active) && isZ2EligibleCryptoSym(active)) {
       addMarket(active);
       publish();
     }
@@ -208,7 +275,17 @@ export function monitorTradeSpikes() {
     if (candidate) void poll(...candidate, now);
   };
   const unsubSym = useTerminalStore.subscribe((st, prev) => {
-    if (st.sym !== prev.sym && !isFxSym(st.sym)) {
+    if (st.liqZMode !== prev.liqZMode) {
+      for (const m of markets.values()) {
+        m.dueAt = 0;
+        m.watches = [];
+      }
+      useTerminalStore.setState({ tradeSpikeWatches: [], tradeSpikeSignals: [] });
+      try { localStorage.removeItem(LOG_KEY); } catch {}
+      pump();
+      return;
+    }
+    if (st.sym !== prev.sym && isZ2EligibleCryptoSym(st.sym)) {
       const m = markets.get(st.sym);
       const now = Math.floor(Date.now() / 1000);
       if (!m) {
@@ -223,6 +300,8 @@ export function monitorTradeSpikes() {
   });
   publish();
   pump();
+  const existingLog = useTerminalStore.getState().tradeSpikeSignals;
+  if (existingLog.length) scheduleBackendZ2Sync(existingLog);
   const timer = window.setInterval(pump, PUMP_MS);
   document.addEventListener("visibilitychange", pump);
   const unlockSound = () => {

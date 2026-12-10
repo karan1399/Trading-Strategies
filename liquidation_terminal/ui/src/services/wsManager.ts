@@ -2,7 +2,8 @@ import { fetchTerminal, sameChartQuery } from "./terminalApi";
 import { hydrateBridgeBosSyms, hydrateBridgeForSelection, hydrateBridgeRadarPack, stopClientBridgeLoops, waitCompanionBridgeIfActive, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
-import { ASSET_META, FpBarEntry, FpSignal, isFxSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
+import { ASSET_META, FpBarEntry, FpSignal, isFxSym, isZ2EligibleCryptoSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
+import { TP_R_MULTIPLE } from "../utils/liquidationSpikeSignal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 import { notifyBrowserSweep, playBosSignalChime, playSweepRadarChime } from "./audioAlerts";
 
@@ -48,6 +49,7 @@ interface BufferedAggPrint {
 let pendingWsAggTrades: BufferedAggPrint[] = [];
 let liveBarTs = 0;
 let formingBar: { time: number; open: number; high: number; low: number; close: number } | null = null;
+let formingBarOpenAuthoritative = false;
 let liveRafPending = false;
 let overlayRafPending = false;
 let lastAggTradeMs = 0;
@@ -178,9 +180,41 @@ function applyRealtimePriceTick(px: number, expandWick: boolean, barSecOverride?
 
   if (formingBar && nowBucket < formingBar.time) return;
   if (!formingBar || nowBucket > formingBar.time) {
-    formingBar = { time: nowBucket, open: px, high: px, low: px, close: px };
+    const lastCandle = s.data?.sym === s.sym && s.data?.tf === s.tf ? s.data?.candles?.[s.data.candles.length - 1] : null;
+    if (lastCandle && Number(lastCandle.time) === nowBucket && Number(lastCandle.open) > 0) {
+      formingBar = {
+        time: nowBucket,
+        open: Number(lastCandle.open),
+        high: Math.max(Number(lastCandle.high || px), px),
+        low: Math.min(Number(lastCandle.low || px), px),
+        close: px,
+      };
+      formingBarOpenAuthoritative = true;
+    } else {
+      // Seed bar open from prior close on clean rollover until REST/WS kline confirms authoritative open.
+      const prevClose = formingBar && nowBucket === formingBar.time + tfSec
+        ? formingBar.close
+        : (lastCandle && nowBucket === Number(lastCandle.time) + tfSec && Number(lastCandle.close) > 0 ? Number(lastCandle.close) : px);
+      formingBar = {
+        time: nowBucket,
+        open: prevClose,
+        high: expandWick ? Math.max(prevClose, px) : px,
+        low: expandWick ? Math.min(prevClose, px) : px,
+        close: px,
+      };
+      formingBarOpenAuthoritative = false;
+    }
     if (nowBucket !== liveBarTs) resetFormingLadderForBar(nowBucket, true);
   } else {
+    if (!formingBarOpenAuthoritative) {
+      const lastCandle = s.data?.sym === s.sym && s.data?.tf === s.tf ? s.data?.candles?.[s.data.candles.length - 1] : null;
+      if (lastCandle && Number(lastCandle.time) === formingBar.time && Number(lastCandle.open) > 0) {
+        formingBar.open = Number(lastCandle.open);
+        formingBar.high = Math.max(formingBar.high, Number(lastCandle.high || px), px);
+        formingBar.low = Math.min(formingBar.low, Number(lastCandle.low || px), px);
+        formingBarOpenAuthoritative = true;
+      }
+    }
     formingBar.close = px;
     if (expandWick) {
       if (px > formingBar.high) formingBar.high = px;
@@ -228,6 +262,7 @@ export function clearRealtimeBuffers() {
   venueBooks.clear();
   liveTapeBuckets.clear();
   formingBar = null;
+  formingBarOpenAuthoritative = false;
   lastAggTradeMs = 0;
   lastFpSpanKey = "";
 }
@@ -528,6 +563,7 @@ export function connectWs() {
     if (wsBoundKey !== nextKey) {
       wsBoundKey = nextKey;
       formingBar = null;
+      formingBarOpenAuthoritative = false;
       useTerminalStore.setState({ wsStatus: "CONNECTING" });
     }
     return;
@@ -543,6 +579,7 @@ export function connectWs() {
   wsBoundKey = nextKey;
   if (keyChanged) {
     formingBar = null;
+    formingBarOpenAuthoritative = false;
     resetFormingLadderForBar(0, false);
     pendingWsAggTrades = [];
   }
@@ -681,30 +718,38 @@ export function connectWs() {
       if (formingBar && barSec < formingBar.time) return;
       if (liveBarTs && barSec !== liveBarTs) resetFormingLadderForBar(barSec, true);
       liveBarTs = barSec;
+      const kOpen = parseFloat(k.o) * spotPxMult;
+      const keepAggClose = formingBar?.time === barSec && Date.now() - lastAggTradeMs < 350;
       formingBar = {
         time: barSec,
-        open: parseFloat(k.o) * spotPxMult,
+        open: kOpen,
         high: Math.max(parseFloat(k.h) * spotPxMult, formingBar?.time === barSec ? formingBar.high : 0),
         low: Math.min(parseFloat(k.l) * spotPxMult, formingBar?.time === barSec ? formingBar.low : Infinity),
-        close: parseFloat(k.c) * spotPxMult,
+        close: keepAggClose && formingBar ? formingBar.close : parseFloat(k.c) * spotPxMult,
       };
+      formingBarOpenAuthoritative = kOpen > 0;
       flushLiveCandleRaf();
       scheduleOverlayRedraw();
     };
     sock.onclose = () => {
       if (sock._intentional || ws !== sock) return;
-      if (!openedOnce && !usingSpotFallback) {
+      const neverReceivedTick = Date.now() - lastWsMsgMs > 15_000;
+      if ((!openedOnce || neverReceivedTick) && !usingSpotFallback) {
         fstreamBlockedUntil = Date.now() + WS_BLOCK_TTL_MS;
         wsBoundKey = "";
-        setTimeout(() => { if (ws === sock) connectWs(); }, 120);
+        setTimeout(() => { if (ws === sock) connectWs(); }, 150);
         return;
       }
       useTerminalStore.setState({ wsStatus: "RECONNECTING" });
       wsBoundKey = "";
-      setTimeout(() => { if (ws === sock) connectWs(); }, 3000);
+      void refreshLiveStats();
+      setTimeout(() => { if (ws === sock) connectWs(); }, 900);
     };
     sock.onerror = () => {
-      if (ws === sock) useTerminalStore.setState({ wsStatus: "REST ONLY" });
+      if (ws === sock) {
+        useTerminalStore.setState({ wsStatus: "REST ONLY" });
+        void refreshLiveStats();
+      }
     };
   } catch {
     useTerminalStore.setState({ wsStatus: "REST ONLY" });
@@ -738,8 +783,14 @@ export async function loadChart(forceFit = false, silent = false) {
     const keepLiveBar = Boolean(lastC && formingBar && formingBar.time === Number(lastC.time) && Date.now() - lastWsMsgMs < 2000);
     if (lastC) {
       if (keepLiveBar && formingBar) {
+        const restOpen = Number(lastC.open);
+        if (Number.isFinite(restOpen) && restOpen > 0) {
+          formingBar.open = restOpen;
+          formingBarOpenAuthoritative = true;
+        }
         formingBar.high = Math.max(formingBar.high, Number(lastC.high));
         formingBar.low = Math.min(formingBar.low, Number(lastC.low));
+        lastC.open = formingBar.open;
         lastC.high = formingBar.high;
         lastC.low = formingBar.low;
         lastC.close = formingBar.close;
@@ -751,6 +802,7 @@ export async function loadChart(forceFit = false, silent = false) {
           low: Number(lastC.low),
           close: Number(lastC.close),
         };
+        formingBarOpenAuthoritative = Number(lastC.open) > 0;
       }
       if (!liveBarTs) liveBarTs = formingBar.time;
     }
@@ -759,7 +811,7 @@ export async function loadChart(forceFit = false, silent = false) {
       data: d,
       chartError: null,
       livePrice: nextLivePx,
-      lastCandleOpen: lastC ? Number(lastC.open) : null,
+      lastCandleOpen: formingBar ? formingBar.open : (lastC ? Number(lastC.open) : null),
       liveStats: current.liveStats || d.liveStats,
     }));
     _chartHooks?.onChartPayload(d, forceFit);
@@ -910,20 +962,33 @@ export async function loadConfluence() {
 
 let engineRequest: Promise<void> | null = null;
 let engineRevision = 0;
+let consecutiveEngineFailures = 0;
 
 export function loadLiveEngine(): Promise<void> {
   if (engineRequest) return engineRequest;
   const revision = engineRevision;
   engineRequest = (async () => {
     try {
-      const resp = await fetchTerminal("/api/liq/live-engine");
-      const liveEngine = await resp.json();
+      let liveEngine: any;
+      try {
+        const resp = await fetchTerminal("/api/liq/live-engine", {}, 20_000);
+        liveEngine = await resp.json();
+      } catch {
+        const resp = await fetchTerminal("/api/liq/live-engine", {}, 20_000);
+        liveEngine = await resp.json();
+      }
       if (revision !== engineRevision) return;
+      consecutiveEngineFailures = 0;
       useTerminalStore.setState({ liveEngine, engineLastReceivedAt: Date.now(), engineError: null });
+      if (Array.isArray(liveEngine?.z2_trades)) reconcileLocalSignalsWithBackendZ2(liveEngine.z2_trades);
       _chartHooks?.onEngineOrPinChanged();
     } catch (error) {
       if (revision === engineRevision) {
-        useTerminalStore.setState({ engineError: error instanceof Error ? error.message : "Engine unavailable" });
+        consecutiveEngineFailures++;
+        const hasCached = Boolean(useTerminalStore.getState().liveEngine);
+        if (!hasCached || consecutiveEngineFailures >= 2) {
+          useTerminalStore.setState({ engineError: error instanceof Error ? error.message : "Engine unavailable" });
+        }
       }
     } finally {
       engineRequest = null;
@@ -933,6 +998,204 @@ export function loadLiveEngine(): Promise<void> {
 }
 
 let dryTickInFlight = false;
+let z2SyncInFlight = false;
+
+function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
+  if (!Array.isArray(z2Trades) || !z2Trades.length) return;
+  const byKey = new Map<string, any>();
+  for (const z of z2Trades) {
+    const s = String(z.sym || "").toUpperCase();
+    const sd = String(z.side || "").toLowerCase();
+    const cb = Number(z.confirm_bar_at || 0);
+    const st = String(z.status || "");
+    if (s && isZ2EligibleCryptoSym(s) && sd === "short" && cb > 0 && st !== "DRY_ARCHIVED") {
+      byKey.set(`${s}:${sd}:${cb}`, z);
+    }
+  }
+  if (!byKey.size) return;
+  const st0 = useTerminalStore.getState();
+  const cur = st0.tradeSpikeSignals;
+  const regMap = st0.tradeSpikeRegime || {};
+  let dirty = false;
+  const seenKeys = new Set<string>();
+  const next = cur
+    .filter((sig) => isZ2EligibleCryptoSym(sig.sym) && sig.side === "short")
+    .map((sig) => {
+      const k = `${sig.sym}:${sig.side}:${sig.confirmBarAt}`;
+      seenKeys.add(k);
+      const m = byKey.get(k);
+      if (!m) return sig;
+      const dbSt = String(m.status || "");
+      const dbReason = String(m.exit_reason || "");
+      const dbMaxR = Number(m.max_r ?? 0);
+      const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
+      const wantStatus = (dbSt === "DRY_CLOSED"
+        ? (dbReason === "FULL_TP_HIT" || Number(m.realized_r || 0) > 0
+          ? "TP"
+          : (dbReason === "SL_HIT" || Number(m.realized_r ?? 0) < 0)
+            ? "SL"
+            : dbSudo ? "SUDO_TP" : "SL")
+        : sig.tradeStatus) as "RUNNING" | "TP" | "SUDO_TP" | "SL";
+      const nextFrBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : sig.frBps;
+      const nextRiskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : sig.riskUsd;
+      const nextCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : sig.estCostUsd;
+      const nextRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : sig.clusterRank;
+      const nextClusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : sig.clusterSize;
+      const nextCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof nextRank === "number" && nextRank > 3);
+      const nextE89 = Number(sig.ema233 || 0) > 0 ? Number(sig.ema233) : Number(regMap[sig.sym]?.ema233 || 0);
+      if (
+        wantStatus !== sig.tradeStatus ||
+        dbSudo !== Boolean(sig.sudoTpHit) ||
+        dbMaxR > Number(sig.maxR ?? 0) + 0.01 ||
+        nextRiskUsd !== sig.riskUsd ||
+        nextCapped !== Boolean(sig.clusterCapped) ||
+        nextFrBps !== sig.frBps ||
+        nextE89 !== Number(sig.ema233 || 0)
+      ) {
+        dirty = true;
+        return {
+          ...sig,
+          tradeStatus: wantStatus,
+          ema89: nextE89,
+          ema233: nextE89,
+          sudoTpHit: dbSudo || sig.sudoTpHit,
+          sudoTpAt: Number(m.sudo_tp_ts || sig.sudoTpAt || 0) || undefined,
+          maxR: Math.max(Number(sig.maxR ?? 0), dbMaxR),
+          maeR: Math.min(Number(sig.maeR ?? 0), Number(m.mae_r ?? 0)),
+          exitAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || sig.exitAt) : sig.exitAt,
+          exitPrice: dbSt === "DRY_CLOSED" ? (Number(m.exit_price || 0) || sig.exitPrice) : sig.exitPrice,
+          realizedR: dbSt === "DRY_CLOSED" ? (Number(m.realized_r ?? (wantStatus === "TP" ? TP_R_MULTIPLE : -1))) : sig.realizedR,
+          frBps: nextFrBps,
+          riskUsd: nextRiskUsd,
+          estCostUsd: nextCostUsd,
+          clusterRank: nextRank,
+          clusterSize: nextClusterSize,
+          clusterCapped: nextCapped,
+        };
+      }
+      return sig;
+    });
+  if (next.length !== cur.length) dirty = true;
+  for (const [k, m] of byKey) {
+    if (seenKeys.has(k)) continue;
+    const sym = String(m.sym || "").toUpperCase();
+    if (!isZ2EligibleCryptoSym(sym)) continue;
+    if (String(m.side || "").toLowerCase() !== "short") continue;
+    const side = "short" as const;
+    const cb = Number(m.confirm_bar_at || 0);
+    const entry = Number(m.entry_price || 0);
+    const sl = Number(m.orig_sl_price || m.sl_price || 0);
+    const tp = Number(m.tp_price || 0);
+    const riskDist = Math.abs(entry - sl);
+    if (!sym || !(entry > 0) || !(sl > 0) || !(tp > 0) || !(riskDist > 0)) continue;
+    const spikeAt = Number(m.spike_at || cb);
+    const confirmedAt = Number(m.opened_ts || cb + 1800);
+    const dbSt = String(m.status || "DRY_OPEN");
+    const dbReason = String(m.exit_reason || "");
+    const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
+    const tStatus = (dbSt === "DRY_CLOSED"
+      ? (dbReason === "FULL_TP_HIT" || Number(m.realized_r || 0) > 0
+        ? "TP"
+        : (dbReason === "SL_HIT" || Number(m.realized_r ?? 0) < 0)
+          ? "SL"
+          : dbSudo ? "SUDO_TP" : "SL")
+      : "RUNNING") as "RUNNING" | "TP" | "SUDO_TP" | "SL";
+    const sudoPx = Number((entry - 1.25 * riskDist).toFixed(8));
+    const zScoreVal = Number(m.z_score || 0);
+    const tierVal: "A" | "B" | "C" = zScoreVal >= 3 ? "A" : "B";
+    const clusterRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : undefined;
+    const clusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : undefined;
+    const riskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : undefined;
+    const estCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : undefined;
+    const frBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : undefined;
+    const clusterCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof clusterRank === "number" && clusterRank > 3);
+    dirty = true;
+    next.push({
+      id: `${sym}:${side}:${spikeAt}`,
+      sym,
+      side,
+      liqSide: side,
+      spikeAt,
+      spikeHigh: entry,
+      spikeLow: entry,
+      latestZ2At: spikeAt,
+      latestZ2High: entry,
+      latestZ2Low: entry,
+      atr: Number(m.closed_atr || 0),
+      estSl: sl,
+      estTp2r: tp,
+      thresholdUsd: Number(m.liq_usd || 0),
+      liquidationUsd: Number(m.liq_usd || 0),
+      source: "synth_mv",
+      zScore: zScoreVal,
+      frBps,
+      clusterRank,
+      clusterSize,
+      clusterCapped,
+      riskUsd,
+      estCostUsd,
+      confirmBarAt: cb,
+      confirmedAt,
+      confirmClose: entry,
+      sl,
+      tp2r: tp,
+      riskUsdDist: riskDist,
+      trendCloseAt: cb,
+      trendClose: entry,
+      ema89: Number(regMap[sym]?.ema233 || 0),
+      ema233: Number(regMap[sym]?.ema233 || 0),
+      tradeStatus: tStatus,
+      sudoTpHit: dbSudo,
+      sudoTpPrice: sudoPx,
+      sudoTpAt: Number(m.sudo_tp_ts || 0) || undefined,
+      maxR: Number(m.max_r ?? 0),
+      maeR: Number(m.mae_r ?? 0),
+      exitBarAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || undefined) : undefined,
+      exitAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || undefined) : undefined,
+      exitPrice: dbSt === "DRY_CLOSED" ? (Number(m.exit_price || 0) || undefined) : undefined,
+      realizedR: dbSt === "DRY_CLOSED" ? (Number(m.realized_r ?? (tStatus === "TP" ? TP_R_MULTIPLE : -1))) : undefined,
+      confluenceCount: 0,
+      confluence: [],
+      conviction: Math.min(3, Math.max(1, Math.round(zScoreVal))),
+      tier: tierVal,
+    });
+  }
+  if (dirty) {
+    next.sort((a, b) => Number(b.confirmedAt || 0) - Number(a.confirmedAt || 0));
+    const sliced = next.slice(0, 750);
+    useTerminalStore.setState({ tradeSpikeSignals: sliced });
+    try { localStorage.setItem("liquidationSpikeTradeLog.v10", JSON.stringify(sliced)); } catch {}
+  }
+}
+
+export async function syncZ2SignalsToBackend(signals: any[]) {
+  if (z2SyncInFlight || !Array.isArray(signals) || !signals.length) return;
+  z2SyncInFlight = true;
+  try {
+    const csrfTok = document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
+    const resp = await fetchTerminal("/api/liq/z2-sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
+      body: JSON.stringify({ signals: signals.slice(0, 400) }),
+    }, 25_000);
+    const j = await resp.json();
+    if (j?.ok) {
+      useTerminalStore.setState({
+        dryPnlTick: {
+          ts: Date.now(),
+          marks: j.marks && typeof j.marks === "object" ? j.marks : {},
+          trades: Array.isArray(j.trades) ? j.trades : [],
+          summary: j.summary || null,
+          z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
+          z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
+        },
+      });
+      if (Array.isArray(j.z2_trades)) reconcileLocalSignalsWithBackendZ2(j.z2_trades);
+    }
+  } catch {} finally {
+    z2SyncInFlight = false;
+  }
+}
 
 export async function loadDryTick() {
   if (dryTickInFlight) return;
@@ -947,8 +1210,11 @@ export async function loadDryTick() {
           marks: j.marks && typeof j.marks === "object" ? j.marks : {},
           trades: Array.isArray(j.trades) ? j.trades : [],
           summary: j.summary || null,
+          z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
+          z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
         },
       });
+      if (Array.isArray(j.z2_trades)) reconcileLocalSignalsWithBackendZ2(j.z2_trades);
     }
   } catch {} finally {
     dryTickInFlight = false;
@@ -1201,84 +1467,8 @@ const _alertedSweepStages = new Map<string, number>();
 const _alertedBosKeys = new Set<string>();
 
 export function evaluateBosSignalAlerts() {
-  const s = useTerminalStore.getState();
-  if (!s.bosAlertsOn) return;
-  const minLiqUsd = s.linkThresholds ? Math.max(50000, Number(s.globalMinUsd || 0)) : 50000;
-  const pushToast = (key: string, stage: "watch" | "confirm", side: "buy" | "sell", title: string, subtitle: string, sym: string) => {
-    if (_alertedBosKeys.has(key)) return;
-    _alertedBosKeys.add(key);
-    playBosSignalChime(stage, side, s.soundAlertsOn, false);
-    notifyBrowserSweep(title, subtitle);
-    useTerminalStore.setState((cur) => ({
-      hitToasts: [
-        { id: `${key}:${Date.now()}`, title, subtitle, side: side === "buy" ? "long" : "short", sym, kind: stage === "confirm" ? "bos_confirm" : "bos_watch" },
-        ...cur.hitToasts.filter((t) => !t.id.startsWith(key)),
-      ].slice(0, 4),
-    }));
-  };
-
-  // 1. Evaluate current symbol signals & watches
-  const sd = s.sigData;
-  if (sd?.ok) {
-    const tb = Number(sd.totalBars || 0);
-    const fx = isFxSym(s.sym);
-    for (const w of sd.activeBosWatches || []) {
-      if (w.t === "krj") continue; // KISS setups removed — BOS/LQR/OFB only
-      if (fx && w.liqSource !== "fx_stop_pool_estimate") continue;
-      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
-      if (w.grade !== "A+" && w.grade !== "A") continue;
-      const k = `${w.t || "bos"}w:${s.sym}:${w.tf || s.tf}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
-      const vwLbl = w.setupMode === "TREND_SQZ_15M" ? (w.side === "buy" ? "+SD SQZ" : "-SD FLUSH") : (w.side === "buy" ? "-2SD VWAP" : "+2SD VWAP");
-      const stateLbl = w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS";
-      const title = `👁 [${w.grade}·${modeLbl}] ${s.sym} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel, s.data?.priceStep, s.data?.priceDecimals)})`;
-      const sub = `${isFxSym(s.sym) ? "Stop-pool est." : "Liq est."} ${fmtUsd(w.liqUsd)} · ${w.grade === "A+" ? vwLbl : `VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ`} · ${w.barsRemaining} bars left`;
-      pushToast(k, "watch", w.side, title, sub, s.sym);
-    }
-    for (const sig of (sd.signals || []) as FpSignal[]) {
-      if (sig.t === "krj") continue; // KISS setups removed — BOS/LQR only
-      if ((sig.t !== "lqb" && sig.t !== "lqr") || !sig.isClosed) continue;
-      if (fx && sig.liqSource !== "fx_stop_pool_estimate") continue;
-      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
-      const barsAgo = tb - 2 - Number(sig.i || 0);
-      if (barsAgo > 2) continue;
-      const k = `${sig.t}c:${s.sym}:${sig.signalTf || s.tf}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
-      const title = `[${sig.grade || "B"}] ${s.sym} ${modeLbl} ${sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
-      pushToast(k, "confirm", sig.side, title, sub, s.sym);
-    }
-  }
-
-  // 2. Evaluate cross-market BOS Radar
-  const br = s.bosRadar;
-  if (br?.ok) {
-    for (const sig of br.confirmed || []) {
-      const sy = sig.sym || s.sym;
-      if (sig.t === "krj") continue; // KISS setups removed — BOS/LQR only
-      if (Number(sig.liqUsd || 0) < minLiqUsd) continue;
-      if (sig.grade !== "A+" && sig.grade !== "A") continue;
-      const k = `${sig.t || "lqb"}c:${sy}:${sig.tf || sig.signalTf || "15m"}:${sig.causalConfirmTs ?? sig.ts}:${sig.side}`;
-      const modeLbl = sig.setupMode === "COUNTER_1H" ? "1H COUNTER" : sig.t === "lqr" ? "15M RECLAIM" : "15M TREND";
-      const title = `[${sig.grade}] ${sy} ${modeLbl} ${sig.t === "lqr" ? "Reclaim" : "BOS"} ${sig.side === "buy" ? "long" : "short"}`;
-      const sub = `Proposed retest ${fmtPx(sig.retestEntry)} · Stop ${fmtPx(sig.sl)} · 2R ${fmtPx(sig.tp2r)}`;
-      pushToast(k, "confirm", sig.side, title, sub, sy);
-    }
-    for (const w of br.watches || []) {
-      const sy = w.sym || s.sym;
-      if (w.t === "krj") continue; // KISS setups removed — BOS/LQR only
-      if (Number(w.liqUsd || 0) < minLiqUsd) continue;
-      if (w.grade !== "A+" && w.grade !== "A") continue;
-      const k = `${w.t || "bos"}w:${sy}:${w.tf || "15m"}:${w.spikeTs}:${w.side}:${w.formingBreaksWatch ? "brk" : "arm"}`;
-      const modeLbl = w.setupMode === "COUNTER_1H" ? "1H COUNTER" : (w.t === "lqr" || w.setupMode === "LQR_RECLAIM_15M" || w.setupMode === "RECLAIM") ? "15M RECLAIM" : "15M TREND";
-      const stateLbl = w.formingBreaksWatch ? "CLOSING BOS" : "WAIT CLOSE BOS";
-      const title = `👁 [${w.grade}·${modeLbl}] ${sy} ${stateLbl} (${w.side === "buy" ? ">" : "<"} ${fmtPx(w.watchLevel)})`;
-      const sub = `${w.side === "buy" ? "Long" : "Short"} Liq ${fmtUsd(w.liqUsd)} (Z96=${Number(w.liqZ || 0).toFixed(1)}) · VWAP ${Number(w.vwapZ || 0).toFixed(1)}σ · Click to view ${sy}`;
-      pushToast(k, "watch", w.side, title, sub, sy);
-    }
-  }
-
-  // 3. 97-market live Kiss & Reject stream removed — KISS setups dropped from alert feed.
+  // Exclusive Single Strategy mode: only 30m Liq Z>2 signals track alerts/trades.
+  return;
 }
 
 let strategySleevesAbort: AbortController | null = null;
@@ -1505,7 +1695,6 @@ export async function loadAll(fit = false) {
     () => loadSignals(),
     () => loadFootprintBars(),
     () => loadSweepTiming(),
-    () => loadStrategySleeves(),
     () => loadConfluence(),
     () => loadQuantTelemetry(),
     () => loadIcebergs(),
@@ -1515,9 +1704,6 @@ export async function loadAll(fit = false) {
   ];
   if (!s.sweepRadar && !s.sweepRadarLoading) {
     wave2Tasks.push(() => loadSweepRadar());
-  }
-  if (!s.bosRadar) {
-    wave2Tasks.push(() => loadBosRadar());
   }
   await Promise.all([wave1, runBounded(wave2Tasks, 3)]);
 }

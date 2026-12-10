@@ -136,6 +136,7 @@ export const StrategyPerformancePanel = React.memo(function StrategyPerformanceP
     const cutoff = RANGES.find(([id]) => id === range)?.[1] || 0;
     const nowS = Math.floor(Date.now() / 1000);
     const scoped = allTrades.filter((t) => {
+      if (String(t.status || "") === "DRY_ARCHIVED") return false;
       if (modeFilter !== "all" && String(t.mode) !== modeFilter) return false;
       if (cutoff) {
         const tEnd = Number(t.closed_ts || t.opened_ts || 0);

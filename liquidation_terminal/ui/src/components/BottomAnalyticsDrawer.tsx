@@ -137,12 +137,12 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
   const { chartCtrl } = props;
   const s = useTerminalStore(useShallow((state) => ({
     activeTierTf: state.activeTierTf, clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
-    drawerTall: state.drawerTall, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
+    drawerTall: state.drawerTall, enabledSigTypes: state.enabledSigTypes, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
     iceStatusFilter: state.iceStatusFilter, iceThreshUsd: state.iceThreshUsd, iceVenue: state.iceVenue, liveEngine: state.liveEngine,
     liveTradeModeFilter: state.liveTradeModeFilter, pinLevel: state.pinLevel, quantData: state.quantData, quantLoading: state.quantLoading,
     selectedConfKey: state.selectedConfKey, setDrawer: state.setDrawer, setDrawerTall: state.setDrawerTall, setFilterState: state.setFilterState,
     setSym: state.setSym, setTf: state.setTf, setUnifiedThreshold: state.setUnifiedThreshold, showLadderPreview: state.showLadderPreview, sigData: state.sigData, sigFilter: state.sigFilter,
-    sigSearch: state.sigSearch, studioTab: state.studioTab, sym: state.sym, tf: state.tf,
+    sigSearch: state.sigSearch, studioTab: state.studioTab, sym: state.sym, tf: state.tf, toggleSigType: state.toggleSigType,
     wallFilter: state.wallFilter, wallSearch: state.wallSearch,
   })));
 
@@ -381,7 +381,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
   }, [gex]);
 
   const dbTrades = useMemo(() => {
-    const rows: any[] = le.db_trades || [];
+    const rows: any[] = (le.db_trades || []).filter((r: any) => String(r.status || "") !== "DRY_ARCHIVED");
     if (s.liveTradeModeFilter === "ALL") return rows;
     return rows.filter((r) => String(r.mode || "DRY").toUpperCase() === s.liveTradeModeFilter);
   }, [le.db_trades, s.liveTradeModeFilter]);
@@ -597,18 +597,41 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
         {/* TAB 1: SIGNALS & FIN 0X */}
         <div className={`${s.studioTab === "signals" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#060913]/50 border-b border-sky-400/[0.08] shrink-0 flex-wrap">
-            <div className="flex items-center gap-1">
-              {["all", "buy", "sell", "lqb", "lqr", "krj", "ofb", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
-                <button
-                  key={f}
-                  onClick={() => s.setFilterState({ sigFilter: f })}
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                    s.sigFilter === f ? "bg-sky-500 text-white" : "bg-white/[0.04] text-[#9db0d1] hover:text-[#eef4ff]"
-                  }`}
-                >
-                  {f}
-                </button>
-              ))}
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1">
+                {["all", "buy", "sell", "fin", "abs", "trap", "exh", "div", "sdiv"].map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => s.setFilterState({ sigFilter: f })}
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                      s.sigFilter === f ? "bg-sky-500 text-white" : "bg-white/[0.04] text-[#9db0d1] hover:text-[#eef4ff]"
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+              <div className="hidden md:flex items-center gap-1 pl-2 border-l border-sky-400/[0.15]" title="Toggle signal overlays directly on candles">
+                <span className="text-[9.5px] font-semibold uppercase tracking-wide text-[#64789c] mr-0.5">Chart:</span>
+                {([
+                  ["exh", "Exh"], ["trap", "Trap"], ["abs", "Abs"], ["div", "Div"], ["sdiv", "SDiv"], ["fin", "0x"],
+                ] as const).map(([key, lbl]) => {
+                  const on = s.enabledSigTypes.includes(key);
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => s.toggleSigType(key)}
+                      className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border transition ${
+                        on
+                          ? "bg-violet-500/25 text-violet-200 border-violet-400/55"
+                          : "bg-white/[0.02] text-[#64789c] border-white/[0.06] hover:text-[#cbd5e1]"
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             <div className="flex items-center gap-2">
               {studyRows.slice(0, 4).map((st) => (
@@ -1141,35 +1164,9 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
             </div>
 
             <div className="flex items-center gap-1 flex-wrap">
-              <select
-                aria-label="Dry scan profile"
-                value={String(le.dry_profile || "P3_PURE")}
-                onChange={(e) => void execDryAction("Profile scan", { action: "scan", profile: e.target.value })}
-                disabled={Boolean(dryBusy)}
-                className="px-1.5 py-0.5 rounded bg-[#0f172a] border border-sky-400/25 text-[10px] font-mono text-sky-200 focus:outline-none"
-                title="Dry-Run strategy profile (LIVE MT5 stays locked to P3_PURE)"
-              >
-                <option value="P3_PURE">Profile: P3_PURE</option>
-                <option value="ALL_V3">Profile: ALL_V3</option>
-              </select>
-              <button
-                type="button"
-                disabled={Boolean(dryBusy)}
-                onClick={() => void execDryAction("Dry scan", { action: "scan", profile: le.dry_profile || "P3_PURE" })}
-                className="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-[10px] font-bold text-sky-200 disabled:opacity-45"
-                title="Run immediate closed-candle scan across all 21 universe assets"
-              >
-                {dryBusy === "Dry scan" ? "Scanning…" : "Scan Now"}
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(dryBusy)}
-                onClick={() => void execDryAction("Replay 14d", { action: "replay_sim", days: 14, profile: "ALL_V3", clear_first: false })}
-                className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[10px] font-bold text-emerald-200 disabled:opacity-45"
-                title="Causally replay last 14 days of closed 4H+1H historical bars through the Dry-Run Paper Blotter & Chandelier trail"
-              >
-                {dryBusy === "Replay 14d" ? "Simulating…" : "Sim 14d"}
-              </button>
+              <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-[10px] font-mono font-bold text-sky-200">
+                Strategy: {le.strategy_profile || "30M_LIQ_Z2_SH (Crypto Short-Only · 4H E89 · Latest Z>2)"}
+              </span>
               {(["ALL", "LIVE", "DRY"] as const).map((m) => (
                 <button
                   key={m}

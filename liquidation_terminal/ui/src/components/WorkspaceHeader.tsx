@@ -11,7 +11,7 @@ import {
 import { TerminalState, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
-import { computeSeparateLiqZScores } from "../utils/liqZScore";
+import { computeSeparateLiqZScoresWithMode, resolveLiqZConfig } from "../utils/liqZScore";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
@@ -72,7 +72,10 @@ export function WorkspaceHeader() {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
-  const engineStale = Boolean(engineError || (engineLastReceivedAt > 0 && now - engineLastReceivedAt > 30_000));
+  const engineStale = Boolean(
+    (engineError && (!engineLastReceivedAt || now - engineLastReceivedAt > 45_000)) ||
+    (engineLastReceivedAt > 0 && now - engineLastReceivedAt > 60_000),
+  );
   const enabled = Boolean(liveEngine?.execution_enabled);
   const mt5 = liveEngine?.mt5_status;
   const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
@@ -137,7 +140,7 @@ export function WorkspaceHeader() {
           disabled={syncing} onClick={() => void loadAll(true)}>
           <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
         </button>
-        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 30 seconds"}>Engine status unavailable · last values retained</span>}
+        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 60 seconds"}>Engine status unavailable · last values retained</span>}
         {executionError && <span className="execution-error" role="alert">{executionError}</span>}
       </div>
     </header>
@@ -149,7 +152,9 @@ export function MarketOverview() {
     sym: state.sym, tf: state.tf, data: state.data, livePrice: state.livePrice, liveStats: state.liveStats,
     liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
     nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
-    hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx,
+    hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx, liqZMode: state.liqZMode,
+    selectedTradeWatch: state.selectedTradeWatch, selectedTradeSpikeId: state.selectedTradeSpikeId,
+    tradeSpikeSignals: state.tradeSpikeSignals,
   })));
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -171,18 +176,40 @@ export function MarketOverview() {
   const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
 
   // Separate Long and Short Liquidation Z-Scores against each side's own trailing
-  // 96-candle history (hovered bar -> active replay bar -> last chart candle).
-  const sepLiqZ = useMemo(() => {
+  // history using the active per-asset Z-score mode (default 3d un-winsorized W=288).
+  const zModeSpec = resolveLiqZConfig(s.liqZMode);
+  const sepLiqMeta = useMemo(() => {
     const candles = s.data?.candles;
     if (!candles || candles.length < 2) return null;
-    const targetIdx =
-      s.hoverIdx >= 0 && s.hoverIdx < candles.length
-        ? s.hoverIdx
-        : s.replayBarIdx >= 0 && s.replayBarIdx < candles.length
-          ? s.replayBarIdx
-          : candles.length - 1;
-    return computeSeparateLiqZScores(candles, targetIdx, 96);
-  }, [s.data, s.hoverIdx, s.replayBarIdx]);
+    let targetIdx = candles.length >= 2 ? candles.length - 2 : candles.length - 1;
+    let srcTag = candles.length >= 2 ? "Cls" : "Bar";
+    if (s.hoverIdx >= 0 && s.hoverIdx < candles.length) {
+      targetIdx = s.hoverIdx;
+      srcTag = "Hov";
+    } else if (s.replayBarIdx >= 0 && s.replayBarIdx < candles.length) {
+      targetIdx = s.replayBarIdx;
+      srcTag = "Rep";
+    } else if (s.selectedTradeWatch?.sym === s.sym) {
+      const wi = candles.findIndex((c: any) => c.time === s.selectedTradeWatch!.spikeAt);
+      if (wi >= 0) {
+        targetIdx = wi;
+        srcTag = "Spk";
+      }
+    } else if (s.selectedTradeSpikeId) {
+      const sig = s.tradeSpikeSignals.find((r) => r.id === s.selectedTradeSpikeId && r.sym === s.sym);
+      const si = sig ? candles.findIndex((c: any) => c.time === sig.spikeAt) : -1;
+      if (si >= 0) {
+        targetIdx = si;
+        srcTag = "Spk";
+      }
+    }
+    const res = computeSeparateLiqZScoresWithMode(candles, targetIdx, s.liqZMode);
+    if (!res) return null;
+    const tSec = Number(candles[targetIdx]?.time || 0);
+    const hhmm = tSec > 0 ? new Date(tSec * 1000).toISOString().slice(11, 16) : "";
+    return { ...res, srcTag, hhmm };
+  }, [s.data, s.hoverIdx, s.replayBarIdx, s.liqZMode, s.selectedTradeWatch, s.selectedTradeSpikeId, s.tradeSpikeSignals, s.sym]);
+  const sepLiqZ = sepLiqMeta;
   const fmtZ = (z: number) => `${z >= 0 ? "+" : ""}${Math.abs(z) >= 10 ? z.toFixed(1) : z.toFixed(2)}σ`;
   const zSideTone = (z: number, side: "long" | "short") =>
     z > 2 ? (side === "long" ? "tone-up" : "tone-down") : z >= 1 ? "tone-warm" : "muted";
@@ -216,7 +243,7 @@ export function MarketOverview() {
               <span className={zSideTone(sepLiqZ.short.z, "short")}>S {fmtZ(sepLiqZ.short.z)}</span>
             </span>
           )}
-          detail={sepLiqZ == null ? undefined : `${s.hoverIdx >= 0 ? "Hov" : "Bar"} R${sepLiqZ.long.window} · ${fmtUsd(sepLiqZ.long.cur)} / ${fmtUsd(sepLiqZ.short.cur)}`}
+          detail={sepLiqMeta == null ? undefined : `${sepLiqMeta.srcTag}${sepLiqMeta.hhmm ? ` ${sepLiqMeta.hhmm}` : ""} ${zModeSpec.badgeLabel === `L${sepLiqMeta.long.window}` ? zModeSpec.badgeLabel : `${zModeSpec.badgeLabel}(${sepLiqMeta.long.window})`} · ${fmtUsd(sepLiqMeta.long.cur)} / ${fmtUsd(sepLiqMeta.short.cur)}`}
         />
         <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
           detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)}σ carry`) : fundingClock ? `In ${fundingClock}` : undefined} />
@@ -254,13 +281,14 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
 }) {
   const s = useTerminalStore(useShallow((state) => ({
     tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, sensitivity: state.sensitivity,
-    heatPalette: state.heatPalette, chartLabels: state.chartLabels, chartType: state.chartType, subMode: state.subMode, zenMode: state.zenMode,
+    heatPalette: state.heatPalette, chartTheme: state.chartTheme, chartLabels: state.chartLabels, chartType: state.chartType, subMode: state.subMode, zenMode: state.zenMode,
     showFpDrawer: state.showFpDrawer, fpClusterMode: state.fpClusterMode, fpTickMult: state.fpTickMult,
     fpShowVa: state.fpShowVa, fpShowImb: state.fpShowImb, fpShowFooterStats: state.fpShowFooterStats,
     globalMinUsd: state.globalMinUsd, linkThresholds: state.linkThresholds,
     showEmaRibbon: state.showEmaRibbon, showVwap: state.showVwap, showGex: state.showGex,
     showKeyLevels: state.showKeyLevels, showProfile: state.showProfile, showSignals: state.showSignals,
     showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
+    enabledSigTypes: state.enabledSigTypes,
     tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
     tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
   })));
@@ -326,6 +354,7 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
               <label>Liquidation view<select id="lensGrp" value={s.lens} onChange={(e) => chart.setLens(e.target.value as TerminalState["lens"])}><option value="both">Walls + heatmap</option><option value="walls">Walls</option><option value="heat">Heatmap</option><option value="bands">Bands</option></select></label>
               <label>Sensitivity<select id="sensGrp" value={s.sensitivity} onChange={(e) => chart.setSens(e.target.value as TerminalState["sensitivity"])}><option value="low">Low</option><option value="med">Medium</option><option value="high">High</option></select></label>
               <label>Heatmap palette<select id="heatPaletteBtn" value={s.heatPalette} onChange={(e) => chart.setHeatPalette(e.target.value as TerminalState["heatPalette"])}><option value="deepcharts">DeepCharts</option><option value="neon">Neon</option><option value="classic">Classic</option></select></label>
+              <label>Color theme<select id="chartThemeGrp" value={s.chartTheme} onChange={(e) => chart.setChartTheme(e.target.value as TerminalState["chartTheme"])}><option value="obsidian">Obsidian Pro</option><option value="legend">Legend Electric</option><option value="emerald">Emerald Slate</option></select></label>
               <label>Chart labels<select value={s.chartLabels} onChange={(e) => chart.setChartLabels(e.target.value as TerminalState["chartLabels"])}><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>
               <label>Indicator panes<select id="subBtn" value={s.subMode} onChange={(e) => chart.setSubMode(e.target.value as TerminalState["subMode"])}>{PANES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
               <label>Global minimum<select id="globalThreshSel" value={s.globalMinUsd} onChange={(e) => { chart.setUnifiedThreshold(Number(e.target.value), "global"); refreshFilters(); }}>

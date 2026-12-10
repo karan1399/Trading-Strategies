@@ -130,6 +130,16 @@ class LiveTradeStore:
                 ("filled_ts", "INTEGER"),
                 ("est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
                 ("exit_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("sudo_tp_hit", "INTEGER NOT NULL DEFAULT 0"),
+                ("sudo_tp_ts", "INTEGER"),
+                ("sudo_tp_r", "REAL NOT NULL DEFAULT 1.25"),
+                ("spike_at", "INTEGER"),
+                ("confirm_bar_at", "INTEGER"),
+                ("z_score", "REAL"),
+                ("liq_usd", "REAL"),
+                ("fr_bps", "REAL"),
+                ("cluster_rank", "INTEGER"),
+                ("cluster_size", "INTEGER"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_def}")
@@ -443,21 +453,97 @@ class LiveTradeStore:
                     except (TypeError, ValueError):
                         continue
                 dist = max(abs(entry_px - orig_sl), 1e-9)
+                sudo_r_thr = float(row["sudo_tp_r"] or 1.25) if "sudo_tp_r" in row.keys() else 1.25
+                cur_max_r = float(row["max_r"] or 0.0)
+                cur_mae_r = float(row["mae_r"] or 0.0) if "mae_r" in row.keys() else 0.0
+                cur_sudo = bool(int(row["sudo_tp_hit"] or 0)) if "sudo_tp_hit" in row.keys() else False
+                cur_sudo_ts = row["sudo_tp_ts"] if "sudo_tp_ts" in row.keys() else None
+                setup_s = str(row["setup_type"] or "")
+                tp_px = float(row["tp_price"])
                 if status == "DRY_OPEN":
                     r_now = ((px - entry_px) * d_sign) / dist
                     upnl = round(r_now * risk_usd, 2)
+                    next_max_r = max(cur_max_r, r_now)
+                    next_mae_r = min(cur_mae_r, r_now)
+                    next_sudo = cur_sudo or (r_now >= sudo_r_thr)
+                    next_sudo_ts = cur_sudo_ts if cur_sudo else (int(now_ts_usd) if next_sudo else None)
+
+                    is_z2_setup = setup_s in ("30M_LIQ_Z2_SH", "30M_LIQ_Z2_F3_SH", "30M_LIQ_Z2_4H_E89")
+                    hit_live_tp = is_z2_setup and ((px >= tp_px) if is_long else (px <= tp_px))
+                    hit_live_sl = is_z2_setup and ((px <= orig_sl) if is_long else (px >= orig_sl))
+                    if hit_live_sl or hit_live_tp:
+                        if hit_live_sl:
+                            ex_px = orig_sl
+                            real_r = -1.0
+                            reason_lbl = "SUDO_TP_HIT" if next_sudo else "SL_HIT"
+                        else:
+                            ex_px = tp_px
+                            real_r = round(((tp_px - entry_px) * d_sign) / dist, 3)
+                            reason_lbl = "FULL_TP_HIT"
+                            next_sudo = True
+                            if next_sudo_ts is None:
+                                next_sudo_ts = int(now_ts_usd)
+                            next_max_r = max(next_max_r, real_r)
+                        real_pnl = round(real_r * risk_usd, 2)
+                        self._conn.execute(
+                            """
+                            UPDATE trades SET status='DRY_CLOSED', closed_ts=?, exit_price=?, mark_price=?,
+                                realized_pnl_usd=?, realized_r=?, max_r=?, mae_r=?,
+                                sudo_tp_hit=?, sudo_tp_ts=?, unrealized_pnl_usd=0.0,
+                                trail_phase=?, exit_reason=?
+                            WHERE id=? AND status='DRY_OPEN'
+                            """,
+                            (
+                                int(now_ts_usd), ex_px, ex_px, real_pnl, real_r,
+                                round(next_max_r, 4), round(next_mae_r, 4),
+                                1 if next_sudo else 0, next_sudo_ts,
+                                reason_lbl, reason_lbl, tid,
+                            ),
+                        )
+                        out.append({
+                            "id": tid, "sym": sym, "tf": str(row["tf"]),
+                            "setup_type": setup_s,
+                            "side": "long" if is_long else "short", "status": "DRY_CLOSED",
+                            "entry_price": entry_px, "sl_price": orig_sl,
+                            "tp_price": tp_px, "risk_usd": risk_usd,
+                            "mark_price": ex_px, "exit_price": ex_px,
+                            "unrealized_pnl_usd": 0.0, "realized_pnl_usd": real_pnl,
+                            "r_now": real_r, "realized_r": real_r,
+                            "max_r": round(next_max_r, 4), "mae_r": round(next_mae_r, 4),
+                            "sudo_tp_hit": next_sudo, "sudo_tp_ts": next_sudo_ts,
+                            "exit_reason": reason_lbl,
+                            "confirm_bar_at": row["confirm_bar_at"] if "confirm_bar_at" in row.keys() else None,
+                            "spike_at": row["spike_at"] if "spike_at" in row.keys() else None,
+                            "ts": now_ts_usd,
+                        })
+                        continue
+
                     self._conn.execute(
-                        "UPDATE trades SET unrealized_pnl_usd=?, mark_price=? WHERE id=? AND status='DRY_OPEN'",
-                        (upnl, px, tid),
+                        """
+                        UPDATE trades SET unrealized_pnl_usd=?, mark_price=?,
+                            max_r=?, mae_r=?, sudo_tp_hit=?, sudo_tp_ts=?
+                        WHERE id=? AND status='DRY_OPEN'
+                        """,
+                        (
+                            upnl, px,
+                            round(next_max_r, 4), round(next_mae_r, 4),
+                            1 if next_sudo else 0, next_sudo_ts, tid,
+                        ),
                     )
                     out.append({
                         "id": tid, "sym": sym, "tf": str(row["tf"]),
-                        "setup_type": str(row["setup_type"] or ""),
+                        "setup_type": setup_s,
                         "side": "long" if is_long else "short", "status": status,
                         "entry_price": entry_px, "sl_price": float(row["sl_price"]),
-                        "tp_price": float(row["tp_price"]), "risk_usd": risk_usd,
+                        "tp_price": tp_px, "risk_usd": risk_usd,
                         "mark_price": px, "unrealized_pnl_usd": upnl,
-                        "r_now": round(r_now, 3), "ts": now_ts_usd,
+                        "r_now": round(r_now, 3),
+                        "max_r": round(next_max_r, 4), "mae_r": round(next_mae_r, 4),
+                        "sudo_tp_hit": next_sudo, "sudo_tp_ts": next_sudo_ts,
+                        "exit_reason": str(row["exit_reason"] or "") if "exit_reason" in row.keys() else "",
+                        "confirm_bar_at": row["confirm_bar_at"] if "confirm_bar_at" in row.keys() else None,
+                        "spike_at": row["spike_at"] if "spike_at" in row.keys() else None,
+                        "ts": now_ts_usd,
                     })
                 else:
                     self._conn.execute(
@@ -466,10 +552,10 @@ class LiveTradeStore:
                     )
                     out.append({
                         "id": tid, "sym": sym, "tf": str(row["tf"]),
-                        "setup_type": str(row["setup_type"] or ""),
+                        "setup_type": setup_s,
                         "side": "long" if is_long else "short", "status": status,
                         "entry_price": entry_px, "sl_price": float(row["sl_price"]),
-                        "tp_price": float(row["tp_price"]), "risk_usd": risk_usd,
+                        "tp_price": tp_px, "risk_usd": risk_usd,
                         "mark_price": px, "unrealized_pnl_usd": 0.0,
                         "r_now": round(((px - entry_px) * d_sign) / dist, 3), "ts": now_ts_usd,
                     })
@@ -971,7 +1057,7 @@ class LiveTradeStore:
             paper_eq_base = self.get_paper_equity_usd(10000.0)
             trade_rows = [
                 dict(r) for r in self._conn.execute(
-                    "SELECT * FROM trades ORDER BY opened_ts DESC, id DESC LIMIT ?", (int(trade_limit),)
+                    "SELECT * FROM trades WHERE status != 'DRY_ARCHIVED' ORDER BY opened_ts DESC, id DESC LIMIT ?", (int(trade_limit),)
                 ).fetchall()
             ]
             all_rows = self._conn.execute(
@@ -1110,3 +1196,492 @@ class LiveTradeStore:
             "trading_logs": log_rows,
             "latest_snapshot": latest_snap,
         }
+
+    def archive_legacy_non_z2_dry_trades(
+        self,
+        keep_setup: str = "30M_LIQ_Z2_SH",
+        force: bool = False,
+        now_ts: int | None = None,
+    ) -> int:
+        """Archive legacy multi-strategy DRY rows so Dry LIVE P&L tracks 30M_LIQ_Z2_SH exclusively."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            need_migrate = (
+                bool(force)
+                or (not self.get_kv("z2_sh_migrated_v1"))
+                or (self.get_kv("active_z2_setup") != keep_setup)
+            )
+            if not need_migrate:
+                return 0
+            cur = self._conn.execute(
+                """
+                UPDATE trades
+                SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0
+                WHERE mode = 'DRY' AND setup_type != ? AND status != 'DRY_ARCHIVED'
+                """,
+                (keep_setup,),
+            )
+            moved = int(cur.rowcount or 0)
+            self.set_kv("dry_profile", "Z2_SH_CRYPTO_4HE89")
+            self.set_kv("z2_sh_migrated_v1", True)
+            self.set_kv("active_z2_setup", keep_setup)
+            self._conn.commit()
+        if moved > 0:
+            self.append_log(
+                level="INFO",
+                mode="DRY",
+                event_type="STRATEGY_MIGRATE",
+                setup_type=keep_setup,
+                message=f"Archived {moved} legacy non-Z>2 DRY row(s); Dry ledger locked exclusively to {keep_setup}",
+                payload={"archived": moved, "active_strategy": keep_setup},
+                ts=now_i,
+            )
+        return moved
+
+    @staticmethod
+    def _calc_z2_notional_cost(entry_px: float, sl_px: float, risk_v: float) -> float:
+        if risk_v <= 0.0:
+            return 0.0
+        sl_pct = abs(entry_px - sl_px) / max(entry_px, 1e-12)
+        return round(risk_v * (0.0010 / max(sl_pct, 1e-4)), 2)
+
+    def sync_z2_trades(
+        self,
+        signals: list[dict[str, Any]],
+        *,
+        setup_type: str = "30M_LIQ_Z2_SH",
+        risk_usd: float = 6.0,
+        sudo_tp_r: float = 1.25,
+        cluster_max_trades: int = 3,
+        now_ts: int | None = None,
+    ) -> dict[str, int]:
+        """Upsert & synchronize Option B F3 Z2 signals with per-30m-cluster Top-3 risk cap."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        cluster_cap = round(max(1.0, float(risk_usd)), 2)
+        max_k = max(1, int(cluster_max_trades))
+        inserted = 0
+        updated = 0
+        closed_now = 0
+        capped_now = 0
+        touched_clusters: set[int] = set()
+        inserted_keys: set[str] = set()
+        updated_ids: set[int] = set()
+
+        with self._lock:
+            for sig in signals:
+                sym_raw = str(sig.get("sym") or "").upper().strip()
+                if not sym_raw:
+                    continue
+                sym = sym_raw[:-4] if sym_raw.endswith("USDT") and len(sym_raw) > 4 else sym_raw
+                side = str(sig.get("side") or "").lower().strip()
+                if side not in ("long", "short"):
+                    continue
+                confirm_bar_at = int(sig.get("confirmBarAt") or sig.get("confirm_bar_at") or 0)
+                confirmed_at = int(sig.get("confirmedAt") or sig.get("confirmed_at") or (confirm_bar_at + 1800 if confirm_bar_at else 0))
+                spike_at = int(sig.get("spikeAt") or sig.get("spike_at") or confirm_bar_at or 0)
+                entry_px = float(sig.get("confirmClose") or sig.get("entry_price") or 0.0)
+                sl_px = float(sig.get("sl") or sig.get("sl_price") or 0.0)
+                tp_px = float(sig.get("tp2r") or sig.get("tp_price") or 0.0)
+                if confirm_bar_at <= 0 or entry_px <= 0 or sl_px <= 0 or tp_px <= 0:
+                    continue
+                dist = abs(entry_px - sl_px)
+                if dist <= 1e-12:
+                    continue
+
+                t_status = str(sig.get("tradeStatus") or "RUNNING").upper()
+                max_r_in = float(sig.get("maxR") or 0.0)
+                mae_r_in = float(sig.get("maeR") or 0.0)
+                sudo_in = bool(sig.get("sudoTpHit") or (t_status in ("TP", "SUDO_TP")) or (max_r_in >= sudo_tp_r))
+                sudo_ts_in = int(sig["sudoTpAt"]) if sig.get("sudoTpAt") else None
+                exit_at_in = int(sig["exitAt"]) if sig.get("exitAt") else None
+                exit_px_in = float(sig["exitPrice"]) if sig.get("exitPrice") else None
+                atr_v = float(sig.get("atr") or 0.0) or round(dist / 1.25, 8)
+                z_v = float(sig.get("zScore") or 0.0)
+                liq_v = float(sig.get("liquidationUsd") or 0.0)
+                fr_bps_v: float | None = None
+                if sig.get("frBps") is not None and not isinstance(sig.get("frBps"), bool):
+                    try:
+                        fb_f = float(sig["frBps"])
+                        if math.isfinite(fb_f):
+                            fr_bps_v = round(fb_f, 3)
+                    except (TypeError, ValueError):
+                        pass
+                elif sig.get("fr") is not None and not isinstance(sig.get("fr"), bool):
+                    try:
+                        fb_f = float(sig["fr"]) * 10000.0
+                        if math.isfinite(fb_f):
+                            fr_bps_v = round(fb_f, 3)
+                    except (TypeError, ValueError):
+                        pass
+
+                risk_v = round(max(1.0, float(sig.get("risk_usd") or cluster_cap)), 2)
+                last_cts_in = int(exit_at_in or confirmed_at)
+                trade_key = f"DRY:{sym}:30M:{setup_type}:{side}:{confirm_bar_at}"
+                est_cost = self._calc_z2_notional_cost(entry_px, sl_px, risk_v)
+                d_sign = 1.0 if side == "long" else -1.0
+                default_tp_r = round(((tp_px - entry_px) * d_sign) / max(dist, 1e-9), 3)
+                touched_clusters.add(confirm_bar_at)
+
+                row = self._conn.execute(
+                    "SELECT * FROM trades WHERE trade_key = ?",
+                    (trade_key,),
+                ).fetchone()
+                if row is None:
+                    if t_status == "TP":
+                        real_r = round(float(sig["realizedR"]), 3) if sig.get("realizedR") is not None else default_tp_r
+                        real_pnl = round(real_r * risk_v, 2)
+                        ex_px = exit_px_in or tp_px
+                        ex_ts = exit_at_in or now_i
+                        db_status, ex_reason = "DRY_CLOSED", "FULL_TP_HIT"
+                        max_r_in = max(max_r_in, real_r)
+                        sudo_in = True
+                        upnl = 0.0
+                    elif t_status in ("SL", "SUDO_TP"):
+                        real_r = -1.0
+                        real_pnl = round(-1.0 * risk_v, 2)
+                        ex_px = exit_px_in or sl_px
+                        ex_ts = exit_at_in or now_i
+                        db_status = "DRY_CLOSED"
+                        ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or sudo_in) else "SL_HIT"
+                        sudo_in = ex_reason == "SUDO_TP_HIT"
+                        upnl = 0.0
+                    else:
+                        real_r, real_pnl, ex_px, ex_ts = 0.0, 0.0, None, None
+                        db_status, ex_reason = "DRY_OPEN", ""
+                        upnl = 0.0
+                    self._conn.execute(
+                        """
+                        INSERT INTO trades(
+                            trade_key, mode, sym, mt5_symbol, tf, setup_type, side, lots,
+                            entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
+                            status, opened_ts, filled_ts, closed_ts, exit_price, mark_price,
+                            realized_pnl_usd, realized_r, unrealized_pnl_usd, max_r, mae_r,
+                            best_px, trail_sl, trail_rule, trail_phase, exit_reason,
+                            closed_atr, last_tf_cts, est_cost_usd,
+                            sudo_tp_hit, sudo_tp_ts, sudo_tp_r, spike_at, confirm_bar_at,
+                            z_score, liq_usd, fr_bps
+                        )
+                        VALUES(
+                            ?, 'DRY', ?, ?, '30M', ?, ?, 0.01,
+                            ?, ?, ?, ?, ?, 3.0,
+                            ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            ?, ?, 'Z2_F3_3R', ?, ?,
+                            ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?
+                        )
+                        """,
+                        (
+                            trade_key, sym, sym, setup_type, side,
+                            entry_px, sl_px, tp_px, sl_px, risk_v,
+                            db_status, confirmed_at, confirmed_at, ex_ts, ex_px, ex_px or entry_px,
+                            real_pnl, real_r, upnl, round(max_r_in, 4), round(mae_r_in, 4),
+                            entry_px, sl_px, ex_reason or "ACTIVE", ex_reason,
+                            atr_v, last_cts_in, est_cost,
+                            1 if sudo_in else 0, sudo_ts_in, sudo_tp_r, spike_at, confirm_bar_at,
+                            z_v, liq_v, fr_bps_v,
+                        ),
+                    )
+                    inserted += 1
+                    inserted_keys.add(trade_key)
+                    continue
+
+                tid = int(row["id"])
+                cur_status = str(row["status"])
+                if cur_status == "DRY_CAPPED":
+                    if fr_bps_v is not None and row["fr_bps"] is None:
+                        self._conn.execute("UPDATE trades SET fr_bps=? WHERE id=?", (fr_bps_v, tid))
+                    continue
+
+                cur_risk = float(row["risk_usd"] or risk_v)
+                cur_max_r = float(row["max_r"] or 0.0)
+                cur_mae_r = float(row["mae_r"] or 0.0)
+                cur_sudo = bool(int(row["sudo_tp_hit"] or 0))
+                cur_sudo_ts = row["sudo_tp_ts"]
+                cur_cts = int(row["last_tf_cts"] or 0)
+                best_max_r = max(cur_max_r, max_r_in)
+                best_mae_r = min(cur_mae_r, mae_r_in)
+                best_sudo = cur_sudo or sudo_in or (best_max_r >= sudo_tp_r)
+                best_sudo_ts = cur_sudo_ts or sudo_ts_in
+
+                if cur_status == "DRY_OPEN" and t_status in ("TP", "SL", "SUDO_TP"):
+                    if t_status == "TP":
+                        real_r = round(float(sig["realizedR"]), 3) if sig.get("realizedR") is not None else default_tp_r
+                        ex_px = exit_px_in or tp_px
+                        ex_reason = "FULL_TP_HIT"
+                        best_sudo = True
+                        best_max_r = max(best_max_r, real_r)
+                    else:
+                        real_r = -1.0
+                        ex_px = exit_px_in or sl_px
+                        ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or best_sudo) else "SL_HIT"
+                        best_sudo = ex_reason == "SUDO_TP_HIT"
+                    real_pnl = round(real_r * cur_risk, 2)
+                    ex_ts = exit_at_in or now_i
+                    self._conn.execute(
+                        """
+                        UPDATE trades SET
+                            status='DRY_CLOSED', closed_ts=?, exit_price=?, mark_price=?,
+                            realized_pnl_usd=?, realized_r=?, unrealized_pnl_usd=0.0,
+                            max_r=?, mae_r=?, sudo_tp_hit=?, sudo_tp_ts=?,
+                            trail_phase=?, exit_reason=?, fr_bps=COALESCE(fr_bps, ?),
+                            last_tf_cts=MAX(last_tf_cts, ?)
+                        WHERE id=?
+                        """,
+                        (
+                            ex_ts, ex_px, ex_px, real_pnl, real_r,
+                            round(best_max_r, 4), round(best_mae_r, 4),
+                            1 if best_sudo else 0, best_sudo_ts,
+                            ex_reason, ex_reason, fr_bps_v, last_cts_in, tid,
+                        ),
+                    )
+                    closed_now += 1
+                    updated += 1
+                    updated_ids.add(tid)
+                else:
+                    fix_stale_reason = (
+                        cur_status == "DRY_CLOSED"
+                        and best_sudo
+                        and str(row["exit_reason"] or "") == "SL_HIT"
+                    )
+                    need_fr_fill = fr_bps_v is not None and row["fr_bps"] is None
+                    if (
+                        best_max_r > cur_max_r + 1e-6
+                        or best_mae_r < cur_mae_r - 1e-6
+                        or best_sudo != cur_sudo
+                        or last_cts_in > cur_cts
+                        or fix_stale_reason
+                        or need_fr_fill
+                    ):
+                        if fix_stale_reason:
+                            self._conn.execute(
+                                """
+                                UPDATE trades SET
+                                    max_r=?, mae_r=?, sudo_tp_hit=?, sudo_tp_ts=?,
+                                    exit_reason='SUDO_TP_HIT', trail_phase='SUDO_TP_HIT',
+                                    fr_bps=COALESCE(fr_bps, ?),
+                                    last_tf_cts=MAX(last_tf_cts, ?)
+                                WHERE id=?
+                                """,
+                                (
+                                    round(best_max_r, 4), round(best_mae_r, 4),
+                                    1 if best_sudo else 0, best_sudo_ts,
+                                    fr_bps_v, last_cts_in, tid,
+                                ),
+                            )
+                        else:
+                            self._conn.execute(
+                                """
+                                UPDATE trades SET
+                                    max_r=?, mae_r=?, sudo_tp_hit=?, sudo_tp_ts=?,
+                                    fr_bps=COALESCE(fr_bps, ?),
+                                    last_tf_cts=MAX(last_tf_cts, ?)
+                                WHERE id=?
+                                """,
+                                (
+                                    round(best_max_r, 4), round(best_mae_r, 4),
+                                    1 if best_sudo else 0, best_sudo_ts,
+                                    fr_bps_v, last_cts_in, tid,
+                                ),
+                            )
+                        updated += 1
+                        updated_ids.add(tid)
+
+            # Enforce order-independent Per-30m-Cluster Top-3 Risk Cap ($6 / $3 / $2)
+            for cb_ts in sorted(touched_clusters):
+                cl_rows = self._conn.execute(
+                    """
+                    SELECT id, trade_key, sym, side, status, entry_price, sl_price, orig_sl_price,
+                           mark_price, risk_usd, realized_pnl_usd, realized_r, unrealized_pnl_usd,
+                           est_cost_usd, exit_reason, trail_phase, liq_usd, cluster_rank, cluster_size
+                    FROM trades
+                    WHERE mode='DRY' AND setup_type=? AND confirm_bar_at=?
+                      AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
+                    """,
+                    (setup_type, int(cb_ts)),
+                ).fetchall()
+                if not cl_rows:
+                    continue
+                ordered = sorted(
+                    cl_rows,
+                    key=lambda r: (-float(r["liq_usd"] or 0.0), str(r["sym"]).upper(), int(r["id"])),
+                )
+                cl_size = len(ordered)
+                active_n = min(cl_size, max_k)
+                split_risk = round(cluster_cap / max(1, active_n), 2)
+
+                for rank_idx, cr in enumerate(ordered, start=1):
+                    cid = int(cr["id"])
+                    ckey = str(cr["trade_key"])
+                    c_st = str(cr["status"])
+                    if rank_idx > max_k:
+                        need_cap = (
+                            c_st != "DRY_CAPPED"
+                            or abs(float(cr["risk_usd"] or 0.0)) > 1e-9
+                            or abs(float(cr["realized_pnl_usd"] or 0.0)) > 1e-9
+                            or abs(float(cr["unrealized_pnl_usd"] or 0.0)) > 1e-9
+                            or abs(float(cr["est_cost_usd"] or 0.0)) > 1e-9
+                            or str(cr["exit_reason"] or "") != "CLUSTER_CAPPED"
+                            or cr["cluster_rank"] != rank_idx
+                            or cr["cluster_size"] != cl_size
+                        )
+                        if need_cap:
+                            self._conn.execute(
+                                """
+                                UPDATE trades SET
+                                    status='DRY_CAPPED', risk_usd=0.0,
+                                    realized_pnl_usd=0.0, unrealized_pnl_usd=0.0,
+                                    est_cost_usd=0.0, exit_reason='CLUSTER_CAPPED',
+                                    trail_phase='CLUSTER_CAPPED',
+                                    cluster_rank=?, cluster_size=?
+                                WHERE id=?
+                                """,
+                                (rank_idx, cl_size, cid),
+                            )
+                            if c_st != "DRY_CAPPED":
+                                capped_now += 1
+                                if ckey not in inserted_keys and cid not in updated_ids:
+                                    updated += 1
+                                    updated_ids.add(cid)
+                        continue
+
+                    c_entry = float(cr["entry_price"])
+                    c_sl = float(cr["orig_sl_price"] or cr["sl_price"])
+                    c_side = str(cr["side"]).lower()
+                    new_cost = self._calc_z2_notional_cost(c_entry, c_sl, split_risk)
+                    if c_st == "DRY_CLOSED":
+                        new_real_pnl = round(float(cr["realized_r"] or 0.0) * split_risk, 2)
+                        new_upnl = 0.0
+                    else:
+                        dist_c = max(abs(c_entry - c_sl), 1e-9)
+                        d_sign_c = 1.0 if c_side == "long" else -1.0
+                        mark_c = float(cr["mark_price"] or c_entry)
+                        r_flt_c = ((mark_c - c_entry) * d_sign_c) / dist_c
+                        new_real_pnl = 0.0
+                        new_upnl = round(r_flt_c * split_risk, 2)
+
+                    need_recalc = (
+                        abs(float(cr["risk_usd"] or 0.0) - split_risk) > 1e-6
+                        or abs(float(cr["realized_pnl_usd"] or 0.0) - new_real_pnl) > 1e-6
+                        or abs(float(cr["unrealized_pnl_usd"] or 0.0) - new_upnl) > 1e-6
+                        or abs(float(cr["est_cost_usd"] or 0.0) - new_cost) > 1e-6
+                        or cr["cluster_rank"] != rank_idx
+                        or cr["cluster_size"] != cl_size
+                    )
+                    if need_recalc:
+                        self._conn.execute(
+                            """
+                            UPDATE trades SET
+                                risk_usd=?, realized_pnl_usd=?, unrealized_pnl_usd=?,
+                                est_cost_usd=?, cluster_rank=?, cluster_size=?
+                            WHERE id=?
+                            """,
+                            (split_risk, new_real_pnl, new_upnl, new_cost, rank_idx, cl_size, cid),
+                        )
+                        if ckey not in inserted_keys and cid not in updated_ids:
+                            updated += 1
+                            updated_ids.add(cid)
+
+            self._conn.commit()
+        return {"inserted": inserted, "updated": updated, "closed": closed_now, "capped": capped_now}
+
+    def get_z2_state_snapshot(
+        self,
+        limit: int = 2000,
+        setup_type: str = "30M_LIQ_Z2_SH",
+    ) -> dict[str, Any]:
+        """Return persistent 30M_LIQ_Z2_SH trades & per-asset performance breakdown."""
+        with self._lock:
+            rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    """
+                    SELECT id, trade_key, sym, side, status, entry_price, sl_price, tp_price,
+                           orig_sl_price, risk_usd, expected_r, opened_ts, closed_ts, exit_price, mark_price,
+                           realized_pnl_usd, realized_r, unrealized_pnl_usd, max_r, mae_r,
+                           sudo_tp_hit, sudo_tp_ts, sudo_tp_r, spike_at, confirm_bar_at,
+                           z_score, liq_usd, closed_atr, last_tf_cts, exit_reason, est_cost_usd,
+                           fr_bps, cluster_rank, cluster_size
+                    FROM trades
+                    WHERE mode='DRY' AND setup_type=? AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
+                    ORDER BY opened_ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (str(setup_type), int(limit)),
+                ).fetchall()
+            ]
+        by_asset: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            st = str(r["status"])
+            if st == "DRY_CAPPED":
+                continue
+            sym = str(r["sym"]).upper()
+            ex_reason = str(r.get("exit_reason") or "")
+            sudo_hit = bool(int(r.get("sudo_tp_hit") or 0))
+            max_r_v = float(r.get("max_r") or 0.0)
+            b = by_asset.setdefault(sym, {
+                "sym": sym,
+                "trades": 0,
+                "running": 0,
+                "full_tp": 0,
+                "sudo_tp": 0,
+                "sudo_only_sl": 0,
+                "sl": 0,
+                "pnl_usd": 0.0,
+                "cost_usd": 0.0,
+                "net_r": 0.0,
+                "mfe_sum": 0.0,
+            })
+            b["trades"] += 1
+            b["mfe_sum"] += max_r_v
+            b["cost_usd"] += float(r.get("est_cost_usd") or 0.0)
+            if sudo_hit:
+                b["sudo_tp"] += 1
+            if st == "DRY_OPEN":
+                b["running"] += 1
+                dist = max(abs(float(r["entry_price"]) - float(r["orig_sl_price"])), 1e-9)
+                px = float(r.get("mark_price") or r["entry_price"])
+                d_sign = 1.0 if str(r["side"]).lower() == "long" else -1.0
+                r_flt = ((px - float(r["entry_price"])) * d_sign) / dist
+                b["pnl_usd"] += float(r.get("unrealized_pnl_usd") or 0.0)
+                b["net_r"] += r_flt
+            else:
+                if ex_reason == "FULL_TP_HIT" or float(r.get("realized_r") or 0.0) > 0:
+                    b["full_tp"] += 1
+                elif sudo_hit or ex_reason == "SUDO_TP_HIT":
+                    b["sudo_only_sl"] += 1
+                else:
+                    b["sl"] += 1
+                b["pnl_usd"] += float(r.get("realized_pnl_usd") or 0.0)
+                b["net_r"] += float(r.get("realized_r") or 0.0)
+        asset_stats = []
+        for b in by_asset.values():
+            closed_n = b["full_tp"] + b["sudo_only_sl"] + b["sl"]
+            wr_pct = round((b["full_tp"] / closed_n) * 100.0, 1) if closed_n > 0 else 0.0
+            sudo_rate_pct = round((b["sudo_tp"] / b["trades"]) * 100.0, 1) if b["trades"] > 0 else 0.0
+            avg_mfe_r = round(b["mfe_sum"] / b["trades"], 2) if b["trades"] > 0 else 0.0
+            hint = (
+                "Strong 3.0R" if (closed_n >= 2 and wr_pct >= 30.0)
+                else ("High MFE (No BE)" if (b["sudo_only_sl"] >= 2 or (sudo_rate_pct - wr_pct >= 25.0 and b["trades"] >= 3))
+                      else ("Widen SL / Low MFE" if (closed_n >= 3 and wr_pct < 20.0 and avg_mfe_r < 0.85)
+                            else "Collecting sample"))
+            )
+            asset_stats.append({
+                "sym": b["sym"],
+                "trades": b["trades"],
+                "running": b["running"],
+                "full_tp": b["full_tp"],
+                "sudo_tp": b["sudo_tp"],
+                "sudo_only_sl": b["sudo_only_sl"],
+                "sl": b["sl"],
+                "wr_pct": wr_pct,
+                "sudo_rate_pct": sudo_rate_pct,
+                "avg_mfe_r": avg_mfe_r,
+                "net_r": round(b["net_r"], 2),
+                "pnl_usd": round(b["pnl_usd"], 2),
+                "cost_usd": round(b["cost_usd"], 2),
+                "hint": hint,
+            })
+        asset_stats.sort(key=lambda x: (x["pnl_usd"], x["net_r"], x["trades"]), reverse=True)
+        return {"z2_trades": rows, "z2_asset_stats": asset_stats}

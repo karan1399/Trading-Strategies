@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, Bell, Clock, Pause, Play, Radio, RotateCcw, SkipForward, X } from "lucide-react";
+import { Activity, Bell, ChevronLeft, ChevronRight, Clock, Pause, Play, Radio, RotateCcw, SkipForward, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
   ChartController,
@@ -18,7 +18,6 @@ import {
   disconnectAllWs,
   evaluateSweepZoneAlerts,
   loadAll,
-  loadBosRadar,
   loadChart,
   loadDeepTrades,
   loadDomSnapshot,
@@ -28,7 +27,6 @@ import {
   loadLiqTape,
   loadLiveEngine,
   loadQuantTelemetry,
-  loadStrategySleeves,
   loadSweepRadar,
   loadSweepTiming,
   loadWhales,
@@ -67,7 +65,7 @@ function formatPopupUtc(sec: number): string {
 
 export const App: React.FC = () => {
   const s = useTerminalStore(useShallow((state) => ({
-    sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens,
+    sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, chartTheme: state.chartTheme, chartType: state.chartType, fpShowFooterStats: state.fpShowFooterStats,
     data: state.data, livePrice: state.livePrice, lastCandleOpen: state.lastCandleOpen,
     chartError: state.chartError, subMode: state.subMode, zenMode: state.zenMode, drawerOpen: state.drawerOpen,
     studioTab: state.studioTab, customHudText: state.customHudText,
@@ -98,6 +96,57 @@ export const App: React.FC = () => {
   const [candleCd, setCandleCd] = useState(() => formatCandleCountdown(s.tf));
   const [axisCdY, setAxisCdY] = useState<number | null>(null);
   const [axisW, setAxisW] = useState(84);
+  const [dockWidthPx, setDockWidthPx] = useState<number>(() => {
+    try { const n = Number(localStorage.getItem("dockWidthPx")); return Number.isFinite(n) && n >= 280 && n <= 560 ? Math.max(n, 396) : 396; } catch { return 396; }
+  });
+  const [liqPaneH, setLiqPaneH] = useState<number>(() => {
+    try { const n = Number(localStorage.getItem("liqPaneH")); return Number.isFinite(n) && n >= 48 && n <= 240 ? n : 78; } catch { return 78; }
+  });
+  const [wtPaneH, setWtPaneH] = useState<number>(() => {
+    try { const n = Number(localStorage.getItem("wtPaneH")); return Number.isFinite(n) && n >= 44 && n <= 220 ? n : 68; } catch { return 68; }
+  });
+
+  const startDockResize = useCallback((ev: React.MouseEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = dockWidthPx;
+    const onMove = (me: MouseEvent) => {
+      const next = Math.max(280, Math.min(540, Math.round(startW + (startX - me.clientX))));
+      setDockWidthPx(next);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    const onUp = (ue: MouseEvent) => {
+      const finalW = Math.max(280, Math.min(540, Math.round(startW + (startX - ue.clientX))));
+      try { localStorage.setItem("dockWidthPx", String(finalW)); } catch {}
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, [dockWidthPx]);
+
+  const startPaneResize = useCallback((which: "liq" | "wt", ev: React.MouseEvent<HTMLDivElement>) => {
+    ev.preventDefault();
+    const startY = ev.clientY;
+    const startH = which === "liq" ? liqPaneH : wtPaneH;
+    const setter = which === "liq" ? setLiqPaneH : setWtPaneH;
+    const storageKey = which === "liq" ? "liqPaneH" : "wtPaneH";
+    const onMove = (me: MouseEvent) => {
+      const next = Math.max(44, Math.min(220, Math.round(startH + (startY - me.clientY))));
+      setter(next);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    const onUp = (ue: MouseEvent) => {
+      const finalH = Math.max(44, Math.min(220, Math.round(startH + (startY - ue.clientY))));
+      try { localStorage.setItem(storageKey, String(finalH)); } catch {}
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      requestAnimationFrame(() => chartCtrlRef.current?.resize());
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, [liqPaneH, wtPaneH]);
 
   const showOrderFlow = useCallback(() => {
     const st = useTerminalStore.getState();
@@ -112,22 +161,22 @@ export const App: React.FC = () => {
   const focusedTradeSpike = useRef<string | null>(null);
   const focusedTradeWatch = useRef<string | null>(null);
   const focusTradeSpike = useCallback((signal: TradeSpikeSignal, data: any) => {
-    if (data?.sym !== signal.sym || data.tf !== "15m") return false;
+    if (data?.sym !== signal.sym || data.tf !== "30m") return false;
     const candles = data.candles;
     if (!candles?.some((bar: { time: number }) => bar.time === signal.confirmBarAt)) return false;
     chartCtrlRef.current?.focusRange(
-      Math.max(candles[0].time, signal.spikeAt - 18 * SPIKE_BAR_SECONDS),
-      Math.min(candles[candles.length - 1].time, signal.confirmBarAt + 24 * SPIKE_BAR_SECONDS),
+      Math.max(candles[0].time, signal.spikeAt - 16 * SPIKE_BAR_SECONDS),
+      Math.min(candles[candles.length - 1].time, signal.confirmBarAt + 18 * SPIKE_BAR_SECONDS),
     );
     focusedTradeSpike.current = signal.id;
     return true;
   }, []);
   const focusTradeWatch = useCallback((watch: LiquidationSpike, data: any) => {
-    if (data?.sym !== watch.sym || data.tf !== "15m") return false;
+    if (data?.sym !== watch.sym || data.tf !== "30m") return false;
     const candles = data.candles;
     if (!candles?.some((bar: { time: number }) => bar.time === watch.spikeAt)) return false;
     chartCtrlRef.current?.focusRange(
-      Math.max(candles[0].time, watch.spikeAt - 22 * SPIKE_BAR_SECONDS),
+      Math.max(candles[0].time, watch.spikeAt - 18 * SPIKE_BAR_SECONDS),
       candles[candles.length - 1].time,
     );
     focusedTradeWatch.current = `${watch.sym}:${watch.side}:${watch.spikeAt}`;
@@ -136,13 +185,18 @@ export const App: React.FC = () => {
   const inspectTradeSpike = useCallback((signal: TradeSpikeSignal) => {
     const state = useTerminalStore.getState();
     if (state.sym !== signal.sym) state.setSym(signal.sym);
-    if (state.tf !== "15m") state.setTf("15m");
+    if (state.tf !== "30m") state.setTf("30m");
     const daysOld = Math.max(
       (Date.now() / 1000 - signal.confirmedAt) / 86_400,
       (Date.now() / 1000 - signal.spikeAt) / 86_400,
     );
-    const needWin = daysOld < 6 ? "7d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
-    useTerminalStore.setState({ selectedTradeSpikeId: signal.id, selectedTradeWatch: null, replayBarIdx: -1, customHudText: null });
+    const needWin = daysOld < 6 ? "7d" : daysOld < 13 ? "14d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
+    const regE89 = Number(signal.ema233 || 0) > 0
+      ? Number(signal.ema233)
+      : Number(state.tradeSpikeRegime?.[signal.sym]?.ema233 || 0);
+    const e89Hud = regE89 > 0 ? ` · 4H E89 ${fmtPx(regE89)}` : "";
+    const hud = `30M Z>2 F3 ${signal.side.toUpperCase()}: Entry ${fmtPx(signal.confirmClose)} · SL ${fmtPx(signal.sl)} (+1.25 ATR) · TP ${fmtPx(signal.tp2r)} (3.0R)${e89Hud}`;
+    useTerminalStore.setState({ selectedTradeSpikeId: signal.id, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
     focusedTradeSpike.current = null;
     const after = useTerminalStore.getState();
     if (!focusTradeSpike(signal, after.data) && after.win !== needWin) {
@@ -153,15 +207,16 @@ export const App: React.FC = () => {
   const inspectTradeWatch = useCallback((watch: LiquidationSpike) => {
     const state = useTerminalStore.getState();
     if (state.sym !== watch.sym) state.setSym(watch.sym);
-    if (state.tf !== "15m") state.setTf("15m");
+    if (state.tf !== "30m") state.setTf("30m");
     const brkLevel = watch.side === "long" ? watch.spikeHigh : watch.spikeLow;
     const zTxt = Number.isFinite(watch.zScore) ? ` · Z ${watch.zScore! >= 0 ? "+" : ""}${watch.zScore!.toFixed(2)}σ` : "";
-    const hud = `PENDING WATCH: ${watch.sym} ${watch.side.toUpperCase()} (${watch.side === "long" ? "L-Liq" : "S-Liq"}${zTxt}) · Close ${watch.side === "long" ? ">" : "<"} ${fmtPx(brkLevel)} · Liq ${fmtUsd(watch.liquidationUsd)}`;
+    const slTxt = watch.estSl ? ` · Est SL ${fmtPx(watch.estSl)} (+1.25 ATR)` : "";
+    const hud = `WAIT 30M CLOSE: ${watch.sym} ${watch.side.toUpperCase()} (${watch.side === "short" ? "Close <" : "Close >"} ${fmtPx(brkLevel)}${zTxt}${slTxt} · Est TP 3.0R)`;
     useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: watch, replayBarIdx: -1, customHudText: hud });
     focusedTradeWatch.current = null;
     const after = useTerminalStore.getState();
-    if (!focusTradeWatch(watch, after.data) && after.win !== "7d") {
-      after.setWin("7d");
+    if (!focusTradeWatch(watch, after.data) && after.win !== "14d") {
+      after.setWin("14d");
     }
     closeOrderFlow();
   }, [closeOrderFlow, focusTradeWatch]);
@@ -246,9 +301,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!s.selectedTradeSpikeId || focusedTradeSpike.current === s.selectedTradeSpikeId) return;
     const signal = s.tradeSpikeSignals.find((row) => row.id === s.selectedTradeSpikeId);
-    if (!signal || s.data?.sym !== signal.sym || s.data?.tf !== "15m") return;
+    if (!signal || s.data?.sym !== signal.sym || s.data?.tf !== "30m") return;
     if (!focusTradeSpike(signal, s.data)) {
-      const nextWin = s.win === "7d" ? "30d" : s.win === "30d" ? "90d" : s.win === "90d" ? "all" : null;
+      const nextWin = s.win === "7d" ? "14d" : s.win === "14d" ? "30d" : s.win === "30d" ? "90d" : s.win === "90d" ? "all" : null;
       if (nextWin) s.setWin(nextWin);
     }
   }, [s.selectedTradeSpikeId, s.tradeSpikeSignals, s.data, s.win, focusTradeSpike]);
@@ -257,7 +312,7 @@ export const App: React.FC = () => {
     if (!watch) return;
     const wk = `${watch.sym}:${watch.side}:${watch.spikeAt}`;
     if (focusedTradeWatch.current === wk) return;
-    if (s.data?.sym === watch.sym && s.data?.tf === "15m") {
+    if (s.data?.sym === watch.sym && s.data?.tf === "30m") {
       focusTradeWatch(watch, s.data);
     }
   }, [s.selectedTradeWatch, s.data, focusTradeWatch]);
@@ -350,27 +405,32 @@ export const App: React.FC = () => {
       if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (!cur.syncing && cur.replayBarIdx < 0) loadChart(false, true);
-    }, 15000);
+    }, 20000);
     const engineTimer = window.setInterval(() => {
-      if (!isHidden() && !useTerminalStore.getState().syncing) void loadLiveEngine();
+      if (!isHidden()) void loadLiveEngine();
     }, 12000);
+    let lastDryTickPollMs = 0;
     const dryTickTimer = window.setInterval(() => {
-      if (!isHidden()) void loadDryTick();
+      if (isHidden()) return;
+      const cur = useTerminalStore.getState();
+      const pnl = cur.liveEngine?.pnl_summary;
+      const hasOpenDry = Number(pnl?.dry_open || 0) + Number(pnl?.dry_pending || 0) > 0 || (cur.dryPnlTick?.trades?.length || 0) > 0;
+      const minGap = (!cur.dryPnlTick || hasOpenDry) ? 2000 : 15000;
+      const nowMs = Date.now();
+      if (nowMs - lastDryTickPollMs < minGap) return;
+      lastDryTickPollMs = nowMs;
+      void loadDryTick();
     }, 1000);
     const sweepTimer = window.setInterval(() => {
       if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (!cur.syncing && cur.replayBarIdx < 0) void loadSweepTiming();
-    }, 12000);
+    }, 20000);
     const radarTimer = window.setInterval(() => {
       if (isHidden() || useTerminalStore.getState().syncing) return;
       void loadSweepRadar();
-      void loadBosRadar();
-    }, 30000);
-    const sleevesTimer = window.setInterval(() => {
-      if (isHidden() || useTerminalStore.getState().syncing) return;
-      void loadStrategySleeves();
     }, 45000);
+    let lastTimerRedrawMs = 0;
     const uiTickTimer = window.setInterval(() => {
       if (isHidden()) return;
       const nowMs = Date.now();
@@ -382,7 +442,8 @@ export const App: React.FC = () => {
       if (cur.sweepTiming?.ok || cur.sweepRadar?.items?.length) {
         setNowTickMs(nowMs);
       }
-      if (cur.showSweepTimers && cur.sweepTiming?.ok && cur.replayBarIdx < 0) {
+      if (cur.showSweepTimers && cur.sweepTiming?.ok && cur.replayBarIdx < 0 && nowMs - lastTimerRedrawMs >= 3000) {
+        lastTimerRedrawMs = nowMs;
         ctrl.redraw();
       }
     }, 1000);
@@ -397,7 +458,6 @@ export const App: React.FC = () => {
       window.clearInterval(dryTickTimer);
       window.clearInterval(sweepTimer);
       window.clearInterval(radarTimer);
-      window.clearInterval(sleevesTimer);
       window.clearInterval(uiTickTimer);
       disconnectAllWs();
       ctrl.destroy();
@@ -582,9 +642,12 @@ export const App: React.FC = () => {
   const planPx = (price?: number) => fmtPx(price, s.data?.priceStep, s.data?.priceDecimals);
 
   return (
-    <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`}>
+    <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`} data-theme={s.chartTheme}>
       {!s.zenMode && <><WorkspaceHeader /><MarketOverview /></>}
-      <div className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}>
+      <div
+        className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}
+        style={!s.zenMode ? ({ "--dock-w": `${dockWidthPx}px` } as React.CSSProperties) : undefined}
+      >
         <main className="chart-panel" aria-label="Market chart workspace">
           <ApiHealthBanner />
           <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} onShowTradeSignals={showTradeSignals} />
@@ -627,7 +690,7 @@ export const App: React.FC = () => {
               {s.highlightedLevels.length > 0 && (
                 <button
                   onClick={() => { s.clearLevelHighlights(); chartCtrlRef.current?.redraw(); }}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/35 text-[9.5px] font-bold shrink-0"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/35 text-[10.5px] font-bold shrink-0"
                 >
                   <span>Clear Pin</span>
                   <X className="w-2.5 h-2.5" />
@@ -644,7 +707,7 @@ export const App: React.FC = () => {
                     s.setSideTab("sweep");
                     showOrderFlow();
                   }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/25 text-amber-200 text-[9.5px] font-extrabold animate-pulse cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/25 text-amber-200 text-[10.5px] font-extrabold animate-pulse cursor-pointer"
                   title={`Hands-Free Radar Alert: ${hudCrossAssetAlert.sym} ${hudCrossAssetAlert.side.toUpperCase()} sweep zone ${isFxSym(hudCrossAssetAlert.sym) ? "" : "$"}${fmtPx(hudCrossAssetAlert.price)} in ${hudCrossAssetAlert.cdStr} — Click to switch`}
                 >
                   <Bell className="w-3 h-3 text-amber-300" />
@@ -662,7 +725,7 @@ export const App: React.FC = () => {
                     showOrderFlow();
                     if (!s.showSweepTimers) s.toggleFlag("showSweepTimers");
                   }}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold transition cursor-pointer ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-bold transition cursor-pointer ${
                     hudSweepInfo.remSec <= 1800
                       ? "bg-amber-400/20 text-amber-200 border-amber-400/55 shadow-[0_0_10px_rgba(245,158,11,0.18)]"
                       : hudSweepInfo.zone.side === "short"
@@ -771,7 +834,7 @@ export const App: React.FC = () => {
               <div className="chart-refresh-error" role="status">Chart refresh failed · {s.chartError}</div>
             )}
 
-            {/* TradingView-style Candle Close Countdown attached below Y-axis Live Price Badge */}
+            {/* TradingView / CoinGlass Legend-style Candle Close Countdown */}
             {axisCdY !== null && s.livePrice != null && s.replayBarIdx < 0 && (
               <div
                 id="axisCandleCountdown"
@@ -779,15 +842,34 @@ export const App: React.FC = () => {
                   top: Math.round(axisCdY + 9),
                   right: 2,
                   width: Math.max(66, axisW - 5),
+                  backgroundColor: (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0) ? "var(--up)" : "var(--down)",
+                  color: s.chartTheme === "legend" && (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0) ? "#0b0b0d" : "#ffffff",
                 }}
-                className={`pointer-events-none absolute z-20 h-[15px] rounded-b-[4px] flex items-center justify-center font-mono text-[9.5px] font-extrabold tab-num tracking-tight shadow-md border-t border-black/25 ${
-                  (s.livePrice ?? 0) >= (s.lastCandleOpen ?? s.livePrice ?? 0)
-                    ? "bg-[#00b887] text-[#04130f]"
-                    : "bg-[#d92652] text-white"
-                }`}
+                className="pointer-events-none absolute z-20 h-[16px] rounded-b-[4px] flex items-center justify-center font-mono text-[10.5px] font-extrabold tab-num tracking-tight shadow-md border-t border-black/25"
                 title="Time remaining to close the current candle"
               >
                 {candleCd}
+              </div>
+            )}
+
+            {/* CoinGlass Legend-style Floating Bottom-Center Zoom & Pan Pill */}
+            {candlesLen > 0 && (
+              <div id="chartZoomOverlay" className={`chart-zoom-pill ${(s.chartType === "footprint" || s.chartType === "fp_liq") && s.fpShowFooterStats ? "with-fp-footer" : ""}`} aria-label="Chart zoom controls">
+                <button type="button" onClick={() => chartCtrlRef.current?.panStep(-12)} title="Pan left" aria-label="Pan left">
+                  <ChevronLeft size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.zoomStep(1.32)} title="Zoom out" aria-label="Zoom out">
+                  <ZoomOut size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.zoomStep(0.75)} title="Zoom in (Footprint detail)" aria-label="Zoom in">
+                  <ZoomIn size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.panStep(12)} title="Pan right" aria-label="Pan right">
+                  <ChevronRight size={13} />
+                </button>
+                <button type="button" onClick={() => chartCtrlRef.current?.resetAllScales(true)} title="Reset scale & fit" aria-label="Fit chart">
+                  <RotateCcw size={12} />
+                </button>
               </div>
             )}
 
@@ -798,34 +880,89 @@ export const App: React.FC = () => {
                   const nextWin = s.win === "7d" ? "14d" : s.win === "14d" ? "30d" : "90d";
                   s.setFilterState({ win: nextWin, leftEdgePrompt: false });
                 }}
-                className="absolute left-3 top-3 z-20 px-2.5 py-1 rounded-lg bg-[#0f172a]/90 border border-sky-400/40 text-[10.5px] font-semibold text-sky-200 shadow-lg hover:bg-sky-500/25"
+                className="absolute left-3 top-3 z-20 px-2.5 py-1 rounded-md bg-[#12161f]/95 border border-white/[0.12] text-[11.5px] font-medium text-[#e2e8f0] shadow-lg hover:bg-[#1a202e]"
               >
                 &larr; Load Earlier History
               </button>
             )}
 
-            {/* Floating Wall Hover Tooltip */}
-            {hoverWall.wall && (
-              <div
-                style={{
-                  left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 250) - 230, hoverWall.x + 16)),
-                  top: Math.max(12, hoverWall.y - 12),
-                }}
-                className="pointer-events-none absolute z-30 w-56 p-2.5 rounded-xl bg-[#0f172a]/95 border border-sky-400/35 shadow-2xl text-[10.5px] font-mono backdrop-blur-md"
-              >
-                <div className="flex items-center justify-between font-bold">
-                  <span className={hoverWall.wall.side === "short" ? "tone-up" : "tone-down"}>
-                    {hoverWall.wall.side.toUpperCase()} LIQ EST. · {hoverWall.wall.tier}
-                  </span>
-                  <span className="text-amber-300">{fmtUsd(hoverWall.wall.peak_usd)}</span>
+            {/* Floating Wall Hover Inspector Card (Obsidian / CoinGlass Legend styling) */}
+            {hoverWall.wall && (() => {
+              const w = hoverWall.wall;
+              const atr = hoverWall.atr ?? null;
+              const pfx = isFxSym(s.sym) ? "" : "$";
+              const stp = s.data?.priceStep;
+              const dec = s.data?.priceDecimals;
+              const isShortWall = w.side === "short";
+              return (
+                <div
+                  style={{
+                    left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 280) - 252, hoverWall.x + 16)),
+                    top: Math.max(12, Math.min((mainElRef.current?.clientHeight ?? 420) - (atr ? 186 : 110), hoverWall.y - 12)),
+                  }}
+                  className="pointer-events-none absolute z-30 w-64 p-2.5 rounded-lg bg-[#12161f]/95 border border-white/[0.12] shadow-2xl text-[11px] font-mono backdrop-blur-md space-y-1.5"
+                >
+                  <div className="flex items-center justify-between font-bold pb-1 border-b border-white/[0.08]">
+                    <span className={isShortWall ? "tone-up" : "tone-down"}>
+                      {w.side.toUpperCase()} LIQ · {w.tier}
+                    </span>
+                    <span className="text-[#e2e8f0]">{fmtUsd(w.peak_usd)}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-y-0.5 text-[10.5px] tab-num">
+                    <span className="text-[#8b94a8]">Level</span>
+                    <span className="text-right text-[#f1f3f8] font-semibold">{pfx}{fmtPx(w.price, stp, dec)}</span>
+                    <span className="text-[#8b94a8]">Distance</span>
+                    <span className="text-right text-[#cbd5e1]">{w.status} · {w.dist_pct.toFixed(2)}%</span>
+                    <span className="text-[#8b94a8]">Reaction</span>
+                    <span className="text-right text-[#cbd5e1]">{w.reaction || "—"} ({w.bounce_pct.toFixed(1)}%)</span>
+                  </div>
+                  {atr != null && atr > 0 && (
+                    <div className="pt-1 border-t border-white/[0.08] space-y-0.5 text-[10.5px] tab-num">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8b94a8]">ATR(14) · {s.tf}</span>
+                        <span className="text-sky-300 font-semibold">{pfx}{fmtPx(atr, stp, dec)}</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8b94a8]">SL ±0.5 ATR</span>
+                        <span className="text-right">
+                          <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
+                            {fmtPx(w.price - 0.5 * atr, stp, dec)}
+                          </span>
+                          <span className="text-[#64789c] mx-1">/</span>
+                          <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
+                            {fmtPx(w.price + 0.5 * atr, stp, dec)}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8b94a8]">SL ±1.0 ATR</span>
+                        <span className="text-right">
+                          <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
+                            {fmtPx(w.price - atr, stp, dec)}
+                          </span>
+                          <span className="text-[#64789c] mx-1">/</span>
+                          <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
+                            {fmtPx(w.price + atr, stp, dec)}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8b94a8]">SL ±1.25 ATR F3</span>
+                        <span className="text-right">
+                          <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
+                            {fmtPx(w.price - 1.25 * atr, stp, dec)}
+                          </span>
+                          <span className="text-[#64789c] mx-1">/</span>
+                          <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
+                            {fmtPx(w.price + 1.25 * atr, stp, dec)}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="text-[#eef4ff] font-bold mt-0.5">{isFxSym(s.sym) ? "" : "$"}{fmtPx(hoverWall.wall.price)}</div>
-                <div className="text-[#9db0d1] text-[9.5px] mt-1 space-y-0.5">
-                  <div>Status: {hoverWall.wall.status} ({hoverWall.wall.dist_pct.toFixed(2)}%)</div>
-                  <div>Reaction: {hoverWall.wall.reaction} · Bounce {hoverWall.wall.bounce_pct.toFixed(2)}%</div>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Non-Blocking Bottom-Left Level Hit & Live Trade Signal Notifications */}
             <div
@@ -908,32 +1045,63 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Subpane 1: Aggregated Liquidations */}
+          {/* Resizable Subpane 1: Aggregated Liquidations */}
+          {!(s.subMode === "off" || s.subMode === "wt") && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize liquidations pane"
+              onMouseDown={(e) => startPaneResize("liq", e)}
+              className="pane-resizer"
+            />
+          )}
           <div
+            style={{ height: `${liqPaneH}px` }}
             className={`${
               s.subMode === "off" || s.subMode === "wt" ? "hidden" : "flex"
             } chart-subpane liq-subpane`}
           >
-            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#9db0d1] bg-[#0a101d]/60 flex items-center justify-between">
-              <span>{s.subMode === "oicvd" ? "Open interest / cumulative delta" : "Liquidation volume · observed & estimated"} {hoverHud?.subLiqText ? `· ${hoverHud.subLiqText}` : ""}</span>
+            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#8b94a8] flex items-center justify-between">
+              <span>{s.subMode === "oicvd" ? "Open interest · cumulative delta" : "Aggregated liquidations"} {hoverHud?.subLiqText ? `· ${hoverHud.subLiqText}` : ""}</span>
             </div>
             <div ref={subElRef} className="flex-1 min-h-0" />
           </div>
 
-          {/* Subpane 2: WaveTrend 10/21 */}
+          {/* Resizable Subpane 2: WaveTrend 10/21 */}
+          {(s.subMode === "all" || s.subMode === "wt") && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize WaveTrend pane"
+              onMouseDown={(e) => startPaneResize("wt", e)}
+              className="pane-resizer"
+            />
+          )}
           <div
+            style={{ height: `${wtPaneH}px` }}
             className={`${
               s.subMode === "all" || s.subMode === "wt" ? "flex" : "hidden"
             } chart-subpane wt-subpane`}
           >
-            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#9db0d1] bg-[#0a101d]/60 flex items-center justify-between">
-              <span>WaveTrend Oscillator (WT1 / WT2)</span>
+            <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#8b94a8] flex items-center justify-between">
+              <span>WaveTrend (WT1 / WT2)</span>
             </div>
             <div ref={wtElRef} className="flex-1 min-h-0" />
           </div>
             </div>
           </div>
         </main>
+
+        {!s.zenMode && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize order flow panel"
+            onMouseDown={startDockResize}
+            className="dock-resizer"
+            title="Drag to resize Order Flow panel"
+          />
+        )}
 
         {!s.zenMode && (
           <RightOrderFlowDock
