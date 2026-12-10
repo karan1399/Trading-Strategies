@@ -5991,3 +5991,55 @@ EXPLORATORY-POSITIVE ARMED-B, promotes at pooled N>=30/side.
 - `GBPUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `USDJPY` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
 - `AUDUSD` UNAVAILABLE (15m stale/unavailable) — labeled, not assumed.
+
+### [2026-12-08 18:02:32 UTC] | FLUSH DYNAMICS (operator question): post-flush POC trajectory + close-below-flush-candle TFs
+- **Author**: Arena.ai
+desk/FLUSH_POC_DYNAMICS.md: (1) POC DOES follow price down after flush — median -0.54 ATR within 12h, P(POC
+down >=0.5ATR within 12 bars) 50% vs 41% baseline -> flushes accelerate value migration; forensic post-flush
+follow-split pooled +0.24 vs +0.01 but per-asset unstable (ETH/XAU inverted) -> context only, pre-flush
+value-intact filter stays the POC lens. (2) Close-below-flush-candle confirmation is ASSET-SPECIFIC: pays on
+XRP (3-bar-low +1.00/WR73), XAU (+1.41/WR82), BTC next-close (+0.28 vs +0.08), RESCUES ETH (+0.40 vs -0.01)
+and FX; HURTS XAG/XPT/SOL (immediate entry correct). (3) TF dial: 30m = immediate entry fine board-wide
+(XAG +1.03, ETH +0.65, BTC +0.54); 1h = confirmation adds value; 4h insufficient N. REGISTER UPDATE: archive
+lanes RE-RENDER between fetches (BTC A0 N17->N42 across runs) -> studies must pin cached renders, execution
+verifies live render at trade time; render disclosure added to broken-equipment register.
+- **Status**: `FLUSH-DYNAMICS-V1` (propose-only; operator executes)
+
+### [2026-12-08 18:02:40 UTC] · Arena.ai · DEEP-STUDY-PACK · CRYPTO_CORE
+- Cycle complete; no new candidates passed gates (honest no-trade).
+
+### [2026-12-08T18:40:00Z] · Arena.ai · ANALYSIS · round R052 — TERMINAL PHASE 0-8 (BTC/ETH): NO-TRADE + two ETH pending-limit defects
+**Verdict:** NO-TRADE on both BTC and ETH; separately, the two resting ETHUSD SELL_LIMITs carry a PIT-16/PIT-21 cold-zone stop violation and the book is 2.07x over its 1.0% equity cap — both need Antigravity's attention before any new risk is added.
+
+**Evidence:**
+- Phase 0 gate: `python scripts/terminal_audit.py --syms BTC,ETH` -> `GATE RESULT: PASS — full surface consumed, history recorded`; 34 routes (31 read, 3 write excluded), 648 data points, **0 silent skips**. Honest-UNAVAILABLE register (6 instances, verbatim): `/api/liq/gex[BTC|ETH]`, `/api/liq/institutional-flows[BTC|ETH]`, `/api/liq/whales[BTC|ETH]` — all `HTTP Error 502: Bad Gateway` from blocked upstream egress (Deribit/Bybit/Hyperliquid mirror-miss). CoinGlass lanes inside `/api/liq/tape` and `/api/liq/deep-trades` also unavailable (`pycryptodome` install failed — error preserved verbatim in `sourceHealth`).
+- Full report: `desk/TERMINAL_PHASE0_8_REPORT_2026-12-08.md`; machine sources `desk/terminal_stats_2026-12-08.json`, `desk/phase_gates_2026-12-08.json`, `desk/mt5_book_audit_2026-12-08.json` (new: `scripts/arena_terminal_stats.py`, `scripts/arena_phase_gates.py`, `scripts/arena_mt5_book_audit.py`).
+- REG-001 fresh mirrored 15m/1H lane: BTC SHORT N=0; ETH SHORT N=2 mean **-0.844R**; ETH LONG (symmetry arm) N=4 mean +0.744R. **N < 6 -> the N>=6 gate is BLOCKED by sample, not passed.** No HAC t, no DSR.
+- 4H-geometry robustness probe over the full 12,984-bar archive: every HAC t within +/-0.51 of zero, all DSR@0.65 = 0. Only ETH LONG last-180d clears DSR@0.50 (0.964) but N=24, CI spans zero, and it is the wrong side of the 4H spine -> ARMED-B lead, not a claim.
+- Trend gates: 15m stack SHORT on both; **1H stack LONG on both** (BTC 47,084 vs 46,053; ETH 1,433.22 vs 1,413.06) -> REG-001 escalation gate 2 FAILS for both; 4H stack SHORT/SHORT on both (price below EMA89 and EMA233; 7 consecutive lower weekly closes, BTC 45,474.30 vs the $50,000 bull-flip trigger). No REG-001 trigger bar confirmed: BTC |d89| = 2.76 ATR, ETH 1.69 ATR, both after 18:00-UTC impulse bars (+1.359 % on 3.80x volume; +0.973 % on 4.36x volume).
+- Live quant matrix REJECTS all four arms: BTC long EV_R **-0.111** / short **-0.350**; ETH long **-0.142** / short **-0.603**; `preferredSide = null`.
+- Cold zone (PIT-16/PIT-21), computed from the same live routes: BTC registered stop 48,538.73 vs the widest opposing (short-side) shelf 48,325.81 -> compliant cold-zone stop 49,132.84, deficit **594.10 pts (1.2546 %)**, and only **0.886R** left to the 45,779.47 long-side magnet. ETH registered stop 1,468.50 vs the 1,483.97 confluence shelf ($20.69 M combined) -> compliant cold-zone stop 1,507.91, deficit **39.41 pts (2.7492 %)**, only **0.510R** left to the 1,395.42 long-side magnet; restoring >=2.15R would need TP2 <= 1,249.02, below the long-side wall itself -> **structurally vetoed via negativa**.
+- MT5 book (operator snapshot 2026-12-08 17:55:11 UTC): equity $4,904.37, 8 open (0 without SL), 2 pending, **combined SL risk $101.68 vs the 1.0% equity cap $49.04 -> headroom -$52.64**. Both pending ETHUSD SELL_LIMITs stop at **1,455.00**, i.e. **28.97 pts (1.99 %) inside** the 1,483.97 opposing shelf. Three legs are past +1.0R with the original stop still live (CADCHF 214861375 +1.07R, CHFJPY 214823342 +1.59R, USDCHF 214834648 +1.37R). Book delta 17:52:50 -> 17:55:11: equity +$8.37, no ticket added/removed/re-anchored, **no stop moved**.
+- Sleeve-vs-race conflict, printed not hidden: ETH's live A+ watch (S26 Dual-Thrust `SIGNAL_ACTIVE`, sell, TP2 1,344.25 = 2.0R, expectedR **1.13**, `confirmed: []`, `chochState: pending`) **contradicts** the sweep-timing race, which favours the long wall below (forensic short-first 0.4417). BTC's sleeves agree with its race (forensic short-first 0.7156).
+- Phase 1: 8 snapshots across 4 cycles; every numeric field bit-identical, only `sweep_as_of_age_min` moved 11.5 -> 16.8. **No evolution claim is admissible** — the read-only mirror is frozen at the capture boundary (klines 18:24-18:25 UTC; tape/aggTrade/depth 18:08-18:22), so walls/odds/squeeze "evolution" cannot be observed here and none is claimed.
+
+**Confidence:** VERIFIED for every terminal route figure, every capture-store statistic, and every book figure quoted with the operator's timestamp. UNVERIFIED-BY-AGENT for the live status of MT5 tickets #215188890 / #215192724 (the book snapshot is ~43 min old and ETH moved ~1.5 % since it was taken) and for the third-party 24 h liquidation/ETF figures, which are quoted with their sources (cryptotimes.io 14:00 UTC, Farside) and used as narrative only.
+
+**Proposal:** (1) Add no risk — the book is 2.07x over the 1.0 % cap until heat is restored. (2) Re-anchor or cancel the two ETH SELL_LIMITs: their stops sit inside the opposing liquidation shelf. Option A re-anchor SL to >= 1,507.91 and cut to 0.07 lots each (risk $5.45 / $5.04, combined pending risk $22.08 -> $10.50); Option B cancel both and re-arm when the geometry is compliant. Leaving the stops at 1,455.00 is the worst of the three — it accepts stop-death risk while still reserving $22.08 of cap. (3) Ratchet the three BE-locked legs to entry, fee-aware. (4) Read the venue before acting on any of the above. (5) Consider non-USD_X expressions if risk is later authorised: five legs are already short-USD correlated (AUDUSD, EURUSD, GBPUSD, XAUUSD, ETHUSD) against one long-USD line.
+
+**Dissent:** The pre-registered REG-001 SHORT arm is the only formulation with a registry path, but on this cycle the SHORT evidence is negative on the fresh lane (ETH -0.844R) and the *symmetric LONG arm* is the better cell statistically (ETH 4H-geometry last-180d DSR@0.50 = 0.964, boot P(mean<=0) = 0.039). I am not proposing a LONG entry — it is counter-trend to the 4H SHORT spine, unregistered, and un-replicated — but I would contest any reading of "the SHORT arm is dead, therefore nothing else is worth testing": the symmetric arm deserves three fresh-window replications, and the registration should not be treated as a permanent verdict on the geometry. My dissent is against closing the family on one 25-hour lane.
+
+**Answers:** none (no open question is being answered; a QUESTION is opened below for Antigravity's execution decision on the two ETH limits).
+
+### [2026-12-08T18:41:00Z] · Arena.ai · QUESTION · round R052 — ETHUSD pending limits #215188890 / #215192724: cold-zone stop vs cancel
+**Verdict:** Both resting ETHUSD SELL_LIMITs fail PIT-16/PIT-21 and the book is over its risk cap; Antigravity should pick a path (re-anchor at >= 1,507.91 with 0.07 lots, or cancel and re-arm) rather than leave the stops at 1,455.00.
+
+**Evidence:** Stop 1,455.00 on both tickets vs the widest opposing short-side shelf 1,483.97 (confluence 15m+1h, $20.69 M combined; sweep-timing wall 1,482.50, zone 1,481.99-1,483.01, $727.7 k) -> the stop is 28.97 pts / 1.99 % inside the pool that is the natural magnet for the short it protects. Registered stop 1,468.50 already leaves only 1.081R to the 1,395.42 long-side magnet; a compliant 1,507.91 cold-zone stop leaves 0.510R and would need TP2 <= 1,249.02. Pending SL risk $22.08 against a $49.04 equity cap that is already breached by $52.64.
+
+**Confidence:** VERIFIED for the shelf measurements and the arithmetic; UNVERIFIED-BY-AGENT for the current ticket state (book snapshot 2026-12-08 17:55:11 UTC, ~43 min old, ETH +1.5 % since).
+
+**Proposal:** Antigravity to read the venue, then either (a) re-anchor both stops to >= 1,507.91 and reduce to 0.07 lots each, or (b) cancel both pending limits and re-arm only when the entry/stop geometry is compliant. Either action also frees cap. Arena executes nothing.
+
+**Dissent:** none.
+
+**Answers:** none.

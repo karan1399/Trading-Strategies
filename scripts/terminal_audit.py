@@ -44,6 +44,28 @@ def enumerate_routes() -> list[str]:
     return sorted(routes)
 
 
+# Routes whose query contract is not `sym` — probing them with `sym` would
+# report a client-side 400 and hide the lane behind a false "unavailable".
+ROUTE_PROBE_PARAMS: dict[str, str] = {
+    "/api/liq/institutional-flows": "id",
+}
+
+
+def _probe_params(route: str) -> str:
+    """Return the extra query string a route needs, if any."""
+    key = ROUTE_PROBE_PARAMS.get(route)
+    if not key:
+        return ""
+    if key == "id":
+        reg = probe("/api/liq/institutions")
+        entries = reg.get("entries") if isinstance(reg, dict) else None
+        if entries:
+            first = entries[0].get("id")
+            if first:
+                return f"&id={first}"
+    return ""
+
+
 def probe(path: str, timeout: int = 12):
     try:
         with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
@@ -69,10 +91,20 @@ def _num(x):
 
 
 def _as_of_age_min(st: dict) -> float | None:
-    ts = st.get("as_of_ts") or st.get("computed_at_ms")
+    """Age of the newest data the route was computed from, in minutes.
+
+    `as_of_ts` is epoch SECONDS (the sweep-hazard engine stores candle
+    timestamps in seconds) while `computed_at_ms` is epoch MILLISECONDS.
+    Normalising by magnitude is required — reading seconds as milliseconds
+    inflates the age by 1000x and silently voids every wall/race field.
+    """
+    ts = st.get("as_of_ts")
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        ts = st.get("computed_at_ms")
     if not isinstance(ts, (int, float)) or ts <= 0:
         return None
-    return round((time.time() * 1000 - ts) / 60000, 1)
+    ts_ms = ts * 1000.0 if ts < 1e11 else float(ts)
+    return round((time.time() * 1000 - ts_ms) / 60000, 1)
 
 
 def build_snapshot(sym: str) -> dict:
@@ -173,10 +205,11 @@ def main() -> int:
     for r in data_routes:
         manifest[r] = {}
         for s in syms:
-            d = probe(f"{r}?sym={s}")
+            extra = _probe_params(r)
+            d = probe(f"{r}?sym={s}{extra}")
             stt = status_of(d)
             if stt.startswith("ERR"):
-                d2 = probe(r)
+                d2 = probe(f"{r}{extra}" if extra else r)
                 stt2 = status_of(d2)
                 if not stt2.startswith("ERR"):
                     d, stt = d2, stt2
