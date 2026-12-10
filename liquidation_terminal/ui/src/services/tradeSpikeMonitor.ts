@@ -2,7 +2,7 @@ import { readDismissedTradeSpikes, rememberDismissedTradeSpike, useTerminalStore
 import { ActiveBosWatch, FpSignal, isZ2EligibleCryptoSym, RADAR_PACK_OPTIONS, SYMBOLS } from "../types/terminal";
 import {
   LiquidationCandle, PriceCandle, SPIKE_BAR_SECONDS, TREND_BAR_SECONDS, TREND_EMA_PERIOD, SPIKE_SOURCES,
-  TradeSpikeSignal, reconcileTradeAgainstCandles, scanLiquidationSpikeSignals,
+  TRADE_LOG_STORAGE_KEY, TradeSpikeSignal, reconcileTradeAgainstCandles, scanLiquidationSpikeSignals,
 } from "../utils/liquidationSpikeSignal";
 import { fetchTerminal } from "./terminalApi";
 import { syncZ2SignalsToBackend } from "./wsManager";
@@ -11,9 +11,10 @@ import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
 import { mergeTradeSpikeSignals, nextTradeSpikePoll, TRADE_LOG_LIMIT, TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 import { resolveLiqZConfig } from "../utils/liqZScore";
 
-const LOG_KEY = "liquidationSpikeTradeLog.v10";
+const LOG_KEY = TRADE_LOG_STORAGE_KEY;
 const PUMP_MS = 650;
-const MAX_IN_FLIGHT = 1;
+const FAST_PUMP_MS = 180;
+const MAX_IN_FLIGHT = 3;
 const CORE = RADAR_PACK_OPTIONS.find((pack) => pack.id === "core")?.syms ?? [];
 
 type MarketStatus = "pending" | "ready" | "delayed" | "unavailable";
@@ -51,7 +52,7 @@ function hydrateLog() {
     if (!Array.isArray(saved)) return;
     const rows = saved.filter((item) => typeof item?.id === "string" && typeof item.sym === "string" &&
       isZ2EligibleCryptoSym(item.sym) &&
-      item.side === "short" &&
+      (item.side === "short" || item.side === "long") &&
       (!item.liqSide || item.liqSide === item.side) &&
       Number.isFinite(item.confirmedAt) &&
       Number.isFinite(item.sl) && Number.isFinite(item.tp2r) &&
@@ -273,6 +274,10 @@ export function monitorTradeSpikes() {
     const candidate = [...markets].filter(([, market]) => !market.inFlight && market.dueAt <= now)
       .sort(([, a], [, b]) => a.dueAt - b.dueAt || a.position - b.position)[0];
     if (candidate) void poll(...candidate, now);
+    if (inFlight < MAX_IN_FLIGHT) {
+      const hasPending = [...markets.values()].some((m) => !m.inFlight && m.dueAt <= now && m.status === "pending");
+      if (hasPending) window.setTimeout(pump, FAST_PUMP_MS);
+    }
   };
   const unsubSym = useTerminalStore.subscribe((st, prev) => {
     if (st.liqZMode !== prev.liqZMode) {

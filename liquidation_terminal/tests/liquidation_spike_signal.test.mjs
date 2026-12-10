@@ -58,7 +58,7 @@ test("requires 30m close below latest Z>2 low, Price < 4H EMA89, no FR gate, SL 
   assert.equal(TREND_BAR_SECONDS, 4 * 60 * 60);
   assert.equal(TP_R_MULTIPLE, 3.0);
   assert.equal(SL_ATR_MULT, 1.25);
-  assert.equal(SHORT_ONLY_MODE, true);
+  assert.equal(SHORT_ONLY_MODE, false);
   assert.equal(USE_FUNDING_GATE, false);
   assert.equal(MIN_FUNDING_RATE, null);
   assert.equal(LOG1P_SD_FLOOR, 0.15);
@@ -85,14 +85,18 @@ test("requires 30m close below latest Z>2 low, Price < 4H EMA89, no FR gate, SL 
   assert.equal(scan({ ...sample, candles: candles.slice(0, 99) }, candles[99].time).signals.length, 0);
 });
 
-test("enforces Crypto Short-Only above 4H EMA89, anchors SL on latest Z>2 spike, and avoids survivorship leak", () => {
-  // Long-only regimes above 4H EMA89 emit 0 watches and 0 signals
+test("supports Long signals above 4H EMA89, anchors SL on latest Z>2 spike, and avoids survivorship leak", () => {
+  // Long-only regimes above 4H EMA89 now emit Long watches & Long signals!
   const sample = fixture("long");
   sample.candles[97].close = 101.25;
   const longOut = scan(sample);
   assert.equal(longOut.allowedSide, "long");
-  assert.equal(longOut.watches.length, 0);
-  assert.equal(longOut.signals.length, 0);
+  assert.equal(longOut.signals.length, 1);
+  assert.equal(longOut.signals[0].side, "long");
+  assert.equal(longOut.signals[0].liqSide, "long");
+  assert.equal(longOut.signals[0].confirmClose, 101.25);
+  assert.equal(longOut.signals[0].sl, 96.5);
+  assert.equal(longOut.signals[0].tp2r, 101.25 + 3.0 * (101.25 - 96.5));
 
   const multi = fixture("short");
   multi.candles[96].synthShortLiqUsd = 200_000;   // initial Z>2 (~4.62)
@@ -560,20 +564,21 @@ test("mergeTradeSpikeSignals reconciles prior RUNNING trade across missed bars v
 
 // ---- Option B (F3) Parity & Regression Gates ----
 
-test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals strictly restrict universe to 40 Crypto perps (excluding PAXG/TradFi/FX)", () => {
-  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.length, 40);
-  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("PAXG"), false);
-  for (const okSym of ["BTC", "ETH", "BTCUSDT", "1000PEPE", "TEST"]) {
+test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals support all 112 catalog assets (Crypto, PAXG, FX, Commodities, Indices, Equities)", () => {
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.length, 112);
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("PAXG"), true);
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("USDJPY"), true);
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("XAU"), true);
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("NVDA"), true);
+  for (const okSym of ["BTC", "ETH", "BTCUSDT", "1000PEPE", "PAXG", "XAU", "XAG", "SPY", "QQQ", "NVDA", "MSTR", "COIN", "SPX500", "EURUSD", "EUR", "USDJPY", "CL", "TEST"]) {
     assert.equal(isZ2EligibleCryptoSym(okSym), true, `expected ${okSym} to be eligible`);
   }
-  for (const blocked of ["PAXG", "PAXGUSDT", "XAU", "XAG", "SPY", "QQQ", "NVDA", "MSTR", "COIN", "SPX500", "EURUSD", "EUR", "USDJPY", "CL"]) {
-    assert.equal(isZ2EligibleCryptoSym(blocked), false, `expected ${blocked} to be excluded`);
-    const sample = fixture("short");
-    sample.candles[97].close = 98.75;
-    const out = scanLiquidationSpikeSignals(blocked, sample.candles, sample.trend, Infinity);
-    assert.equal(out.signals.length, 0, `${blocked} must emit 0 F3 signals`);
-    assert.equal(out.watches.length, 0, `${blocked} must emit 0 F3 watches`);
-  }
+  const jpy = fixture("long");
+  jpy.candles[97].close = 101.25;
+  const out = scanLiquidationSpikeSignals("USDJPY", jpy.candles, jpy.trend, Infinity);
+  assert.equal(out.signals.length, 1);
+  assert.equal(out.signals[0].side, "long");
+  assert.equal(out.signals[0].sym, "USDJPY");
 });
 
 test("E0_POSMED_W288 scales log1p by positive median (zero $1k floor) and catches major $14.98M BTC surges", () => {

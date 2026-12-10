@@ -404,7 +404,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
     )
     verified_eq = raw_eq if equity_verified else 0.0
     exp_univ = build_expanded_universe()
-    dry_profile = str(st_store.get_kv("dry_profile") or "Z2_SH_CRYPTO_4HE89") if hasattr(st_store, "get_kv") else "Z2_SH_CRYPTO_4HE89"
+    dry_profile = str(st_store.get_kv("dry_profile") or "Z2_ALL_LS_4HE89") if hasattr(st_store, "get_kv") else "Z2_ALL_LS_4HE89"
     z2_snap = st_store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(st_store, "get_z2_state_snapshot") else {"z2_trades": [], "z2_asset_stats": []}
     return {
         "ok": True,
@@ -418,7 +418,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "dry_profile": dry_profile,
         "strategy_profile": state.get(
             "strategy_profile",
-            f"{Z2_SETUP_TYPE} (Crypto Short-Only · 4H E89 · 30m Liq Z>2 Latest · 1.25 ATR / 3.0R)",
+            f"{Z2_SETUP_TYPE} (All 112 Assets L+S · 4H E89 · 30m Liq Z>2 Latest · 1.25 ATR / 3.0R)",
         ),
         "mt5_status": mt5_st,
         "updated_at": state.get("updated_at", ""),
@@ -619,7 +619,7 @@ def _resolve_dry_marks(store: "LiveTradeStore") -> Dict[str, float]:
                     px = cand
             except Exception:
                 px = 0.0
-        if px <= 0 and sym in ("SPY", "QQQ", "IWM", "GDX", "IBIT", "TLT", "GLD", "SLV", "USO", "PLTR", "NVDA", "TSLA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "AMD", "AVGO", "MSTR", "COIN", "SPCX", "SOXL"):
+        if px <= 0:
             try:
                 from liquidation_terminal.server.inhouse_fx_engine import fetch_yahoo_series
                 yr = fetch_yahoo_series(sym, interval="15m", rng="5d")
@@ -845,10 +845,9 @@ class LiqHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/liq/spike-feed":
             from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+            from liquidation_terminal.server.inhouse_liq_engine import load_hybrid_klines_and_oi
 
-            if is_fx_symbol(sym):
-                self._send_json(400, {"ok": False, "error": f"Spot FX symbol {sym} has no exchange liquidation feed"})
-                return
+            fx_mode = is_fx_symbol(sym)
             try:
                 now_i = int(time.time())
                 bar_30m = now_i // 1800
@@ -861,6 +860,13 @@ class LiqHandler(BaseHTTPRequestHandler):
                         try:
                             def _build_4h_trend():
                                 _liq_engine_mod.clear_last_kline_fetch_meta()
+                                if fx_mode:
+                                    kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
+                                    fb_4h = bool(meta4.get("klineFallback"))
+                                else:
+                                    kl4 = fetch_binance_klines(sym, "4h", 300)
+                                    meta4 = _liq_engine_mod.get_last_kline_fetch_meta()
+                                    fb_4h = bool(meta4.get("fallback"))
                                 rows4 = [
                                     {
                                         "time": int(c["ts"]),
@@ -870,11 +876,10 @@ class LiqHandler(BaseHTTPRequestHandler):
                                         "close": float(c["c"]),
                                         "qvol": float(c.get("qvol") or 0.0),
                                     }
-                                    for c in fetch_binance_klines(sym, "4h", 300)
+                                    for c in kl4
                                     if float(c.get("c") or 0.0) > 0.0
                                 ]
-                                meta4 = _liq_engine_mod.get_last_kline_fetch_meta()
-                                return {"candles": rows4, "klineFallback": bool(meta4.get("fallback"))}
+                                return {"candles": rows4, "klineFallback": fb_4h}
 
                             trend_box = CACHE.get_or_build(
                                 ("spike-feed-4h", sym, bar_4h),

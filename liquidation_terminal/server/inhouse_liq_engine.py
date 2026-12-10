@@ -3755,14 +3755,24 @@ def build_light_bos_candles(
     if tf_k not in TF_MINUTES or win_k not in WINDOW_DAYS:
         raise ValueError(f"Unsupported tf={tf} or window={window}")
     bar_min = TF_MINUTES[tf_k]
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+
     kl, oi, src_meta = load_hybrid_klines_and_oi(sym, tf_k, win_k, include_live_stats=False)
-    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
+    kl_synth = kl
+    if is_fx_symbol(sym) and kl:
+        kl_synth = []
+        for c in kl:
+            bq = float(c.get("base_qvol") or c.get("qvol") or 0.0)
+            oq = max(float(c.get("qvol") or 1.0), 1e-9)
+            tb_frac = float(c.get("taker_buy_qvol") or (0.5 * oq)) / oq
+            kl_synth.append({**c, "qvol": bq, "taker_buy_qvol": bq * tb_frac})
+    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl_synth, oi_map=oi)
     from liquidation_terminal.engine.synth_liq_wt import predict_tf_direct_liquidations
 
     synth_wt = predict_tf_direct_liquidations(
-        kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
+        kl_synth, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl_synth], tf_sec=bar_min * 60, oi_is_coin=True
     )
-    clv_arr, atr_arr, vwz_arr, zero_top, zero_bot = _enrich_orderflow_features(kl)
+    clv_arr, atr_arr, vwz_arr, zero_top, zero_bot = _enrich_orderflow_features(kl_synth)
     fr_series: List[Tuple[int, float]] = []
     if kl:
         try:
@@ -3776,7 +3786,7 @@ def build_light_bos_candles(
     fr_times = [p[0] for p in fr_series]
 
     rows: List[Dict[str, Any]] = []
-    for i, c in enumerate(kl):
+    for i, c in enumerate(kl_synth):
         l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
         s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
         confirm_at = int(c["ts"]) + bar_min * 60
@@ -3873,23 +3883,29 @@ def build_spike_feed_payload(
     """Build lightweight 30m liq+ATR + 4h HTF EMA89 close feed for background multi-market spike scanning."""
     from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
 
-    if is_fx_symbol(sym):
-        raise ValueError(f"Spot FX symbol {sym} has no exchange liquidation feed")
+    fx_mode = is_fx_symbol(sym)
     light = build_light_bos_candles(sym, tf=tf, window=window)
     trend_stale = False
     trend_reason: Optional[str] = None
     trend_fallback = False
     if trend_candles is None:
         clear_last_kline_fetch_meta()
-        try:
-            kl4 = fetch_binance_klines(sym, "4h", 300)
-            trend_fallback = bool(get_last_kline_fetch_meta().get("fallback", False))
-        except Exception:
+        if fx_mode:
             kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
             trend_fallback = bool(meta4.get("klineFallback", False))
             if meta4.get("stale"):
                 trend_stale = True
                 trend_reason = meta4.get("reason")
+        else:
+            try:
+                kl4 = fetch_binance_klines(sym, "4h", 300)
+                trend_fallback = bool(get_last_kline_fetch_meta().get("fallback", False))
+            except Exception:
+                kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
+                trend_fallback = bool(meta4.get("klineFallback", False))
+                if meta4.get("stale"):
+                    trend_stale = True
+                    trend_reason = meta4.get("reason")
         trend_candles = [
             {
                 "time": int(c["ts"]),

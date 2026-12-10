@@ -1179,6 +1179,7 @@ def load_fx_klines_and_context(
     n_bars = _resolve_fx_window_bars(win_k, bar_min)
 
     candles, snap = fetch_mt5_fx_bars(pair, tf_k, n_bars)
+    candles = [dict(c) for c in candles] if candles else []
     k_src = "mt5-live"
     if not candles:
         # Honest fallback to Yahoo Finance real market quotes if MT5 terminal is offline

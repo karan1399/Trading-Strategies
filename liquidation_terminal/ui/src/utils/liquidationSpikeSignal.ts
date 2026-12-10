@@ -7,36 +7,25 @@ export const TREND_EMA_PERIOD = 89;
 export const TP_R_MULTIPLE = 3.0;
 export const SUDO_TP_R_MULTIPLE = 1.25;
 export const SL_ATR_MULT = 1.25;
-export const SHORT_ONLY_MODE = true;
+export const SHORT_ONLY_MODE = false;
 export const USE_FUNDING_GATE = false;
 export const MIN_FUNDING_RATE: number | null = null;
 export const LOG1P_SD_FLOOR = 0.15;
 export const Z2_SETUP_TYPE = "30M_LIQ_Z2_SH";
+export const TRADE_LOG_STORAGE_KEY = "liquidationSpikeTradeLog.v11";
 
 export const CONFLUENCE_MIN = 0;
 export const CLV_GATE = 0.3;
 export const VWZ_GATE = 1.0;
 
-const _FX_PAIR_RE = /^(EUR|GBP|JPY|AUD|CAD|CHF|NZD|USD){2}$/;
 const _FX_ALIASES: Record<string, string> = {
   EUR: "EURUSD", GBP: "GBPUSD", JPY: "USDJPY", AUD: "AUDUSD", CAD: "USDCAD", CHF: "USDCHF", NZD: "NZDUSD",
 };
-const _Z2_EXCLUDED_TRADFI_SYMS = new Set([
-  "PAXG",
-  "XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER",
-  "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
-  "SPX500", "NDX100", "JP225", "UKO",
-  "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "INTC", "MU",
-  "SNDK", "ARM", "ASML", "ORCL", "PLTR", "NFLX", "CRWD", "SMCI", "DELL", "MSTR", "COIN", "HOOD",
-  "CRCL", "JPM", "GS", "XOM", "LLY", "BABA", "CRWV", "NBIS", "SPCX", "OPENAI", "ANT",
-]);
 
 function isZ2CryptoEligible(sym: string): boolean {
   const raw = String(sym || "").trim().toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
   if (!raw) return false;
-  const clean = _FX_ALIASES[raw] || raw;
-  if (_FX_PAIR_RE.test(clean) && clean.slice(0, 3) !== clean.slice(3, 6)) return false;
-  return !_Z2_EXCLUDED_TRADFI_SYMS.has(clean);
+  return Boolean(_FX_ALIASES[raw] || raw);
 }
 
 export interface PriceCandle {

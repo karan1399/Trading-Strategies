@@ -4,7 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
 import { runDryEngineAction } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { ActiveBosWatch, FpSignal, isZ2EligibleCryptoSym } from "../types/terminal";
+import { ActiveBosWatch, ASSET_CLASS_BY_SYM, AssetClassId, FpSignal, isZ2EligibleCryptoSym } from "../types/terminal";
 import {
   LiquidationSpike,
   SL_ATR_MULT,
@@ -35,6 +35,22 @@ function stopPctText(entry?: number, stop?: number): string {
 
 const VIRT_RISK_USD = 6.0;
 const normCardSym = (s: string) => (s || "").toUpperCase().replace(/\.PI$/i, "").replace(/USDT$/, "");
+const CLASS_BADGE: Record<AssetClassId, string> = {
+  crypto: "CRYP",
+  forex: "FX",
+  commodity: "CMDTY",
+  index: "IDX",
+  equity: "EQ",
+};
+const CLASS_CYCLE: readonly ("all" | AssetClassId)[] = ["all", "crypto", "forex", "commodity", "index", "equity"];
+const CLASS_LABELS: Record<"all" | AssetClassId, string> = {
+  all: "All 112",
+  crypto: "Crypto",
+  forex: "FX",
+  commodity: "Cmdty",
+  index: "Index",
+  equity: "Equity",
+};
 
 interface SignalClusterMeta {
   riskUsd: number;
@@ -149,6 +165,8 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
   const [viewTab, setViewTab] = useState<"all" | "wait" | "confirmed" | "assets">("all");
   const [marketOnly, setMarketOnly] = useState(false);
+  const [sideFilter, setSideFilter] = useState<"both" | "short" | "long">("both");
+  const [classFilter, setClassFilter] = useState<"all" | AssetClassId>("all");
   const [spikeWindow, setSpikeWindow] = useState<"24h" | "7d">("24h");
   const [stagedKeys, setStagedKeys] = useState<Record<string, "busy" | "ok" | "err">>({});
   const [showRules, setShowRules] = useState(false);
@@ -243,7 +261,13 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     return st === "DRY_OPEN" || st === "DRY_PENDING";
   }
 
-  const matchScope = (sName: string) => !marketOnly || sName === sym;
+  const symAssetClass = (sName: string): AssetClassId | undefined => ASSET_CLASS_BY_SYM[normCardSym(sName)];
+  const matchScope = (sName: string) => {
+    if (marketOnly && normCardSym(sName) !== normCardSym(sym)) return false;
+    if (classFilter !== "all" && symAssetClass(sName) !== classFilter) return false;
+    return true;
+  };
+  const matchSide = (sd: string) => sideFilter === "both" || sd === sideFilter;
   const allowedSideFor = (cardSym: string): "short" | "long" | null => {
     const reg = regimeMap[cardSym];
     if (!reg || !(reg.ema233 > 0)) return null;
@@ -264,17 +288,18 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const latestSpikeTs = signals.reduce((mx, r) => Math.max(mx, Number(r.confirmedAt || 0)), 0);
   const spikeCutoffSec = spikeWindow === "24h" && latestSpikeTs > 0 ? latestSpikeTs - 86400 : 0;
 
-  // Option B F3: 40 Crypto perps Short-Only below 4H EMA89 (never apply final regime gate to historical confirmed signals!)
+  // All 112 Catalog Assets L+S along 4H EMA89 (never apply final regime gate to historical confirmed signals!)
   const scopedWatches = watches.filter((w) => {
-    if (!isZ2EligibleCryptoSym(w.sym) || w.side !== "short") return false;
+    if (!isZ2EligibleCryptoSym(w.sym) || (w.side !== "short" && w.side !== "long")) return false;
     if (w.liqSide && w.liqSide !== w.side) return false;
+    if (!matchSide(w.side)) return false;
     const gate = allowedSideFor(w.sym);
-    return (!gate || gate === "short") && matchScope(w.sym);
+    return (!gate || gate === w.side) && matchScope(w.sym);
   });
 
   const eligibleSignals = signals.filter((sig) =>
     isZ2EligibleCryptoSym(sig.sym) &&
-    sig.side === "short" &&
+    (sig.side === "short" || sig.side === "long") &&
     (!sig.liqSide || sig.liqSide === sig.side),
   );
 
@@ -285,12 +310,13 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     const symCost = new Map<string, number>();
     for (const z of z2Trades) {
       const zSym = normCardSym(String(z.sym || ""));
+      const zSide = String(z.side || "").toLowerCase();
       if (!isZ2EligibleCryptoSym(zSym)) continue;
-      if (String(z.side || "").toLowerCase() !== "short") continue;
+      if (zSide !== "short" && zSide !== "long") continue;
       if (String(z.status || "") === "DRY_ARCHIVED") continue;
       const cb = Number(z.confirm_bar_at || 0);
-      if (cb > 0) z2ByKey.set(`${zSym}:${cb}`, z);
-      if (matchScope(zSym)) {
+      if (cb > 0) z2ByKey.set(`${zSym}:${zSide}:${cb}`, z);
+      if (matchScope(zSym) && matchSide(zSide)) {
         const c = Number(z.est_cost_usd || 0);
         if (Number.isFinite(c) && c > 0) {
           costSum += c;
@@ -314,7 +340,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
       const baseRisk = Number((VIRT_RISK_USD / shareCount).toFixed(2));
       for (let i = 0; i < bucket.length; i++) {
         const s = bucket[i];
-        const dbRow = z2ByKey.get(`${normCardSym(s.sym)}:${s.confirmBarAt}`);
+        const dbRow = z2ByKey.get(`${normCardSym(s.sym)}:${s.side}:${s.confirmBarAt}`);
         const localRank = i + 1;
         const clusterRank = Number(dbRow?.cluster_rank ?? s.clusterRank ?? localRank);
         const clusterSize = Number(dbRow?.cluster_size ?? s.clusterSize ?? localSize);
@@ -345,7 +371,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const runningConfirmed: TradeSpikeSignal[] = [];
   const closedConfirmed: TradeSpikeSignal[] = [];
   for (const sig of eligibleSignals) {
-    if (!matchScope(sig.sym)) continue;
+    if (!matchScope(sig.sym) || !matchSide(sig.side)) continue;
     if (sig.tradeStatus === "RUNNING") {
       runningConfirmed.push(sig);
     } else if (spikeCutoffSec === 0 || Number(sig.confirmedAt || 0) >= spikeCutoffSec) {
@@ -451,7 +477,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     // use authoritative SQLite z2_asset_stats & summary so Header Dry LIVE,
     // summary pill, and Assets tab scorecard reconcile 100% to the cent.
     const backendStats = dryPnlTick?.z2_asset_stats;
-    if (!marketOnly && Array.isArray(backendStats) && backendStats.length > 0) {
+    if (!marketOnly && classFilter === "all" && sideFilter === "both" && Array.isArray(backendStats) && backendStats.length > 0) {
       let bTotal = 0;
       let bFull = 0;
       let bSudo = 0;
@@ -543,10 +569,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
   const coverageTitle = coverage.total > 0
     ? `Ready: ${coverage.ready} · Queued: ${coverage.pending} · Delayed: ${coverage.delayed} · Unavailable: ${coverage.unavailable}`
-    : "Scanning 30m Liq Z>2 Short setups (40 Crypto perps)";
+    : "Scanning 30m Liq Z>2 setups across all 112 assets";
 
   const renderConfirmedCard = (signal: TradeSpikeSignal) => {
-    const isShort = true;
+    const isShort = signal.side === "short";
+    const clsTag = symAssetClass(signal.sym);
     const isRunning = signal.tradeStatus === "RUNNING";
     const meta = signalMeta.get(signal.id);
     const riskUsd = meta?.riskUsd ?? VIRT_RISK_USD;
@@ -594,8 +621,13 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         type="button"
       >
         <div className="sig-card-top flex-wrap gap-y-1">
-          <span className="trade-side tone-down">SHORT</span>
+          <span className={`trade-side ${isShort ? "tone-down" : "tone-up"}`}>{isShort ? "SHORT" : "LONG"}</span>
           <strong className="sig-sym">{signal.sym}</strong>
+          {clsTag && clsTag !== "crypto" && (
+            <span className="px-1 py-0.5 rounded text-[8.5px] font-bold bg-sky-500/15 text-sky-200 border border-sky-400/25">
+              {CLASS_BADGE[clsTag]}
+            </span>
+          )}
           <span className={`trade-tier ${statusCls}`} title={`Status: ${statusLabel}`}>
             {statusLabel}
           </span>
@@ -607,7 +639,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               SUDO TP HIT
             </span>
           )}
-          <span className="trade-bos-mode">S-Liq {formatUtcHm(signal.spikeAt)} Z+{Number(signal.zScore || 0).toFixed(1)} · {TP_R_MULTIPLE.toFixed(1)}R</span>
+          <span className="trade-bos-mode">{isShort ? "S-Liq" : "L-Liq"} {formatUtcHm(signal.spikeAt)} Z+{Number(signal.zScore || 0).toFixed(1)} · {TP_R_MULTIPLE.toFixed(1)}R</span>
           {typeof frBps === "number" && Number.isFinite(frBps) && (
             <span
               className={`px-1 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
@@ -644,11 +676,11 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             <span className="sig-v">{fmtPx(signal.confirmClose)}</span>
           </div>
           <div className="sig-kv">
-            <span className="sig-k">Trigger &lt;</span>
-            <span className="sig-v">{fmtPx(signal.spikeLow)}</span>
+            <span className="sig-k">{isShort ? "Trigger <" : "Trigger >"}</span>
+            <span className="sig-v">{fmtPx(isShort ? signal.spikeLow : signal.spikeHigh)}</span>
           </div>
           <div className="sig-kv">
-            <span className="sig-k">SL (+{SL_ATR_MULT.toFixed(2)} ATR){slPct ? ` ${slPct}` : ""}</span>
+            <span className="sig-k">SL ({isShort ? "+" : "-"}{SL_ATR_MULT.toFixed(2)} ATR){slPct ? ` ${slPct}` : ""}</span>
             <span className="sig-v tone-down">{fmtPx(signal.sl)}</span>
           </div>
           <div className="sig-kv sig-kv-right">
@@ -660,7 +692,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         <div className="sig-swap-foot">
           <div className="sig-foot-rest">
             <span>
-              S-Liq Hi {fmtPx(signal.latestZ2High)} · ATR {fmtPx(signal.atr)}{resolvedE89 > 0 ? ` · 4H E89 ${fmtPx(resolvedE89)}` : ""}
+              {isShort ? "S-Liq Hi" : "L-Liq Lo"} {fmtPx(isShort ? signal.latestZ2High : signal.latestZ2Low)} · ATR {fmtPx(signal.atr)}{resolvedE89 > 0 ? ` · 4H E89 ${fmtPx(resolvedE89)}` : ""}
             </span>
             {isRunning ? (
               <SigPnlChip pnl={pnlNow} />
@@ -693,7 +725,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                 onClick={(e) => void stagePaperFromCard(e, pk, {
                   sym: signal.sym,
                   tf: "30M",
-                  side: "sell",
+                  side: isShort ? "sell" : "buy",
                   entry: Number(signal.confirmClose),
                   sl: Number(signal.sl),
                   tp: Number(signal.tp2r),
@@ -707,7 +739,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     ? "bg-rose-500/20 text-rose-200 border-rose-400/40"
                     : "bg-sky-500/15 hover:bg-sky-500/30 text-sky-200 border-sky-400/35"
                 }`}
-                title="Stage 30m Z>2 Short trade into Dry-Run Paper Blotter"
+                title={`Stage 30m Z>2 ${isShort ? "Short" : "Long"} trade into Dry-Run Paper Blotter`}
               >
                 {stagedKeys[pk] === "ok" ? "DRY ✓" : stagedKeys[pk] === "busy" ? "…" : "+ Paper"}
               </span>
@@ -748,12 +780,22 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             >
               {marketOnly ? sym : "All"}
             </button>
-            <span
-              className="sig-mini-pill is-short"
-              title="Crypto Short-Only below 4H EMA89 across 40 perpetuals (shift to latest Z>2)"
+            <button
+              type="button"
+              className={`sig-mini-pill ${classFilter !== "all" ? "is-on" : ""}`}
+              onClick={() => setClassFilter((cur) => CLASS_CYCLE[(CLASS_CYCLE.indexOf(cur) + 1) % CLASS_CYCLE.length])}
+              title="Cycle asset class filter (All 112 · Crypto · FX · Cmdty · Index · Equity)"
             >
-              Z&gt;2 Short
-            </span>
+              {CLASS_LABELS[classFilter]}
+            </button>
+            <button
+              type="button"
+              className={`sig-mini-pill ${sideFilter === "short" ? "is-short" : sideFilter === "long" ? "is-on" : ""}`}
+              onClick={() => setSideFilter((cur) => (cur === "both" ? "short" : cur === "short" ? "long" : "both"))}
+              title="Toggle direction along 4H EMA89 (L+S Both / Short Only / Long Only)"
+            >
+              {sideFilter === "both" ? "Z>2 L+S" : sideFilter === "short" ? "Short" : "Long"}
+            </button>
             <button
               type="button"
               className={`sig-mini-pill ${spikeWindow === "24h" ? "is-on" : ""}`}
@@ -842,7 +884,9 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         </div>
 
         <div className="px-2.5 py-1 bg-[#090d16] border-b border-white/[0.06] flex items-center justify-between gap-1.5 text-[10px] font-mono text-[#9db0d1]">
-          <span className="font-semibold text-[#eef4ff] truncate">30m Liq Z&gt;2 · 4H E89 Short</span>
+          <span className="font-semibold text-[#eef4ff] truncate">
+            30m Liq Z&gt;2 · 4H E89 {sideFilter === "both" ? "L+S" : sideFilter === "short" ? "Short" : "Long"}
+          </span>
           <span className="shrink-0 flex items-center gap-1.5">
             <b className="text-[#00e5a8]" title={`FULL TP HIT (+${TP_R_MULTIPLE.toFixed(1)}R)`}>F:{aggStats.fullTp}</b>
             <b className="text-amber-300" title={`SUDO TP HIT (>= +${SUDO_TP_R_MULTIPLE.toFixed(2)}R milestone)`}>S:{aggStats.sudoReached}</b>
@@ -859,28 +903,25 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         </div>
         <div className="px-2.5 py-0.5 bg-[#070b12] border-b border-white/[0.06] flex items-center justify-between gap-1.5 text-[9.5px] font-mono">
           {!activeEligible ? (
-            <span
-              className="px-1 py-0.5 rounded bg-slate-500/20 text-slate-300 font-semibold truncate"
-              title={`${sym} excluded — Crypto Short-Only`}
-            >
-              {sym} excluded — Crypto Short-Only
+            <span className="px-1 py-0.5 rounded bg-slate-500/20 text-slate-300 font-semibold truncate">
+              {sym} unavailable
             </span>
           ) : activeAllowedSide === "long" && activeRegime ? (
             <span
-              className="px-1 py-0.5 rounded bg-amber-400/15 text-amber-200 font-semibold truncate"
-              title={`4H EMA89 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (parked > 4H E89)`}
+              className="px-1 py-0.5 rounded bg-[#00e5a8]/15 text-[#00e5a8] font-semibold truncate"
+              title={`4H EMA89 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Long active via L-Liq Z>2)`}
             >
-              {sym} &gt; 4H E89 · Long Regime (Short-Only parked)
+              {sym} &gt; 4H E89 · LONG ACTIVE
             </span>
           ) : activeAllowedSide === "short" && activeRegime ? (
             <span
               className="px-1 py-0.5 rounded bg-[#ff3b6b]/15 text-[#ff8aa6] font-semibold truncate"
-              title={`4H EMA89 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Short-Only active)`}
+              title={`4H EMA89 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Short active via S-Liq Z>2)`}
             >
-              {sym} &lt; 4H E89 · SHORT ONLY
+              {sym} &lt; 4H E89 · SHORT ACTIVE
             </span>
           ) : (
-            <span className="text-[#64789c] truncate">40 Crypto Perps · 4H E89 Short-Only</span>
+            <span className="text-[#64789c] truncate">All 112 Assets · 4H E89 L+S Active</span>
           )}
           {activeEligible && typeof activeFrBps === "number" && Number.isFinite(activeFrBps) && (
             <span
@@ -901,10 +942,10 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
         {showRules && (
           <div className="trade-rule">
             <p>
-              <b>SHORT ONLY (&lt; 4H E89 · 40 Crypto Perps):</b> 30m Short-Liq Scaled-Log1p W288 Z&gt;2 (shifts to latest Z&gt;2 candle) → Wait 30m close &lt; Low → Enter Close, SL Latest S-Liq Z&gt;2 Hi + {SL_ATR_MULT.toFixed(2)} ATR, TP {TP_R_MULTIPLE.toFixed(1)}R (Sudo +{SUDO_TP_R_MULTIPLE.toFixed(2)}R info only).
+              <b>ALL 112 ASSETS · 4H E89 TREND-ALIGNED:</b> Price &gt; 4H E89 arms Longs on 30m L-Liq W288 Z&gt;2 (close &gt; High; SL Lo - {SL_ATR_MULT.toFixed(2)} ATR). Price &lt; 4H E89 arms Shorts on 30m S-Liq W288 Z&gt;2 (close &lt; Low; SL Hi + {SL_ATR_MULT.toFixed(2)} ATR). TP {TP_R_MULTIPLE.toFixed(1)}R.
             </p>
             <p>
-              <b>CLUSTER &amp; EXITS:</b> Top 3 signals per 30m bar share $6 risk ($6 / $3 / $2; rank &gt;3 CAPPED). Price &gt; 4H E89, TradFi/FX &amp; PAXG excluded.
+              <b>CLUSTER &amp; UNIVERSE:</b> Covers Crypto (incl. PAXG), Forex G10, Commodities, Indices/ETFs &amp; Equities. Top 3 signals per 30m bar share $6 risk ($6 / $3 / $2; rank &gt;3 CAPPED).
             </p>
           </div>
         )}
@@ -919,9 +960,15 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               <small>Z &gt; 2 trigger active</small>
             </div>
             {scopedWatches.map((watch) => {
-              const brkLevel = watch.spikeLow;
-              const estSl = watch.estSl ?? (watch.spikeHigh + SL_ATR_MULT * (watch.atr || 0));
-              const estTp = watch.estTp2r ?? (brkLevel - TP_R_MULTIPLE * Math.abs(estSl - brkLevel));
+              const isShortW = watch.side === "short";
+              const wClsTag = symAssetClass(watch.sym);
+              const brkLevel = isShortW ? watch.spikeLow : watch.spikeHigh;
+              const estSl = watch.estSl ?? (isShortW
+                ? (watch.spikeHigh + SL_ATR_MULT * (watch.atr || 0))
+                : (watch.spikeLow - SL_ATR_MULT * (watch.atr || 0)));
+              const estTp = watch.estTp2r ?? (isShortW
+                ? (brkLevel - TP_R_MULTIPLE * Math.abs(estSl - brkLevel))
+                : (brkLevel + TP_R_MULTIPLE * Math.abs(brkLevel - estSl)));
               const wFr = watch.frBps;
               return (
                 <button
@@ -931,8 +978,13 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   onClick={() => onInspectWatch?.(watch)}
                 >
                   <div className="sig-card-top flex-wrap gap-y-1">
-                    <span className="trade-side tone-down">SHORT</span>
+                    <span className={`trade-side ${isShortW ? "tone-down" : "tone-up"}`}>{isShortW ? "SHORT" : "LONG"}</span>
                     <strong className="sig-sym">{watch.sym}</strong>
+                    {wClsTag && wClsTag !== "crypto" && (
+                      <span className="px-1 py-0.5 rounded text-[8.5px] font-bold bg-sky-500/15 text-sky-200 border border-sky-400/25">
+                        {CLASS_BADGE[wClsTag]}
+                      </span>
+                    )}
                     <span className="trade-bos-mode">30M Z&gt;2</span>
                     <span className="sig-state-pill is-hot">
                       <Clock3 size={10} aria-hidden="true" /> Wait Close
@@ -949,7 +1001,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                         FR {wFr >= 0 ? "+" : ""}{wFr.toFixed(2)}bps
                       </span>
                     )}
-                    <time className="sig-time ml-auto" title={`30m S-Liq Z>2 spike bar: ${formatUtc(watch.spikeAt)} · Confirms on close < Low after ${formatUtcHm(watch.spikeAt + SPIKE_BAR_SECONDS)} UTC`}>
+                    <time className="sig-time ml-auto" title={`30m ${isShortW ? "S-Liq" : "L-Liq"} Z>2 spike bar: ${formatUtc(watch.spikeAt)} · Confirms on close ${isShortW ? "< Low" : "> High"} after ${formatUtcHm(watch.spikeAt + SPIKE_BAR_SECONDS)} UTC`}>
                       Spike {formatUtc(watch.spikeAt)}
                     </time>
                     <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
@@ -957,15 +1009,15 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
                   <div className="sig-kv-grid is-four">
                     <div className="sig-kv">
-                      <span className="sig-k">Close &lt; Low</span>
+                      <span className="sig-k">{isShortW ? "Close < Low" : "Close > High"}</span>
                       <span className="sig-v">{fmtPx(brkLevel)}</span>
                     </div>
                     <div className="sig-kv">
-                      <span className="sig-k">S-Liq Z</span>
+                      <span className="sig-k">{isShortW ? "S-Liq Z" : "L-Liq Z"}</span>
                       <span className="sig-v">+{Number(watch.zScore || 0).toFixed(2)}σ</span>
                     </div>
                     <div className="sig-kv">
-                      <span className="sig-k">Est SL (+{SL_ATR_MULT.toFixed(2)} ATR)</span>
+                      <span className="sig-k">Est SL ({isShortW ? "+" : "-"}{SL_ATR_MULT.toFixed(2)} ATR)</span>
                       <span className="sig-v tone-down">{fmtPx(estSl)}</span>
                     </div>
                     <div className="sig-kv sig-kv-right">
@@ -977,7 +1029,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   <div className="sig-swap-foot">
                     <div className="sig-foot-rest">
                       <span>
-                        {fmtUsd(watch.liquidationUsd)} · S-Liq Hi {fmtPx(watch.spikeHigh)}
+                        {fmtUsd(watch.liquidationUsd)} · {isShortW ? "S-Liq Hi" : "L-Liq Lo"} {fmtPx(isShortW ? watch.spikeHigh : watch.spikeLow)}
                         {watch.ema233 ? ` · 4H E89 ${fmtPx(watch.ema233)}` : ""}
                       </span>
                       <span className="px-1.5 py-0.5 rounded bg-amber-400/10 border border-amber-400/25 text-amber-200 font-semibold">
@@ -985,7 +1037,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                       </span>
                     </div>
                     <div className="sig-foot-hover">
-                      <span>ATR {watch.atr ? fmtPx(watch.atr) : "--"} · break closes below S-Liq Low</span>
+                      <span>ATR {watch.atr ? fmtPx(watch.atr) : "--"} · break closes {isShortW ? "below S-Liq Low" : "above L-Liq High"}</span>
                       <span className="sig-hover-cta">Open 30m chart →</span>
                     </div>
                   </div>
@@ -1069,17 +1121,17 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           (viewTab === "all" && scopedWatches.length === 0 && confirmedTotalCount === 0)) && (
           <div className="trade-log-empty">
             <Activity size={20} aria-hidden="true" />
-            <strong>{coverage.pending > 0 && coverage.ready === 0 ? "Scanning 30m markets" : `No ${viewTab === "wait" ? "Wait" : viewTab === "confirmed" ? "Confirmed" : "30m Liq Z>2 Short"} setups`}</strong>
+            <strong>{coverage.pending > 0 && coverage.ready === 0 ? "Scanning 30m markets" : `No ${viewTab === "wait" ? "Wait" : viewTab === "confirmed" ? "Confirmed" : "30m Liq Z>2"} setups`}</strong>
             <span>
               {exclOnlySelected
-                ? `${sym} excluded — Crypto Short-Only (40 Crypto perps). Switch to All markets.`
-                : "Requires Crypto perp < 4H EMA89 + 30m Short-Liq Log1p Z > 2 + 30m close below candle Low."}
+                ? `${sym} filtered out by active class/side filter.`
+                : "Requires 30m trend-aligned Liq Log1p Z > 2 (> 4H E89 L-Liq + close > High, or < 4H E89 S-Liq + close < Low)."}
             </span>
-            {(marketOnly || viewTab !== "all") && (
+            {(marketOnly || classFilter !== "all" || sideFilter !== "both" || viewTab !== "all") && (
               <button
                 type="button"
                 className="shell-button"
-                onClick={() => { setMarketOnly(false); setViewTab("all"); }}
+                onClick={() => { setMarketOnly(false); setClassFilter("all"); setSideFilter("both"); setViewTab("all"); }}
               >
                 Reset filters
               </button>

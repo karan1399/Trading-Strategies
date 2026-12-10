@@ -3,7 +3,7 @@ import { hydrateBridgeBosSyms, hydrateBridgeForSelection, hydrateBridgeRadarPack
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, FpBarEntry, FpSignal, isFxSym, isZ2EligibleCryptoSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
-import { TP_R_MULTIPLE } from "../utils/liquidationSpikeSignal";
+import { TP_R_MULTIPLE, TRADE_LOG_STORAGE_KEY } from "../utils/liquidationSpikeSignal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 import { notifyBrowserSweep, playBosSignalChime, playSweepRadarChime } from "./audioAlerts";
 
@@ -1008,7 +1008,7 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const sd = String(z.side || "").toLowerCase();
     const cb = Number(z.confirm_bar_at || 0);
     const st = String(z.status || "");
-    if (s && isZ2EligibleCryptoSym(s) && sd === "short" && cb > 0 && st !== "DRY_ARCHIVED") {
+    if (s && isZ2EligibleCryptoSym(s) && (sd === "short" || sd === "long") && cb > 0 && st !== "DRY_ARCHIVED") {
       byKey.set(`${s}:${sd}:${cb}`, z);
     }
   }
@@ -1019,7 +1019,7 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
   let dirty = false;
   const seenKeys = new Set<string>();
   const next = cur
-    .filter((sig) => isZ2EligibleCryptoSym(sig.sym) && sig.side === "short")
+    .filter((sig) => isZ2EligibleCryptoSym(sig.sym) && (sig.side === "short" || sig.side === "long"))
     .map((sig) => {
       const k = `${sig.sym}:${sig.side}:${sig.confirmBarAt}`;
       seenKeys.add(k);
@@ -1080,8 +1080,9 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     if (seenKeys.has(k)) continue;
     const sym = String(m.sym || "").toUpperCase();
     if (!isZ2EligibleCryptoSym(sym)) continue;
-    if (String(m.side || "").toLowerCase() !== "short") continue;
-    const side = "short" as const;
+    const sd = String(m.side || "").toLowerCase();
+    if (sd !== "short" && sd !== "long") continue;
+    const side = sd as "short" | "long";
     const cb = Number(m.confirm_bar_at || 0);
     const entry = Number(m.entry_price || 0);
     const sl = Number(m.orig_sl_price || m.sl_price || 0);
@@ -1100,7 +1101,7 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
           ? "SL"
           : dbSudo ? "SUDO_TP" : "SL")
       : "RUNNING") as "RUNNING" | "TP" | "SUDO_TP" | "SL";
-    const sudoPx = Number((entry - 1.25 * riskDist).toFixed(8));
+    const sudoPx = Number((entry + (side === "long" ? 1 : -1) * 1.25 * riskDist).toFixed(8));
     const zScoreVal = Number(m.z_score || 0);
     const tierVal: "A" | "B" | "C" = zScoreVal >= 3 ? "A" : "B";
     const clusterRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : undefined;
@@ -1164,7 +1165,7 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     next.sort((a, b) => Number(b.confirmedAt || 0) - Number(a.confirmedAt || 0));
     const sliced = next.slice(0, 750);
     useTerminalStore.setState({ tradeSpikeSignals: sliced });
-    try { localStorage.setItem("liquidationSpikeTradeLog.v10", JSON.stringify(sliced)); } catch {}
+    try { localStorage.setItem(TRADE_LOG_STORAGE_KEY, JSON.stringify(sliced)); } catch {}
   }
 }
 

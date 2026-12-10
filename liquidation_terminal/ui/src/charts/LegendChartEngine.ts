@@ -1515,7 +1515,7 @@ export function mountLegendCharts(
                 ctx.rect(0, 0, W, overlayMaxY);
                 ctx.clip();
 
-                // 1. Active / Selected 30m Liq Z > 2 F3 Short Projection Box (Entry / SL +1.25 ATR / TP 3.0R)
+                // 1. Active / Selected 30m Liq Z > 2 Projection Box (Entry / SL +-1.25 ATR / TP 3.0R)
                 const isF3Sym = isZ2EligibleCryptoSym(s.sym);
                 const regSym = s.tradeSpikeRegime?.[s.sym];
                 const chartLivePx = Number(s.livePrice ?? d.candles[d.candles.length - 1]?.close ?? 0);
@@ -1527,11 +1527,11 @@ export function mountLegendCharts(
                       ? s.tradeSpikeSignals.find((row) =>
                           row.id === s.selectedTradeSpikeId &&
                           row.sym === s.sym &&
-                          row.side === "short" &&
+                          (row.side === "short" || row.side === "long") &&
                           (s.replayBarIdx < 0 || row.confirmBarAt <= d.candles[s.replayBarIdx]?.time))
                       : s.tradeSpikeSignals.find((row) =>
                           row.sym === s.sym &&
-                          row.side === "short" &&
+                          (row.side === "short" || row.side === "long") &&
                           row.confirmBarAt <= cutoff &&
                           (cutoff - row.confirmBarAt) <= 16 * 1800))
                   : null;
@@ -1541,14 +1541,16 @@ export function mountLegendCharts(
                 let projSl: number | null = null;
                 let projSudoTp: number | null = null;
                 let projTp: number | null = null;
-                let projTag = `30M S-Liq · ${TP_R_MULTIPLE.toFixed(1)}R`;
+                let projIsLong = false;
+                let projTag = `30M Liq · ${TP_R_MULTIPLE.toFixed(1)}R`;
                 if (selectedSpike && selectedSpike.confirmClose > 0) {
                   projStartTs = selectedSpike.confirmBarAt;
                   projEntry = selectedSpike.confirmClose;
                   projSl = selectedSpike.sl ?? null;
                   projSudoTp = selectedSpike.sudoTpPrice ?? null;
                   projTp = selectedSpike.tp2r ?? null;
-                  projTag = `30M S-Liq Z+${Number(selectedSpike.zScore || 0).toFixed(1)} · ${TP_R_MULTIPLE.toFixed(1)}R`;
+                  projIsLong = selectedSpike.side === "long";
+                  projTag = `30M ${projIsLong ? "L-Liq" : "S-Liq"} Z+${Number(selectedSpike.zScore || 0).toFixed(1)} · ${TP_R_MULTIPLE.toFixed(1)}R`;
                 }
 
                 if (projStartTs != null && projEntry != null) {
@@ -1630,8 +1632,8 @@ export function mountLegendCharts(
                         }
                       };
                       const ySudo = projSudoTp != null ? p2y(projSudoTp) : null;
-                      drawBracketLine(yEnt, "#38bdf8", [5, 3], `${projTag} SHORT ${fmtPx(projEntry, d.priceStep, d.priceDecimals)}`);
-                      drawBracketLine(ySl, "#f43f5e", [3, 3], `SL (+${SL_ATR_MULT.toFixed(2)} ATR) ${fmtPx(projSl ?? undefined, d.priceStep, d.priceDecimals)}`);
+                      drawBracketLine(yEnt, "#38bdf8", [5, 3], `${projTag} ${projIsLong ? "LONG" : "SHORT"} ${fmtPx(projEntry, d.priceStep, d.priceDecimals)}`);
+                      drawBracketLine(ySl, "#f43f5e", [3, 3], `SL (${projIsLong ? "-" : "+"}${SL_ATR_MULT.toFixed(2)} ATR) ${fmtPx(projSl ?? undefined, d.priceStep, d.priceDecimals)}`);
                       drawBracketLine(yTp, "#00e5a8", [3, 3], `FULL TP (${TP_R_MULTIPLE.toFixed(1)}R) ${fmtPx(projTp ?? undefined, d.priceStep, d.priceDecimals)}`);
                       if (ySudo != null && Math.abs(ySudo - yEnt) >= 18 && (yTp == null || Math.abs(ySudo - yTp) >= 18)) {
                         drawBracketLine(ySudo, "#fbbf24", [2, 3], `SUDO TP (1.25R) ${fmtPx(projSudoTp ?? undefined, d.priceStep, d.priceDecimals)}`);
@@ -1659,11 +1661,11 @@ export function mountLegendCharts(
                   }
                 }
 
-                // Selected (or active) 30m Spike Watch Guide (F3 Short-Only below 4H EMA89)
+                // Selected (or active) 30m Spike Watch Guide (Long > 4H E89 / Short < 4H E89)
                 const watch = isF3Sym && s.tf === "30m"
-                  ? (s.selectedTradeWatch && s.selectedTradeWatch.sym === s.sym && s.selectedTradeWatch.side === "short"
+                  ? (s.selectedTradeWatch && s.selectedTradeWatch.sym === s.sym
                       ? s.selectedTradeWatch
-                      : (s.tradeSpikeWatches?.find((rw) => rw.sym === s.sym && rw.side === "short" && (!chartAllowedSide || chartAllowedSide === "short")) ?? null))
+                      : (s.tradeSpikeWatches?.find((rw) => rw.sym === s.sym && (!chartAllowedSide || rw.side === chartAllowedSide)) ?? null))
                   : null;
                 if (watch) {
                   const spikeX = tsApi.timeToCoordinate(watch.spikeAt);
@@ -1712,11 +1714,11 @@ export function mountLegendCharts(
                   const callouts: CalloutItem[] = [];
                   const seenSlot = new Set<string>();
 
-                  // Exclusive Single Strategy: 30m Liq Z>2 F3 Short signals on chart (no survivorship filter on historical confirmed signals)
+                  // 30m Liq Z>2 Long & Short signals on chart (no survivorship filter on historical confirmed signals)
                   if (isF3Sym && s.tf === "30m" && s.tradeSpikeSignals?.length) {
                     for (const spk of s.tradeSpikeSignals) {
-                      if (spk.sym !== s.sym || spk.side !== "short" || spk.confirmedAt > cutoff || !tsToIdx.has(spk.confirmBarAt)) continue;
-                      const isBuy = false;
+                      if (spk.sym !== s.sym || (spk.side !== "short" && spk.side !== "long") || spk.confirmedAt > cutoff || !tsToIdx.has(spk.confirmBarAt)) continue;
+                      const isBuy = spk.side === "long";
                       const slotKey = `${spk.confirmBarAt}:${isBuy ? "B" : "S"}:Z2`;
                       if (seenSlot.has(slotKey)) continue;
                       seenSlot.add(slotKey);
@@ -2103,35 +2105,37 @@ export function mountLegendCharts(
       enginePriceLines.push(candleSeries.createPriceLine({ price: hit.price, color: "#fbbf24", lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `HIT ${hit.label}` }));
     }
 
-    // 30m Liq Z > 2 F3 Short Entry/SL/TP Price Lines (historical signals preserved; watches gated to < 4H EMA89)
+    // 30m Liq Z > 2 Entry/SL/TP Price Lines (Long > 4H E89 & Short < 4H E89)
     if (isZ2EligibleCryptoSym(s.sym) && s.showSignals && s.tf === "30m" && s.replayBarIdx < 0) {
       const regSym = s.tradeSpikeRegime?.[s.sym];
       const livePx = Number(s.livePrice ?? d.candles[d.candles.length - 1]?.close ?? 0);
       const allowedSide = regSym?.ema233 > 0 && livePx > 0
         ? (livePx < regSym.ema233 ? "short" : livePx > regSym.ema233 ? "long" : null)
         : null;
-      const runningSig = s.tradeSpikeSignals.find((r) => r.sym === s.sym && r.side === "short" && r.tradeStatus === "RUNNING");
+      const runningSig = s.tradeSpikeSignals.find((r) => r.sym === s.sym && (r.side === "short" || r.side === "long") && r.tradeStatus === "RUNNING");
       const selSig = s.selectedTradeSpikeId
-        ? s.tradeSpikeSignals.find((r) => r.id === s.selectedTradeSpikeId && r.sym === s.sym && r.side === "short")
+        ? s.tradeSpikeSignals.find((r) => r.id === s.selectedTradeSpikeId && r.sym === s.sym && (r.side === "short" || r.side === "long"))
         : null;
-      const selWatchLive = s.selectedTradeWatch && s.selectedTradeWatch.sym === s.sym && s.selectedTradeWatch.side === "short" && (!allowedSide || allowedSide === "short")
+      const selWatchLive = s.selectedTradeWatch && s.selectedTradeWatch.sym === s.sym && (!allowedSide || s.selectedTradeWatch.side === allowedSide)
         ? s.tradeSpikeWatches.find((rw) =>
             rw.sym === s.sym &&
-            rw.side === "short" &&
+            rw.side === s.selectedTradeWatch!.side &&
             rw.spikeAt === s.selectedTradeWatch!.spikeAt)
         : null;
-      const activeWatch = selWatchLive ?? s.tradeSpikeWatches.find((rw) => rw.sym === s.sym && rw.side === "short" && (!allowedSide || allowedSide === "short"));
+      const activeWatch = selWatchLive ?? s.tradeSpikeWatches.find((rw) => rw.sym === s.sym && (!allowedSide || rw.side === allowedSide));
       const drawSig = selSig ?? (activeWatch ? null : runningSig);
       if (drawSig) {
-        addLine(drawSig.confirmClose, "#38bdf8", 0, `SELL${drawSig.tradeStatus === "RUNNING" ? " · LIVE" : ""}`);
-        if (drawSig.sl > 0) addLine(drawSig.sl, "#ff3b6b", 2, `SL (+${SL_ATR_MULT.toFixed(2)} ATR)`);
+        const isLongSig = drawSig.side === "long";
+        addLine(drawSig.confirmClose, "#38bdf8", 0, `${isLongSig ? "BUY" : "SELL"}${drawSig.tradeStatus === "RUNNING" ? " · LIVE" : ""}`);
+        if (drawSig.sl > 0) addLine(drawSig.sl, "#ff3b6b", 2, `SL (${isLongSig ? "-" : "+"}${SL_ATR_MULT.toFixed(2)} ATR)`);
         if (drawSig.sudoTpPrice && drawSig.sudoTpPrice > 0) addLine(drawSig.sudoTpPrice, "#fbbf24", 3, "SUDO TP (1.25R)");
         if (drawSig.tp2r > 0) addLine(drawSig.tp2r, "#00e5a8", 2, `FULL TP (${TP_R_MULTIPLE.toFixed(1)}R)`);
       } else if (activeWatch) {
-        const trigPx = activeWatch.spikeLow;
+        const isLongW = activeWatch.side === "long";
+        const trigPx = isLongW ? activeWatch.spikeHigh : activeWatch.spikeLow;
         const watchUtc = new Date(activeWatch.spikeAt * 1000).toISOString().slice(11, 16);
-        addLine(trigPx, "#22d3ee", 0, `CLOSE < ${fmtPx(trigPx)} (S-Liq ${watchUtc} Z>2)`);
-        if (activeWatch.estSl && activeWatch.estSl > 0) addLine(activeWatch.estSl, "#fb7185", 2, `EST SL (+${SL_ATR_MULT.toFixed(2)} ATR)`);
+        addLine(trigPx, "#22d3ee", 0, `CLOSE ${isLongW ? ">" : "<"} ${fmtPx(trigPx)} (${isLongW ? "L" : "S"}-Liq ${watchUtc} Z>2)`);
+        if (activeWatch.estSl && activeWatch.estSl > 0) addLine(activeWatch.estSl, "#fb7185", 2, `EST SL (${isLongW ? "-" : "+"}${SL_ATR_MULT.toFixed(2)} ATR)`);
         if (activeWatch.estTp2r && activeWatch.estTp2r > 0) addLine(activeWatch.estTp2r, "#00e5a8", 3, `EST TP (${TP_R_MULTIPLE.toFixed(1)}R)`);
       }
     }

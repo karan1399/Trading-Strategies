@@ -875,28 +875,15 @@ export function isFxSym(sym: string): boolean {
   return _FX_PAIR_RE.test(clean) && clean.slice(0, 3) !== clean.slice(3, 6);
 }
 
-export const Z2_ELIGIBLE_CRYPTO_SYMS: string[] = ASSET_GROUPS[0].items
-  .map((item) => item.sym)
-  .filter((sym) => sym !== "PAXG");
+export const ALL_Z2_SYMS: string[] = Array.from(new Set(SYMBOLS));
+export const Z2_ELIGIBLE_CRYPTO_SYMS: string[] = ALL_Z2_SYMS;
 
-const _Z2_EXCLUDED_TRADFI_SYMS = new Set([
-  "PAXG",
-  "XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER",
-  "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
-  "SPX500", "NDX100", "JP225", "UKO",
-  "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM", "INTC", "MU",
-  "SNDK", "ARM", "ASML", "ORCL", "PLTR", "NFLX", "CRWD", "SMCI", "DELL", "MSTR", "COIN", "HOOD",
-  "CRCL", "JPM", "GS", "XOM", "LLY", "BABA", "CRWV", "NBIS", "SPCX", "OPENAI", "ANT",
-]);
+export const ASSET_CLASS_BY_SYM: Record<string, AssetClassId> = Object.fromEntries(
+  Object.entries(ASSET_META).map(([k, v]) => [k, v.assetClass]),
+);
 
 export function isZ2EligibleCryptoSym(sym: string): boolean {
-  const clean = normalizeSym(sym);
-  if (!clean) return false;
-  if (Object.hasOwn(ASSET_META, clean)) {
-    return ASSET_META[clean].assetClass === "crypto" && clean !== "PAXG";
-  }
-  if (isFxSym(clean) || _Z2_EXCLUDED_TRADFI_SYMS.has(clean)) return false;
-  return true;
+  return Boolean(normalizeSym(sym));
 }
 
 export const SIG_COLORS: Record<string, { badge: string; marker: string; label: string }> = {

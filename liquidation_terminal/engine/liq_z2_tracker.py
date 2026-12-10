@@ -1,18 +1,19 @@
 """Exclusive Single-Strategy (`30M_LIQ_Z2_SH`) Backend Tracker, Persistence & Downtime Catch-Up.
 
 Mirrors the exact causal math of `liquidationSpikeSignal.ts`:
-  - Universe: Crypto Short-Only (`DEFAULT_Z2_CRYPTO_SYMS`, 40 native crypto perps;
-    excludes FX, PAXG, commodities, indices/ETFs, and equities).
-  - Trend gate: 4H EMA(89) (`Price < EMA89` -> Short-Only via Short Liq Z > 2).
+  - Universe: All 112 Catalog Assets (`ALL_Z2_SYMBOLS`: 41 Crypto incl. PAXG, 15 Forex,
+    8 Commodities, 13 Indices/ETFs, 35 Equities).
+  - Trend gate: 4H EMA(89) (`Price < EMA89` -> Short via Short-Liq Z > 2;
+    `Price > EMA89` -> Long via Long-Liq Z > 2 when `Z2_SHORT_ONLY` is False).
   - Z-score estimator (`E0_POSMED_W288`): rolling 288-bar `log1p(liq_usd / scale)`
     where `scale = max(median(pos_hist), 1.0)` (zero `$1,000` artificial floor)
     with `sd = max(std(y_hist), 0.15)`.
-  - Watch update (latest Z>2 shift): whenever a closed 30m candle hits Short-Liq
-    Z > 2 while `< 4H EMA89`, shift active watch to the latest Z > 2 candle.
-  - Entry trigger: first closed 30m candle closing below `watch["spikeLow"]`
-    within 48 bars (24h) while `< 4H EMA89` (no funding-rate gate; `frBps` logged
-    for telemetry only).
-  - Risk bracket: SL = latest Z>2 candle high + 1.25 * ATR14 (M30);
+  - Watch update (latest Z>2 shift): whenever a closed 30m candle hits trend-aligned
+    Z > 2 (`S-Liq` below 4H E89 / `L-Liq` above 4H E89), shift active watch to it.
+  - Entry trigger: first closed 30m candle closing past `watch["spikeLow"]` (short) or
+    `watch["spikeHigh"]` (long) within 48 bars (24h) while 4H EMA89 trend remains intact
+    (no funding-rate gate; `frBps` logged for telemetry only).
+  - Risk bracket: SL = latest Z>2 candle extreme +- 1.25 * ATR14 (M30);
     SUDO TP = +1.25R milestone (telemetry-only, no BE lock); FULL TP = +3.00R target.
   - Per-30m-cluster risk cap: Top-3 signals per `confirm_bar_at` ranked by
     `(liq_usd DESC, sym ASC)` split `$6.00` total (`$6 / $3 / $2`).
@@ -39,7 +40,7 @@ from liquidation_terminal.server.inhouse_liq_engine import (
 log = logging.getLogger(__name__)
 
 Z2_SETUP_TYPE = "30M_LIQ_Z2_SH"
-Z2_SHORT_ONLY = True
+Z2_SHORT_ONLY = False
 Z2_SPIKE_BAR_SEC = 1800
 Z2_TREND_BAR_SEC = 14400
 Z2_TREND_EMA_PERIOD = 89
@@ -56,28 +57,28 @@ Z2_CLUSTER_MAX_TRADES = 3
 Z2_CLUSTER_CAP_USD = 6.0
 Z2_RISK_USD = Z2_CLUSTER_CAP_USD
 
-DEFAULT_Z2_CRYPTO_SYMS: tuple[str, ...] = (
+ALL_Z2_SYMBOLS: tuple[str, ...] = (
+    # Crypto (41, including PAXG)
     "BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA", "AVAX", "LINK", "LTC",
     "DOT", "UNI", "AAVE", "BCH", "NEAR", "XLM", "XMR", "INJ", "SUI", "HYPE",
     "1000PEPE", "1000SHIB", "1000BONK", "WIF", "ZEC", "TAO", "TRX", "APT", "ARB", "OP",
     "TIA", "SEI", "HBAR", "WLD", "ENA", "PENDLE", "RENDER", "ONDO", "TRUMP", "FARTCOIN",
-)
-
-_Z2_EXCLUDED_NON_CRYPTO: frozenset[str] = frozenset({
     "PAXG",
-    # Commodities
+    # Forex (15)
+    "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
+    "EURGBP", "EURJPY", "GBPJPY", "AUDJPY", "EURCHF", "CADJPY", "NZDJPY", "EURAUD",
+    # Commodities (8)
     "XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER",
-    "USO", "WTI", "BRENT", "NG", "HG", "GOLD", "SILVER", "PLATINUM", "PALLADIUM",
-    # Indices & ETFs
+    # Indices & ETFs (13)
     "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT",
-    "EWY", "EWJ", "KORU", "SPX500", "SP500", "NDX100", "XYZ100", "JP225", "UKO",
-    # Equities & Pre-IPO
-    "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO",
-    "TSM", "INTC", "MU", "SNDK", "ARM", "ASML", "ORCL", "PLTR", "NFLX", "CRWD",
-    "PANW", "SNOW", "SMCI", "DELL", "MSTR", "COIN", "HOOD", "CRCL", "JPM", "GS",
-    "XOM", "LLY", "BABA", "GME", "RKLB", "QCOM", "MRVL", "CRWV", "NBIS", "SPCX",
-    "OPENAI", "ANT",
-})
+    "EWY", "EWJ", "KORU",
+    # Equities & Pre-IPO (35)
+    "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
+    "INTC", "MU", "SNDK", "ARM", "ASML", "ORCL", "PLTR", "NFLX", "CRWD", "SMCI",
+    "DELL", "MSTR", "COIN", "HOOD", "CRCL", "JPM", "GS", "XOM", "LLY", "BABA",
+    "CRWV", "NBIS", "SPCX", "OPENAI", "ANT",
+)
+DEFAULT_Z2_CRYPTO_SYMS: tuple[str, ...] = ALL_Z2_SYMBOLS
 
 _SPIKE_SOURCES = {"legend", "synth_mv", "synth_of", "synth_wt"}
 
@@ -93,14 +94,14 @@ def _clean_z2_symbol(sym: str) -> str:
     return clean
 
 
+def is_z2_eligible_symbol(sym: str) -> bool:
+    """True for any valid catalog/ticker symbol across Crypto, FX, Commodities, Indices & Equities."""
+    return bool(_clean_z2_symbol(sym))
+
+
 def is_z2_crypto_symbol(sym: str) -> bool:
-    """True for eligible Crypto USDT-M perpetuals; rejects FX, PAXG, commodities, ETFs, and equities."""
-    clean = _clean_z2_symbol(sym)
-    if not clean:
-        return False
-    if is_fx_symbol(clean):
-        return False
-    return clean not in _Z2_EXCLUDED_NON_CRYPTO
+    """Backward-compatible alias: all valid assets are now eligible for 30m Liq Z>2 scanning."""
+    return is_z2_eligible_symbol(sym)
 
 
 def _percentile_linear(sorted_vals: list[float], fraction: float) -> float:
@@ -462,9 +463,9 @@ def reconcile_open_z2_trades(
 
 
 def scan_symbol_z2_signals(sym: str, now_ts: int | None = None) -> list[dict[str, Any]]:
-    """Scan closed 30m candles vs 4H EMA89 for confirmed 30M_LIQ_Z2_SH signals."""
+    """Scan closed 30m candles vs 4H EMA89 for confirmed 30m Liq Z>2 signals (Short < E89, Long > E89)."""
     sym_u = _clean_z2_symbol(sym)
-    if not is_z2_crypto_symbol(sym_u):
+    if not is_z2_eligible_symbol(sym_u):
         return []
     now_i = int(time.time() if now_ts is None else now_ts)
     feed = build_spike_feed_payload(sym_u, tf="30m", window="14d")
@@ -482,6 +483,7 @@ def scan_symbol_z2_signals(sym: str, now_ts: int | None = None) -> list[dict[str
     open_indices: list[int] = []
     trend_idx = -1
     last_closed_at: int | None = None
+    scan_sides: tuple[str, ...] = ("short",) if Z2_SHORT_ONLY else ("short", "long")
 
     for idx in range(len(candles) - 1):
         bar = candles[idx]
@@ -503,6 +505,7 @@ def scan_symbol_z2_signals(sym: str, now_ts: int | None = None) -> list[dict[str
         b_high = float(bar.get("high") or 0.0)
         b_low = float(bar.get("low") or 0.0)
         is_bear = bool(has_fresh_trend and htf["close"] < htf["ema"] and b_close < htf["ema"])
+        is_bull = bool(has_fresh_trend and htf["close"] > htf["ema"] and b_close > htf["ema"])
 
         if open_indices:
             still_open: list[int] = []
@@ -569,81 +572,92 @@ def scan_symbol_z2_signals(sym: str, now_ts: int | None = None) -> list[dict[str
             if len(recent96) >= 48:
                 turns = sorted(float(p.get("qvol") or 0.0) for p in recent96)
                 min_ntl = 0.0025 * _percentile_linear(turns, 0.50)
-                r_vals = sorted(
-                    float(p.get("synthShortLiqUsd") or 0.0)
-                    for p in recent96
-                    if float(p.get("synthShortLiqUsd") or 0.0) >= 0.0
-                )
-                if len(r_vals) >= 48 and sum(1 for v in r_vals if v > 0.0) >= 10:
-                    liq_usd = float(bar.get("synthShortLiqUsd") or 0.0)
-                    if liq_usd >= min_ntl:
-                        raw_hist = [
-                            float(p.get("synthShortLiqUsd") or 0.0)
-                            for p in hist
-                            if float(p.get("synthShortLiqUsd") or 0.0) >= 0.0
-                        ]
-                        z_val = _compute_side_posmed_log1p_z(raw_hist, liq_usd, Z2_PRIMARY_WIN)
-                        if z_val > 2.0:
-                            z_obj = {"ts": b_time, "high": b_high, "low": b_low, "z": z_val, "usd": liq_usd}
-                            cur_z2["short"] = z_obj
-                            if is_bear:
-                                latest_z2["short"] = z_obj
+                for s_side in scan_sides:
+                    fld = "synthShortLiqUsd" if s_side == "short" else "synthLongLiqUsd"
+                    r_vals = sorted(
+                        float(p.get(fld) or 0.0)
+                        for p in recent96
+                        if float(p.get(fld) or 0.0) >= 0.0
+                    )
+                    if len(r_vals) >= 48 and sum(1 for v in r_vals if v > 0.0) >= 10:
+                        liq_usd = float(bar.get(fld) or 0.0)
+                        if liq_usd >= min_ntl:
+                            raw_hist = [
+                                float(p.get(fld) or 0.0)
+                                for p in hist
+                                if float(p.get(fld) or 0.0) >= 0.0
+                            ]
+                            z_val = _compute_side_posmed_log1p_z(raw_hist, liq_usd, Z2_PRIMARY_WIN)
+                            if z_val > 2.0:
+                                z_obj = {"ts": b_time, "high": b_high, "low": b_low, "z": z_val, "usd": liq_usd}
+                                cur_z2[s_side] = z_obj
+                                if (s_side == "short" and is_bear) or (s_side == "long" and is_bull):
+                                    latest_z2[s_side] = z_obj
 
-        w = watches.get("short")
-        if w:
-            bars_ago = (b_time - w["spikeAt"]) / Z2_SPIKE_BAR_SEC
-            broke = b_close < w["spikeLow"]
-            if bars_ago <= Z2_CONFIRMATION_BARS and broke and is_bear:
-                watches.pop("short", None)
-                fr_raw = bar.get("fr")
-                fr_val: float | None = None
-                if fr_raw is not None and not isinstance(fr_raw, bool):
-                    try:
-                        fr_f = float(fr_raw)
-                        if math.isfinite(fr_f):
-                            fr_val = fr_f
-                    except (TypeError, ValueError):
-                        fr_val = None
-                sl_ref = cur_z2.get("short") or latest_z2.get("short")
-                sl_hi = float(sl_ref["high"]) if sl_ref else float(w["spikeHigh"])
-                entry = b_close
-                sl = sl_hi + Z2_SL_ATR_MULT * b_atr
-                risk = abs(sl - entry)
-                if risk > 0.0:
-                    tp2r = entry - Z2_TP_R * risk
-                    signals.append({
-                        "sym": sym_u,
-                        "side": "short",
-                        "spikeAt": w["spikeAt"],
-                        "confirmBarAt": b_time,
-                        "confirmedAt": confirm_at,
-                        "confirmClose": entry,
-                        "sl": sl,
-                        "tp2r": tp2r,
-                        "atr": b_atr,
-                        "zScore": w["zScore"],
-                        "liquidationUsd": w["liquidationUsd"],
-                        "fr": round(fr_val, 8) if fr_val is not None else None,
-                        "frBps": round(fr_val * 10000.0, 3) if fr_val is not None else None,
-                        "tradeStatus": "RUNNING",
-                        "maxR": 0.0,
-                        "maeR": 0.0,
-                        "sudoTpHit": False,
-                        "sudoTpAt": None,
-                        "exitAt": None,
-                        "exitPrice": None,
-                        "realizedR": None,
-                    })
-                    open_indices.append(len(signals) - 1)
-            elif not is_bear or bars_ago >= Z2_CONFIRMATION_BARS:
-                watches.pop("short", None)
+        fr_raw = bar.get("fr")
+        fr_val: float | None = None
+        if fr_raw is not None and not isinstance(fr_raw, bool):
+            try:
+                fr_f = float(fr_raw)
+                if math.isfinite(fr_f):
+                    fr_val = fr_f
+            except (TypeError, ValueError):
+                fr_val = None
 
-        if is_bear and "short" in cur_z2:
-            z2 = cur_z2["short"]
-            watches["short"] = {
-                "spikeAt": z2["ts"], "spikeHigh": z2["high"], "spikeLow": z2["low"],
-                "zScore": round(float(z2["z"]), 2), "liquidationUsd": float(z2["usd"]),
-            }
+        for s_side in scan_sides:
+            is_short = s_side == "short"
+            trend_ok = is_bear if is_short else is_bull
+            w = watches.get(s_side)
+            if w:
+                bars_ago = (b_time - w["spikeAt"]) / Z2_SPIKE_BAR_SEC
+                broke = (b_close < w["spikeLow"]) if is_short else (b_close > w["spikeHigh"])
+                if bars_ago <= Z2_CONFIRMATION_BARS and broke and trend_ok:
+                    watches.pop(s_side, None)
+                    sl_ref = cur_z2.get(s_side) or latest_z2.get(s_side)
+                    entry = b_close
+                    if is_short:
+                        sl_anchor = float(sl_ref["high"]) if sl_ref else float(w["spikeHigh"])
+                        sl = sl_anchor + Z2_SL_ATR_MULT * b_atr
+                    else:
+                        sl_anchor = float(sl_ref["low"]) if sl_ref else float(w["spikeLow"])
+                        sl = sl_anchor - Z2_SL_ATR_MULT * b_atr
+                    risk = abs(sl - entry)
+                    if risk > 0.0:
+                        tp2r = (entry - Z2_TP_R * risk) if is_short else (entry + Z2_TP_R * risk)
+                        signals.append({
+                            "sym": sym_u,
+                            "side": s_side,
+                            "spikeAt": w["spikeAt"],
+                            "confirmBarAt": b_time,
+                            "confirmedAt": confirm_at,
+                            "confirmClose": entry,
+                            "sl": sl,
+                            "tp2r": tp2r,
+                            "atr": b_atr,
+                            "zScore": w["zScore"],
+                            "liquidationUsd": w["liquidationUsd"],
+                            "fr": round(fr_val, 8) if fr_val is not None else None,
+                            "frBps": round(fr_val * 10000.0, 3) if fr_val is not None else None,
+                            "tradeStatus": "RUNNING",
+                            "maxR": 0.0,
+                            "maeR": 0.0,
+                            "sudoTpHit": False,
+                            "sudoTpAt": None,
+                            "exitAt": None,
+                            "exitPrice": None,
+                            "realizedR": None,
+                        })
+                        open_indices.append(len(signals) - 1)
+                    continue
+                if not trend_ok or bars_ago >= Z2_CONFIRMATION_BARS:
+                    watches.pop(s_side, None)
+
+            if trend_ok and s_side in cur_z2:
+                z2 = cur_z2[s_side]
+                watches[s_side] = {
+                    "spikeAt": z2["ts"], "spikeHigh": z2["high"], "spikeLow": z2["low"],
+                    "zScore": round(float(z2["z"]), 2), "liquidationUsd": float(z2["usd"]),
+                }
 
     # Evaluate already-confirmed open trades against forming bar candles[-1] (never opening new entries intrabar)
     if open_indices and candles:
@@ -694,7 +708,7 @@ class LiqZ2DryTracker:
         risk_usd: float = Z2_CLUSTER_CAP_USD,
     ) -> None:
         self.store = store
-        self.symbols = list(symbols or DEFAULT_Z2_CRYPTO_SYMS)
+        self.symbols = list(symbols or ALL_Z2_SYMBOLS)
         self.risk_usd = float(risk_usd)
         self._last_scan_bar: int = 0
 
@@ -713,7 +727,7 @@ class LiqZ2DryTracker:
         synced = {"inserted": 0, "updated": 0, "closed": 0, "capped": 0}
         if force_scan or cur_bar != self._last_scan_bar:
             all_sigs: list[dict[str, Any]] = []
-            with ThreadPoolExecutor(max_workers=min(4, max(1, len(self.symbols)))) as pool:
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(self.symbols)))) as pool:
                 for res_list in pool.map(lambda s: _safe_scan_z2(s, now_i), self.symbols):
                     scanned_syms += 1
                     all_sigs.extend(res_list)
@@ -733,7 +747,7 @@ class LiqZ2DryTracker:
             "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
             "mode": "DRY",
             "strategy_profile": (
-                f"{Z2_SETUP_TYPE} (Crypto Short-Only · 4H E89 · "
+                f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E89 · "
                 "30m Liq Z>2 Latest · 1.25 ATR / 3.0R)"
             ),
             "symbols_scanned": scanned_syms,

@@ -43,22 +43,32 @@ export const RiskPanel = React.memo(function RiskPanel() {
     setPeakEquity(base + Math.max(0, Number.isFinite(realizedPnl) ? realizedPnl : 0));
   }, [cfg.equity]);
 
-  // auto-fill exclusively from 30m Liq Z>2 F3 Crypto Short-Only setups for the active symbol
+  // Auto-fill from 30m Liq Z>2 Long (> 4H E89) or Short (< 4H E89) setups across all catalog assets
   const activeF3Eligible = isZ2EligibleCryptoSym(sym);
   const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {
     if (!activeF3Eligible) return null;
     const cleanSym = sym.toUpperCase();
-    const w = tradeSpikeWatches.find((item) => item.sym === cleanSym && item.side === "short");
+    const w = tradeSpikeWatches.find((item) => item.sym === cleanSym && (item.side === "short" || item.side === "long"));
     if (w && Number(w.estSl || 0) > 0 && Number(w.estTp2r || 0) > 0) {
-      return { kind: "watch", side: "sell", entry: w.spikeLow, stop: Number(w.estSl), target: Number(w.estTp2r), prob: 0.45 };
+      const isLong = w.side === "long";
+      return {
+        kind: "watch",
+        side: isLong ? "buy" : "sell",
+        entry: isLong ? w.spikeHigh : w.spikeLow,
+        stop: Number(w.estSl),
+        target: Number(w.estTp2r),
+        prob: 0.45,
+      };
     }
-    const sig = tradeSpikeSignals.find((s) => s.sym === cleanSym && s.side === "short" && s.tradeStatus === "RUNNING")
-      || tradeSpikeSignals.find((s) => s.sym === cleanSym && s.side === "short");
+    const sig = tradeSpikeSignals.find((s) => s.sym === cleanSym && s.tradeStatus === "RUNNING")
+      || tradeSpikeSignals.find((s) => s.sym === cleanSym);
     if (sig && Number(sig.confirmClose || 0) > 0 && Number(sig.sl || 0) > 0) {
-      const target = Number(sig.tp2r || 0) || (sig.confirmClose - Math.abs(sig.confirmClose - sig.sl) * TP_R_MULTIPLE);
+      const isLong = sig.side === "long";
+      const dSign = isLong ? 1 : -1;
+      const target = Number(sig.tp2r || 0) || (sig.confirmClose + dSign * Math.abs(sig.confirmClose - sig.sl) * TP_R_MULTIPLE);
       return {
         kind: "confirm",
-        side: "sell",
+        side: isLong ? "buy" : "sell",
         entry: Number(sig.confirmClose),
         stop: Number(sig.sl),
         target,
@@ -145,7 +155,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
         </div>
       </details>
 
-      <div className="trade-log-heading"><h3>30m Liq Z&gt;2 Short (TP {TP_R_MULTIPLE.toFixed(1)}R · SL +{SL_ATR_MULT.toFixed(2)} ATR · Sudo {SUDO_TP_R_MULTIPLE.toFixed(2)}R) {candidate ? `· ${candidate.kind === "watch" ? "Wait close" : "Confirmed"}` : ""}</h3></div>
+      <div className="trade-log-heading"><h3>30m Liq Z&gt;2 L+S (TP {TP_R_MULTIPLE.toFixed(1)}R · SL +- {SL_ATR_MULT.toFixed(2)} ATR · Sudo {SUDO_TP_R_MULTIPLE.toFixed(2)}R) {candidate ? `· ${candidate.side === "buy" ? "LONG" : "SHORT"} ${candidate.kind === "watch" ? "Wait close" : "Confirmed"}` : ""}</h3></div>
       <div className="trade-log-list">
         {sr ? (
           <div className={`risk-sizing ${sr.approved ? "is-ok" : "is-reject"}`}>
@@ -174,8 +184,8 @@ export const RiskPanel = React.memo(function RiskPanel() {
             <strong>No signal to size</strong>
             <span>
               {activeF3Eligible
-                ? `Enter entry/stop/target manually, or wait for a 30m Short-Liq Z>2 (< 4H EMA89, FR > +0.5 bps) setup on ${sym}.`
-                : `${sym} excluded — F3 is Crypto Short-Only. Enter manual levels or switch to a Crypto perp.`}
+                ? `Enter entry/stop/target manually, or wait for a 30m Liq Z>2 setup (< 4H E89 Short / > 4H E89 Long) on ${sym}.`
+                : `Enter valid symbol levels manually or select a catalog asset.`}
             </span>
           </div>
         )}

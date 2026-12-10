@@ -420,32 +420,30 @@ def test_z2_notional_10bps_cost_and_sudo_exit_reason_heal(tmp_path: Path) -> Non
         store.close()
 
 
-def test_z2_crypto_short_only_universe_and_tracker_defaults(tmp_path: Path, monkeypatch) -> None:
-    assert len(z2_mod.DEFAULT_Z2_CRYPTO_SYMS) == 40
+def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch) -> None:
+    assert len(z2_mod.ALL_Z2_SYMBOLS) == 112
+    assert len(z2_mod.DEFAULT_Z2_CRYPTO_SYMS) == 112
     assert z2_mod.Z2_SETUP_TYPE == "30M_LIQ_Z2_SH"
-    assert z2_mod.Z2_SHORT_ONLY is True
+    assert z2_mod.Z2_SHORT_ONLY is False
     assert z2_mod.Z2_SL_ATR_MULT == 1.25
     assert z2_mod.Z2_TP_R == 3.0
     assert z2_mod.Z2_USE_FUNDING_GATE is False
     assert z2_mod.Z2_MIN_FUNDING_RATE is None
-    assert "PAXG" not in z2_mod.DEFAULT_Z2_CRYPTO_SYMS
-    assert "HYPE" in z2_mod.DEFAULT_Z2_CRYPTO_SYMS
+    assert "PAXG" in z2_mod.ALL_Z2_SYMBOLS
+    assert "USDJPY" in z2_mod.ALL_Z2_SYMBOLS
+    assert "XAU" in z2_mod.ALL_Z2_SYMBOLS
+    assert "NVDA" in z2_mod.ALL_Z2_SYMBOLS
+    assert "HYPE" in z2_mod.ALL_Z2_SYMBOLS
 
-    for ok_sym in ("BTC", "ETHUSDT", "HYPE", "1000PEPE", "FARTCOIN", "TEST"):
+    for ok_sym in ("BTC", "ETHUSDT", "HYPE", "1000PEPE", "PAXG", "EURUSD", "EURUSD.pi", "USDJPY", "XAU", "CL", "SPY", "QQQ", "NVDA", "SPCX", "TEST"):
+        assert z2_mod.is_z2_eligible_symbol(ok_sym) is True
         assert z2_mod.is_z2_crypto_symbol(ok_sym) is True
-    for bad_sym in ("EURUSD", "EURUSD.pi", "GBPUSD", "EUR", "PAXG", "XAU", "XAG", "CL", "COPPER", "SPY", "QQQ", "NVDA", "TSLA", "MSTR", "SPCX", "ANT"):
-        assert z2_mod.is_z2_crypto_symbol(bad_sym) is False
-
-    # Rejected symbols must return [] immediately without hitting feed builder
-    monkeypatch.setattr(z2_mod, "build_spike_feed_payload", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should skip non-crypto")))
-    assert z2_mod.scan_symbol_z2_signals("XAU") == []
-    assert z2_mod.scan_symbol_z2_signals("PAXG") == []
-    assert z2_mod.scan_symbol_z2_signals("EURUSD") == []
+    assert z2_mod.is_z2_eligible_symbol("") is False
 
     store = LiveTradeStore(tmp_path / "tracker.db")
     try:
         tr = z2_mod.LiqZ2DryTracker(store)
-        assert tr.symbols == list(z2_mod.DEFAULT_Z2_CRYPTO_SYMS)
+        assert tr.symbols == list(z2_mod.ALL_Z2_SYMBOLS)
     finally:
         store.close()
 
@@ -529,19 +527,26 @@ def test_posmed_log1p_zscore_and_bug4_seam_fallback(monkeypatch) -> None:
     assert sigs[0]["side"] == "short"
 
 
-def test_f3_short_only_higher_z_reset_causal_fr_gate_and_geometry(monkeypatch) -> None:
-    # 1. Bullish regime with giant Long Liq spike + upward breakout MUST return [] (Short-Only)
+def test_f3_dual_side_higher_z_reset_causal_fr_gate_and_geometry(monkeypatch) -> None:
+    # 1. Bullish regime (> 4H EMA89) with Long Liq Z>2 + upward close > spikeHigh emits valid LONG signal across FX/TradFi/Crypto!
     _, trend_bull, c30_bull = _build_f3_feed_fixture(is_bear=False, n_30m=120)
     b_px = float(c30_bull[105]["close"])
     c30_bull[105].update({"high": b_px + 2.0, "low": b_px - 5.0, "close": b_px, "synthLongLiqUsd": 25_000_000.0})
-    c30_bull[106].update({"high": b_px + 10.0, "low": b_px, "close": b_px + 8.0, "fr": 0.0003})
+    c30_bull[106].update({"high": b_px + 10.0, "low": b_px, "close": b_px + 8.0, "atr": 4.0, "fr": None})
     cutoff_b = c30_bull[-1]["time"] + 1800
     monkeypatch.setattr(
         z2_mod,
         "build_spike_feed_payload",
         lambda sym, tf="30m", window="14d": {"ok": True, "sym": sym, "generatedAt": cutoff_b, "candles": c30_bull, "trendCandles": trend_bull},
     )
-    assert z2_mod.scan_symbol_z2_signals("ETH", now_ts=cutoff_b) == []
+    bull_sigs = z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b)
+    assert len(bull_sigs) == 1
+    bs = bull_sigs[0]
+    assert bs["sym"] == "USDJPY"
+    assert bs["side"] == "long"
+    assert bs["confirmClose"] == b_px + 8.0
+    assert bs["sl"] == (b_px - 5.0) - 1.25 * 4.0
+    assert bs["tp2r"] == bs["confirmClose"] + 3.0 * abs(bs["confirmClose"] - bs["sl"])
 
     # 2. Bearish regime: shifts watch to latest Z>2 spike (bar 103) even when weaker than bar 102,
     # confirms immediately on close below bar 103's spikeLow regardless of negative/None/low funding,

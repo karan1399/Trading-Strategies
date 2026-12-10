@@ -327,14 +327,17 @@ def test_ofb_1h_orderflow_donchian_breakout_and_ema_stack_gate() -> None:
     assert not any(s["t"] == "ofb" and s["side"] == "sell" for s in res_counter["signals"])
 
 
-def test_build_spike_feed_payload_emits_liq_source_and_rejects_fx(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_build_spike_feed_payload_emits_liq_source_and_supports_fx(monkeypatch: pytest.MonkeyPatch) -> None:
     from liquidation_terminal.server import inhouse_liq_engine as eng
 
     monkeypatch.setattr(
         eng,
         "load_hybrid_klines_and_oi",
         lambda sym, tf_k, win_k, **kw: (
-            [{"ts": 1_796_342_400 + i * 900, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.2, "qvol": 1e6, "vol": 1e4, "taker_buy_qvol": 5e5} for i in range(10)],
+            [
+                {"ts": 1_796_342_400 + i * (14400 if tf_k == "4h" else 1800), "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.2, "qvol": 1e6, "vol": 1e4, "taker_buy_qvol": 5e5}
+                for i in range(250 if tf_k == "4h" else 10)
+            ],
             {},
             {},
         ),
@@ -348,8 +351,12 @@ def test_build_spike_feed_payload_emits_liq_source_and_rejects_fx(monkeypatch: p
     assert payload["candles"][0]["liqSource"] == "synth_of"
     assert isinstance(payload["generatedAt"], int)
     assert len(payload["trendCandles"]) == 250
-    with pytest.raises(ValueError):
-        eng.build_spike_feed_payload("EURUSD")
+
+    fx_payload = eng.build_spike_feed_payload("EURUSD")
+    assert fx_payload["ok"] is True
+    assert fx_payload["sym"] == "EURUSD"
+    assert len(fx_payload["trendCandles"]) == 250
+    assert fx_payload["candles"][0]["synthLongLiqUsd"] >= 0.0
 
 
 def test_build_spike_feed_requests_4h_trend_and_resamples_hourly_buckets(monkeypatch) -> None:
