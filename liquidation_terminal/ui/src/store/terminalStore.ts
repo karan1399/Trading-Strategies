@@ -160,6 +160,7 @@ export interface TerminalState {
   liveKissSignals: (FpSignal & { sym: string })[];
   tradeSpikeSignals: TradeSpikeSignal[];
   tradeSpikeWatches: LiquidationSpike[];
+  tradeSpikeRegime: Record<string, { allowedSide: "short" | "long"; ema233: number; price: number }>;
   tradeSpikeCoverage: TradeSpikeCoverage;
   tradeSpikeAlerts: { signal: TradeSpikeSignal; seenAt: number }[];
   dismissTradeSpikeAlert: (id: string) => void;
@@ -183,7 +184,7 @@ export interface TerminalState {
   conf: any;
   sigData: any;
   liveEngine: any;
-  dryPnlTick: { ts: number; marks: Record<string, number>; trades: any[]; summary: any } | null;
+  dryPnlTick: { ts: number; marks: Record<string, number>; trades: any[]; summary: any; z2_trades?: any[]; z2_asset_stats?: any[] } | null;
   engineLastReceivedAt: number;
   engineError: string | null;
   fpData: {
@@ -379,6 +380,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   liveKissSignals: [],
   tradeSpikeSignals: [],
   tradeSpikeWatches: [],
+  tradeSpikeRegime: {},
   tradeSpikeCoverage: { total: 0, ready: 0, pending: 0, delayed: 0, unavailable: 0 },
   tradeSpikeAlerts: [],
   dismissTradeSpikeAlert: (id) => {
@@ -466,7 +468,16 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   hoverIdx: -1,
   customHudText: null,
 
-  enabledSigTypes: ["lqb", "lqr", "krj", "ofb"],
+  enabledSigTypes: (() => {
+    try {
+      const saved = lsGet("enabledSigTypes.v2", "");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.map(String).filter((x) => !["lqb", "lqr", "krj", "ofb"].includes(x));
+      }
+    } catch {}
+    return [];
+  })(),
   sigFilter: "all",
   sigSearch: "",
   wallFilter: "all",
@@ -645,7 +656,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   toggleSigType: (t) => set((s) => {
     const has = s.enabledSigTypes.includes(t);
-    return { enabledSigTypes: has ? s.enabledSigTypes.filter((x) => x !== t) : [...s.enabledSigTypes, t] };
+    const next = has ? s.enabledSigTypes.filter((x) => x !== t) : [...s.enabledSigTypes, t];
+    try { localStorage.setItem("enabledSigTypes.v2", JSON.stringify(next)); } catch {}
+    return { enabledSigTypes: next };
   }),
 
   pinLevel: (key, price, side, label, usd, tfs) => set((s) => {

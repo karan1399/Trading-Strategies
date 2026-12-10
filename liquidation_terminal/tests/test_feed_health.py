@@ -401,3 +401,128 @@ def test_quant_telemetry_reuses_full_preloaded_chart_without_duplicate_loads(mon
     assert res["ok"] is True
     assert res["sym"] == "SOL"
 
+
+def test_closed_binance_fapi_bars_stay_pinned_across_okx_failover(monkeypatch, tmp_path):
+    """Closed Binance Futures bars must remain immutable when fapi transiently backs off to OKX."""
+    monkeypatch.setattr(engine, "HIST_FOOTPRINT_DIR", str(tmp_path / "no_fp"))
+    now_bar = (int(time.time()) // 1800) * 1800
+    t_prev2 = now_bar - 3600
+    t_prev1 = now_bar - 1800
+    t_form = now_bar
+    fapi_down = {"flag": False}
+
+    def fake_get(url, **kwargs):
+        if "fapi.binance.com/fapi/v1/klines" in url:
+            if fapi_down["flag"]:
+                raise urllib.error.HTTPError(url, 429, "rate limited", {"Retry-After": "30"}, None)
+            return [
+                [t_prev2 * 1000, "50500", "50700", "50400", "50660", "9000", 0, "455000000", 0, "0", "230000000", "0"],
+                [t_prev1 * 1000, "50660", "51104.4", "50590.7", "50651.0", "13521", 0, "686216340", 0, "0", "364040471", "0"],
+                [t_form * 1000, "50651", "50800", "50500", "50600", "3000", 0, "151800000", 0, "0", "76000000", "0"],
+            ]
+        if "okx.com/api/v5/market/candles" in url:
+            return {
+                "code": "0",
+                "data": [
+                    [str(t_form * 1000), "50644.7", "50810", "50490", "50595", "1200", "1200", "60700000", "0"],
+                    [str(t_prev1 * 1000), "50658.5", "51126.6", "50583.9", "50644.7", "6100", "6100", "310593370", "1"],
+                    [str(t_prev2 * 1000), "50495.0", "50710.0", "50390.0", "50658.5", "4100", "4100", "207000000", "1"],
+                ],
+            }
+        if "fapi.binance.com/futures/data/openInterestHist" in url:
+            return []
+        raise OSError("unexpected")
+
+    monkeypatch.setattr(engine, "_http_get_json", fake_get)
+    monkeypatch.setattr(engine, "_get_okx_swap_ctvals", lambda: {"BTC-USDT-SWAP": 0.01})
+
+    # Step 1: Primary Binance Futures fetch pins closed 17:00-style bar (t_prev1)
+    kl_primary, _oi, meta1 = engine.load_hybrid_klines_and_oi("BTC", "30m", "3d", include_live_stats=False)
+    by1 = {c["ts"]: c for c in kl_primary}
+    assert meta1["klineFallback"] is False
+    assert by1[t_prev1]["h"] == pytest.approx(51104.4)
+    assert by1[t_prev1]["qvol"] == pytest.approx(686216340.0)
+    assert by1[t_prev1]["taker_buy_qvol"] == pytest.approx(364040471.0)
+
+    # Step 2: Transient fapi failure switches to OKX, yet closed t_prev1 keeps Binance Futures OHLCV + volume
+    fapi_down["flag"] = True
+    kl_fb, _oi2, meta2 = engine.load_hybrid_klines_and_oi("BTC", "30m", "3d", include_live_stats=False)
+    by2 = {c["ts"]: c for c in kl_fb}
+    assert meta2["klineFallback"] is True
+    assert meta2["klineVenue"] == "okx_fallback"
+    assert by2[t_prev1]["h"] == pytest.approx(51104.4)
+    assert by2[t_prev1]["l"] == pytest.approx(50590.7)
+    assert by2[t_prev1]["qvol"] == pytest.approx(686216340.0)
+    assert by2[t_prev1]["taker_buy_qvol"] == pytest.approx(364040471.0)
+    # Forming bar can still update from OKX without mutating historical closed bars
+    assert by2[t_form]["c"] == pytest.approx(50595.0)
+
+    # Step 3: fapi recovers -> fallback flag clears immediately
+    fapi_down["flag"] = False
+    _kl_rec, _oi3, meta3 = engine.load_hybrid_klines_and_oi("BTC", "30m", "3d", include_live_stats=False)
+    assert meta3["klineFallback"] is False
+    assert meta3["klineVenue"] == "binance_fapi"
+
+
+def test_spike_feed_fallback_payload_is_not_poisoned_in_ttl_cache(monkeypatch, tmp_path):
+    """A transient OKX fallback on /api/liq/spike-feed must not lock CACHE for 180s after fapi recovers."""
+    import http.client
+    import json
+    import threading
+    from liquidation_terminal.server import inhouse_liq_server as server
+
+    monkeypatch.setattr(engine, "HIST_FOOTPRINT_DIR", str(tmp_path / "no_fp"))
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(engine, "_lookup_orderflow_liq_overlay", lambda sym, tf, rows, **kw: ([None] * len(rows), [None] * len(rows), ["synth_wt"] * len(rows)))
+
+    now_4h = (int(time.time()) // 14400) * 14400
+    now_30m = (int(time.time()) // 1800) * 1800
+    fapi_down = {"flag": True}
+
+    def fake_klines(sym, interval, limit, start_ms=None, end_ms=None):
+        step = 14400 if interval == "4h" else 1800
+        base_t = now_4h if interval == "4h" else now_30m
+        count = 60 if interval == "4h" else 16
+        if fapi_down["flag"]:
+            engine._set_last_kline_fetch_meta("okx_fallback", fallback=True)
+            px_hi = 51126.6
+        else:
+            engine._set_last_kline_fetch_meta("binance_fapi", fallback=False)
+            px_hi = 51104.4
+        return [
+            {"ts": base_t - (count - 1 - i) * step, "o": 50660.0, "h": px_hi, "l": 50590.7, "c": 50651.0, "qvol": 686_000_000.0 if not fapi_down["flag"] else 310_000_000.0, "taker_buy_qvol": 343_000_000.0}
+            for i in range(count)
+        ]
+
+    monkeypatch.setattr(engine, "fetch_binance_klines", fake_klines)
+    monkeypatch.setattr(server, "fetch_binance_klines", fake_klines)
+    monkeypatch.setattr(engine, "fetch_binance_oi", lambda *a, **kw: {})
+
+    srv = server.ReusableThreadingHTTPServer(("127.0.0.1", 0), server.LiqHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        # During transient outage -> serves 200 fallback, does NOT lock 180s/300s CACHE
+        conn.request("GET", "/api/liq/spike-feed?sym=BTC", headers={"Host": "127.0.0.1"})
+        r1 = conn.getresponse()
+        b1 = json.loads(r1.read().decode("utf-8"))
+        assert r1.status == 200 and b1["ok"] is True
+        assert b1["klineFallback"] is True
+        assert b1["candles"][-1]["high"] == pytest.approx(51126.6)
+        assert server.CACHE.count() == 0
+
+        # Once fapi recovers, next request rebuilds immediately with primary Binance bars and caches normally
+        fapi_down["flag"] = False
+        conn.request("GET", "/api/liq/spike-feed?sym=BTC", headers={"Host": "127.0.0.1"})
+        r2 = conn.getresponse()
+        b2 = json.loads(r2.read().decode("utf-8"))
+        assert r2.status == 200 and b2["ok"] is True
+        assert b2["klineFallback"] is False
+        assert b2["candles"][-1]["high"] == pytest.approx(51104.4)
+        assert server.CACHE.count() >= 2
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

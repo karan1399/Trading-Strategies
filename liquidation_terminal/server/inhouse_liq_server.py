@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import gzip
 import hmac
 import json
 import math
@@ -67,6 +68,7 @@ from liquidation_terminal.engine.liq_fp_live_engine import (  # noqa: E402
     build_expanded_universe,
     run_dry_replay_to_store,
 )
+from liquidation_terminal.engine.liq_z2_tracker import Z2_SETUP_TYPE  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 
 _LIVE_STORE: LiveTradeStore | None = None
@@ -357,10 +359,20 @@ def get_live_store() -> LiveTradeStore:
         return _LIVE_STORE
 
 
+_LIVE_ENGINE_HTTP_CACHE_LOCK = threading.Lock()
+_LIVE_ENGINE_HTTP_CACHE: Optional[Tuple[float, Dict[str, Any]]] = None
+
+
+def invalidate_live_engine_cache() -> None:
+    global _LIVE_ENGINE_HTTP_CACHE
+    with _LIVE_ENGINE_HTTP_CACHE_LOCK:
+        _LIVE_ENGINE_HTTP_CACHE = None
+
+
 def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, Any]:
     """Serve live/dry closed-candle P3 setups, SQLite persistent PnL, trades, toggle switch & logs."""
     st_store = store or get_live_store()
-    db_snap = st_store.get_dashboard_snapshot(log_limit=250, trade_limit=200)
+    db_snap = st_store.get_dashboard_snapshot(log_limit=80, trade_limit=150)
     state: Dict[str, Any] = dict(db_snap.get("latest_snapshot") or {})
     if not state:
         companion_state = st_store.db_path.with_suffix(".state.json")
@@ -392,7 +404,8 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
     )
     verified_eq = raw_eq if equity_verified else 0.0
     exp_univ = build_expanded_universe()
-    dry_profile = str(st_store.get_kv("dry_profile") or "P3_PURE") if hasattr(st_store, "get_kv") else "P3_PURE"
+    dry_profile = str(st_store.get_kv("dry_profile") or "Z2_SH_CRYPTO_4HE89") if hasattr(st_store, "get_kv") else "Z2_SH_CRYPTO_4HE89"
+    z2_snap = st_store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(st_store, "get_z2_state_snapshot") else {"z2_trades": [], "z2_asset_stats": []}
     return {
         "ok": True,
         "v3_active": bool(mi.get("version") == "liq_fp_ensemble_v3"),
@@ -403,7 +416,10 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "mode": "LIVE" if exec_on else "DRY",
         "last_scan_mode": scan_mode,
         "dry_profile": dry_profile,
-        "strategy_profile": state.get("strategy_profile", "P3_PURE (4H WT_LIQ_TREND_CONT + 1H WT_LIQ_1H_CONT)"),
+        "strategy_profile": state.get(
+            "strategy_profile",
+            f"{Z2_SETUP_TYPE} (Crypto Short-Only · 4H E89 · 30m Liq Z>2 Latest · 1.25 ATR / 3.0R)",
+        ),
         "mt5_status": mt5_st,
         "updated_at": state.get("updated_at", ""),
         "equity_usd": verified_eq,
@@ -429,11 +445,18 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "db_trades": db_snap.get("db_trades", []),
         "pnl_summary": db_snap.get("pnl_summary", {}),
         "strategy_breakdown": db_snap.get("strategy_breakdown", []),
+        "z2_trades": z2_snap.get("z2_trades", []),
+        "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
         "log_counts": db_snap.get("log_counts", {}),
         "trading_logs": db_snap.get("trading_logs", []),
         "replay_stats": state.get("replay_stats", {}),
-        "strategy_sleeves": peek_strategy_sleeves_summary() or state.get("strategy_sleeves") or {},
+        "strategy_sleeves": (
+            peek_strategy_sleeves_summary() or state.get("strategy_sleeves") or {}
+        ),
     }
+
+
+_ORIG_BUILD_LIVE_ENGINE_PAYLOAD = build_live_engine_payload
 
 SYM_RE = re.compile(r"^[A-Za-z0-9]{1,15}$")
 START_TIME = time.time()
@@ -441,33 +464,128 @@ START_TIME = time.time()
 
 # --- Dry-PnL live tick (1s UI heartbeat) -------------------------------------
 _DRY_MARK_CACHE: Dict[str, tuple[float, float]] = {}  # sym -> (ts, last_px)
+_BULK_MARKS_BOX: Dict[str, Any] = {"ts": 0.0, "marks": {}}
 _DRY_MARK_LOCK = threading.Lock()
 
 
-def _resolve_dry_marks(store: "LiveTradeStore") -> Dict[str, float]:
-    """Best-effort live mark per symbol carrying open/pending DRY exposure.
+def _fetch_bulk_market_marks() -> Dict[str, float]:
+    """Batch-fetch live marks for crypto + Hyperliquid xyz TradFi markets in <= 3 HTTP requests."""
+    now_t = time.time()
+    with _DRY_MARK_LOCK:
+        if now_t - float(_BULK_MARKS_BOX.get("ts") or 0.0) < 2.0 and _BULK_MARKS_BOX.get("marks"):
+            return dict(_BULK_MARKS_BOX["marks"])
 
-    Resolution order: fresh cached tick -> MT5 FX snapshot (FX pairs) -> Binance
-    perp ticker/price -> fetch_binance_live_stats fallback -> last stored mark.
-    Results are cached ~1.1s so a 1s UI poll never hammers upstream feeds.
-    """
+    out: Dict[str, float] = {}
+    if not _liq_engine_mod.is_outbound_exchange_reachable():
+        return out
+
+    def _get_bn_all() -> Dict[str, float]:
+        res_m: Dict[str, float] = {}
+        try:
+            rows = _liq_engine_mod._http_get_json(
+                "https://fapi.binance.com/fapi/v1/ticker/price",
+                ttl_s=1.5,
+                timeout=2.0,
+            )
+            if isinstance(rows, list):
+                for r in rows:
+                    s = str(r.get("symbol") or "").upper()
+                    px = float(r.get("price") or 0.0)
+                    if px > 0 and s.endswith("USDT"):
+                        base = s[:-4]
+                        res_m[base] = px
+                        res_m[s] = px
+                        if base == "XAUT":
+                            res_m["XAU"] = px
+                        elif base == "XAG":
+                            res_m["XAG"] = px
+        except Exception:
+            pass
+        return res_m
+
+    def _get_hl_mids(dex: str) -> Dict[str, float]:
+        res_m: Dict[str, float] = {}
+        try:
+            from liquidation_terminal.server.inhouse_whale_tracker import _http_post_info
+            payload = {"type": "allMids"} if not dex else {"type": "allMids", "dex": dex}
+            j = _http_post_info(payload, timeout=2.0)
+            if isinstance(j, dict):
+                for k, v in j.items():
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(fv) and fv > 0):
+                        continue
+                    ku = str(k).upper().replace("XYZ:", "")
+                    if ku == "GOLD":
+                        res_m.setdefault("XAU", fv)
+                    elif ku == "SILVER":
+                        res_m.setdefault("XAG", fv)
+                    elif ku == "PLATINUM":
+                        res_m.setdefault("XPT", fv)
+                    elif ku == "PALLADIUM":
+                        res_m.setdefault("XPD", fv)
+                    elif ku == "BRENTOIL":
+                        res_m.setdefault("UKO", fv)
+                        res_m.setdefault("BZ", fv)
+                    elif ku == "XYZ100":
+                        res_m.setdefault("NDX100", fv)
+                    elif ku.startswith("K") and ku in ("KPEPE", "KSHIB", "KBONK", "KFLOKI"):
+                        res_m.setdefault("1000" + ku[1:], fv)
+                    res_m.setdefault(ku, fv)
+        except Exception:
+            pass
+        return res_m
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_bn = pool.submit(_get_bn_all)
+            f_hl0 = pool.submit(_get_hl_mids, "")
+            f_hl1 = pool.submit(_get_hl_mids, "xyz")
+            for k, v in f_hl0.result().items():
+                out[k] = v
+            for k, v in f_hl1.result().items():
+                out[k] = v
+            for k, v in f_bn.result().items():
+                out[k] = v
+    except Exception:
+        pass
+
+    if out:
+        now_f = time.time()
+        with _DRY_MARK_LOCK:
+            _BULK_MARKS_BOX["ts"] = now_f
+            _BULK_MARKS_BOX["marks"] = dict(out)
+            for sym_k, px_v in out.items():
+                _DRY_MARK_CACHE[sym_k] = (now_f, px_v)
+    return out
+
+
+def _resolve_dry_marks(store: "LiveTradeStore") -> Dict[str, float]:
+    """Best-effort live mark per symbol carrying open/pending DRY exposure plus bulk live tickers."""
     open_syms: Dict[str, float] = {}
-    for tr in store.get_trades(limit=500):
+    for tr in store.get_trades(limit=400):
         if str(tr.get("status")) not in ("DRY_OPEN", "DRY_PENDING"):
             continue
         try:
-            open_syms[str(tr.get("sym") or "").upper()] = float(tr.get("mark_price") or 0.0)
+            open_syms[str(tr.get("sym") or "").upper()] = float(tr.get("mark_price") or tr.get("entry_price") or 0.0)
         except (TypeError, ValueError):
             open_syms[str(tr.get("sym") or "").upper()] = 0.0
+
+    bulk = _fetch_bulk_market_marks()
+    out: Dict[str, float] = dict(bulk)
     if not open_syms:
-        return {}
+        return out
+
     now_i = time.time()
-    out: Dict[str, float] = {}
     pending: Dict[str, float] = {}
     with _DRY_MARK_LOCK:
         for sym, last_px in open_syms.items():
+            if sym in out and out[sym] > 0:
+                continue
             ts_px = _DRY_MARK_CACHE.get(sym)
-            if ts_px and now_i - ts_px[0] < 1.1 and ts_px[1] > 0:
+            if ts_px and now_i - ts_px[0] < 2.5 and ts_px[1] > 0:
                 out[sym] = ts_px[1]
             else:
                 pending[sym] = last_px
@@ -495,30 +613,22 @@ def _resolve_dry_marks(store: "LiveTradeStore") -> Dict[str, float]:
             px = 0.0
         if px <= 0:
             try:
-                from liquidation_terminal.server.inhouse_liq_engine import (
-                    _binance_symbol,
-                    _http_get_json,
-                )
-                j = _http_get_json(
-                    f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={_binance_symbol(sym)}",
-                    ttl_s=0.8,
-                    timeout=2.5,
-                )
-                cand = float(j.get("price") or 0.0)
-                if math.isfinite(cand) and cand > 0:
-                    px = cand
-            except Exception:
-                px = 0.0
-        if px <= 0:
-            try:
                 st = fetch_binance_live_stats(sym)
                 cand = float(st.get("lastPrice") or st.get("markPrice") or 0.0)
                 if math.isfinite(cand) and cand > 0:
                     px = cand
             except Exception:
                 px = 0.0
+        if px <= 0 and sym in ("SPY", "QQQ", "IWM", "GDX", "IBIT", "TLT", "GLD", "SLV", "USO", "PLTR", "NVDA", "TSLA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "AMD", "AVGO", "MSTR", "COIN", "SPCX", "SOXL"):
+            try:
+                from liquidation_terminal.server.inhouse_fx_engine import fetch_yahoo_series
+                yr = fetch_yahoo_series(sym, interval="15m", rng="5d")
+                if yr and float(yr[-1].get("c") or 0.0) > 0:
+                    px = float(yr[-1]["c"])
+            except Exception:
+                px = 0.0
         if px <= 0:
-            px = last_px if last_px > 0 else 0.0  # stale fallback: keep prior mark
+            px = last_px if last_px > 0 else 0.0
         return sym, px
 
     workers = min(6, max(1, len(pending)))
@@ -531,7 +641,7 @@ def _resolve_dry_marks(store: "LiveTradeStore") -> Dict[str, float]:
     return out
 
 
-CACHE = TTLCache(max_items=512)
+CACHE = TTLCache(max_items=2048)
 
 
 def _valid_authority(authority: str) -> bool:
@@ -559,13 +669,29 @@ def _require_market_price(payload: Dict[str, Any], price_key: str) -> Dict[str, 
 
 
 class LiqHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 10.0
+
     def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
         try:
+            use_gzip = (
+                len(body) >= 1024
+                and "gzip" in str(getattr(self, "headers", {}).get("Accept-Encoding") or "").lower()
+                and content_type.startswith(("application/json", "text/", "application/javascript", "image/svg+xml"))
+            )
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=4)
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "same-origin")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            if code >= 400:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -698,17 +824,20 @@ class LiqHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/liq/dry-tick":
             # High-frequency dry-PnL heartbeat: tick mark-to-market every open/pending
-            # DRY trade so the UI dry PnL and per-signal-card PnL chips move continuously.
+            # 30M_LIQ_Z2_F3_SH DRY trade so UI dry PnL and per-card outcomes move continuously.
             store = get_live_store()
             try:
                 marks = _resolve_dry_marks(store)
                 tick_trades = store.mark_dry_ticks(marks)
+                z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(store, "get_z2_state_snapshot") else {}
                 self._send_json(200, {
                     "ok": True,
                     "ts": int(time.time()),
                     "marks": {k: round(v, 8) for k, v in marks.items()},
                     "trades": tick_trades,
                     "summary": store.get_dry_pnl_summary(),
+                    "z2_trades": z2_snap.get("z2_trades", []),
+                    "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
                 })
             except Exception as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
@@ -722,17 +851,17 @@ class LiqHandler(BaseHTTPRequestHandler):
                 return
             try:
                 now_i = int(time.time())
-                bar_15m = now_i // 900
-                bar_1h = now_i // 3600
+                bar_30m = now_i // 1800
+                bar_4h = now_i // 14400
 
                 def _build_sf():
                     with _SPIKE_FEED_SEM:
                         trend: Optional[List[Dict[str, float]]] = None
+                        trend_fallback = False
                         try:
-                            trend = CACHE.get_or_build(
-                                ("spike-feed-1h", sym, bar_1h),
-                                ttl_s=300.0,
-                                builder=lambda: [
+                            def _build_4h_trend():
+                                _liq_engine_mod.clear_last_kline_fetch_meta()
+                                rows4 = [
                                     {
                                         "time": int(c["ts"]),
                                         "open": float(c.get("o") or c["c"]),
@@ -741,17 +870,32 @@ class LiqHandler(BaseHTTPRequestHandler):
                                         "close": float(c["c"]),
                                         "qvol": float(c.get("qvol") or 0.0),
                                     }
-                                    for c in fetch_binance_klines(sym, "1h", 320)
+                                    for c in fetch_binance_klines(sym, "4h", 300)
                                     if float(c.get("c") or 0.0) > 0.0
-                                ],
+                                ]
+                                meta4 = _liq_engine_mod.get_last_kline_fetch_meta()
+                                return {"candles": rows4, "klineFallback": bool(meta4.get("fallback"))}
+
+                            trend_box = CACHE.get_or_build(
+                                ("spike-feed-4h", sym, bar_4h),
+                                ttl_s=300.0,
+                                builder=_build_4h_trend,
                             )
+                            if isinstance(trend_box, dict):
+                                trend = trend_box.get("candles")
+                                trend_fallback = bool(trend_box.get("klineFallback"))
+                            elif isinstance(trend_box, list):
+                                trend = trend_box
                         except Exception:
                             trend = None
-                        return build_spike_feed_payload(sym, trend_candles=trend)
+                        payload_sf = build_spike_feed_payload(sym, trend_candles=trend, tf="30m", window="14d")
+                        if trend_fallback:
+                            payload_sf["klineFallback"] = True
+                        return payload_sf
 
                 payload = CACHE.get_or_build(
-                    ("spike-feed", sym, bar_15m),
-                    ttl_s=60.0,
+                    ("spike-feed-30m", sym, bar_30m),
+                    ttl_s=180.0,
                     builder=_build_sf,
                 )
                 self._send_json(200, payload)
@@ -968,7 +1112,20 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/api/liq/live-engine", "/api/live/engine"):
-            self._send_json(200, {**build_live_engine_payload(), "execution_control_available": self.server.execution_control_enabled})
+            global _LIVE_ENGINE_HTTP_CACHE
+            base_pay: Optional[Dict[str, Any]] = None
+            if build_live_engine_payload is _ORIG_BUILD_LIVE_ENGINE_PAYLOAD:
+                now_m = time.monotonic()
+                with _LIVE_ENGINE_HTTP_CACHE_LOCK:
+                    if _LIVE_ENGINE_HTTP_CACHE is not None and (now_m - _LIVE_ENGINE_HTTP_CACHE[0]) < 2.0:
+                        base_pay = _LIVE_ENGINE_HTTP_CACHE[1]
+                if base_pay is None:
+                    base_pay = build_live_engine_payload()
+                    with _LIVE_ENGINE_HTTP_CACHE_LOCK:
+                        _LIVE_ENGINE_HTTP_CACHE = (time.monotonic(), base_pay)
+            else:
+                base_pay = build_live_engine_payload()
+            self._send_json(200, {**base_pay, "execution_control_available": self.server.execution_control_enabled})
             return
 
         if parsed.path == "/api/liq/tape":
@@ -1104,7 +1261,7 @@ class LiqHandler(BaseHTTPRequestHandler):
 
                 payload = CACHE.get_or_build(
                     ("sweep-timing", sym, tf, win, model, mode),
-                    ttl_s=8.0,
+                    ttl_s=20.0,
                     builder=_build_st,
                     force=refresh,
                 )
@@ -1148,7 +1305,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 payload = CACHE.get_or_build(
                     ("sweep-radar", pack, tuple(syms_list), model, mode),
-                    ttl_s=30.0,
+                    ttl_s=75.0,
                     builder=lambda: fetch_multi_asset_sweep_radar(syms=syms_list, model_id=model, mode=mode),
                 )
                 self._send_json(200, payload)
@@ -1176,7 +1333,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             try:
                 payload = CACHE.get_or_build(
                     ("bos-radar", tuple(syms_list), tf, win, model, mode),
-                    ttl_s=30.0,
+                    ttl_s=75.0,
                     builder=lambda: _build_bos_radar(syms_list, tf, win, model, mode),
                 )
                 self._send_json(200, payload)
@@ -1357,6 +1514,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     req["enabled"],
                     actor=str(req.get("actor", "ui"))[:40],
                 )
+                invalidate_live_engine_cache()
                 self._send_json(200, {**res, **build_live_engine_payload(), "execution_control_available": bool(self.server.execution_control_enabled)})
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1391,6 +1549,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                             live_shelf_fetch=False,
                         )
                         eng.step_once(dry=True, force_log=True)
+                    invalidate_live_engine_cache()
                     payload = build_live_engine_payload(store)
                     payload["execution_control_available"] = bool(self.server.execution_control_enabled)
                     self._send_json(200, payload)
@@ -1417,6 +1576,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                             allowlist=allow,
                             clear_first=clear_first,
                         )
+                    invalidate_live_engine_cache()
                     payload = build_live_engine_payload(store)
                     payload["execution_control_available"] = bool(self.server.execution_control_enabled)
                     payload["replay_result"] = rep
@@ -1426,6 +1586,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                 if action == "set_paper_equity":
                     eq_val = float(req.get("paper_equity_usd") or 0.0)
                     res_eq = store.set_paper_equity_usd(eq_val, actor=actor)
+                    invalidate_live_engine_cache()
                     payload = build_live_engine_payload(store)
                     payload["execution_control_available"] = bool(self.server.execution_control_enabled)
                     self._send_json(200, {**res_eq, **payload})
@@ -1439,6 +1600,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     ex_px_raw = req.get("exit_price")
                     ex_px = float(ex_px_raw) if ex_px_raw is not None else None
                     res_cl = store.manual_close_dry_trade(tid, exit_price=ex_px, actor=actor)
+                    invalidate_live_engine_cache()
                     payload = build_live_engine_payload(store)
                     payload["execution_control_available"] = bool(self.server.execution_control_enabled)
                     self._send_json(200, {**res_cl, **payload})
@@ -1446,6 +1608,7 @@ class LiqHandler(BaseHTTPRequestHandler):
 
                 if action == "clear_dry_trades":
                     res_clr = store.clear_dry_ledger(actor=actor)
+                    invalidate_live_engine_cache()
                     payload = build_live_engine_payload(store)
                     payload["execution_control_available"] = bool(self.server.execution_control_enabled)
                     self._send_json(200, {**res_clr, **payload})
@@ -1522,6 +1685,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                         payload={"id": tid_new, "entry": entry_v, "sl": sl_v, "tp": tp_v, "risk_usd": risk_v, "rr": rr_est, "actor": actor},
                         ts=now_i,
                     )
+                    invalidate_live_engine_cache()
                     payload = build_live_engine_payload(store)
                     payload["execution_control_available"] = bool(self.server.execution_control_enabled)
                     payload["staged_trade_id"] = tid_new
@@ -1529,6 +1693,37 @@ class LiqHandler(BaseHTTPRequestHandler):
                     return
 
                 self._send_json(400, {"ok": False, "error": f"Unsupported dry action: {action}"})
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/z2-sync":
+            req = self._read_protected_post_json(max_bytes=1_500_000)
+            if req is None:
+                return
+            store = get_live_store()
+            try:
+                sigs = req.get("signals")
+                if not isinstance(sigs, list):
+                    self._send_json(400, {"ok": False, "error": "'signals' must be a JSON array"})
+                    return
+                with _DRY_ACTION_LOCK:
+                    store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE)
+                    sync_res = store.sync_z2_trades(sigs[:500], setup_type=Z2_SETUP_TYPE)
+                marks = _resolve_dry_marks(store)
+                tick_trades = store.mark_dry_ticks(marks)
+                z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE)
+                invalidate_live_engine_cache()
+                self._send_json(200, {
+                    "ok": True,
+                    "ts": int(time.time()),
+                    "sync": sync_res,
+                    "marks": {k: round(v, 8) for k, v in marks.items()},
+                    "trades": tick_trades,
+                    "summary": store.get_dry_pnl_summary(),
+                    "z2_trades": z2_snap.get("z2_trades", []),
+                    "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
+                })
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -1572,13 +1767,12 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        warm_strategy_sleeves_async()
 
     def finish_request(self, request, client_address) -> None:
         import socket
         try:
             request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            request.settimeout(30.0)
+            request.settimeout(35.0)
         except Exception:
             pass
         super().finish_request(request, client_address)

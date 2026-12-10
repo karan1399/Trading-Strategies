@@ -535,7 +535,7 @@ export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props)
             </div>
 
             {/* Individual-Asset Lookback Window & Extension Filters */}
-            {recSource === "candles" && (
+            {recSource !== "tape" && (
               <div className="flex items-center justify-between gap-1 flex-wrap text-[9px] font-mono">
                 <div className="inline-flex rounded-md bg-[#080a0f] p-0.5 border border-white/[0.07]" title="Individual per-asset liquidation Z lookback & normalization mode">
                   {(["w288_unwin", "w672_unwin", "dual_unwin", "w96_win90"] as const).map((mKey: LiqZMode) => {
@@ -566,18 +566,24 @@ export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props)
                     );
                   })}
                 </div>
-                <button
-                  id="sweepVwzFilterBtn"
-                  onClick={() => setVwzOnly((v) => !v)}
-                  title="Filter to per-asset stretched closes (|48-bar VWAP Z| >= 1.5σ)"
-                  className={`px-1.5 py-0.5 rounded font-semibold border transition ${
-                    vwzOnly
-                      ? "bg-violet-500/20 text-violet-200 border-violet-400/40"
-                      : "bg-[#080a0f] text-[#8b94a8] border-white/[0.07] hover:text-white"
-                  }`}
-                >
-                  |VWZ|≥1.5
-                </button>
+                {recSource === "candles" ? (
+                  <button
+                    id="sweepVwzFilterBtn"
+                    onClick={() => setVwzOnly((v) => !v)}
+                    title="Filter to per-asset stretched closes (|48-bar VWAP Z| >= 1.5σ)"
+                    className={`px-1.5 py-0.5 rounded font-semibold border transition ${
+                      vwzOnly
+                        ? "bg-violet-500/20 text-violet-200 border-violet-400/40"
+                        : "bg-[#080a0f] text-[#8b94a8] border-white/[0.07] hover:text-white"
+                    }`}
+                  >
+                    |VWZ|≥1.5
+                  </button>
+                ) : (
+                  <span className="text-[8.5px] text-[#646e82]" title="Cross-market scan runs on 30m liquidation bars using the selected lookback">
+                    30m · {zSpec.badgeLabel}
+                  </span>
+                )}
               </div>
             )}
 
@@ -809,7 +815,7 @@ export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props)
                           </span>
                         </div>
                         <div className="flex items-center justify-between text-[9px] font-mono text-[#8b94a8] tab-num">
-                          <span>{utc} UTC · {fmtPx(u.spikeLow)}–{fmtPx(u.spikeHigh)}</span>
+                          <span>30m · {zSpec.badgeLabel} · {utc} UTC · {fmtPx(u.spikeLow)}–{fmtPx(u.spikeHigh)}</span>
                           <span className="font-semibold text-[#e2e8f0]">{fmtUsd(u.liquidationUsd)}</span>
                         </div>
                       </button>

@@ -1027,17 +1027,18 @@ export async function ensureSpikeFeedBridged(sym: string): Promise<void> {
   const prev = _spikeHydratedAt.get(symU) || 0;
   if (Date.now() - prev < 55_000) return;
   try {
-    const [k15, k1h, oi15] = await Promise.all([
+    const [k15, k30, k4h, oi30] = await Promise.all([
       fetchBrowserKlines(symU, "15m", 320),
-      fetchBrowserKlines(symU, "1h", 280),
-      fetchBrowserOiHistory(symU, "15m", 180),
+      fetchBrowserKlines(symU, "30m", 360),
+      fetchBrowserKlines(symU, "4h", 300),
+      fetchBrowserOiHistory(symU, "30m", 240),
     ]);
-    if (!k15.length) return;
+    if (!k30.length && !k15.length) return;
     const payload: Record<string, any> = {
-      klines: { [symU]: { "15m": k15, ...(k1h.length ? { "1h": k1h } : {}) } },
+      klines: { [symU]: { ...(k15.length ? { "15m": k15 } : {}), ...(k30.length ? { "30m": k30 } : {}), ...(k4h.length ? { "4h": k4h } : {}) } },
     };
-    if (Object.keys(oi15).length) {
-      payload.oi = { [symU]: { "15m": oi15 } };
+    if (Object.keys(oi30).length) {
+      payload.oi = { [symU]: { "30m": oi30 } };
     }
     const ok = await pushBridgePayload(payload);
     if (ok) _spikeHydratedAt.set(symU, Date.now());

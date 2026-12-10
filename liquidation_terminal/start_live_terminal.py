@@ -36,6 +36,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from liquidation_terminal.engine.liq_fp_live_engine import LiqFpLiveEngine, build_expanded_universe  # noqa: E402
+from liquidation_terminal.engine.liq_z2_tracker import LiqZ2DryTracker, Z2_SETUP_TYPE  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 import liquidation_terminal.server.inhouse_liq_server as srv_mod  # noqa: E402
 
@@ -111,28 +112,71 @@ def ensure_ui_built() -> None:
     subprocess.run(["node", str(ui_dir / "build.mjs")], cwd=str(ROOT), check=True)
 
 
-def run_engine_loop(eng: LiqFpLiveEngine, poll_sec: int, stop_ev: threading.Event) -> None:
-    interval = max(15, int(poll_sec))
+def _warm_primary_caches_bg() -> None:
+    """Pre-warm BTC core terminal caches cleanly in background after HTTP server binds."""
+    try:
+        from liquidation_terminal.server.inhouse_liq_engine import (
+            build_spike_feed_payload,
+            fetch_live_deep_trades,
+            fetch_live_dom_snapshot,
+            fetch_live_gex_levels,
+            fetch_live_icebergs,
+            fetch_live_liq_tape,
+        )
+        from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry
+        from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders
+
+        now_i = int(time.time())
+        bar_30m = now_i // 1800
+        jobs = [
+            (("dom", "BTC", 20), 1.0, lambda: fetch_live_dom_snapshot("BTC", levels=20)),
+            (("tape", "ALL", 120, 50000), 1.5, lambda: fetch_live_liq_tape("ALL", limit=120, min_usd=50000)),
+            (("icebergs", "BTC", 100, 5000), 1.5, lambda: fetch_live_icebergs("BTC", limit=100, min_usd=5000)),
+            (("deep-trades", "BTC", 100, 15000), 1.5, lambda: fetch_live_deep_trades("BTC", limit=100, min_usd=15000)),
+            (("gex", "BTC"), 25.0, lambda: fetch_live_gex_levels("BTC")),
+            (("whales", "BTC", "sym", 120, 25000, False, False, ""), 10.0, lambda: fetch_live_whale_orders("BTC")),
+            (("spike-feed-30m", "BTC", bar_30m), 180.0, lambda: build_spike_feed_payload("BTC", tf="30m", window="14d")),
+        ]
+        for key, ttl_s, fn in jobs:
+            try:
+                srv_mod.CACHE.get_or_build(key, ttl_s=ttl_s, builder=fn)
+            except Exception:
+                pass
+        try:
+            srv_mod.CACHE.get_or_build(("quant", "BTC", "30m", "14d", 0.0), ttl_s=12.0, builder=lambda: build_quant_telemetry("BTC", tf="30m", window="14d", equity_usd=0.0))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def run_engine_loop(tracker: LiqZ2DryTracker, poll_sec: int, stop_ev: threading.Event) -> None:
+    interval = max(20, int(poll_sec))
+    first = True
     while not stop_ev.is_set():
         try:
             with srv_mod._DRY_ACTION_LOCK:
-                if eng.store is not None:
-                    exec_live = eng.store.get_execution_enabled()
-                    dry_prof = str(eng.store.get_kv("dry_profile") or "P3_PURE").upper() if hasattr(eng.store, "get_kv") else "P3_PURE"
-                    eng.setup_allowlist = set(P3_PURE_SETUPS) if (exec_live or dry_prof != "ALL_V3") else None
-                st = eng.step_once(dry=None)
-            ready = sum(1 for s in st.get("active_setups", []) if s.get("status") == "READY_SETUP")
-            mt5_s = st.get("mt5_status") or {}
+                if first:
+                    cu = tracker.catch_up_only()
+                    print(
+                        f"[Z2Tracker Boot Catch-Up] checked={cu['checked']} closed={cu['closed']} "
+                        f"sudo={cu['sudo_latched']} running={cu['still_open']}",
+                        flush=True,
+                    )
+                st = tracker.step_once(force_scan=first)
+                first = False
+            srv_mod.invalidate_live_engine_cache()
+            pnl_s = st.get("pnl_summary") or {}
             print(
-                f"[{st.get('updated_at', '')}] mode={st.get('mode')} mt5={mt5_s.get('login')} "
-                f"eq=${float(st.get('equity_usd', 0.0)):.2f} risk=${float(st.get('book_risk_usd', 0.0)):.2f} "
-                f"ready={ready} actions={len(st.get('recent_actions', []))}",
+                f"[{st.get('updated_at', '')}] Z2_30M_ONLY open={pnl_s.get('dry_open', 0)} "
+                f"closed={pnl_s.get('dry_closed', 0)} pnl=${float(pnl_s.get('dry_total_pnl_usd', 0.0)):+.2f} "
+                f"({st.get('scan_ms', 0.0):.0f}ms)",
                 flush=True,
             )
         except Exception as exc:
-            print(f"[P3Engine] cycle error: {exc}", flush=True)
-            if eng.store is not None:
-                eng.store.append_log("ERROR", "DRY", "ERROR", f"Engine cycle error: {exc}")
+            print(f"[Z2Tracker] cycle error: {exc}", flush=True)
+            if tracker.store is not None:
+                tracker.store.append_log("ERROR", "DRY", "ERROR", f"Z2 tracker cycle error: {exc}")
         stop_ev.wait(timeout=interval)
 
 
@@ -223,7 +267,7 @@ def main() -> int:
         srv_mod.set_live_store(store)
 
         eng = None
-        if not args.ui_only:
+        if not args.ui_only and args.dry_once:
             state_path = (
                 srv_mod.DEFAULT_STATE_PATH
                 if Path(args.db_path).resolve() == Path(DEFAULT_DB_PATH).resolve()
@@ -236,7 +280,7 @@ def main() -> int:
                 setup_allowlist=P3_PURE_SETUPS,
                 runner_mode=True,
             )
-        if args.dry_once:
+        if args.dry_once and eng is not None:
             st = eng.step_once(dry=True)
             print(f"[Launcher] dry-once complete: mode={st['mode']} setups={len(st.get('active_setups', []))}", flush=True)
             return 0
@@ -244,14 +288,16 @@ def main() -> int:
         ensure_ui_built()
         srv = srv_mod.ReusableThreadingHTTPServer((args.host, args.port), srv_mod.LiqHandler)
         srv.execution_control_enabled = not args.ui_only
-        if eng is not None:
-            worker = threading.Thread(target=run_engine_loop, args=(eng, args.poll_sec, stop_ev), daemon=True)
+        threading.Thread(target=_warm_primary_caches_bg, daemon=True, name="cache-warm-bg").start()
+        if not args.ui_only:
+            tracker = LiqZ2DryTracker(store=store)
+            worker = threading.Thread(target=run_engine_loop, args=(tracker, args.poll_sec, stop_ev), daemon=True)
             worker.start()
 
         browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
         url = f"http://{browser_host}:{args.port}/"
-        print(f"[P3 Live Terminal] Serving at http://{args.host}:{args.port}/", flush=True)
-        print(f"[P3 Live Terminal] SQLite DB: {args.db_path} | {'UI ONLY · execution controls disabled' if args.ui_only else 'Initial switch: DRY RUN (OFF)'}", flush=True)
+        print(f"[Z2 Single-Strategy Terminal] Serving at http://{args.host}:{args.port}/", flush=True)
+        print(f"[Z2 Single-Strategy Terminal] SQLite DB: {args.db_path} | {'UI ONLY' if args.ui_only else f'Exclusive Strategy: {Z2_SETUP_TYPE} (Opt-B F3)'}", flush=True)
         if not args.no_browser:
             threading.Timer(1.2, lambda: webbrowser.open(url)).start()
         try:

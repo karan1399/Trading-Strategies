@@ -16,7 +16,7 @@ export function reportApiHealth(input: string, message?: string) {
 
 // Every poll has a deadline covering BOTH headers and JSON decoding. A stalled
 // request must not permanently occupy a loader's single-flight slot.
-export async function fetchTerminal(input: string, init: RequestInit = {}, timeoutMs = 15_000) {
+export async function fetchTerminal(input: string, init: RequestInit = {}, timeoutMs = 22_000) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (init.signal?.aborted) abort();

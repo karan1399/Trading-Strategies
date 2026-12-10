@@ -50,6 +50,7 @@ class TTLCache:
         builder: Callable[[], Any],
         *,
         force: bool = False,
+        cache_if: Callable[[Any], bool] | None = None,
     ) -> Any:
         with self._lock:
             entry = self._data.get(key)
@@ -74,9 +75,16 @@ class TTLCache:
 
         try:
             value = builder()
-            # Never cache a stale/error payload as a fresh successful fetch.
-            if not (isinstance(value, dict) and (value.get("stale") or value.get("ok") is False
-                                                or (value.get("available") is False and "sourceHealth" in value))):
+            # Never cache a stale/error or transient fallback payload as a fresh primary fetch.
+            skip_cache = isinstance(value, dict) and (
+                value.get("stale")
+                or value.get("klineFallback")
+                or value.get("ok") is False
+                or (value.get("available") is False and "sourceHealth" in value)
+            )
+            if not skip_cache and cache_if is not None and not cache_if(value):
+                skip_cache = True
+            if not skip_cache:
                 with self._lock:
                     if key not in self._data and len(self._data) >= self._max:
                         oldest = min(self._data, key=lambda k: self._data[k][0])

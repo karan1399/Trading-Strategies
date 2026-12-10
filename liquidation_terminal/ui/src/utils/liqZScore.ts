@@ -4,8 +4,14 @@
  * Computes the Z-score of a candle's liquidation USD standardized against
  * the N candles STRICTLY PRECEDING it (target excluded):
  *
- *   y_t = log1p(liq_t / scale),   scale = max(p50 > 0 ? p50 : p75, $1,000)
- *   z   = (y_t - mean(yHist)) / max(std(yHist), 0.06)
+ *   Un-winsorized E0_POSMED (`winQuantile === null`, default 3d/7d/dual):
+ *     scale = max(median(positive values in hist), 1.0)  (or 1.0 if all zeros)
+ *     y_t   = log1p(max(0, liq_t) / scale)
+ *     z     = (y_t - mean(yHist)) / max(std(yHist), 0.15)
+ *
+ *   Legacy winsorized (`winQuantile !== null`, e.g. w96_win90):
+ *     y_t = log1p(liq_t / scale), scale = max(p50 > 0 ? p50 : p75, $1,000)
+ *     z   = (y_t - mean(winsor(yHist))) / max(std(winsor(yHist)), 0.06)
  *
  * Empirically validated per individual asset (N=2,880 M15 bars x 14 assets):
  * - "w288_unwin" (3d un-winsorized): eliminates 24h post-storm baseline inflation,
@@ -34,8 +40,8 @@ export const LIQ_Z_MODES: Record<LiqZMode, LiqZModeSpec> = {
     window: 288,
     secondaryWindow: null,
     winQuantile: null,
-    shortLabel: "3d 288u",
-    badgeLabel: "R288u",
+    shortLabel: "3d Log1p",
+    badgeLabel: "L288",
   },
   w672_unwin: {
     mode: "w672_unwin",
@@ -155,14 +161,36 @@ export function robustLogLiqZ(
   winQuantile: number | null = 0.90,
 ): number {
   if (history.length < 5) return 0;
+  const n = history.length;
+  const cleanCur = Math.max(0, Number.isFinite(cur) ? cur : 0);
+  if (winQuantile === null) {
+    const cleanHist = history.map((v) => (Number.isFinite(v) ? Math.max(0, v) : 0));
+    const pos = cleanHist.filter((v) => v > 0).sort((a, b) => a - b);
+    let posMed = 1;
+    if (pos.length > 0) {
+      const mid = (pos.length - 1) * 0.5;
+      const lo = Math.floor(mid);
+      const hi = Math.ceil(mid);
+      posMed = pos[lo] + (pos[hi] - pos[lo]) * (mid - lo);
+    }
+    const scale = Math.max(posMed, 1);
+    const yCur = Math.log1p(cleanCur / scale);
+    const yHist = cleanHist.map((v) => Math.log1p(v / scale));
+    let sum = 0;
+    for (const y of yHist) sum += y;
+    const mu = sum / n;
+    let varSum = 0;
+    for (const y of yHist) varSum += (y - mu) ** 2;
+    const sd = Math.max(Math.sqrt(varSum / n), 0.15);
+    return (yCur - mu) / sd;
+  }
   const sh = history.map((v) => (Number.isFinite(v) ? Math.max(0, v) : 0)).sort((a, b) => a - b);
-  const n = sh.length;
   const p50 = sh[Math.floor(n / 2)];
   const p75 = sh[Math.floor(0.75 * (n - 1))];
   const scale = Math.max(p50 > 0 ? p50 : p75, 1000);
-  const yCur = Math.log1p(Math.max(0, Number.isFinite(cur) ? cur : 0) / scale);
+  const yCur = Math.log1p(cleanCur / scale);
   const yHist = sh.map((v) => Math.log1p(v / scale));
-  const useWinsor = winQuantile !== null && winQuantile > 0 && winQuantile < 1;
+  const useWinsor = winQuantile > 0 && winQuantile < 1;
   const cap = useWinsor ? yHist[Math.floor(winQuantile * (n - 1))] : Infinity;
   let sum = 0;
   for (const y of yHist) sum += useWinsor ? Math.min(y, cap) : y;

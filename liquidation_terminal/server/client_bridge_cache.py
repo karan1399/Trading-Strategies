@@ -364,15 +364,50 @@ def store_bridge_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"accepted": accepted, "touchedSyms": sorted(touched_syms)}
 
 
+def _resample_bridge_klines(rows: List[Dict[str, float]], bucket_s: int) -> List[Dict[str, float]]:
+    if not rows or bucket_s <= 0:
+        return []
+    buckets: Dict[int, Dict[str, float]] = {}
+    for row in sorted(rows, key=lambda c: int(c["ts"])):
+        bts = int(row["ts"]) - (int(row["ts"]) % bucket_s)
+        cur = buckets.get(bts)
+        if cur is None:
+            buckets[bts] = {
+                "ts": bts,
+                "o": float(row["o"]),
+                "h": float(row["h"]),
+                "l": float(row["l"]),
+                "c": float(row["c"]),
+                "vol_base": float(row.get("vol_base") or 0.0),
+                "qvol": float(row.get("qvol") or 0.0),
+                "taker_buy_qvol": float(row.get("taker_buy_qvol") or 0.0),
+            }
+        else:
+            cur["h"] = max(cur["h"], float(row["h"]))
+            cur["l"] = min(cur["l"], float(row["l"]))
+            cur["c"] = float(row["c"])
+            cur["vol_base"] += float(row.get("vol_base") or 0.0)
+            cur["qvol"] += float(row.get("qvol") or 0.0)
+            cur["taker_buy_qvol"] += float(row.get("taker_buy_qvol") or 0.0)
+    return [buckets[k] for k in sorted(buckets.keys())]
+
+
 def get_bridge_klines(sym: str, tf: str, max_age_s: float = 120.0) -> List[Dict[str, float]]:
     sym_u = _norm_sym(sym)
     if not sym_u:
         return []
     tf_s = str(tf).strip().lower()
+    resample_map = {"30m": ("15m", 1800), "4h": ("1h", 14400)}
     with _LOCK:
         hit = _KLINES.get((sym_u, tf_s))
         if hit and (time.time() - hit[0]) <= max_age_s:
             return [dict(c) for c in hit[1]]
+        fb = resample_map.get(tf_s)
+        if fb:
+            src_tf, bucket_s = fb
+            src_hit = _KLINES.get((sym_u, src_tf))
+            if src_hit and (time.time() - src_hit[0]) <= max_age_s:
+                return _resample_bridge_klines(src_hit[1], bucket_s)
     return []
 
 

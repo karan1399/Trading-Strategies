@@ -72,7 +72,10 @@ export function WorkspaceHeader() {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
-  const engineStale = Boolean(engineError || (engineLastReceivedAt > 0 && now - engineLastReceivedAt > 30_000));
+  const engineStale = Boolean(
+    (engineError && (!engineLastReceivedAt || now - engineLastReceivedAt > 45_000)) ||
+    (engineLastReceivedAt > 0 && now - engineLastReceivedAt > 60_000),
+  );
   const enabled = Boolean(liveEngine?.execution_enabled);
   const mt5 = liveEngine?.mt5_status;
   const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
@@ -137,7 +140,7 @@ export function WorkspaceHeader() {
           disabled={syncing} onClick={() => void loadAll(true)}>
           <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
         </button>
-        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 30 seconds"}>Engine status unavailable · last values retained</span>}
+        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 60 seconds"}>Engine status unavailable · last values retained</span>}
         {executionError && <span className="execution-error" role="alert">{executionError}</span>}
       </div>
     </header>
@@ -150,6 +153,8 @@ export function MarketOverview() {
     liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
     nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
     hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx, liqZMode: state.liqZMode,
+    selectedTradeWatch: state.selectedTradeWatch, selectedTradeSpikeId: state.selectedTradeSpikeId,
+    tradeSpikeSignals: state.tradeSpikeSignals,
   })));
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -173,17 +178,38 @@ export function MarketOverview() {
   // Separate Long and Short Liquidation Z-Scores against each side's own trailing
   // history using the active per-asset Z-score mode (default 3d un-winsorized W=288).
   const zModeSpec = resolveLiqZConfig(s.liqZMode);
-  const sepLiqZ = useMemo(() => {
+  const sepLiqMeta = useMemo(() => {
     const candles = s.data?.candles;
     if (!candles || candles.length < 2) return null;
-    const targetIdx =
-      s.hoverIdx >= 0 && s.hoverIdx < candles.length
-        ? s.hoverIdx
-        : s.replayBarIdx >= 0 && s.replayBarIdx < candles.length
-          ? s.replayBarIdx
-          : candles.length - 1;
-    return computeSeparateLiqZScoresWithMode(candles, targetIdx, s.liqZMode);
-  }, [s.data, s.hoverIdx, s.replayBarIdx, s.liqZMode]);
+    let targetIdx = candles.length >= 2 ? candles.length - 2 : candles.length - 1;
+    let srcTag = candles.length >= 2 ? "Cls" : "Bar";
+    if (s.hoverIdx >= 0 && s.hoverIdx < candles.length) {
+      targetIdx = s.hoverIdx;
+      srcTag = "Hov";
+    } else if (s.replayBarIdx >= 0 && s.replayBarIdx < candles.length) {
+      targetIdx = s.replayBarIdx;
+      srcTag = "Rep";
+    } else if (s.selectedTradeWatch?.sym === s.sym) {
+      const wi = candles.findIndex((c: any) => c.time === s.selectedTradeWatch!.spikeAt);
+      if (wi >= 0) {
+        targetIdx = wi;
+        srcTag = "Spk";
+      }
+    } else if (s.selectedTradeSpikeId) {
+      const sig = s.tradeSpikeSignals.find((r) => r.id === s.selectedTradeSpikeId && r.sym === s.sym);
+      const si = sig ? candles.findIndex((c: any) => c.time === sig.spikeAt) : -1;
+      if (si >= 0) {
+        targetIdx = si;
+        srcTag = "Spk";
+      }
+    }
+    const res = computeSeparateLiqZScoresWithMode(candles, targetIdx, s.liqZMode);
+    if (!res) return null;
+    const tSec = Number(candles[targetIdx]?.time || 0);
+    const hhmm = tSec > 0 ? new Date(tSec * 1000).toISOString().slice(11, 16) : "";
+    return { ...res, srcTag, hhmm };
+  }, [s.data, s.hoverIdx, s.replayBarIdx, s.liqZMode, s.selectedTradeWatch, s.selectedTradeSpikeId, s.tradeSpikeSignals, s.sym]);
+  const sepLiqZ = sepLiqMeta;
   const fmtZ = (z: number) => `${z >= 0 ? "+" : ""}${Math.abs(z) >= 10 ? z.toFixed(1) : z.toFixed(2)}σ`;
   const zSideTone = (z: number, side: "long" | "short") =>
     z > 2 ? (side === "long" ? "tone-up" : "tone-down") : z >= 1 ? "tone-warm" : "muted";
@@ -217,7 +243,7 @@ export function MarketOverview() {
               <span className={zSideTone(sepLiqZ.short.z, "short")}>S {fmtZ(sepLiqZ.short.z)}</span>
             </span>
           )}
-          detail={sepLiqZ == null ? undefined : `${s.hoverIdx >= 0 ? "Hov" : "Bar"} ${zModeSpec.badgeLabel}(${sepLiqZ.long.window}) · ${fmtUsd(sepLiqZ.long.cur)} / ${fmtUsd(sepLiqZ.short.cur)}`}
+          detail={sepLiqMeta == null ? undefined : `${sepLiqMeta.srcTag}${sepLiqMeta.hhmm ? ` ${sepLiqMeta.hhmm}` : ""} ${zModeSpec.badgeLabel === `L${sepLiqMeta.long.window}` ? zModeSpec.badgeLabel : `${zModeSpec.badgeLabel}(${sepLiqMeta.long.window})`} · ${fmtUsd(sepLiqMeta.long.cur)} / ${fmtUsd(sepLiqMeta.short.cur)}`}
         />
         <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
           detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)}σ carry`) : fundingClock ? `In ${fundingClock}` : undefined} />
@@ -262,6 +288,7 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
     showEmaRibbon: state.showEmaRibbon, showVwap: state.showVwap, showGex: state.showGex,
     showKeyLevels: state.showKeyLevels, showProfile: state.showProfile, showSignals: state.showSignals,
     showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
+    enabledSigTypes: state.enabledSigTypes,
     tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
     tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
   })));
