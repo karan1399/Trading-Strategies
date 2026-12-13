@@ -4196,7 +4196,7 @@ def build_spike_feed_payload(
                 trend_reason = meta4.get("reason")
         else:
             try:
-                kl4 = fetch_binance_klines(sym, "4h", 500)
+                kl4 = fetch_binance_klines(sym, "4h", 1000)
                 trend_fallback = bool(get_last_kline_fetch_meta().get("fallback", False))
             except Exception:
                 kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "180d", include_live_stats=False)

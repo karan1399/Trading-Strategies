@@ -150,7 +150,7 @@ def _get_htf_bos_context(
             h4_res = CACHE.get_or_build(
                 ("bos-h4", rs),
                 ttl_s=900.0,
-                builder=lambda s_sym=rs: fetch_binance_klines(s_sym, "4h", 300),
+                builder=lambda s_sym=rs: fetch_binance_klines(s_sym, "4h", 1000),
             )
             h4_c = h4_res if isinstance(h4_res, list) else None
         except Exception:
@@ -894,7 +894,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                                     kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "180d", include_live_stats=False)
                                     fb_4h = bool(meta4.get("klineFallback"))
                                 else:
-                                    kl4 = fetch_binance_klines(sym, "4h", 500)
+                                    kl4 = fetch_binance_klines(sym, "4h", 1000)
                                     meta4 = _liq_engine_mod.get_last_kline_fetch_meta()
                                     fb_4h = bool(meta4.get("fallback"))
                                 rows4 = [
