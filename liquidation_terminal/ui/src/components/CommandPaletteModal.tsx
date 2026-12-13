@@ -122,6 +122,9 @@ export const CommandPaletteModal: React.FC<{ onShowFlow: () => void }> = ({ onSh
               <Command.Item value="tab whales hyperliquid hyperdash" onSelect={() => closeAnd(() => openFlow("whales"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Zap className="w-3.5 h-3.5 text-amber-300" /> Open Live Hyperliquid / Hyperdash Whale Orders
               </Command.Item>
+              <Command.Item value="tab stops liquidations ladder domino hyperdash" onSelect={() => closeAnd(() => openFlow("stops"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
+                <Layers className="w-3.5 h-3.5 text-sky-300" /> Open Stops &amp; Liquidation Ladder (Domino View)
+              </Command.Item>
               <Command.Item value="tab sweep radar reverse countdown timer liquidation predictor" onSelect={() => closeAnd(() => openFlow("sweep"))} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer text-[#eef4ff]">
                 <Zap className="w-3.5 h-3.5 text-amber-300" /> Open Multi-Asset Sweep Predictor &amp; Reverse Timers
               </Command.Item>

@@ -7,6 +7,7 @@ No execution engine is constructed. All outbound urllib requests fail closed.
 import math
 from pathlib import Path
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -131,10 +132,14 @@ def institutional_snapshot(entry):
 server.institutional_flows._snapshot = institutional_snapshot
 
 if __name__ == "__main__":
-    httpd = server.ReusableThreadingHTTPServer(("127.0.0.1", 3061), server.LiqHandler)
-    httpd.execution_control_enabled = False
-    print("BROWSER TEST FIXTURES ONLY http://127.0.0.1:3061", flush=True)
-    try:
-        httpd.serve_forever()
-    finally:
-        httpd.server_close()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        store = server.LiveTradeStore(Path(tmp_dir) / "browser-fixture.db")
+        server.set_live_store(store)
+        server._resolve_dry_marks = lambda _store: {}
+        try:
+            with server.ReusableThreadingHTTPServer(("127.0.0.1", 3061), server.LiqHandler) as httpd:
+                httpd.execution_control_enabled = False
+                print("BROWSER TEST FIXTURES ONLY http://127.0.0.1:3061", flush=True)
+                httpd.serve_forever()
+        finally:
+            store.close()

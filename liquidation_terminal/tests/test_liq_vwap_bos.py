@@ -365,7 +365,7 @@ def test_build_spike_feed_requests_4h_trend_and_resamples_hourly_buckets(monkeyp
 
     seen_calls: list[tuple[str, int]] = []
     now_s = (int(time.time()) // 14400) * 14400
-    fake_4h = [{"ts": now_s - i * 14400, "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "qvol": 1e6} for i in range(300, 0, -1)]
+    fake_4h = [{"ts": now_s - i * 14400, "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "qvol": 1e6} for i in range(500, 0, -1)]
     monkeypatch.setattr(eng, "build_light_bos_candles", lambda sym, tf="30m", window="14d": {
         "sym": "BTC", "barMinutes": 30, "generatedAt": now_s, "candles": [],
     })
@@ -376,8 +376,8 @@ def test_build_spike_feed_requests_4h_trend_and_resamples_hourly_buckets(monkeyp
 
     monkeypatch.setattr(eng, "fetch_binance_klines", _fake_klines)
     payload = eng.build_spike_feed_payload("BTC")
-    assert seen_calls == [("4h", 300)]
-    assert len(payload["trendCandles"]) == 300
+    assert seen_calls == [("4h", 500)]
+    assert len(payload["trendCandles"]) == 500
     assert payload["trendCandles"][1]["time"] - payload["trendCandles"][0]["time"] == 14400
 
     hourly = [

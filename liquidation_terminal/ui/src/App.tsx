@@ -24,18 +24,20 @@ import {
   loadDryTick,
   loadFootprintBars,
   loadIcebergs,
+  loadLadders,
   loadLiqTape,
   loadLiveEngine,
   loadQuantTelemetry,
   loadSweepRadar,
   loadSweepTiming,
+  loadWhaleBookmap,
   loadWhales,
   refreshLiveStats,
 } from "./services/wsManager";
 import { useTerminalStore } from "./store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "./types/terminal";
 import { bosConfirmedAt, displayedBosPlan } from "./utils/bosPlan";
-import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, TradeSpikeSignal, spikePolarity } from "./utils/liquidationSpikeSignal";
+import { LiquidationSpike, POLARITY_LABEL, SPIKE_BAR_SECONDS, TradeSpikeSignal, spikePolarity, tradeSpikeBracketMultipliers } from "./utils/liquidationSpikeSignal";
 import {
   computeLiveZoneCountdownSec,
   fmtPx,
@@ -79,6 +81,8 @@ export const App: React.FC = () => {
     sigData: state.sigData, iceEvents: state.iceEvents, iceThreshUsd: state.iceThreshUsd, liveEngine: state.liveEngine,
     latestLiquidation: state.forcePrints[0],
     quanRegime: state.quantData?.regime?.label, setSym: state.setSym, setWin: state.setWin,
+    whaleBookmapData: state.whaleBookmapData, bookmapShowBids: state.bookmapShowBids, bookmapShowAsks: state.bookmapShowAsks,
+    bookmapShowTrades: state.bookmapShowTrades, bookmapShowCancelled: state.bookmapShowCancelled, bookmapMinUsd: state.bookmapMinUsd,
     setSideTab: state.setSideTab, setDrawer: state.setDrawer, setFilterState: state.setFilterState,
     toggleFlag: state.toggleFlag, clearLevelHighlights: state.clearLevelHighlights,
     dismissToast: state.dismissToast, dismissTradeSpikeAlert: state.dismissTradeSpikeAlert,
@@ -191,11 +195,13 @@ export const App: React.FC = () => {
       (Date.now() / 1000 - signal.spikeAt) / 86_400,
     );
     const needWin = daysOld < 6 ? "7d" : daysOld < 13 ? "14d" : daysOld < 29 ? "30d" : daysOld < 89 ? "90d" : "all";
-    const regE89 = Number(signal.ema233 || 0) > 0
+    const ema233 = Number(signal.ema233 || 0) > 0
       ? Number(signal.ema233)
       : Number(state.tradeSpikeRegime?.[signal.sym]?.ema233 || 0);
-    const e89Hud = regE89 > 0 ? ` · 4H E89 ${fmtPx(regE89)}` : "";
-    const hud = `30M Z>2 F3 ${signal.side.toUpperCase()}: Entry ${fmtPx(signal.confirmClose)} · SL ${fmtPx(signal.sl)} (+1.25 ATR) · TP ${fmtPx(signal.tp2r)} (3.0R)${e89Hud}`;
+    const emaHud = ema233 > 0 ? ` · 4H E233 ${fmtPx(ema233)}` : "";
+    const { slAtrMult, tpRMult } = tradeSpikeBracketMultipliers(signal);
+    const slSign = signal.side === "short" ? "+" : "−";
+    const hud = `30M ${signal.setupTag ?? "Z2"} ${signal.side.toUpperCase()} · Entry ${fmtPx(signal.confirmClose)} · SL ${fmtPx(signal.sl)} (${slSign}${slAtrMult.toFixed(2)} ATR) · TP ${fmtPx(signal.tp2r)} (${tpRMult.toFixed(1)}R)${emaHud}`;
     useTerminalStore.setState({ selectedTradeSpikeId: signal.id, selectedTradeWatch: null, replayBarIdx: -1, customHudText: hud });
     focusedTradeSpike.current = null;
     const after = useTerminalStore.getState();
@@ -209,9 +215,13 @@ export const App: React.FC = () => {
     if (state.sym !== watch.sym) state.setSym(watch.sym);
     if (state.tf !== "30m") state.setTf("30m");
     const brkLevel = watch.side === "long" ? watch.spikeHigh : watch.spikeLow;
-    const zTxt = Number.isFinite(watch.zScore) ? ` · Z ${watch.zScore! >= 0 ? "+" : ""}${watch.zScore!.toFixed(2)}σ` : "";
-    const slTxt = watch.estSl ? ` · Est SL ${fmtPx(watch.estSl)} (+1.25 ATR)` : "";
-    const hud = `WAIT 30M CLOSE: ${watch.sym} ${watch.side.toUpperCase()} (${watch.side === "short" ? "Close <" : "Close >"} ${fmtPx(brkLevel)}${zTxt}${slTxt} · Est TP 3.0R)`;
+    const metric = watch.setupTag === "SQZ"
+      ? (watch.atrp != null ? ` · ATR percentile ${(watch.atrp * 100).toFixed(0)}%` : "")
+      : (Number.isFinite(watch.zScore) ? ` · Liq Z ${watch.zScore!.toFixed(2)}σ` : "");
+    const { slAtrMult, tpRMult } = tradeSpikeBracketMultipliers(watch);
+    const slSign = watch.side === "short" ? "+" : "−";
+    const slTxt = watch.estSl ? ` · Est SL ${fmtPx(watch.estSl)} (${slSign}${slAtrMult.toFixed(2)} ATR)` : "";
+    const hud = `WAIT 30M ${watch.setupTag ?? "Z2"} · ${watch.sym} ${watch.side.toUpperCase()} · ${watch.side === "short" ? "Close <" : "Close >"} ${fmtPx(brkLevel)}${metric}${slTxt} · Est TP ${tpRMult.toFixed(1)}R`;
     useTerminalStore.setState({ selectedTradeSpikeId: null, selectedTradeWatch: watch, replayBarIdx: -1, customHudText: hud });
     focusedTradeWatch.current = null;
     const after = useTerminalStore.getState();
@@ -386,6 +396,7 @@ export const App: React.FC = () => {
       const cur = useTerminalStore.getState();
       if (cur.syncing) return;
       if (cur.sideTab === "whales" || cur.showWhaleOrders) loadWhales();
+      if (cur.sideTab === "stops") loadLadders();
     }, 15000);
     const quantTimer = window.setInterval(() => {
       if (isHidden() || useTerminalStore.getState().syncing) return;
@@ -819,6 +830,99 @@ export const App: React.FC = () => {
           {/* Primary Chart Viewport */}
           <div className="chart-viewport">
             <div ref={mainElRef} className="w-full h-full" />
+            {s.chartType === "bookmap" && (
+              <div
+                id="bookmapOverlayBar"
+                className="absolute top-2 left-2 z-20 flex flex-wrap items-center gap-1 px-2 py-1 rounded-lg bg-[#090d16]/90 border border-sky-400/25 backdrop-blur text-[10px] font-mono shadow-lg"
+              >
+                <span className="font-bold text-amber-300 mr-1">BOOKMAP</span>
+                <button
+                  type="button"
+                  onClick={() => s.setFilterState({ bookmapShowBids: !s.bookmapShowBids })}
+                  className={`px-1.5 py-0.5 rounded border transition ${
+                    s.bookmapShowBids
+                      ? "bg-[#00e5a8]/20 text-[#00e5a8] border-[#00e5a8]/45"
+                      : "bg-white/5 text-[#64789c] border-white/10"
+                  }`}
+                >
+                  Bid walls
+                </button>
+                <button
+                  type="button"
+                  onClick={() => s.setFilterState({ bookmapShowAsks: !s.bookmapShowAsks })}
+                  className={`px-1.5 py-0.5 rounded border transition ${
+                    s.bookmapShowAsks
+                      ? "bg-[#ff4d6d]/20 text-[#ff8aa6] border-[#ff4d6d]/45"
+                      : "bg-white/5 text-[#64789c] border-white/10"
+                  }`}
+                >
+                  Ask walls
+                </button>
+                <button
+                  type="button"
+                  onClick={() => s.setFilterState({ bookmapShowTrades: !s.bookmapShowTrades })}
+                  className={`px-1.5 py-0.5 rounded border transition ${
+                    s.bookmapShowTrades
+                      ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
+                      : "bg-white/5 text-[#64789c] border-white/10"
+                  }`}
+                >
+                  Large trades
+                </button>
+                <button
+                  type="button"
+                  onClick={() => s.setFilterState({ bookmapShowCancelled: !s.bookmapShowCancelled })}
+                  className={`px-1.5 py-0.5 rounded border transition ${
+                    s.bookmapShowCancelled
+                      ? "bg-violet-500/20 text-violet-200 border-violet-400/45"
+                      : "bg-white/5 text-[#64789c] border-white/10"
+                  }`}
+                >
+                  History
+                </button>
+                <select
+                  aria-label="Bookmap chart threshold"
+                  value={s.bookmapMinUsd}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    try { localStorage.setItem("bookmapMinUsd", String(val)); } catch {}
+                    s.setFilterState({ bookmapMinUsd: val });
+                    window.setTimeout(() => void loadWhaleBookmap(true), 10);
+                  }}
+                  className="h-5 px-1 rounded bg-[#060913] border border-white/15 text-[#eef4ff] text-[9.5px]"
+                >
+                  {[25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000].map((v) => (
+                    <option key={v} value={v}>&ge;{fmtUsd(v)}</option>
+                  ))}
+                </select>
+                {([500_000, 1_000_000, 2_000_000, 5_000_000] as const).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      try { localStorage.setItem("bookmapMinUsd", String(preset)); } catch {}
+                      s.setFilterState({ bookmapMinUsd: preset });
+                      window.setTimeout(() => void loadWhaleBookmap(true), 10);
+                    }}
+                    className={`px-1.5 py-0.5 rounded border text-[9px] transition ${
+                      s.bookmapMinUsd === preset
+                        ? "bg-teal-400/25 text-teal-200 border-teal-400/50 font-bold"
+                        : "bg-white/5 text-[#9db0d1] border-white/10 hover:text-white"
+                    }`}
+                  >
+                    &ge;{fmtUsd(preset)}
+                  </button>
+                ))}
+                {s.whaleBookmapData?.supported && (
+                  <span className="text-[#9db0d1] pl-1 border-l border-white/10">
+                    Imb{" "}
+                    <b className="text-[#00e5a8]">{s.whaleBookmapData.imbalance.bidPct.toFixed(0)}</b>:
+                    <b className="text-[#ff8aa6]">{s.whaleBookmapData.imbalance.askPct.toFixed(0)}</b>
+                    {" · "}Open <b>{s.whaleBookmapData.openWalls.filter((w) => (w.remainingUsd || w.usd || 0) >= s.bookmapMinUsd).length}</b>
+                  </span>
+                )}
+              </div>
+            )}
             {!candlesLen && (
               <div className="chart-empty" role="status">
                 <Activity size={25} aria-hidden="true" />
@@ -947,7 +1051,7 @@ export const App: React.FC = () => {
                         </span>
                       </div>
                       <div className="flex items-center justify-between">
-                        <span className="text-[#8b94a8]">SL ±1.25 ATR F3</span>
+                        <span className="text-[#8b94a8]">SL ±1.25 ATR</span>
                         <span className="text-right">
                           <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
                             {fmtPx(w.price - 1.25 * atr, stp, dec)}

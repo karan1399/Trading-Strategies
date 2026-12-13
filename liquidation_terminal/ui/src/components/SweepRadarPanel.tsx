@@ -543,12 +543,12 @@ export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props)
                     const active = s.liqZMode === mKey;
                     const tip =
                       mKey === "w288_unwin"
-                        ? "3-day (288-bar) un-winsorized individual-asset log1p Z — prevents 24h storm inflation"
+                        ? "Default 3-day (288-bar) un-winsorized posmed log1p Z (posmed288) — best all-expense OOS Net R & Calmar"
                         : mKey === "w672_unwin"
                           ? "7-day (672-bar) un-winsorized individual-asset log1p Z — 97%-100% >=p95 cascade recall"
                           : mKey === "dual_unwin"
                             ? "Dual max(Z_288u, Z_672u) un-winsorized lookback"
-                            : "Legacy 24h (96-bar) p90-winsorized baseline";
+                            : "Legacy 96-bar p90-winsorized log1p Z";
                     return (
                       <button
                         key={mKey}

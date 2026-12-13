@@ -505,6 +505,11 @@ def ema89_series(trend: list[dict[str, Any]], cutoff: int) -> list[dict[str, flo
 # signal generation (mirrors liq_z2_tracker.scan_symbol_z2_signals)
 # --------------------------------------------------------------------------- #
 def generate_signals(series: AssetSeries, cutoff: int) -> list[dict[str, Any]]:
+    if series.bar_sec == BAR_SEC_30M:
+        from liquidation_terminal.engine.liq_z2_tracker import scan_candles_z2_state
+
+        out_sigs = scan_candles_z2_state(series.sym, series.bars, series.trend, cutoff).get("signals") or []
+        return [{**s, "cls": series.cls} for s in out_sigs]
     candles = series.bars
     if len(candles) < 60:
         return []
@@ -604,14 +609,8 @@ def generate_signals(series: AssetSeries, cutoff: int) -> list[dict[str, Any]]:
                 broke = (b_close < w["spikeLow"]) if side == "short" else (b_close > w["spikeHigh"])
                 if bars_ago <= Z2_CONFIRMATION_BARS and broke and trend_ok:
                     watches.pop(side, None)
-                    sl_ref = cur_z2.get(side) or latest_z2.get(side)
                     entry = b_close
-                    if side == "short":
-                        anchor = float(sl_ref["high"]) if sl_ref else float(w["spikeHigh"])
-                        sl = anchor + Z2_SL_ATR_MULT * b_atr
-                    else:
-                        anchor = float(sl_ref["low"]) if sl_ref else float(w["spikeLow"])
-                        sl = anchor - Z2_SL_ATR_MULT * b_atr
+                    sl = entry + Z2_SL_ATR_MULT * b_atr if side == "short" else entry - Z2_SL_ATR_MULT * b_atr
                     risk = abs(sl - entry)
                     if risk > 0.0:
                         tp = (entry - Z2_TP_R * risk) if side == "short" else (entry + Z2_TP_R * risk)
@@ -669,8 +668,10 @@ def resolve_trade(sig: dict[str, Any], candles: list[dict[str, Any]],
         hit_sl = (lo <= sl) if is_long else (hi >= sl)
         if hit_sl:
             reason = "SL"
-            exit_ts, exit_px = cts, sl
-            realized = -1.0
+            opening = float(c.get("open") or 0.0)
+            exit_px = (min(opening, sl) if is_long else max(opening, sl)) if opening > 0 else sl
+            exit_ts = cts
+            realized = ((exit_px - entry) * (1.0 if is_long else -1.0)) / dist
             break
         fav = hi if is_long else lo
         fav_r = ((fav - entry) * (1.0 if is_long else -1.0)) / dist
@@ -767,9 +768,31 @@ def benjamini_hochberg(pvals: dict[str, float]) -> dict[str, float]:
     return out
 
 
+def deflated_sharpe_ratio(outcomes: np.ndarray, n_trials: int = 48) -> float:
+    """Compute Bailey-Lopez de Prado Deflated Sharpe Ratio in [0.0, 1.0]."""
+    from scipy import stats
+
+    arr = np.asarray(outcomes, dtype=np.float64)
+    n = arr.size
+    if n < 5 or n_trials < 2:
+        return 0.0
+    sd = float(np.std(arr, ddof=1))
+    if sd <= 1e-12:
+        return 0.0
+    sr = float(np.mean(arr)) / sd
+    skew = float(stats.skew(arr))
+    kurt = float(stats.kurtosis(arr, fisher=False))  # Pearson kurtosis (normal=3)
+    gamma_em = 0.5772156649
+    z1 = stats.norm.ppf(1.0 - 1.0 / n_trials)
+    z2 = stats.norm.ppf(1.0 - 1.0 / (n_trials * math.e))
+    sr_bench = ((1.0 - gamma_em) * z1 + gamma_em * z2) / math.sqrt(max(1, n - 1))
+    denom = math.sqrt(max(1e-9, 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * sr * sr))
+    z_dsr = ((sr - sr_bench) * math.sqrt(max(1, n - 1))) / denom
+    return float(stats.norm.cdf(z_dsr))
+
+
 def deflated_sharpe(outcomes: np.ndarray, n_trials: int) -> float:
     """Bailey-Lopez de Prado DSR with the standard SR0 benchmark."""
-    from research.sniper_quant_engine import deflated_sharpe_ratio
     return float(deflated_sharpe_ratio(np.asarray(outcomes, dtype=float), n_trials=n_trials))
 
 
@@ -1177,7 +1200,7 @@ def replay(series: AssetSeries, cutoff: int) -> list[Trade]:
         entry = float(s["confirmClose"])
         sl = float(s["sl"])
         sl_pct = abs(entry - sl) / max(abs(entry), 1e-12)
-        entry_ts = int(s["confirmBarAt"])
+        entry_ts = int(s["confirmBarAt"]) + series.bar_sec
         exit_ts = res["exit_ts"]
         # An overnight hold is one that crosses a REAL venue closure, plus --
         # for cash-market underlyings -- a hold across a weekend, because the
@@ -1206,9 +1229,11 @@ def split_trades(trades: list[Trade], is_end: int, val_end: int) -> dict[str, li
     out = {"IS": [], "VAL": [], "OOS": []}
     for t in trades:
         if t.entry_ts <= is_end:
-            out["IS"].append(t)
+            if t.exit_ts is not None and t.exit_ts <= is_end:
+                out["IS"].append(t)
         elif t.entry_ts <= val_end:
-            out["VAL"].append(t)
+            if t.exit_ts is not None and t.exit_ts <= val_end:
+                out["VAL"].append(t)
         else:
             out["OOS"].append(t)
     return out

@@ -40,6 +40,7 @@ from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
     TF_MINUTES,
     WINDOW_DAYS,
     build_chart_payload,
+    build_ladders_payload,
     build_light_bos_candles,
     build_multi_tf_confluence,
     build_spike_feed_payload,
@@ -54,12 +55,8 @@ from liquidation_terminal.server.inhouse_liq_engine import (  # noqa: E402
 import liquidation_terminal.server.inhouse_liq_engine as _liq_engine_mod  # noqa: E402
 from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study, scan_bos_only  # noqa: E402
 from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders  # noqa: E402
+from liquidation_terminal.server.inhouse_whale_bookmap import build_whale_bookmap_payload  # noqa: E402
 from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry  # noqa: E402
-from liquidation_terminal.server.inhouse_strategy_sleeves import (  # noqa: E402
-    peek_strategy_sleeves_summary,
-    scan_profitable_strategy_sleeves,
-    warm_strategy_sleeves_async,
-)
 from liquidation_terminal.engine.liq_fp_live_engine import (  # noqa: E402
     CORE_UNIVERSE,
     DEFAULT_STATE_PATH,
@@ -408,7 +405,13 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
     )
     verified_eq = raw_eq if equity_verified else 0.0
     exp_univ = build_expanded_universe()
-    dry_profile = str(st_store.get_kv("dry_profile") or "Z2_ALL_LS_4HE89") if hasattr(st_store, "get_kv") else "Z2_ALL_LS_4HE89"
+    from liquidation_terminal.engine.macro_narrative import is_narrative_json_mode, load_macro_narrative
+
+    narr_cfg = load_macro_narrative()
+    narr_active = is_narrative_json_mode(narr_cfg)
+    dry_profile = str(st_store.get_kv("dry_profile") or ("NARRATIVE_JSON_Z2_BOS" if narr_active else "DUAL_Z2_SQZ_V2")) if hasattr(st_store, "get_kv") else ("NARRATIVE_JSON_Z2_BOS" if narr_active else "DUAL_Z2_SQZ_V2")
+    latest_kv = st_store.get_kv("latest_snapshot") if hasattr(st_store, "get_kv") else None
+    z2_watches = list(latest_kv.get("watches") or []) if isinstance(latest_kv, dict) else []
     z2_snap = st_store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(st_store, "get_z2_state_snapshot") else {"z2_trades": [], "z2_asset_stats": []}
     return {
         "ok": True,
@@ -422,8 +425,11 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "dry_profile": dry_profile,
         "strategy_profile": state.get(
             "strategy_profile",
-            f"{Z2_SETUP_TYPE} (All 112 Assets L+S · 4H E89 · 30m Liq Z>2 Latest · 1.25 ATR / 3.0R)",
+            f"Z2_BOS_NARRATIVE (JSON Only · MIXED Blocked · PM288 Day-VWAP · Z2 2.25A / 3.5R)"
+            if narr_active
+            else f"{Z2_SETUP_TYPE} (All 112 Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)",
         ),
+        "narrative_config": narr_cfg if narr_active else None,
         "mt5_status": mt5_st,
         "updated_at": state.get("updated_at", ""),
         "equity_usd": verified_eq,
@@ -450,13 +456,12 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "pnl_summary": db_snap.get("pnl_summary", {}),
         "strategy_breakdown": db_snap.get("strategy_breakdown", []),
         "z2_trades": z2_snap.get("z2_trades", []),
+        "z2_watches": z2_watches,
         "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
         "log_counts": db_snap.get("log_counts", {}),
         "trading_logs": db_snap.get("trading_logs", []),
         "replay_stats": state.get("replay_stats", {}),
-        "strategy_sleeves": (
-            peek_strategy_sleeves_summary() or state.get("strategy_sleeves") or {}
-        ),
+        "strategy_sleeves": {},
     }
 
 
@@ -712,7 +717,19 @@ class LiqHandler(BaseHTTPRequestHandler):
         if code == 502 and host_only.endswith(".e2b.app") and isinstance(obj, dict):
             code = 200
             obj = {**obj, "ok": False, "upstreamStatus": 502}
-        body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        try:
+            body = json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except ValueError:
+            def finite_json(value: Any) -> Any:
+                if isinstance(value, float) and not math.isfinite(value):
+                    return None
+                if isinstance(value, dict):
+                    return {k: finite_json(v) for k, v in value.items()}
+                if isinstance(value, (list, tuple)):
+                    return [finite_json(v) for v in value]
+                return value
+
+            body = json.dumps(finite_json(obj), separators=(",", ":"), allow_nan=False).encode("utf-8")
         self._send_bytes(code, "application/json; charset=utf-8", body)
 
     def do_GET(self) -> None:  # noqa: N802
@@ -832,7 +849,7 @@ class LiqHandler(BaseHTTPRequestHandler):
             store = get_live_store()
             try:
                 marks = _resolve_dry_marks(store)
-                tick_trades = store.mark_dry_ticks(marks)
+                tick_trades = store.mark_dry_ticks(marks, evaluate_z2=not self.server.z2_backend_authoritative)
                 z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(store, "get_z2_state_snapshot") else {}
                 self._send_json(200, {
                     "ok": True,
@@ -847,11 +864,20 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/narrative-config":
+            from liquidation_terminal.engine.macro_narrative import load_macro_narrative
+
+            self._send_json(200, load_macro_narrative())
+            return
+
         if parsed.path == "/api/liq/spike-feed":
+            from liquidation_terminal.engine.macro_narrative import get_asset_narrative
             from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
             from liquidation_terminal.server.inhouse_liq_engine import load_hybrid_klines_and_oi
 
             fx_mode = is_fx_symbol(sym)
+            narr_meta = get_asset_narrative(sym)
+            narr_key = f"{narr_meta['narrativeOnly']}:{narr_meta['narrative']}:{int(narr_meta.get('enabled', True))}:{int(narr_meta['allowSqz'])}"
             try:
                 now_i = int(time.time())
                 bar_30m = now_i // 1800
@@ -865,10 +891,10 @@ class LiqHandler(BaseHTTPRequestHandler):
                             def _build_4h_trend():
                                 _liq_engine_mod.clear_last_kline_fetch_meta()
                                 if fx_mode:
-                                    kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "90d", include_live_stats=False)
+                                    kl4, _oi4, meta4 = load_hybrid_klines_and_oi(sym, "4h", "180d", include_live_stats=False)
                                     fb_4h = bool(meta4.get("klineFallback"))
                                 else:
-                                    kl4 = fetch_binance_klines(sym, "4h", 300)
+                                    kl4 = fetch_binance_klines(sym, "4h", 500)
                                     meta4 = _liq_engine_mod.get_last_kline_fetch_meta()
                                     fb_4h = bool(meta4.get("fallback"))
                                 rows4 = [
@@ -903,8 +929,8 @@ class LiqHandler(BaseHTTPRequestHandler):
                         return payload_sf
 
                 payload = CACHE.get_or_build(
-                    ("spike-feed-30m", sym, bar_30m),
-                    ttl_s=180.0,
+                    ("spike-feed-30m", sym, bar_30m, narr_key),
+                    ttl_s=6.0 if time.time() % 1800 < 120 else 45.0,
                     builder=_build_sf,
                 )
                 self._send_json(200, payload)
@@ -993,25 +1019,6 @@ class LiqHandler(BaseHTTPRequestHandler):
                         h1_candles=h1_c,
                         h4_candles=h4_c,
                     )
-                    try:
-                        if peek_strategy_sleeves_summary() is not None:
-                            sl_res = CACHE.get_or_build(
-                                ("strategy-sleeves", sym, 36),
-                                ttl_s=45.0,
-                                builder=lambda: scan_profitable_strategy_sleeves(sym, lookback_bars_4h=36),
-                                force=refresh,
-                            )
-                            sig_res = {
-                                **sig_res,
-                                "strategySleeves": {
-                                    "portfolioMeta": sl_res.get("portfolioMeta"),
-                                    "symbolTelemetry": sl_res.get("symbolTelemetry"),
-                                    "symbolCriteriaMatrix": sl_res.get("symbolCriteriaMatrix") or [],
-                                    "symbolSignals": [x for x in (sl_res.get("confirmedSignals") or []) if x.get("sym") == sl_res.get("sym")],
-                                },
-                            }
-                    except Exception:
-                        pass
                     return sig_res
 
                 payload = CACHE.get_or_build(("sigs", sym, tf, win, model, mode), ttl_s=ttl, builder=_build_sigs, force=refresh)
@@ -1134,7 +1141,8 @@ class LiqHandler(BaseHTTPRequestHandler):
                         _LIVE_ENGINE_HTTP_CACHE = (time.monotonic(), base_pay)
             else:
                 base_pay = build_live_engine_payload()
-            self._send_json(200, {**base_pay, "execution_control_available": self.server.execution_control_enabled})
+            self._send_json(200, {**base_pay, "execution_control_available": self.server.execution_control_enabled,
+                                  "z2SignalWriter": "backend" if self.server.z2_backend_authoritative else "legacy"})
             return
 
         if parsed.path == "/api/liq/tape":
@@ -1350,6 +1358,38 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/whale-bookmap":
+            tf = str(qs.get("tf", ["15m"])[0]).lower().strip()
+            win = str(qs.get("window", ["3d"])[0]).lower().strip()
+            try:
+                min_usd = float(qs.get("min_usd", ["250000"])[0])
+            except ValueError:
+                min_usd = 250000.0
+            mkt = str(qs.get("market", ["all"])[0]).lower().strip()
+            exch = str(qs.get("exchange", ["all"])[0]).strip()
+            try:
+                band_pct = float(qs.get("band_pct", ["2.0"])[0])
+            except ValueError:
+                band_pct = 2.0
+            try:
+                payload = CACHE.get_or_build(
+                    ("whale-bookmap", sym, tf, win, int(min_usd), mkt, exch, round(band_pct, 2)),
+                    ttl_s=8.0,
+                    builder=lambda: build_whale_bookmap_payload(
+                        sym=sym,
+                        tf=tf,
+                        window=win,
+                        min_usd=min_usd,
+                        market=mkt,
+                        exchange=exch,
+                        band_pct=band_pct,
+                    ),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         if parsed.path == "/api/liq/whales":
             scope = str(qs.get("scope", ["sym"])[0]).lower()
             if scope not in ("sym", "all"):
@@ -1377,6 +1417,40 @@ class LiqHandler(BaseHTTPRequestHandler):
                         named_only=named_only,
                         smart_only=smart_only,
                         custom_raw=custom_raw,
+                    ),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/ladders":
+            gran = str(qs.get("granularity", ["fine"])[0]).lower().strip()
+            if gran not in ("fine", "medium", "coarse"):
+                gran = "fine"
+            tf = str(qs.get("tf", ["30m"])[0]).lower().strip()
+            win = str(qs.get("window", ["24h"])[0]).lower().strip()
+            try:
+                model_id = int(qs.get("model", ["1"])[0])
+            except ValueError:
+                model_id = 1
+            if model_id not in MODEL_SPECS:
+                model_id = 1
+            mode = str(qs.get("mode", ["coin"])[0]).lower().strip()
+            if mode not in ("coin", "pair"):
+                mode = "coin"
+            try:
+                payload = CACHE.get_or_build(
+                    ("ladders", sym, gran, tf, win, model_id, mode),
+                    ttl_s=10.0,
+                    builder=lambda: build_ladders_payload(
+                        sym=sym,
+                        granularity=gran,
+                        tf=tf,
+                        window=win,
+                        model_id=model_id,
+                        mode=mode,
+                        include_whales=True,
                     ),
                 )
                 self._send_json(200, payload)
@@ -1431,24 +1505,15 @@ class LiqHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/liq/strategy-sleeves":
-            refresh = qs.get("refresh", ["0"])[0].lower().strip() in ("1", "true")
-            try:
-                lb4 = int(qs.get("lookback_bars", ["36"])[0])
-                if not 4 <= lb4 <= 240:
-                    raise ValueError("lookback_bars must be between 4 and 240")
-            except ValueError as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
-                return
-            try:
-                payload = CACHE.get_or_build(
-                    ("strategy-sleeves", sym, lb4),
-                    ttl_s=45.0,
-                    builder=lambda: scan_profitable_strategy_sleeves(sym, lookback_bars_4h=lb4),
-                    force=refresh,
-                )
-                self._send_json(200, payload)
-            except Exception as exc:
-                self._send_json(502, {"ok": False, "error": str(exc)})
+            self._send_json(200, {
+                "ok": True,
+                "disabled": True,
+                "sym": sym,
+                "sleeveCount": 0,
+                "confirmedSignals": [],
+                "armedWatches": [],
+                "symbolCriteriaMatrix": [],
+            })
             return
 
         self._send_json(404, {"ok": False, "error": "Not found"})
@@ -1508,6 +1573,36 @@ class LiqHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path == "/api/liq/narrative-toggle":
+            req = self._read_protected_post_json(max_bytes=2048)
+            if req is None:
+                return
+            try:
+                from liquidation_terminal.engine.macro_narrative import (
+                    clean_narrative_symbol,
+                    set_asset_enabled,
+                )
+
+                raw_sym = str(req.get("sym") or "").strip().upper()
+                sk = clean_narrative_symbol(raw_sym)
+                if not sk or not SYM_RE.match(sk):
+                    self._send_json(400, {"ok": False, "error": "Invalid symbol"})
+                    return
+                if type(req.get("enabled")) is not bool:
+                    self._send_json(400, {"ok": False, "error": "'enabled' must be a JSON boolean"})
+                    return
+                updated_cfg = set_asset_enabled(sk, req["enabled"])
+                invalidate_live_engine_cache()
+                self._send_json(200, {
+                    "ok": True,
+                    "sym": sk,
+                    "enabled": bool(req["enabled"]),
+                    "config": updated_cfg,
+                })
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if parsed.path == "/api/liq/live-engine/toggle":
             if not self.server.execution_control_enabled:
                 self._send_json(403, {"ok": False, "error": "Execution controls are disabled in UI-only mode"})
@@ -1716,6 +1811,10 @@ class LiqHandler(BaseHTTPRequestHandler):
                 if not isinstance(sigs, list):
                     self._send_json(400, {"ok": False, "error": "'signals' must be a JSON array"})
                     return
+                if self.server.z2_backend_authoritative:
+                    snapshot = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE)
+                    self._send_json(200, {"ok": True, "z2SignalWriter": "backend", **snapshot})
+                    return
                 with _DRY_ACTION_LOCK:
                     store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE)
                     if Z2_ALLOWLIST_ENABLED:
@@ -1751,13 +1850,6 @@ class LiqHandler(BaseHTTPRequestHandler):
                 from liquidation_terminal.server.client_bridge_cache import store_bridge_payload
                 res_b = store_bridge_payload(req)
                 dropped = CACHE.invalidate_degraded()
-                if res_b.get("accepted", {}).get("klines"):
-                    try:
-                        from liquidation_terminal.server import inhouse_strategy_sleeves as _slv
-                        with _slv._PANEL_LOCK:
-                            _slv._PANEL_CACHE["built_at"] = 0.0
-                    except Exception:
-                        pass
                 if res_b.get("accepted", {}).get("institutional"):
                     try:
                         institutional_flows._PROBES._data.clear()
@@ -1776,6 +1868,7 @@ class LiqHandler(BaseHTTPRequestHandler):
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     execution_control_enabled = True
+    z2_backend_authoritative = False
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 128

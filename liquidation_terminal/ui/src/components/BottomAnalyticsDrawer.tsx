@@ -1165,7 +1165,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
             <div className="flex items-center gap-1 flex-wrap">
               <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-[10px] font-mono font-bold text-sky-200">
-                Strategy: {le.strategy_profile || "30M_LIQ_Z2_SH (Crypto Short-Only · 4H E89 · Latest Z>2)"}
+                Strategy: {le.strategy_profile || "30M_DUAL_Z2_SQZ (All 112 Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)"}
               </span>
               {(["ALL", "LIVE", "DRY"] as const).map((m) => (
                 <button

@@ -14,6 +14,9 @@ combining:
 from __future__ import annotations
 
 import argparse
+import os
+import time
+from tempfile import NamedTemporaryFile
 import json
 import sys
 from pathlib import Path
@@ -31,13 +34,14 @@ from liquidation_terminal.engine.synth_liq_orderflow import (  # noqa: E402
     TF_SECONDS,
     load_orderflow_bundle_for_symbol,
     predict_orderflow_liquidations,
+    predict_orderflow_liquidations_multires,
 )
 from liquidation_terminal.engine.synth_liq_wt import (  # noqa: E402
     compute_wavetrend_lazybear,
     load_synth_liq_bundle,
     predict_tf_direct_liquidations,
 )
-from strategies.core.indicators import ema_arr, rsi_wilder_arr  # noqa: E402
+from liquidation_terminal.engine.indicators import ema_arr, rsi_wilder_arr  # noqa: E402
 
 BINANCE_FP_DIR = REPO_ROOT / "historical_data" / "binance_footprint"
 LIVE_CACHE_DIR = REPO_ROOT / "engine" / "data" / "live_cache"
@@ -48,6 +52,7 @@ DUCKDB_PATH = REPO_ROOT / "data" / "orderflow_liq.duckdb"
 DEFAULT_LOOKBACK_DAYS: dict[str, int] = {
     "m5": 90,
     "m15": 400,
+    "m30": 400,
     "h1": 1800,
     "h4": 2200,
     "d1": 2200,
@@ -57,8 +62,9 @@ DEFAULT_LOOKBACK_DAYS: dict[str, int] = {
 def _causal_log_zscore(s: pd.Series, window: int = 96, min_periods: int = 20) -> pd.Series:
     """Strictly causal rolling Z-score on log1p(non-negative USD), floor-guarded on std."""
     lv = np.log1p(np.maximum(0.0, s.astype(np.float64)))
-    mu = lv.rolling(window, min_periods=min_periods).mean()
-    sd = lv.rolling(window, min_periods=min_periods).std().clip(lower=0.20)
+    prior = lv.shift().rolling(window, min_periods=min_periods)
+    mu = prior.mean()
+    sd = prior.std(ddof=0).clip(lower=0.20)
     return (lv - mu) / sd
 
 
@@ -73,19 +79,20 @@ def _load_k1_all(con: duckdb.DuckDBPyConnection, sym_pair: str, min_ts: int) -> 
     ]
     if not paths:
         return pd.DataFrame()
-    union_sql = " UNION ALL ".join(
-        f"SELECT bar_1m, open, high, low, close, volume, taker_buy_vol, count FROM '{str(p)}' WHERE bar_1m >= {int(min_ts)}"
-        for p in paths
-    )
+    # Archive wins over a transient live revision for the same finalized minute.
     return con.execute(
-        f"""
-        SELECT bar_1m, ANY_VALUE(open) AS open, MAX(high) AS high, MIN(low) AS low,
-               ANY_VALUE(close) AS close, ANY_VALUE(volume) AS volume,
-               ANY_VALUE(taker_buy_vol) AS taker_buy_vol, ANY_VALUE(count) AS count
-        FROM ({union_sql})
-        GROUP BY bar_1m
-        ORDER BY bar_1m
         """
+        SELECT bar_1m, open, high, low, close, volume, taker_buy_vol, count
+        FROM read_parquet(?, union_by_name=true, filename=true)
+        WHERE bar_1m >= ? AND bar_1m + 60 <= ?
+        QUALIFY row_number() OVER (
+            PARTITION BY bar_1m
+            ORDER BY filename LIKE '%_1m_live.parquet', filename,
+                     count DESC NULLS LAST, open, high, low, close, volume, taker_buy_vol
+        ) = 1
+        ORDER BY bar_1m
+        """,
+        [[str(p) for p in paths], min_ts, int(time.time())],
     ).fetchdf()
 
 
@@ -94,6 +101,7 @@ def _load_tape_agg(sym: str, tf_sec: int) -> pd.DataFrame:
     if not p.exists():
         return pd.DataFrame(columns=["ts", "tape_long_liq_usd", "tape_short_liq_usd"])
     recs = []
+    seen_events = set()
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
         if not line.strip():
             continue
@@ -105,9 +113,25 @@ def _load_tape_agg(sym: str, tf_sec: int) -> pd.DataFrame:
         usd_v = r.get("usd")
         if t_v is None or usd_v is None:
             continue
-        ts_b = (int(t_v) // tf_sec) * tf_sec
+        try:
+            stamp = int(t_v)
+            usd_f = float(usd_v)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if stamp >= 10**12:
+            stamp //= 1000
+        if not 10**9 <= stamp <= int(time.time()) or not np.isfinite(usd_f) or usd_f < 0:
+            continue
+        event_id = r.get("event_id", r.get("id"))
+        if event_id is not None:
+            event_key = (str(r.get("venue", r.get("exchange", ""))), str(event_id))
+            if event_key in seen_events:
+                continue
+            seen_events.add(event_key)
+        ts_b = (stamp // tf_sec) * tf_sec
         side_s = str(r.get("side") or "").lower()
-        usd_f = float(usd_v)
+        if not ("long" in side_s or "short" in side_s or side_s in ("sell", "buy")):
+            continue
         recs.append((ts_b, usd_f if "long" in side_s or side_s == "sell" else 0.0, usd_f if "short" in side_s or side_s == "buy" else 0.0))
     if not recs:
         return pd.DataFrame(columns=["ts", "tape_long_liq_usd", "tape_short_liq_usd"])
@@ -129,34 +153,28 @@ def build_asset_tf_table(
     if tf_k not in TF_SECONDS:
         raise ValueError(f"Unsupported tf={tf_name}")
     tf_sec = TF_SECONDS[tf_k]
-    own_con = con is None
-    con = duckdb.connect() if own_con else con
-    try:
-        from historical_data.paths import klines_path
+    if con is None:
+        with duckdb.connect() as conn:
+            return build_asset_tf_table(sym, tf_k, conn, k1_cache, legacy_bundle)
 
-        max_ts_est = 1_800_000_000
-        k1_raw_p = klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR)
-        if not k1_raw_p.exists():
-            return None
-        max_ts_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_raw_p)}'").fetchall()
-        if max_ts_row and max_ts_row[0] and max_ts_row[0][0]:
-            max_ts_est = int(max_ts_row[0][0])
-        live_p = LIVE_CACHE_DIR / f"{sym_pair}_1m_live.parquet"
-        if live_p.exists():
-            l_row = con.execute(f"SELECT MAX(bar_1m) FROM '{str(live_p)}'").fetchall()
-            if l_row and l_row[0] and l_row[0][0]:
-                max_ts_est = max(max_ts_est, int(l_row[0][0]))
-
-        min_ts = max(0, max_ts_est - DEFAULT_LOOKBACK_DAYS[tf_k] * 86400)
-        k1_df = k1_cache[k1_cache["bar_1m"] >= min_ts].copy() if k1_cache is not None and len(k1_cache) else _load_k1_all(con, sym_pair, min_ts)
-    finally:
-        if own_con:
-            con.close()
+    from historical_data.paths import klines_path
+    inputs = [
+        path for path in (klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR),
+                          LIVE_CACHE_DIR / f"{sym_pair}_1m_live.parquet")
+        if path.exists()
+    ]
+    if not inputs:
+        return None
+    max_ts = con.execute("SELECT MAX(bar_1m) FROM read_parquet(?, union_by_name=true)", [[str(p) for p in inputs]]).fetchone()[0]
+    if max_ts is None:
+        return None
+    min_ts = max(0, int(max_ts) - DEFAULT_LOOKBACK_DAYS[tf_k] * 86400)
+    k1_df = k1_cache[k1_cache["bar_1m"] >= min_ts].copy() if k1_cache is not None and len(k1_cache) else _load_k1_all(con, sym_pair, min_ts)
     if len(k1_df) == 0:
         return None
 
     # 1. Aggregate OHLCV + Taker Orderflow via isolated DuckDB query on local DataFrame
-    df = duckdb.execute(
+    df = con.execute(
         f"""
         SELECT
             (bar_1m // {tf_sec}) * {tf_sec} AS ts,
@@ -169,37 +187,44 @@ def build_asset_tf_table(
             SUM(taker_buy_vol) AS tbv,
             SUM(volume * close) AS qvol,
             SUM(taker_buy_vol * close) AS tbv_qvol,
-            SUM(count) AS trades_cnt
+            SUM(count)::BIGINT AS trades_cnt,
+            COUNT(DISTINCT bar_1m) AS observed_minutes
         FROM k1_df
         GROUP BY 1, 2
         ORDER BY 1
         """
     ).fetchdf()
     if len(df) < 30:
-        con.close()
         return None
+    df["expected_minutes"] = tf_sec // 60
+    df["is_closed"] = (df["close_ts"] <= int(time.time())) & (df["observed_minutes"] == df["expected_minutes"])
 
     # 2. Optional Footprint Ladder Microstructure
     from historical_data.paths import agg_tail_path, funding_path, metrics_full_path
 
+    fp_df: pd.DataFrame | None = None
     fp_p = agg_tail_path(sym_pair, base_dir=BINANCE_FP_DIR)
     if fp_p.exists():
-        gfp = con.execute(
-            f"""
-            SELECT
-                (bar_1m // {tf_sec}) * {tf_sec} AS ts,
-                SUM(buy_usd) AS fp_bUsd,
-                SUM(sell_usd) AS fp_sUsd,
-                MAX(buy_usd) AS fp_maxRowB,
-                MAX(sell_usd) AS fp_maxRowS,
-                SUM(CASE WHEN buy_usd >= 3.0 * GREATEST(sell_usd, 1.0) THEN buy_usd ELSE 0.0 END) AS fp_b_imb_usd,
-                SUM(CASE WHEN sell_usd >= 3.0 * GREATEST(buy_usd, 1.0) THEN sell_usd ELSE 0.0 END) AS fp_s_imb_usd
-            FROM '{str(fp_p)}'
-            WHERE bar_1m >= {int(min_ts)}
-            GROUP BY 1
-            """
+        fp_df = con.execute(
+            f"SELECT bar_1m, buy_usd, sell_usd FROM '{str(fp_p)}' WHERE bar_1m >= {int(min_ts)} ORDER BY bar_1m"
         ).fetchdf()
-        df = df.merge(gfp, on="ts", how="left")
+        if len(fp_df) > 0:
+            gfp = con.execute(
+                """
+                SELECT
+                    (bar_1m // ?) * ? AS ts,
+                    SUM(buy_usd) AS fp_bUsd,
+                    SUM(sell_usd) AS fp_sUsd,
+                    MAX(buy_usd) AS fp_maxRowB,
+                    MAX(sell_usd) AS fp_maxRowS,
+                    SUM(CASE WHEN buy_usd >= 3.0 * GREATEST(sell_usd, 1.0) THEN buy_usd ELSE 0.0 END) AS fp_b_imb_usd,
+                    SUM(CASE WHEN sell_usd >= 3.0 * GREATEST(buy_usd, 1.0) THEN sell_usd ELSE 0.0 END) AS fp_s_imb_usd
+                FROM fp_df
+                GROUP BY 1
+                """,
+                [tf_sec, tf_sec],
+            ).fetchdf()
+            df = df.merge(gfp, on="ts", how="left")
     for col in ("fp_bUsd", "fp_sUsd", "fp_maxRowB", "fp_maxRowS", "fp_b_imb_usd", "fp_s_imb_usd"):
         if col not in df.columns:
             df[col] = np.nan
@@ -216,7 +241,8 @@ def build_asset_tf_table(
                 df.sort_values("close_ts"),
                 m5_df.rename(columns={"ts": "mts"}),
                 left_on="close_ts", right_on="mts", direction="backward",
-            ).drop(columns=["mts"])
+                allow_exact_matches=False, tolerance=900,
+            ).rename(columns={"mts": "oi_observed_ts"})
             m5_prev = m5_df[["ts", "top_ls", "global_ls"]].dropna().rename(columns={"top_ls": "pre_top_ls", "global_ls": "pre_global_ls"})
             df["ts_pre"] = df["ts"] - 300
             df = pd.merge_asof(df.sort_values("ts_pre"), m5_prev, left_on="ts_pre", right_on="ts", direction="backward", suffixes=("", "_drop")).drop(columns=["ts_drop", "ts_pre"])
@@ -231,10 +257,36 @@ def build_asset_tf_table(
     if "oi_coin" not in df.columns:
         df["oi_coin"] = np.nan
 
-    # 4. Join CoinGlass Legend Real Liquidations + Multi-Venue OI/Wicks where available
+    # 4. Join CoinGlass Legend Real Liquidations + Multi-Venue OI/Wicks where available (paired 2x15m -> m30)
     leg_p = REPO_ROOT / "data" / "cg-liq" / f"legend_{sym.lower()}" / f"{sym}_legend_{tf_k}.parquet"
+    leg_m15_p = REPO_ROOT / "data" / "cg-liq" / f"legend_{sym.lower()}" / f"{sym}_legend_m15.parquet"
     if leg_p.exists():
         ldf = pd.read_parquet(leg_p)
+    elif tf_k == "m30" and leg_m15_p.exists():
+        raw15 = pd.read_parquet(leg_m15_p).sort_values("ts").drop_duplicates("ts", keep=False)
+        raw15 = raw15[raw15["ts"] % 900 == 0].copy()
+        raw15["ts30"] = (raw15["ts"] // 1800) * 1800
+        agg_spec: dict[str, Any] = {
+            "short_liq_usd": ("short_liq_usd", "sum"),
+            "long_liq_usd": ("long_liq_usd", "sum"),
+            "n_m15": ("ts", "size"),
+        }
+        for col, fn in (
+            ("oi_o", "first"), ("oi_h", "max"), ("oi_l", "min"), ("oi_c", "last"),
+            ("bybit_h", "max"), ("bybit_l", "min"), ("bybit_qvol", "sum"),
+            ("bybit_oi_o", "first"), ("bybit_oi_h", "max"), ("bybit_oi_l", "min"), ("bybit_oi_c", "last"),
+            ("okx_h", "max"), ("okx_l", "min"), ("okx_qvol", "sum"),
+            ("okx_oi_o", "first"), ("okx_oi_h", "max"), ("okx_oi_l", "min"), ("okx_oi_c", "last"),
+            ("gate_oi_o", "first"), ("gate_oi_h", "max"), ("gate_oi_l", "min"), ("gate_oi_c", "last"),
+        ):
+            if col in raw15.columns:
+                agg_spec[col] = (col, fn)
+        ldf = raw15.groupby("ts30", as_index=False).agg(**agg_spec).rename(columns={"ts30": "ts"})
+        ldf = ldf[ldf["n_m15"] == 2].drop(columns=["n_m15"])
+    else:
+        ldf = pd.DataFrame()
+
+    if len(ldf) > 0:
         keep_cols = [c for c in [
             "ts", "short_liq_usd", "long_liq_usd", "oi_o", "oi_h", "oi_l", "oi_c",
             "bybit_h", "bybit_l", "bybit_qvol", "bybit_oi_o", "bybit_oi_h", "bybit_oi_l", "bybit_oi_c",
@@ -243,41 +295,56 @@ def build_asset_tf_table(
         ] if c in ldf.columns]
         ldf = ldf[keep_cols].rename(columns={"long_liq_usd": "real_long_liq_usd", "short_liq_usd": "real_short_liq_usd"})
         df = df.merge(ldf, on="ts", how="left")
+        df["oi_legend_usd"] = df["oi_c"] if "oi_c" in df.columns else np.nan
         df["oi_c"] = df["oi_c"].fillna(df["oi_usd"]) if "oi_c" in df.columns else df["oi_usd"]
     else:
         df["real_long_liq_usd"] = np.nan
         df["real_short_liq_usd"] = np.nan
         df["oi_c"] = df["oi_usd"]
+        df["oi_legend_usd"] = np.nan
 
+    df["oi_binance_usd"] = df["oi_usd"]
     # Join real Bybit+OKX JSONL tape prints
     tdf = _load_tape_agg(sym, tf_sec)
     df = df.merge(tdf, on="ts", how="left")
 
     # 5. Synthesize Full Historical + Live Orderflow Liquidations & Causal WaveTrend/HTF Context
-    of_bundle = load_orderflow_bundle_for_symbol(sym)
-    # Run pure Binance-orderflow synthesis across ALL history first for full continuous coverage
-    syn_bin = predict_orderflow_liquidations(
-        df, tf_name=tf_k, k1_df=k1_df, metrics_5m_df=m5_df, oi_is_coin=False, bundle=of_bundle, prefer_multi_venue=False
+    of_bundle = load_orderflow_bundle_for_symbol(sym, prefer_oi_normalized_for_binance_only=True)
+    # Run pure Binance-orderflow synthesis across ALL history using causal bottom-up multi-res reconciliation
+    sub_cache: dict[str, dict[str, np.ndarray]] = {}
+    bn_inputs = df.drop(columns=["oi_o", "oi_h", "oi_l"], errors="ignore").assign(oi_c=df["oi_binance_usd"])
+    syn_bin = predict_orderflow_liquidations_multires(
+        bn_inputs, tf_name=tf_k, k1_df=k1_df, metrics_5m_df=m5_df, footprint_df=fp_df,
+        oi_is_coin=False, bundle=of_bundle, prefer_multi_venue=False, sub_preds_cache=sub_cache,
     )
     df["synth_eq_l"] = syn_bin["eq_l"]
     df["synth_eq_s"] = syn_bin["eq_s"]
     df["synth_algo_l"] = syn_bin["algo_l"]
     df["synth_algo_s"] = syn_bin["algo_s"]
+    df["synth_of_l"] = syn_bin["algo_l"]
+    df["synth_of_s"] = syn_bin["algo_s"]
+    df["synth_mv_l"] = np.nan
+    df["synth_mv_s"] = np.nan
+    has_native_model = bool(of_bundle and (tf_k in of_bundle.get("tf_models", {}) or (tf_k == "m30" and "m15" in of_bundle.get("tf_models", {}))))
+    df["synth_algo_source"] = "synth_of" if has_native_model else "synth_wt"
     df["intra_mdd"] = syn_bin["intra_mdd"]
     df["intra_mru"] = syn_bin["intra_mru"]
     df["sim_l_swept"] = syn_bin["sim_l_swept"]
     df["sim_s_swept"] = syn_bin["sim_s_swept"]
 
     # Upgrade to Multi-Venue (`Bybit+OKX+Gate`) where non-null
-    if "bybit_oi_c" in df.columns and float(df["bybit_oi_c"].notna().mean()) > 0.02 and of_bundle and tf_k in of_bundle.get("tf_mv_models", {}):
+    if "bybit_oi_c" in df.columns and float(df["bybit_oi_c"].notna().mean()) > 0.02 and "okx_oi_c" in df.columns and of_bundle and tf_k in of_bundle.get("tf_mv_models", {}):
         mv_mask = df["bybit_oi_c"].notna() & df["okx_oi_c"].notna()
         if int(mv_mask.sum()) >= 30:
-            sub_mv = df.loc[mv_mask].reset_index(drop=True)
-            syn_mv = predict_orderflow_liquidations(
-                sub_mv, tf_name=tf_k, k1_df=k1_df, metrics_5m_df=m5_df, oi_is_coin=False, bundle=of_bundle, prefer_multi_venue=True
+            syn_mv = predict_orderflow_liquidations_multires(
+                df, tf_name=tf_k, k1_df=k1_df, metrics_5m_df=m5_df, footprint_df=fp_df,
+                oi_is_coin=False, bundle=of_bundle, prefer_multi_venue=True, sub_preds_cache=sub_cache,
             )
-            df.loc[mv_mask, "synth_algo_l"] = syn_mv["algo_l"]
-            df.loc[mv_mask, "synth_algo_s"] = syn_mv["algo_s"]
+            df.loc[mv_mask, "synth_algo_l"] = syn_mv["algo_l"][mv_mask.to_numpy()]
+            df.loc[mv_mask, "synth_algo_s"] = syn_mv["algo_s"][mv_mask.to_numpy()]
+            df.loc[mv_mask, "synth_mv_l"] = df.loc[mv_mask, "synth_algo_l"]
+            df.loc[mv_mask, "synth_mv_s"] = df.loc[mv_mask, "synth_algo_s"]
+            df.loc[mv_mask, "synth_algo_source"] = "synth_mv"
 
     # Legacy `synth_liq_tf_direct.pkl` predictions for direct side-by-side comparison (`tf_sec < 86400`)
     if tf_sec < 86400:
@@ -344,61 +411,111 @@ def build_asset_tf_table(
     tot_liq = np.maximum(df["synth_algo_l"] + df["synth_algo_s"], 1.0)
     df["liq_skew"] = np.where((df["synth_algo_l"] + df["synth_algo_s"]) > 0, (df["synth_algo_l"] - df["synth_algo_s"]) / tot_liq, 0.0)
 
+    if tf_k == "m30":
+        from liquidation_terminal.engine.z2_scores import Z2_SCORE_VERSION, score_z2_batch
+        for kind, long_col, short_col in (
+            ("algo", "synth_of_l", "synth_of_s"), ("eq", "synth_eq_l", "synth_eq_s")
+        ):
+            candidates = df[["ts", "qvol", "is_closed", long_col, short_col]].rename(columns={
+                "ts": "time", "is_closed": "isClosed", long_col: "synthLongLiqUsd", short_col: "synthShortLiqUsd",
+            }).assign(liqSource="synth_of" if has_native_model else "synth_wt")
+            rows = candidates.to_dict("records")
+            scores = score_z2_batch(rows)
+            for side, suffix in (("long", "l"), ("short", "s")):
+                df[f"{kind}_{suffix}_z288"] = [score[side]["z"] if score[side] else np.nan for score in scores]
+                df[f"{kind}_{suffix}_z288_eligible"] = [bool(score[side] and score[side]["eligible"]) for score in scores]
+        df["z288_version"] = Z2_SCORE_VERSION
+
     df["symbol"] = sym
     df["tf"] = tf_k
     DB_DIR.mkdir(parents=True, exist_ok=True)
     out_p = DB_DIR / f"{sym}_{tf_k}.parquet"
-    df.to_parquet(out_p, index=False)
+    _publish_parquet(df, out_p)
     return out_p
+
+
+def _publish_parquet(frame: pd.DataFrame, output: Path) -> None:
+    with NamedTemporaryFile(dir=output.parent, suffix=".parquet.tmp", delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        frame.to_parquet(staged, index=False)
+        os.replace(staged, output)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _sync_symbol_tfs(sym: str, tfs: Sequence[str], leg_b: dict[str, Any] | None = None) -> list[Path]:
+    """Build all requested timeframes for a single symbol cleanly in its own isolated DuckDB connection."""
+    import gc
+    from historical_data.paths import klines_path
+
+    sym_u = sym.upper().replace("USDT", "").strip()
+    sym_pair = f"{sym_u}USDT"
+    k1_p = klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR)
+    live_path = LIVE_CACHE_DIR / f"{sym_pair}_1m_live.parquet"
+    paths = [str(path) for path in (k1_p, live_path) if path.exists()]
+    if not paths:
+        return []
+
+    con = duckdb.connect()
+    built: list[Path] = []
+    lb = leg_b if leg_b is not None else load_synth_liq_bundle()
+    try:
+        min_all = 0
+        rmax = con.execute("SELECT MAX(bar_1m) FROM read_parquet(?, union_by_name=true)", [paths]).fetchall()
+        if rmax and rmax[0] and rmax[0][0]:
+            min_all = max(0, int(rmax[0][0]) - max(DEFAULT_LOOKBACK_DAYS[t] for t in tfs) * 86400)
+        k1_full = _load_k1_all(con, sym_pair, min_all)
+        h4_df_cache: pd.DataFrame | None = None
+        ordered_tfs = (["h4"] + [t for t in tfs if t != "h4"]) if "h4" in tfs else list(tfs)
+        for tf_k in ordered_tfs:
+            out_p = build_asset_tf_table(sym_u, tf_k, con=con, k1_cache=k1_full, legacy_bundle=lb)
+            if out_p is None:
+                continue
+            cur_df = pd.read_parquet(out_p)
+            if tf_k == "h4":
+                h4_df_cache = cur_df[["close_ts", "c", "e233", "ema89"]].rename(
+                    columns={"close_ts": "h4_cts", "c": "htf_h4_close", "e233": "htf_h4_ema233", "ema89": "htf_h4_ema89"}
+                ).sort_values("h4_cts")
+                cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
+            elif h4_df_cache is not None and TF_SECONDS[tf_k] < 14400:
+                cur_df = pd.merge_asof(cur_df.sort_values("close_ts"), h4_df_cache, left_on="close_ts", right_on="h4_cts", direction="backward").drop(columns=["h4_cts"])
+                cur_df["htf_h4_dir"] = np.where(cur_df["htf_h4_close"] > cur_df["htf_h4_ema233"], 1, np.where(cur_df["htf_h4_close"] < cur_df["htf_h4_ema233"], -1, 0))
+            else:
+                cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
+            _publish_parquet(cur_df, out_p)
+            built.append(out_p)
+            print(f"  DB [{sym_u} {tf_k}] rows={len(cur_df)} real_liq={int(cur_df['real_long_liq_usd'].notna().sum())}", flush=True)
+        del k1_full
+    finally:
+        con.close()
+        gc.collect()
+    return built
 
 
 def maintain_orderflow_liq_db(
     symbols: Sequence[str] = ("BTC", "ETH", "SOL", "XRP", "XAU"),
     tfs: Sequence[str] = ("m15", "h1", "h4", "d1"),
+    *,
+    workers: int = 1,
 ) -> list[Path]:
     """Build all asset x timeframe parquet tables and register unified DuckDB views."""
-    con = duckdb.connect()
-    leg_b = load_synth_liq_bundle()
+    tfs_tuple = tuple(tfs)
     built: list[Path] = []
-    try:
-        for sym in symbols:
-            from historical_data.paths import klines_path
+    if int(workers) > 1 and len(symbols) > 1:
+        from concurrent.futures import ProcessPoolExecutor
 
-            sym_u = sym.upper().replace("USDT", "").strip()
-            sym_pair = f"{sym_u}USDT"
-            min_all = 0
-            k1_p = klines_path(sym_pair, "1M", base_dir=BINANCE_FP_DIR)
-            if not k1_p.exists():
-                continue
-            rmax = con.execute(f"SELECT MAX(bar_1m) FROM '{str(k1_p)}'").fetchall()
-            if rmax and rmax[0] and rmax[0][0]:
-                min_all = max(0, int(rmax[0][0]) - max(DEFAULT_LOOKBACK_DAYS[t] for t in tfs) * 86400)
-            k1_full = _load_k1_all(con, sym_pair, min_all)
-            # First pass to build 4H HTF context cleanly so intraday TFs can attach causal H4 EMA233 regime
-            h4_df_cache: pd.DataFrame | None = None
-            ordered_tfs = (["h4"] + [t for t in tfs if t != "h4"]) if "h4" in tfs else list(tfs)
-            for tf_k in ordered_tfs:
-                out_p = build_asset_tf_table(sym_u, tf_k, con=con, k1_cache=k1_full, legacy_bundle=leg_b)
-                if out_p is None:
-                    continue
-                cur_df = pd.read_parquet(out_p)
-                if tf_k == "h4":
-                    h4_df_cache = cur_df[["close_ts", "c", "e233", "ema89"]].rename(
-                        columns={"close_ts": "h4_cts", "c": "htf_h4_close", "e233": "htf_h4_ema233", "ema89": "htf_h4_ema89"}
-                    ).sort_values("h4_cts")
-                    cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
-                elif h4_df_cache is not None and TF_SECONDS[tf_k] < 14400:
-                    cur_df = pd.merge_asof(cur_df.sort_values("close_ts"), h4_df_cache, left_on="close_ts", right_on="h4_cts", direction="backward").drop(columns=["h4_cts"])
-                    cur_df["htf_h4_dir"] = np.where(cur_df["htf_h4_close"] > cur_df["htf_h4_ema233"], 1, np.where(cur_df["htf_h4_close"] < cur_df["htf_h4_ema233"], -1, 0))
-                else:
-                    cur_df["htf_h4_dir"] = np.where(cur_df["c"] > cur_df["e233"], 1, np.where(cur_df["c"] < cur_df["e233"], -1, 0))
-                cur_df.to_parquet(out_p, index=False)
-                built.append(out_p)
-                print(f"  DB [{sym_u} {tf_k}] rows={len(cur_df)} real_liq={int(cur_df['real_long_liq_usd'].notna().sum())}", flush=True)
-    finally:
-        con.close()
+        with ProcessPoolExecutor(max_workers=min(int(workers), len(symbols))) as pool:
+            for chunk_out in pool.map(_sync_symbol_tfs, list(symbols), [tfs_tuple] * len(symbols)):
+                built.extend(chunk_out)
+    else:
+        leg_b = load_synth_liq_bundle()
+        for sym in symbols:
+            built.extend(_sync_symbol_tfs(sym, tfs_tuple, leg_b=leg_b))
 
     # Register DuckDB persistent database view across all parquet tables cleanly
+    if not built:
+        return built
     ddb = duckdb.connect(str(DUCKDB_PATH))
     try:
         glob_path = str(DB_DIR / "*.parquet").replace("\\", "/")
@@ -412,7 +529,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Maintain multi-TF orderflow + liquidation DuckDB/Parquet warehouse.")
     parser.add_argument("--sync", action="store_true", help="Build/update database tables")
     parser.add_argument("--symbols", type=str, default="BTC,ETH,SOL,XRP,XAU", help="Comma-separated symbols")
-    parser.add_argument("--tfs", type=str, default="m5,m15,h1,h4,d1", help="Comma-separated timeframes")
+    parser.add_argument("--tfs", type=str, default="m5,m15,m30,h1,h4,d1", help="Comma-separated timeframes")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes for multi-symbol sync")
     parser.add_argument("--query", type=str, help="Run read-only DuckDB SQL against orderflow_liq_bars")
     args = parser.parse_args()
 
@@ -432,7 +550,7 @@ if __name__ == "__main__":
         else:
             syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
         tfs = [t.strip() for t in args.tfs.split(",") if t.strip()]
-        maintain_orderflow_liq_db(syms, tfs)
+        maintain_orderflow_liq_db(syms, tfs, workers=max(1, int(args.workers)))
     elif args.query:
         con = duckdb.connect(str(DUCKDB_PATH), read_only=True)
         print(con.execute(args.query).fetchdf().to_string())

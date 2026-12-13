@@ -20,12 +20,14 @@ import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
 import { getApiIssues, subscribeApiHealth } from "../services/terminalApi";
 import { playBigLiqChime } from "../services/audioAlerts";
-import { loadDeepTrades, loadIcebergs, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhales } from "../services/wsManager";
+import { loadDeepTrades, loadIcebergs, loadLadders, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhaleBookmap, loadWhales } from "../services/wsManager";
+import { WhaleBookmapSection } from "./WhaleBookmapSection";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd } from "../utils/formatters";
 import { RiskPanel } from "./RiskPanel";
 import { InstitutionalFlowsPanel } from "./InstitutionalFlowsPanel";
+import { StopsLaddersPanel } from "./StopsLaddersPanel";
 import { SweepRadarPanel } from "./SweepRadarPanel";
 import { TradeSignalsPanel } from "./TradeSignalsPanel";
 import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
@@ -95,6 +97,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
     tradeSpikeCoverage: state.tradeSpikeCoverage, tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
     whalesData: state.whalesData, whalesFilter: state.whalesFilter,
     whalesLoading: state.whalesLoading, whalesMinUsd: state.whalesMinUsd, whalesScope: state.whalesScope, whalesView: state.whalesView,
+    whaleBookmapData: state.whaleBookmapData, bookmapMinUsd: state.bookmapMinUsd,
+    laddersData: state.laddersData,
   })));
   const fxActive = isFxSym(s.sym);
   const pxDec = s.pxDec;
@@ -445,6 +449,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           aria-pressed={s.sideTab === "whales"}
           onClick={() => {
             s.setSideTab("whales");
+            if (!s.whaleBookmapData) void loadWhaleBookmap();
             if (!s.whalesData) void loadWhales();
           }}
           className={`orderflow-tab-btn ${
@@ -463,6 +468,23 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           className={`orderflow-tab-btn ${s.sideTab === "institutions" ? "bg-white/[0.10] text-white border-white/[0.16]" : "text-[#8b94a8]"}`}
           title="Evidence-backed public institutional addresses; transfers are not trades"
         >Inst.</button>
+
+        <button
+          id="sideTabStopsBtn"
+          aria-pressed={s.sideTab === "stops"}
+          onClick={() => {
+            s.setSideTab("stops");
+            if (!s.laddersData) void loadLadders();
+          }}
+          className={`orderflow-tab-btn ${
+            s.sideTab === "stops"
+              ? "bg-white/[0.10] text-white border-white/[0.16]"
+              : "text-[#8b94a8]"
+          }`}
+          title="Hyperdash-style Stops & Asset-Capped Liquidation Ladders + Domino Cascades"
+        >
+          <span>Stops</span>
+        </button>
 
         <button
           id="sideTabSweepBtn"
@@ -1075,41 +1097,72 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         </div>
       </div>
 
-      {/* PANEL 4: LIVE HYPERLIQUID / HYPERDASH WHALE ORDERS & WALLETS */}
+      {/* PANEL 4: MULTI-VENUE WHALE ORDERBOOK (COINGLASS + BOOKMAP) & HYPERLIQUID WHALES */}
       <div id="liveWhalesSection" className={`${s.sideTab === "whales" ? "flex" : "hidden"} flex-col flex-1 min-h-0`}>
+        <div className="px-2.5 py-1.5 border-b border-sky-400/[0.10] bg-[#0c1424]/80 shrink-0 flex items-center justify-between gap-1">
+          <div className="min-w-0 flex items-center gap-1.5">
+            <span className="text-[11px] font-bold text-[#eef4ff] truncate">Whale Book</span>
+            <span className="text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30">
+              {s.whaleBookmapData?.supported
+                ? `${s.whaleBookmapData.openWalls.filter((w) => (w.remainingUsd || w.usd || 0) >= s.bookmapMinUsd).length}`
+                : (s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--")}
+            </span>
+          </div>
+
+          <div className="inline-flex rounded-md bg-[#060913]/90 border border-sky-400/[0.14] p-0.5 text-[9px] font-semibold shrink-0">
+            <button
+              onClick={() => {
+                s.setFilterState({ whalesView: "cg_book" });
+                if (!s.whaleBookmapData) void loadWhaleBookmap();
+              }}
+              className={`px-1.5 py-0.5 rounded ${s.whalesView === "cg_book" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+            >
+              Book
+            </button>
+            <button
+              onClick={() => {
+                s.setFilterState({ whalesView: "cg_history" });
+                if (!s.whaleBookmapData) void loadWhaleBookmap();
+              }}
+              className={`px-1.5 py-0.5 rounded ${s.whalesView === "cg_history" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+            >
+              Hist
+            </button>
+            <button
+              onClick={() => {
+                s.setFilterState({ whalesView: "orders" });
+                if (!s.whalesData) void loadWhales();
+              }}
+              className={`px-1.5 py-0.5 rounded ${s.whalesView === "orders" ? "bg-sky-500/25 text-sky-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+            >
+              HL Ord
+            </button>
+            <button
+              onClick={() => {
+                s.setFilterState({ whalesView: "wallets" });
+                if (!s.whalesData) void loadWhales();
+              }}
+              className={`px-1.5 py-0.5 rounded ${s.whalesView === "wallets" ? "bg-sky-500/25 text-sky-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+            >
+              HL Wal
+            </button>
+          </div>
+        </div>
+
+        {(s.whalesView === "cg_book" || s.whalesView === "cg_history") ? (
+          <WhaleBookmapSection chartCtrl={chartCtrl} view={s.whalesView} />
+        ) : (
+        <>
         <div className="px-2.5 py-2 border-b border-sky-400/[0.10] space-y-1.5 bg-[#0c1424]/70 shrink-0">
           <div className="flex items-center justify-between gap-1">
-            <div className="min-w-0 flex items-center gap-1.5">
-              <span className="text-[11px] font-bold text-[#eef4ff] truncate">HL / Hyperdash Whales</span>
-              <span className="text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30">
-                {s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--"}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1 shrink-0">
-              <div className="inline-flex rounded-md bg-[#060913]/90 border border-sky-400/[0.14] p-0.5 text-[9.5px] font-semibold">
-                <button
-                  onClick={() => s.setFilterState({ whalesView: "orders" })}
-                  className={`px-1.5 py-0.5 rounded ${s.whalesView === "orders" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
-                >
-                  Orders
-                </button>
-                <button
-                  onClick={() => s.setFilterState({ whalesView: "wallets" })}
-                  className={`px-1.5 py-0.5 rounded ${s.whalesView === "wallets" ? "bg-teal-500/25 text-teal-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
-                >
-                  Wallets
-                </button>
-              </div>
-
-              <button
-                onClick={() => void loadWhales()}
-                title="Refresh Live Hyperliquid Whale Orders"
-                className="p-1 rounded bg-[#060913]/80 border border-sky-400/[0.12] text-[#9db0d1] hover:text-[#eef4ff]"
-              >
-                <RefreshCw className={`w-3 h-3 ${s.whalesLoading ? "animate-spin text-teal-300" : ""}`} />
-              </button>
-            </div>
+            <span className="text-[10px] font-bold text-[#9db0d1]">HL / Hyperdash ({s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--"})</span>
+            <button
+              onClick={() => void loadWhales()}
+              title="Refresh Live Hyperliquid Whale Orders"
+              className="p-1 rounded bg-[#060913]/80 border border-sky-400/[0.12] text-[#9db0d1] hover:text-[#eef4ff]"
+            >
+              <RefreshCw className={`w-3 h-3 ${s.whalesLoading ? "animate-spin text-teal-300" : ""}`} />
+            </button>
           </div>
 
           <div className="grid grid-cols-6 gap-1 text-[9px] font-bold">
@@ -1171,6 +1224,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
               <option value={250000}>&gt;= $250K</option>
               <option value={500000}>&gt;= $500K</option>
               <option value={1000000}>&gt;= $1M</option>
+              <option value={2000000}>&gt;= $2M</option>
+              <option value={5000000}>&gt;= $5M</option>
             </select>
 
             <button
@@ -1500,9 +1555,13 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             ))
           )}
         </div>
+        </>
+        )}
       </div>
 
       {s.sideTab === "institutions" && <InstitutionalFlowsPanel />}
+
+      {s.sideTab === "stops" && <StopsLaddersPanel chartCtrl={chartCtrl} />}
 
       {/* PANEL 5: MULTI-ASSET LIQUIDATION SWEEP PREDICTOR & REVERSE COUNTDOWN TIMER */}
       {s.sideTab === "sweep" && <SweepRadarPanel chartCtrl={chartCtrl} />}

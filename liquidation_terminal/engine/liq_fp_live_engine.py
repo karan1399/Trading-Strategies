@@ -2404,18 +2404,6 @@ class LiqFpLiveEngine:
             else "ALL_V3"
         )
         sleeve_snap: dict[str, Any] = {}
-        try:
-            from liquidation_terminal.server.inhouse_strategy_sleeves import (
-                peek_strategy_sleeves_summary,
-                warm_strategy_sleeves_async,
-            )
-            sl_eval = peek_strategy_sleeves_summary()
-            if not sl_eval:
-                warm_strategy_sleeves_async()
-            else:
-                sleeve_snap = sl_eval
-        except Exception:
-            sleeve_snap = {}
 
         scan_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
         latest_cts = max((int(q.get("bar_close_ts") or 0) for q in tf_quotes.values()), default=0)

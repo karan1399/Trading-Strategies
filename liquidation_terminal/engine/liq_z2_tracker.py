@@ -1,26 +1,27 @@
-"""Exclusive Single-Strategy (`30M_LIQ_Z2_SH`) Backend Tracker, Persistence & Downtime Catch-Up.
+"""Dual-Edge Compact-ATR Backend Tracker (`30M_DUAL_Z2_SQZ`): Rank-IC Upgraded Z>2 + Volatility Squeeze Breakout.
 
 Mirrors the exact causal math of `liquidationSpikeSignal.ts`:
   - Universe: All 112 Catalog Assets (`ALL_Z2_SYMBOLS`: 41 Crypto incl. PAXG, 15 Forex,
     8 Commodities, 13 Indices/ETFs, 35 Equities).
-  - Trend gate: 4H EMA(89) (`Price < EMA89` -> Short via Short-Liq Z > 2;
-    `Price > EMA89` -> Long via Long-Liq Z > 2 when `Z2_SHORT_ONLY` is False).
-  - Z-score estimator (`E0_POSMED_W288`): rolling 288-bar `log1p(liq_usd / scale)`
-    where `scale = max(median(pos_hist), 1.0)` (zero `$1,000` artificial floor)
-    with `sd = max(std(y_hist), 0.15)`.
-  - Watch update (latest Z>2 shift): whenever a closed 30m candle hits trend-aligned
-    Z > 2 (`S-Liq` below 4H E89 / `L-Liq` above 4H E89), shift active watch to it.
-  - Entry trigger: first closed 30m candle closing past `watch["spikeLow"]` (short) or
-    `watch["spikeHigh"]` (long) within 48 bars (24h) while 4H EMA89 trend remains intact
-    (no funding-rate gate; `frBps` logged for telemetry only).
-  - Risk bracket: SL = latest Z>2 candle extreme +- 1.25 * ATR14 (M30);
-    SUDO TP = +1.25R milestone (telemetry-only, no BE lock); FULL TP = +3.00R target.
+  - Trend gate: 4H EMA(233) (`Price < EMA233` -> Short via S-Liq Z > 2 or SQZ;
+    `Price > EMA233` -> Long via L-Liq Z > 2 or SQZ).
+  - Edge 1 (`Z2`): rolling 288-bar `log1p(liq_usd / pos_median)` (`posmed288`) with
+    asymmetric confluence & causal UTC-Day VWAP filtering:
+    Shorts require `Z > 2.0` & spike Close `> Day VWAP` (`SL = Close + 2.25 ATR`, `TP = 3.5R`);
+    Longs require `Z > 3.0`, spike Close `< Day VWAP`, and BOS Close `< Day VWAP`
+    (`SL = Close - 2.25 ATR`, `TP = 3.5R`). Optional `Vol Z >= 0.5`, `|Close - E233| <= 25 ATR`.
+  - Edge 2 (`SQZ`): 60-bar `ATR60p <= 0.30` coil closing past 8-bar Lo/Hi with
+    `Vol Z >= 1.0`, `Range < 2.25 ATR`; `SL = Close +- 1.75 ATR`, `TP = 2.5R`.
   - Per-30m-cluster risk cap: Top-3 signals per `confirm_bar_at` ranked by
     `(liq_usd DESC, sym ASC)` split `$6.00` total (`$6 / $3 / $2`).
   - Persistent SQLite synchronization: survives localhost restarts, catches up across
     all downtime 30m candles chronologically, and maintains live running Dry PnL.
 """
 from __future__ import annotations
+
+from liquidation_terminal.engine.z2_scores import (
+    Z2_SCORE_VERSION, Z2_VALUE_FIELDS, posmed_log1p_z as _compute_side_posmed_log1p_z, score_z2_bar,
+)
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -31,6 +32,13 @@ import time
 from typing import Any
 
 from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+from liquidation_terminal.engine.macro_narrative import (
+    get_asset_narrative,
+    is_narrative_json_mode,
+    load_macro_narrative,
+    narrative_all_symbols,
+    narrative_allowed_pairs,
+)
 from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
 from liquidation_terminal.server.inhouse_liq_engine import (
     build_spike_feed_payload,
@@ -39,21 +47,38 @@ from liquidation_terminal.server.inhouse_liq_engine import (
 
 log = logging.getLogger(__name__)
 
-Z2_SETUP_TYPE = "30M_LIQ_Z2_SH"
+Z2_SETUP_TYPE = "30M_DUAL_Z2_SQZ"
 Z2_SHORT_ONLY = False
-Z2_ALLOWLIST_ENABLED = True
+Z2_ALLOWLIST_ENABLED = False
 Z2_SPIKE_BAR_SEC = 1800
 Z2_TREND_BAR_SEC = 14400
-Z2_TREND_EMA_PERIOD = 89
+Z2_TREND_EMA_PERIOD = 233
 Z2_LOOKBACK = 96
 Z2_PRIMARY_WIN = 288
-Z2_CONFIRMATION_BARS = 48
-Z2_TP_R = 3.0
+Z2_CONFIRMATION_BARS = 12
+Z2_TP_R = 3.5
 Z2_SUDO_TP_R = 1.25
-Z2_SL_ATR_MULT = 1.25
+Z2_SL_ATR_MULT = 2.25
+Z2_SHORT_MIN_Z = 2.0
+Z2_LONG_MIN_Z = 3.0
+Z2_MIN_Z_BY_SIDE = {"short": Z2_SHORT_MIN_Z, "long": Z2_LONG_MIN_Z}
+Z2_MAX_SPK_RANGE_ATR: float | None = None
+Z2_MIN_VOL_Z = 0.5
+Z2_MAX_EMA233_ATR = 25.0
+
+# Uncorrelated Volatility-Compression Volume Breakout along 4H EMA233 (D1_SQUEEZE)
+SQZ_VOL_LOOKBACK = 48
+SQZ_ATRP_LOOKBACK = 60
+SQZ_ATRP_MAX = 0.30
+SQZ_BREAK_LOOKBACK = 8
+SQZ_MIN_VOL_Z = 1.0
+SQZ_MAX_RANGE_ATR = 2.25
+SQZ_SL_ATR_MULT = 1.75
+SQZ_TP_R = 2.5
+SQZ_COOLDOWN_BARS = 8
 Z2_MIN_FUNDING_RATE: float | None = None
 Z2_USE_FUNDING_GATE = False
-Z2_ZSCORE_SD_FLOOR = 0.15
+Z2_ZSCORE_SD_FLOOR = 0.06
 Z2_CLUSTER_MAX_TRADES = 3
 Z2_CLUSTER_CAP_USD = 6.0
 Z2_RISK_USD = Z2_CLUSTER_CAP_USD
@@ -131,7 +156,7 @@ Z2_ALLOWLIST_PAIRS: frozenset[tuple[str, str]] = frozenset(
     (sym, side) for sym, sides in Z2_CURATED_ALLOWLIST.items() for side in sides
 )
 
-_SPIKE_SOURCES = {"legend", "synth_mv", "synth_of", "synth_wt"}
+_SPIKE_SOURCES = {"legend", "synth_mv", "synth_of", "synth_of_runtime", "synth_wt"}
 
 
 def _clean_z2_symbol(sym: str) -> str:
@@ -185,28 +210,6 @@ def _percentile_linear(sorted_vals: list[float], fraction: float) -> float:
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
 
 
-def _compute_side_posmed_log1p_z(
-    chronological_vals: list[float],
-    cur: float,
-    win: int = Z2_PRIMARY_WIN,
-) -> float:
-    """E0_POSMED_W288: positive-median scaled log1p(liq_usd / scale) rolling Z-score with 0.15 std floor."""
-    if not math.isfinite(cur) or cur < 0.0:
-        return 0.0
-    hist = [float(v) for v in chronological_vals[-win:] if math.isfinite(v) and v >= 0.0]
-    n = len(hist)
-    if n < 5:
-        return 0.0
-    pos = sorted(v for v in hist if v > 0.0)
-    scale = max(_percentile_linear(pos, 0.50), 1.0) if pos else 1.0
-    y_cur = math.log1p(max(0.0, cur) / scale)
-    y_hist = [math.log1p(v / scale) for v in hist]
-    mu = sum(y_hist) / n
-    var = sum((y - mu) ** 2 for y in y_hist) / n
-    sd = max(math.sqrt(var), Z2_ZSCORE_SD_FLOOR)
-    return (y_cur - mu) / sd
-
-
 def _compute_local_atr14(candles: list[dict[str, Any]]) -> list[float]:
     n = len(candles)
     out = [0.0] * n
@@ -227,6 +230,57 @@ def _compute_local_atr14(candles: list[dict[str, Any]]) -> list[float]:
     return out
 
 
+def _bar_log_vol_z(
+    candles: list[dict[str, Any]],
+    idx: int,
+    lookback: int = SQZ_VOL_LOOKBACK,
+    *,
+    cur_qvol_override: float | None = None,
+) -> float | None:
+    """Causal Z-score of log1p(qvol[idx]) over the trailing `lookback` closed bars."""
+    if idx < lookback or idx >= len(candles):
+        return None
+    cur_v = float(cur_qvol_override if cur_qvol_override is not None else (candles[idx].get("qvol") or 0.0))
+    if not math.isfinite(cur_v) or cur_v < 0.0:
+        return None
+    hist: list[float] = []
+    for k in range(idx - lookback, idx):
+        qv = float(candles[k].get("qvol") or 0.0)
+        if not math.isfinite(qv) or qv < 0.0:
+            return None
+        hist.append(math.log1p(qv))
+    if len(hist) < lookback:
+        return None
+    mu = sum(hist) / len(hist)
+    var = sum((x - mu) ** 2 for x in hist) / len(hist)
+    sd = math.sqrt(var)
+    if sd < 1e-6:
+        return None
+    return (math.log1p(cur_v) - mu) / sd
+
+
+def _atr_percentile(
+    atrs: list[float],
+    idx: int,
+    lookback: int = SQZ_ATRP_LOOKBACK,
+) -> float | None:
+    """Empirical percentile rank of `atrs[idx]` within trailing `lookback` closed ATR bars."""
+    if idx < lookback - 1 or idx >= len(atrs):
+        return None
+    cur_a = float(atrs[idx] or 0.0)
+    if not math.isfinite(cur_a) or cur_a <= 0.0:
+        return None
+    start = idx - lookback + 1
+    le_cnt = 0
+    for k in range(start, idx + 1):
+        v = float(atrs[k] or 0.0)
+        if not math.isfinite(v) or v <= 0.0:
+            return None
+        if v <= cur_a:
+            le_cnt += 1
+    return le_cnt / float(lookback)
+
+
 def _ema_trend_series_89(trend_candles: list[dict[str, Any]], cutoff: int) -> list[dict[str, float]]:
     out: list[dict[str, float]] = []
     cnt = 0
@@ -238,6 +292,8 @@ def _ema_trend_series_89(trend_candles: list[dict[str, Any]], cutoff: int) -> li
         close_at = ts + Z2_TREND_BAR_SEC
         if close_at > cutoff:
             break
+        if c.get("isClosed") is False:
+            continue
         cl = float(c.get("close") or c.get("c") or 0.0)
         if not math.isfinite(cl) or cl <= 0.0:
             continue
@@ -266,6 +322,7 @@ def evaluate_bar_bracket_progression(
     initial_sudo_ts: int | None = None,
     sudo_tp_r: float = Z2_SUDO_TP_R,
     now_ts: int | None = None,
+    require_contiguous: bool = False,
 ) -> dict[str, Any]:
     """Chronologically advance an active Z>2 trade across 30m OHLC bars with downtime catch-up."""
     now_i = int(time.time() if now_ts is None else now_ts)
@@ -279,45 +336,65 @@ def evaluate_bar_bracket_progression(
     sudo_ts = initial_sudo_ts
     latest_closed_cts = int(last_eval_cts)
     last_px = entry_px
+    next_open_ts = max(latest_closed_cts, start_after_bar_ts + Z2_SPIKE_BAR_SEC)
+    gap_unresolved = False
 
     for c in candles:
         bar_ts = int(c.get("time") or c.get("ts") or 0)
-        if bar_ts <= start_after_bar_ts:
+        if bar_ts <= start_after_bar_ts or bar_ts > now_i:
             continue
         bar_close_ts = bar_ts + Z2_SPIKE_BAR_SEC
         is_closed_bar = bar_close_ts <= now_i
         if is_closed_bar and bar_close_ts <= last_eval_cts:
             continue
+        if require_contiguous:
+            if bar_ts < next_open_ts:
+                continue
+            if bar_ts != next_open_ts:
+                gap_unresolved = True
+                break
+            if not is_closed_bar or c.get("isClosed") is False:
+                break
+        op = float(c.get("open") or c.get("o") or 0.0)
         hi = float(c.get("high") or c.get("h") or 0.0)
         lo = float(c.get("low") or c.get("l") or 0.0)
         cl = float(c.get("close") or c.get("c") or 0.0)
         if hi <= 0.0 or lo <= 0.0 or cl <= 0.0:
+            if require_contiguous:
+                gap_unresolved = True
+                break
             continue
         last_px = cl
         ev_ts = min(now_i, bar_close_ts)
 
-        # Update MAE conservatively first
-        adv_px = lo if is_long else hi
-        adv_r = min(0.0, ((adv_px - entry_px) * d_sign) / dist)
-        mae_r = min(mae_r, adv_r)
-
-        # Conservative adverse-first tie-break: SL check precedes TP on the same candle
+        # Conservative adverse-first tie-break: gap-aware SL check precedes TP on the same candle
         hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
         if hit_sl:
+            gap_filled = (op > 0.0) and ((op < sl_px) if is_long else (op > sl_px))
+            exit_px = (min(op, sl_px) if is_long else max(op, sl_px)) if op > 0.0 else sl_px
+            real_r = round(((exit_px - entry_px) * d_sign) / dist, 4) if gap_filled else -1.0
+            adv_px_sl = min(lo, exit_px) if is_long else max(hi, exit_px)
+            mae_r = min(mae_r, ((adv_px_sl - entry_px) * d_sign) / dist)
             return {
                 "resolved": True,
                 "status": "DRY_CLOSED",
                 "exit_reason": "SUDO_TP_HIT" if sudo_hit else "SL_HIT",
-                "exit_price": sl_px,
+                "exit_price": exit_px,
                 "closed_ts": ev_ts,
-                "realized_r": -1.0,
+                "realized_r": real_r,
                 "max_r": round(max_r, 4),
-                "mae_r": round(min(mae_r, -1.0), 4),
+                "mae_r": round(min(mae_r, real_r), 4),
                 "sudo_tp_hit": sudo_hit,
                 "sudo_tp_ts": sudo_ts,
                 "last_tf_cts": max(latest_closed_cts, bar_close_ts if is_closed_bar else latest_closed_cts),
-                "mark_price": sl_px,
+                "mark_price": exit_px,
+                "gap_filled": gap_filled,
             }
+
+        # Update MAE conservatively after checking SL gap fill
+        adv_px = lo if is_long else hi
+        adv_r = min(0.0, ((adv_px - entry_px) * d_sign) / dist)
+        mae_r = min(mae_r, adv_r)
 
         fav_px = hi if is_long else lo
         fav_r = ((fav_px - entry_px) * d_sign) / dist
@@ -350,6 +427,7 @@ def evaluate_bar_bracket_progression(
 
         if is_closed_bar and bar_close_ts > latest_closed_cts:
             latest_closed_cts = bar_close_ts
+            next_open_ts = bar_close_ts
 
     cur_r = ((last_px - entry_px) * d_sign) / dist
     return {
@@ -363,6 +441,7 @@ def evaluate_bar_bracket_progression(
         "last_tf_cts": latest_closed_cts,
         "mark_price": last_px,
         "cur_r": round(cur_r, 4),
+        "gap_unresolved": gap_unresolved,
     }
 
 
@@ -386,7 +465,7 @@ def reconcile_open_z2_trades(
             ).fetchall()
         ]
     if not open_rows:
-        return {"checked": 0, "closed": 0, "sudo_latched": 0, "still_open": 0}
+        return {"checked": 0, "closed": 0, "sudo_latched": 0, "still_open": 0, "gap_unresolved": 0}
 
     by_sym: dict[str, list[dict[str, Any]]] = {}
     for row in open_rows:
@@ -394,14 +473,14 @@ def reconcile_open_z2_trades(
 
     def _fetch_sym_30m(sym: str, rows_s: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
         earliest = min(
-            int(r.get("confirm_bar_at") or r.get("last_tf_cts") or r.get("opened_ts") or now_i)
+            max(int(r.get("last_tf_cts") or 0), int(r.get("confirm_bar_at") or r.get("opened_ts") or now_i))
             for r in rows_s
         )
         span_days = max(1.0, (now_i - earliest) / 86400.0 + 1.0)
-        win = "3d" if span_days <= 2.5 else ("7d" if span_days <= 6.5 else ("14d" if span_days <= 13.5 else "30d"))
+        win = next((w for days, w in ((2.5, "3d"), (6.5, "7d"), (13.5, "14d"), (29.5, "30d"), (89.5, "90d"), (179.5, "180d")) if span_days <= days), "all")
         try:
-            kl, _oi, _meta = load_hybrid_klines_and_oi(sym, "30m", win, include_live_stats=False)
-            return sym, kl
+            kl, _oi, meta = load_hybrid_klines_and_oi(sym, "30m", win, include_live_stats=False)
+            return sym, [] if meta.get("stale") or meta.get("klineFallback") else kl
         except Exception:
             return sym, []
 
@@ -418,13 +497,15 @@ def reconcile_open_z2_trades(
     closed_cnt = 0
     sudo_cnt = 0
     still_open = 0
+    gap_count = 0
     close_logs: list[dict[str, Any]] = []
 
-    with store._lock:
+    with store._lock, store._conn:
         for sym, rows_s in by_sym.items():
             candles = candles_by_sym.get(sym) or []
             if not candles:
                 still_open += len(rows_s)
+                gap_count += len(rows_s)
                 continue
             for row in rows_s:
                 tid = int(row["id"])
@@ -449,19 +530,20 @@ def reconcile_open_z2_trades(
                     initial_sudo_ts=row.get("sudo_tp_ts"),
                     sudo_tp_r=float(row.get("sudo_tp_r") or Z2_SUDO_TP_R),
                     now_ts=now_i,
+                    require_contiguous=True,
                 )
                 if res["resolved"]:
                     real_r = float(res["realized_r"])
                     real_pnl = round(real_r * risk_usd, 2)
                     ex_reason = str(res["exit_reason"])
-                    store._conn.execute(
+                    updated = store._conn.execute(
                         """
                         UPDATE trades SET
                             status='DRY_CLOSED', closed_ts=?, exit_price=?, mark_price=?,
                             realized_pnl_usd=?, realized_r=?, unrealized_pnl_usd=0.0,
                             max_r=?, mae_r=?, sudo_tp_hit=?, sudo_tp_ts=?,
                             trail_phase=?, exit_reason=?, last_tf_cts=?
-                        WHERE id=? AND status='DRY_OPEN'
+                        WHERE id=? AND status='DRY_OPEN' AND COALESCE(last_tf_cts, 0)=?
                         """,
                         (
                             int(res["closed_ts"]),
@@ -477,8 +559,11 @@ def reconcile_open_z2_trades(
                             ex_reason,
                             int(res["last_tf_cts"]),
                             tid,
+                            last_cts,
                         ),
                     )
+                    if not updated.rowcount:
+                        continue
                     closed_cnt += 1
                     close_logs.append({
                         "sym": sym,
@@ -492,6 +577,9 @@ def reconcile_open_z2_trades(
                     })
                 else:
                     still_open += 1
+                    gap_count += int(bool(res.get("gap_unresolved")))
+                    if int(res["last_tf_cts"]) <= last_cts:
+                        continue
                     if not prev_sudo and res["sudo_tp_hit"]:
                         sudo_cnt += 1
                     flt_pnl = round(float(res["cur_r"]) * risk_usd, 2)
@@ -500,7 +588,7 @@ def reconcile_open_z2_trades(
                         UPDATE trades SET
                             mark_price=?, unrealized_pnl_usd=?, max_r=?, mae_r=?,
                             sudo_tp_hit=?, sudo_tp_ts=?, last_tf_cts=?
-                        WHERE id=? AND status='DRY_OPEN'
+                        WHERE id=? AND status='DRY_OPEN' AND COALESCE(last_tf_cts, 0)=?
                         """,
                         (
                             float(res["mark_price"]),
@@ -511,82 +599,229 @@ def reconcile_open_z2_trades(
                             res["sudo_tp_ts"],
                             int(res["last_tf_cts"]),
                             tid,
+                            last_cts,
                         ),
                     )
-        store._conn.commit()
 
-    for lg in close_logs:
-        store.append_log(
-            level="TRADE",
-            mode="DRY",
-            event_type="CLOSE",
-            sym=lg["sym"],
-            tf="30M",
-            setup_type=Z2_SETUP_TYPE,
-            message=f"DRY {lg['reason']} {lg['sym']} {lg['side']} @ {lg['exit_price']:.6g} PnL=${lg['pnl']:+.2f} ({lg['r']:+.2f}R · MFE {lg['max_r']:+.2f}R)",
-            payload=lg,
-            ts=lg["ts"],
-        )
+        for lg in close_logs:
+            store.append_log(
+                level="TRADE",
+                mode="DRY",
+                event_type="CLOSE",
+                sym=lg["sym"],
+                tf="30M",
+                setup_type=Z2_SETUP_TYPE,
+                message=f"DRY {lg['reason']} {lg['sym']} {lg['side']} @ {lg['exit_price']:.6g} PnL=${lg['pnl']:+.2f} ({lg['r']:+.2f}R · MFE {lg['max_r']:+.2f}R)",
+                payload=lg,
+                ts=lg["ts"],
+                commit=False,
+            )
 
     return {
         "checked": len(open_rows),
         "closed": closed_cnt,
         "sudo_latched": sudo_cnt,
         "still_open": still_open,
+        "gap_unresolved": gap_count,
     }
 
 
-def scan_symbol_z2_signals(
+def scan_symbol_z2_state(
     sym: str,
     now_ts: int | None = None,
     *,
     apply_allowlist: bool | None = None,
-) -> list[dict[str, Any]]:
-    """Scan closed 30m candles vs 4H EMA89 for confirmed 30m Liq Z>2 signals (Short < E89, Long > E89)."""
-    sym_u = _clean_z2_symbol(sym)
+    narrative_bias: str | None = None,
+    allow_sqz: bool | None = None,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Scan closed 30m candles for Z>2 + BOS signals, gated by JSON narrative and enable switch."""
+    empty: dict[str, Any] = {
+        "sym": _clean_z2_symbol(sym),
+        "signals": [],
+        "watches": [],
+        "lastClosedAt": None,
+        "allowedSide": None,
+        "ema233": 0.0,
+        "price": 0.0,
+        "enabled": bool(enabled),
+    }
+    sym_u = empty["sym"]
+    if not enabled:
+        return {**empty, "filteredReason": "DISABLED_BY_TOGGLE"}
     if not is_z2_eligible_symbol(sym_u):
-        return []
+        return empty
     scan_sides: tuple[str, ...] = allowed_z2_sides(sym_u, apply_allowlist=apply_allowlist)
     if not scan_sides:
-        return []
+        return empty
     now_i = int(time.time() if now_ts is None else now_ts)
     feed = build_spike_feed_payload(sym_u, tf="30m", window="14d")
+    if feed.get("stale") or not feed.get("ok"):
+        return {**empty, "dataUnavailable": True}
+    eff_narr = narrative_bias
+    eff_sqz = allow_sqz
+    eff_enabled = bool(enabled)
+    if eff_narr is None and feed.get("narrativeOnly"):
+        eff_narr = str(feed.get("narrative") or "NONE").strip().upper()
+        if eff_sqz is None:
+            eff_sqz = bool(feed.get("allowSqz", False))
+        if feed.get("narrativeEnabled") is False:
+            eff_enabled = False
     candles: list[dict[str, Any]] = feed.get("candles") or []
     trend_raw: list[dict[str, Any]] = feed.get("trendCandles") or []
     cutoff = min(int(feed.get("generatedAt") or now_i), now_i)
-    if len(candles) < 60 or len(trend_raw) < Z2_TREND_EMA_PERIOD:
-        return []
+    return scan_candles_z2_state(
+        sym_u,
+        candles,
+        trend_raw,
+        cutoff,
+        scan_sides=scan_sides,
+        narrative_bias=eff_narr,
+        allow_sqz=eff_sqz,
+        enabled=eff_enabled,
+    )
+
+
+def _advance_utc_day_vwap(
+    cur_day: int,
+    spv: float,
+    sv: float,
+    bar: dict[str, Any],
+) -> tuple[int, float, float, float]:
+    """Causal UTC-midnight anchored VWAP matching `calcSessionVwapBands`."""
+    ts = int(bar.get("time") or bar.get("ts") or 0)
+    day = ts // 86400
+    if day != cur_day:
+        cur_day = day
+        spv = 0.0
+        sv = 0.0
+    hi = float(bar.get("high") or bar.get("h") or bar.get("close") or bar.get("c") or 0.0)
+    lo = float(bar.get("low") or bar.get("l") or bar.get("close") or bar.get("c") or 0.0)
+    cl = float(bar.get("close") or bar.get("c") or 0.0)
+    tp = (hi + lo + cl) / 3.0
+    vb = float(bar.get("volBase") or bar.get("volume") or 0.0)
+    qv = float(bar.get("qvol") or 0.0)
+    vu = float(bar.get("volUsd") or 0.0)
+    if vb > 0.0:
+        w = vb
+    elif qv > 0.0 and tp > 0.0:
+        w = qv / tp
+    elif vu > 0.0 and tp > 0.0:
+        w = vu / tp
+    else:
+        w = 1.0
+    w = max(w, 1e-6)
+    spv += tp * w
+    sv += w
+    vwap = (spv / sv) if sv > 0.0 else tp
+    return cur_day, spv, sv, vwap
+
+
+def _day_vwap_spike_ok(side: str, close_px: float, day_vwap: float) -> bool:
+    """Short liquidations require spike Close > Day VWAP; Long liquidations < Day VWAP."""
+    if day_vwap <= 0.0 or close_px <= 0.0:
+        return True
+    return (close_px > day_vwap) if side == "short" else (close_px < day_vwap)
+
+
+def _day_vwap_confirm_ok(side: str, close_px: float, day_vwap: float) -> bool:
+    """Long BOS entries also require confirm Close < Day VWAP (all-expense OOS validated)."""
+    if side != "long" or day_vwap <= 0.0 or close_px <= 0.0:
+        return True
+    return close_px < day_vwap
+
+
+def scan_candles_z2_state(
+    sym: str,
+    candles: list[dict[str, Any]],
+    trend_raw: list[dict[str, Any]],
+    cutoff: int,
+    *,
+    scan_sides: tuple[str, ...] = ("short", "long"),
+    tail_is_forming: bool = True,
+    narrative_bias: str | None = None,
+    allow_sqz: bool | None = None,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Pure in-memory Z>2 + BOS (and optional SQZ) signal scanner on pre-fetched candles."""
+    sym_u = _clean_z2_symbol(sym)
+    narr_u = str(narrative_bias).strip().upper() if narrative_bias is not None else None
+    empty: dict[str, Any] = {
+        "sym": sym_u,
+        "signals": [],
+        "watches": [],
+        "lastClosedAt": None,
+        "allowedSide": None,
+        "ema233": 0.0,
+        "price": 0.0,
+        "enabled": bool(enabled),
+    }
+    if not enabled:
+        return {**empty, "filteredReason": "DISABLED_BY_TOGGLE"}
+    if narr_u is not None:
+        empty["narrative"] = narr_u
+        empty["narrativeOnly"] = True
+        if narr_u == "SHORT":
+            scan_sides = tuple(s for s in scan_sides if s == "short")
+        elif narr_u == "LONG":
+            scan_sides = tuple(s for s in scan_sides if s == "long")
+        else:
+            return {**empty, "filteredReason": "MIXED_NO_TRADE" if narr_u == "MIXED" else "NOT_IN_NARRATIVE"}
+    use_sqz = bool(allow_sqz) if allow_sqz is not None else (narr_u is None)
+    if not scan_sides or len(candles) < 60 or (narr_u is None and len(trend_raw) < Z2_TREND_EMA_PERIOD):
+        return empty
 
     trend = _ema_trend_series_89(trend_raw, cutoff)
     local_atr = _compute_local_atr14(candles)
+    atrs = [
+        (float(c.get("atr") or 0.0) if float(c.get("atr") or 0.0) > 0.0 else float(la or 0.0))
+        for c, la in zip(candles, local_atr)
+    ]
     watches: dict[str, dict[str, Any]] = {}
-    latest_z2: dict[str, dict[str, Any]] = {}
+    sqz_watches: dict[str, dict[str, Any]] = {}
+    last_sqz_bar: dict[str, int] = {}
     signals: list[dict[str, Any]] = []
     open_indices: list[int] = []
     trend_idx = -1
     last_closed_at: int | None = None
+    vw_day = -1
+    vw_spv = 0.0
+    vw_sv = 0.0
 
-    for idx in range(len(candles) - 1):
+    end_idx = (
+        len(candles) - 1
+        if (tail_is_forming and candles[-1].get("isClosed") is not True)
+        else len(candles)
+    )
+    for idx in range(end_idx):
         bar = candles[idx]
         b_time = int(bar.get("time") or 0)
         confirm_at = b_time + Z2_SPIKE_BAR_SEC
         if confirm_at > cutoff:
             break
+        if bar.get("isClosed") is False:
+            continue
         if last_closed_at is not None and b_time != last_closed_at:
             watches.clear()
-            latest_z2.clear()
+            sqz_watches.clear()
+            last_sqz_bar.clear()
             open_indices.clear()
+            vw_day = -1
+            vw_spv = 0.0
+            vw_sv = 0.0
         last_closed_at = confirm_at
+        vw_day, vw_spv, vw_sv, b_day_vwap = _advance_utc_day_vwap(vw_day, vw_spv, vw_sv, bar)
 
         while trend_idx + 1 < len(trend) and trend[trend_idx + 1]["closeAt"] <= confirm_at:
             trend_idx += 1
         htf = trend[trend_idx] if trend_idx >= 0 else None
         has_fresh_trend = bool(htf and confirm_at - htf["closeAt"] <= 2 * Z2_TREND_BAR_SEC)
+        b_open = float(bar.get("open") or 0.0)
         b_close = float(bar.get("close") or 0.0)
         b_high = float(bar.get("high") or 0.0)
         b_low = float(bar.get("low") or 0.0)
-        is_bear = bool(has_fresh_trend and htf["close"] < htf["ema"] and b_close < htf["ema"])
-        is_bull = bool(has_fresh_trend and htf["close"] > htf["ema"] and b_close > htf["ema"])
+        is_bear = (narr_u == "SHORT") if narr_u is not None else bool(has_fresh_trend and htf["close"] < htf["ema"] and b_close < htf["ema"])
+        is_bull = (narr_u == "LONG") if narr_u is not None else bool(has_fresh_trend and htf["close"] > htf["ema"] and b_close > htf["ema"])
 
         if open_indices:
             still_open: list[int] = []
@@ -600,10 +835,14 @@ def scan_symbol_z2_signals(
                 act["maeR"] = min(float(act["maeR"]), adv_r)
                 hit_sl = (b_low <= act["sl"]) if is_long else (b_high >= act["sl"])
                 if hit_sl:
+                    sl_px = float(act["sl"])
+                    gap_filled = (b_open > 0.0) and ((b_open < sl_px) if is_long else (b_open > sl_px))
+                    exit_px = (min(b_open, sl_px) if is_long else max(b_open, sl_px)) if b_open > 0.0 else sl_px
+                    real_r = round(((exit_px - act["confirmClose"]) * d_sign) / dist, 4) if gap_filled else -1.0
                     act["tradeStatus"] = "SUDO_TP" if act["sudoTpHit"] else "SL"
                     act["exitAt"] = confirm_at
-                    act["exitPrice"] = act["sl"]
-                    act["realizedR"] = -1.0
+                    act["exitPrice"] = exit_px
+                    act["realizedR"] = real_r
                     continue
                 fav_px = b_high if is_long else b_low
                 fav_r = ((fav_px - act["confirmClose"]) * d_sign) / dist
@@ -614,66 +853,51 @@ def scan_symbol_z2_signals(
                     act["sudoTpAt"] = confirm_at
                 hit_tp = (b_high >= act["tp2r"]) if is_long else (b_low <= act["tp2r"])
                 if hit_tp:
+                    tp_r_act = float(act.get("tpRMult") or Z2_TP_R)
                     act["tradeStatus"] = "TP"
                     act["sudoTpHit"] = True
                     act["sudoTpAt"] = act["sudoTpAt"] or confirm_at
-                    act["maxR"] = max(act["maxR"], Z2_TP_R)
+                    act["maxR"] = max(act["maxR"], tp_r_act)
                     act["exitAt"] = confirm_at
                     act["exitPrice"] = act["tp2r"]
-                    act["realizedR"] = Z2_TP_R
+                    act["realizedR"] = tp_r_act
                     continue
                 still_open.append(o_idx)
             open_indices = still_open
 
-        b_atr = float(bar.get("atr") or 0.0)
+        b_atr = float(atrs[idx] or 0.0)
         if b_atr <= 0.0:
-            b_atr = local_atr[idx] if local_atr[idx] > 0.0 else max(b_high - b_low, b_close * 0.002)
+            b_atr = max(b_high - b_low, b_close * 0.002)
+        bar_rng_atr = (b_high - b_low) / max(b_atr, 1e-12)
+        bar_vol_z = _bar_log_vol_z(candles, idx, SQZ_VOL_LOOKBACK)
+        d_e233_atr = (
+            0.0
+            if narr_u is not None
+            else (
+                abs(b_close - float(htf["ema"])) / max(b_atr, 1e-12)
+                if (htf and htf["ema"] > 0.0)
+                else 999.0
+            )
+        )
 
         cur_z2: dict[str, dict[str, Any]] = {}
-        liq_src = str(bar.get("liqSource") or "")
-        qvol = float(bar.get("qvol") or 0.0)
-        if liq_src in _SPIKE_SOURCES and qvol > 0.0:
-            earliest = b_time - Z2_PRIMARY_WIN * Z2_SPIKE_BAR_SEC
-            r96_earliest = b_time - Z2_LOOKBACK * Z2_SPIKE_BAR_SEC
-            all_hist = [
-                p for p in candles[max(0, idx - Z2_PRIMARY_WIN):idx]
-                if int(p.get("time") or 0) >= earliest
-                and str(p.get("liqSource") or "") in _SPIKE_SOURCES
-                and float(p.get("qvol") or 0.0) > 0.0
-            ]
-            same_hist = [p for p in all_hist if str(p.get("liqSource") or "") == liq_src]
-            same_r96 = [p for p in same_hist if int(p.get("time") or 0) >= r96_earliest]
-            if len(same_r96) >= 48:
-                hist = same_hist
-                recent96 = same_r96
-            else:
-                hist = all_hist
-                recent96 = [p for p in all_hist if int(p.get("time") or 0) >= r96_earliest]
-
-            if len(recent96) >= 48:
-                turns = sorted(float(p.get("qvol") or 0.0) for p in recent96)
-                min_ntl = 0.0025 * _percentile_linear(turns, 0.50)
-                for s_side in scan_sides:
-                    fld = "synthShortLiqUsd" if s_side == "short" else "synthLongLiqUsd"
-                    r_vals = sorted(
-                        float(p.get(fld) or 0.0)
-                        for p in recent96
-                        if float(p.get(fld) or 0.0) >= 0.0
-                    )
-                    if len(r_vals) >= 48 and sum(1 for v in r_vals if v > 0.0) >= 10:
-                        liq_usd = float(bar.get(fld) or 0.0)
-                        if liq_usd >= min_ntl:
-                            raw_hist = [
-                                float(p.get(fld) or 0.0)
-                                for p in hist
-                                if float(p.get(fld) or 0.0) >= 0.0
-                            ]
-                            z_val = _compute_side_posmed_log1p_z(raw_hist, liq_usd, Z2_PRIMARY_WIN)
-                            if z_val > 2.0:
-                                z_obj = {"ts": b_time, "high": b_high, "low": b_low, "z": z_val, "usd": liq_usd}
-                                cur_z2[s_side] = z_obj
-                                if (s_side == "short" and is_bear) or (s_side == "long" and is_bull):
-                                    latest_z2[s_side] = z_obj
+        scores = bar.get("strategyZ")
+        if not isinstance(scores, dict) or scores.get("version") != Z2_SCORE_VERSION:
+            scores = score_z2_bar(candles, idx)
+        for side in scan_sides:
+            score = scores.get(side)
+            min_z = Z2_MIN_Z_BY_SIDE.get(side, Z2_SHORT_MIN_Z)
+            if (
+                score
+                and score["eligible"]
+                and score["z"] > min_z
+                and _day_vwap_spike_ok(side, b_close, b_day_vwap)
+            ):
+                cur_z2[side] = {
+                    "ts": b_time, "high": b_high, "low": b_low,
+                    "z": score["z"], "usd": float(bar[Z2_VALUE_FIELDS[side]]),
+                    "dayVwap": round(b_day_vwap, 6),
+                }
 
         fr_raw = bar.get("fr")
         fr_val: float | None = None
@@ -685,29 +909,50 @@ def scan_symbol_z2_signals(
             except (TypeError, ValueError):
                 fr_val = None
 
+        fr_bps_v = round(fr_val * 10000.0, 3) if fr_val is not None else None
+        prev_atrp = _atr_percentile(atrs, idx - 1, SQZ_ATRP_LOOKBACK) if idx >= 1 else None
+        sqz_lo8 = (
+            min(float(candles[k].get("low") or b_low) for k in range(idx - SQZ_BREAK_LOOKBACK, idx))
+            if idx >= SQZ_BREAK_LOOKBACK
+            else None
+        )
+        sqz_hi8 = (
+            max(float(candles[k].get("high") or b_high) for k in range(idx - SQZ_BREAK_LOOKBACK, idx))
+            if idx >= SQZ_BREAK_LOOKBACK
+            else None
+        )
+
         for s_side in scan_sides:
             is_short = s_side == "short"
             trend_ok = is_bear if is_short else is_bull
+
+            # Edge 1: PM288 Day-VWAP Upgraded Z2 (Close +- 2.25 ATR SL, 3.5R TP, <=12b, E233<=25 ATR)
+            z2_confirmed = False
             w = watches.get(s_side)
             if w:
                 bars_ago = (b_time - w["spikeAt"]) / Z2_SPIKE_BAR_SEC
                 broke = (b_close < w["spikeLow"]) if is_short else (b_close > w["spikeHigh"])
-                if bars_ago <= Z2_CONFIRMATION_BARS and broke and trend_ok:
+                if (
+                    bars_ago <= Z2_CONFIRMATION_BARS
+                    and broke
+                    and trend_ok
+                    and d_e233_atr <= Z2_MAX_EMA233_ATR
+                    and _day_vwap_confirm_ok(s_side, b_close, b_day_vwap)
+                ):
                     watches.pop(s_side, None)
-                    sl_ref = cur_z2.get(s_side) or latest_z2.get(s_side)
                     entry = b_close
-                    if is_short:
-                        sl_anchor = float(sl_ref["high"]) if sl_ref else float(w["spikeHigh"])
-                        sl = sl_anchor + Z2_SL_ATR_MULT * b_atr
-                    else:
-                        sl_anchor = float(sl_ref["low"]) if sl_ref else float(w["spikeLow"])
-                        sl = sl_anchor - Z2_SL_ATR_MULT * b_atr
+                    sl = (entry + Z2_SL_ATR_MULT * b_atr) if is_short else (entry - Z2_SL_ATR_MULT * b_atr)
                     risk = abs(sl - entry)
                     if risk > 0.0:
                         tp2r = (entry - Z2_TP_R * risk) if is_short else (entry + Z2_TP_R * risk)
                         signals.append({
                             "sym": sym_u,
                             "side": s_side,
+                            "setupTag": "Z2",
+                            "slAtrMult": Z2_SL_ATR_MULT,
+                            "tpRMult": Z2_TP_R,
+                            "volZ": w.get("volZ"),
+                            "dayVwap": round(b_day_vwap, 6),
                             "spikeAt": w["spikeAt"],
                             "confirmBarAt": b_time,
                             "confirmedAt": confirm_at,
@@ -718,7 +963,7 @@ def scan_symbol_z2_signals(
                             "zScore": w["zScore"],
                             "liquidationUsd": w["liquidationUsd"],
                             "fr": round(fr_val, 8) if fr_val is not None else None,
-                            "frBps": round(fr_val * 10000.0, 3) if fr_val is not None else None,
+                            "frBps": fr_bps_v,
                             "tradeStatus": "RUNNING",
                             "maxR": 0.0,
                             "maeR": 0.0,
@@ -729,16 +974,128 @@ def scan_symbol_z2_signals(
                             "realizedR": None,
                         })
                         open_indices.append(len(signals) - 1)
-                    continue
-                if not trend_ok or bars_ago >= Z2_CONFIRMATION_BARS:
+                        z2_confirmed = True
+                elif (not trend_ok) or bars_ago >= Z2_CONFIRMATION_BARS or broke:
                     watches.pop(s_side, None)
 
-            if trend_ok and s_side in cur_z2:
-                z2 = cur_z2[s_side]
-                watches[s_side] = {
-                    "spikeAt": z2["ts"], "spikeHigh": z2["high"], "spikeLow": z2["low"],
-                    "zScore": round(float(z2["z"]), 2), "liquidationUsd": float(z2["usd"]),
+            if (not z2_confirmed) and trend_ok and s_side in cur_z2:
+                vol_ok = True if narr_u is not None else (bar_vol_z is not None and bar_vol_z >= Z2_MIN_VOL_Z)
+                if (Z2_MAX_SPK_RANGE_ATR is None or bar_rng_atr < Z2_MAX_SPK_RANGE_ATR) and vol_ok and d_e233_atr <= Z2_MAX_EMA233_ATR:
+                    z2 = cur_z2[s_side]
+                    watches[s_side] = {
+                        "sym": sym_u,
+                        "side": s_side,
+                        "liqSide": s_side,
+                        "setupTag": "Z2",
+                        "slAtrMult": Z2_SL_ATR_MULT,
+                        "tpRMult": Z2_TP_R,
+                        "volZ": round(bar_vol_z, 2) if bar_vol_z is not None else 0.0,
+                        "dayVwap": z2["dayVwap"],
+                        "spikeAt": z2["ts"],
+                        "spikeHigh": z2["high"],
+                        "spikeLow": z2["low"],
+                        "zScore": round(float(z2["z"]), 2),
+                        "liquidationUsd": float(z2["usd"]),
+                        "atr": b_atr,
+                        "ema233": float(htf["ema"]) if htf else 0.0,
+                        "frBps": fr_bps_v,
+                    }
+
+            if not use_sqz:
+                sqz_watches.pop(s_side, None)
+                continue
+
+            # Edge 2: Uncorrelated SQZ (30m ATR60p <= 0.30 + VolZ >= 1.0 + Rng < 2.25 ATR + 8-bar Break along 4H E233)
+            has_open_sqz = any(
+                signals[o_i].get("setupTag") == "SQZ" and signals[o_i].get("side") == s_side
+                for o_i in open_indices
+            )
+            cool_ok = (idx - last_sqz_bar.get(s_side, -9999)) >= SQZ_COOLDOWN_BARS
+            if (
+                trend_ok
+                and not has_open_sqz
+                and cool_ok
+                and prev_atrp is not None
+                and prev_atrp <= SQZ_ATRP_MAX
+                and bar_vol_z is not None
+                and bar_vol_z >= SQZ_MIN_VOL_Z
+                and bar_rng_atr < SQZ_MAX_RANGE_ATR
+                and sqz_lo8 is not None
+                and sqz_hi8 is not None
+            ):
+                sqz_broke = (b_close < sqz_lo8) if is_short else (b_close > sqz_hi8)
+                if sqz_broke:
+                    last_sqz_bar[s_side] = idx
+                    sqz_watches.pop(s_side, None)
+                    entry_s = b_close
+                    sl_s = (entry_s + SQZ_SL_ATR_MULT * b_atr) if is_short else (entry_s - SQZ_SL_ATR_MULT * b_atr)
+                    risk_s = abs(sl_s - entry_s)
+                    if risk_s > 0.0:
+                        tp_s = (entry_s - SQZ_TP_R * risk_s) if is_short else (entry_s + SQZ_TP_R * risk_s)
+                        signals.append({
+                            "sym": sym_u,
+                            "side": s_side,
+                            "setupTag": "SQZ",
+                            "slAtrMult": SQZ_SL_ATR_MULT,
+                            "tpRMult": SQZ_TP_R,
+                            "atrp": round(prev_atrp, 3),
+                            "volZ": round(bar_vol_z, 2),
+                            "spikeAt": b_time,
+                            "spikeHigh": sqz_hi8,
+                            "spikeLow": sqz_lo8,
+                            "confirmBarAt": b_time,
+                            "confirmedAt": confirm_at,
+                            "confirmClose": entry_s,
+                            "sl": sl_s,
+                            "tp2r": tp_s,
+                            "atr": b_atr,
+                            "zScore": round(bar_vol_z, 2),
+                            "liquidationUsd": 0.0,
+                            "fr": round(fr_val, 8) if fr_val is not None else None,
+                            "frBps": fr_bps_v,
+                            "tradeStatus": "RUNNING",
+                            "maxR": 0.0,
+                            "maeR": 0.0,
+                            "sudoTpHit": False,
+                            "sudoTpAt": None,
+                            "exitAt": None,
+                            "exitPrice": None,
+                            "realizedR": None,
+                        })
+                        open_indices.append(len(signals) - 1)
+                        continue
+
+            cur_atrp = _atr_percentile(atrs, idx, SQZ_ATRP_LOOKBACK)
+            next_cool_ok = ((idx + 1) - last_sqz_bar.get(s_side, -9999)) >= SQZ_COOLDOWN_BARS
+            if (
+                trend_ok
+                and not has_open_sqz
+                and next_cool_ok
+                and cur_atrp is not None
+                and cur_atrp <= SQZ_ATRP_MAX
+                and idx + 1 >= SQZ_BREAK_LOOKBACK
+            ):
+                w_lo8 = min(float(candles[k].get("low") or b_low) for k in range(idx - SQZ_BREAK_LOOKBACK + 1, idx + 1))
+                w_hi8 = max(float(candles[k].get("high") or b_high) for k in range(idx - SQZ_BREAK_LOOKBACK + 1, idx + 1))
+                sqz_watches[s_side] = {
+                    "sym": sym_u,
+                    "side": s_side,
+                    "liqSide": s_side,
+                    "setupTag": "SQZ",
+                    "slAtrMult": SQZ_SL_ATR_MULT,
+                    "tpRMult": SQZ_TP_R,
+                    "atrp": round(cur_atrp, 3),
+                    "spikeAt": b_time,
+                    "spikeHigh": w_hi8,
+                    "spikeLow": w_lo8,
+                    "zScore": round(cur_atrp * 100.0, 1),
+                    "liquidationUsd": 0.0,
+                    "atr": b_atr,
+                    "ema233": float(htf["ema"]) if htf else 0.0,
+                    "frBps": fr_bps_v,
                 }
+            else:
+                sqz_watches.pop(s_side, None)
 
     # Evaluate already-confirmed open trades against forming bar candles[-1] (never opening new entries intrabar)
     if open_indices and candles:
@@ -776,47 +1133,257 @@ def scan_symbol_z2_signals(
                         act["exitPrice"] = res_f["exit_price"]
                         act["realizedR"] = res_f["realized_r"]
 
-    return signals
+    # Forming-bar Z>2 preview watches only (never confirm BOS entries intrabar)
+    if tail_is_forming and candles and candles[-1].get("isClosed") is False:
+        f_idx = len(candles) - 1
+        f_bar = candles[f_idx]
+        f_ts = int(f_bar.get("time") or 0)
+        if 0 < f_ts <= cutoff < f_ts + Z2_SPIKE_BAR_SEC:
+            f_htf = trend[trend_idx] if trend_idx >= 0 else None
+            f_has_fresh_trend = bool(f_htf and cutoff - f_htf["closeAt"] <= 2 * Z2_TREND_BAR_SEC)
+            f_close = float(f_bar.get("close") or 0.0)
+            f_high = float(f_bar.get("high") or 0.0)
+            f_low = float(f_bar.get("low") or 0.0)
+            f_atr = float(atrs[f_idx] or 0.0)
+            if f_atr <= 0.0:
+                f_atr = max(f_high - f_low, f_close * 0.002)
+            f_rng_atr = (f_high - f_low) / max(f_atr, 1e-12)
+            elapsed_frac = max(0.25, min(1.0, (cutoff - f_ts) / float(Z2_SPIKE_BAR_SEC)))
+            f_proj_qvol = float(f_bar.get("qvol") or 0.0) / elapsed_frac
+            f_vol_z = _bar_log_vol_z(candles, f_idx, SQZ_VOL_LOOKBACK, cur_qvol_override=f_proj_qvol)
+            f_d_e233_atr = (
+                0.0
+                if narr_u is not None
+                else (
+                    abs(f_close - float(f_htf["ema"])) / max(f_atr, 1e-12)
+                    if (f_htf and f_htf["ema"] > 0.0)
+                    else 999.0
+                )
+            )
+            f_bear = (narr_u == "SHORT") if narr_u is not None else bool(f_has_fresh_trend and f_htf["close"] < f_htf["ema"] and f_close < f_htf["ema"])
+            f_bull = (narr_u == "LONG") if narr_u is not None else bool(f_has_fresh_trend and f_htf["close"] > f_htf["ema"] and f_close > f_htf["ema"])
+            _, _, _, f_day_vwap = _advance_utc_day_vwap(vw_day, vw_spv, vw_sv, f_bar)
+            f_scores = score_z2_bar(candles, f_idx, allow_forming=True)
+            f_fr_bps: float | None = None
+            f_fr_raw = f_bar.get("fr")
+            if f_fr_raw is not None and not isinstance(f_fr_raw, bool):
+                try:
+                    f_fr_f = float(f_fr_raw)
+                    if math.isfinite(f_fr_f):
+                        f_fr_bps = round(f_fr_f * 10000.0, 3)
+                except (TypeError, ValueError):
+                    f_fr_bps = None
+            for s_side in scan_sides:
+                f_trend_ok = f_bear if s_side == "short" else f_bull
+                f_sc = f_scores.get(s_side)
+                f_min_z = Z2_MIN_Z_BY_SIDE.get(s_side, Z2_SHORT_MIN_Z)
+                f_vol_ok = True if narr_u is not None else (f_vol_z is not None and f_vol_z >= Z2_MIN_VOL_Z)
+                if (
+                    f_trend_ok
+                    and f_sc
+                    and f_sc.get("eligible")
+                    and float(f_sc.get("z") or 0.0) > f_min_z
+                    and _day_vwap_spike_ok(s_side, f_close, f_day_vwap)
+                    and (Z2_MAX_SPK_RANGE_ATR is None or f_rng_atr < Z2_MAX_SPK_RANGE_ATR)
+                    and f_vol_ok
+                    and f_d_e233_atr <= Z2_MAX_EMA233_ATR
+                ):
+                    watches[s_side] = {
+                        "sym": sym_u,
+                        "side": s_side,
+                        "liqSide": s_side,
+                        "setupTag": "Z2",
+                        "isForming": True,
+                        "slAtrMult": Z2_SL_ATR_MULT,
+                        "tpRMult": Z2_TP_R,
+                        "volZ": round(f_vol_z, 2) if f_vol_z is not None else 0.0,
+                        "dayVwap": round(f_day_vwap, 6),
+                        "spikeAt": f_ts,
+                        "spikeHigh": f_high,
+                        "spikeLow": f_low,
+                        "zScore": round(float(f_sc["z"]), 2),
+                        "liquidationUsd": float(f_bar.get(Z2_VALUE_FIELDS[s_side]) or 0.0),
+                        "atr": f_atr,
+                        "ema233": float(f_htf["ema"]) if f_htf else 0.0,
+                        "frBps": f_fr_bps,
+                    }
+
+    htf_last = trend[trend_idx] if trend_idx >= 0 else None
+    last_eval_bar: dict[str, Any] | None = None
+    for b_cand in reversed(candles):
+        if int(b_cand.get("time") or 0) + Z2_SPIKE_BAR_SEC <= cutoff:
+            last_eval_bar = b_cand
+            break
+    trend_ready = bool(htf_last and last_closed_at is not None and last_closed_at - htf_last["closeAt"] <= 2 * Z2_TREND_BAR_SEC)
+    latest_ema233 = float(htf_last["ema"]) if htf_last else 0.0
+    latest_price = (
+        float(last_eval_bar.get("close") or 0.0)
+        if last_eval_bar
+        else (float(htf_last["close"]) if htf_last else 0.0)
+    )
+    allowed_side: str | None = (
+        ("short" if narr_u == "SHORT" else ("long" if narr_u == "LONG" else None))
+        if narr_u is not None
+        else (
+            ("short" if latest_price < latest_ema233 else ("long" if latest_price > latest_ema233 else None))
+            if (trend_ready and latest_ema233 > 0.0 and latest_price > 0.0)
+            else None
+        )
+    )
+    active_watches: list[dict[str, Any]] = []
+    for w_raw in [*watches.values(), *sqz_watches.values()]:
+        w_side = str(w_raw.get("side") or "")
+        if w_side not in scan_sides:
+            continue
+        if allowed_side is not None and w_side != allowed_side:
+            continue
+        is_s = w_side == "short"
+        brk = float(w_raw["spikeLow"] if is_s else w_raw["spikeHigh"])
+        w_atr = float(w_raw.get("atr") or 0.0)
+        sl_mult = float(w_raw.get("slAtrMult") or Z2_SL_ATR_MULT)
+        tp_mult = float(w_raw.get("tpRMult") or Z2_TP_R)
+        est_sl = (brk + sl_mult * w_atr) if is_s else (brk - sl_mult * w_atr)
+        risk_d = abs(brk - est_sl)
+        est_tp = (brk - tp_mult * risk_d) if is_s else (brk + tp_mult * risk_d)
+        active_watches.append({
+            **w_raw,
+            "triggerPrice": brk,
+            "estSl": est_sl,
+            "estTp2r": est_tp,
+        })
+
+    out_res = {
+        "sym": sym_u,
+        "signals": signals,
+        "watches": active_watches,
+        "lastClosedAt": last_closed_at,
+        "allowedSide": allowed_side,
+        "ema233": latest_ema233,
+        "price": latest_price,
+    }
+    if narr_u is not None:
+        out_res["narrative"] = narr_u
+        out_res["narrativeOnly"] = True
+    return out_res
+
+
+def scan_symbol_z2_signals(
+    sym: str,
+    now_ts: int | None = None,
+    *,
+    apply_allowlist: bool | None = None,
+    narrative_bias: str | None = None,
+    allow_sqz: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Scan closed 30m candles for confirmed 30m Liq Z>2 signals."""
+    return scan_symbol_z2_state(
+        sym,
+        now_ts=now_ts,
+        apply_allowlist=apply_allowlist,
+        narrative_bias=narrative_bias,
+        allow_sqz=allow_sqz,
+    )["signals"]
 
 
 class LiqZ2DryTracker:
-    """Exclusive single-strategy background tracker for 30M_LIQ_Z2_SH."""
+    """Exclusive single-strategy background tracker for 30m Liq Z>2 + BOS signals."""
 
     def __init__(
         self,
         store: LiveTradeStore,
         symbols: list[str] | tuple[str, ...] | None = None,
         risk_usd: float = Z2_CLUSTER_CAP_USD,
+        narrative_only: bool = False,
     ) -> None:
         self.store = store
-        default_syms = Z2_ALLOWLIST_SYMBOLS if Z2_ALLOWLIST_ENABLED else ALL_Z2_SYMBOLS
+        self.narrative_only = bool(narrative_only)
+        default_syms = (
+            narrative_all_symbols()
+            if (self.narrative_only and is_narrative_json_mode())
+            else (Z2_ALLOWLIST_SYMBOLS if Z2_ALLOWLIST_ENABLED else ALL_Z2_SYMBOLS)
+        )
         self.symbols = list(symbols or default_syms)
         self.risk_usd = float(risk_usd)
         self._last_scan_bar: int = 0
+        self._watches_by_sym: dict[str, list[dict[str, Any]]] = {}
+        self._retry_syms: set[str] = set()
+
+    def _active_narrative_gate(self) -> tuple[dict[str, Any] | None, frozenset[tuple[str, str]] | None, list[str]]:
+        if not self.narrative_only:
+            return (None, Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None, list(self.symbols))
+        cfg = load_macro_narrative()
+        if not is_narrative_json_mode(cfg):
+            return (None, Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None, list(self.symbols))
+        allowed_pairs = narrative_allowed_pairs(cfg)
+        all_narr_syms = list(narrative_all_symbols(cfg))
+        for sk in list(self._watches_by_sym.keys()):
+            ni = get_asset_narrative(sk, cfg)
+            if not ni.get("enabled", True) or ni["narrative"] not in ("SHORT", "LONG"):
+                self._watches_by_sym.pop(sk, None)
+        tradeable_syms = [s for s in all_narr_syms if get_asset_narrative(s, cfg)["tradeable"]]
+        return (cfg, allowed_pairs, tradeable_syms)
 
     def catch_up_only(self, now_ts: int | None = None) -> dict[str, Any]:
         self.store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE, now_ts=now_ts)
-        if Z2_ALLOWLIST_ENABLED:
-            self.store.archive_disallowed_z2_trades(Z2_ALLOWLIST_PAIRS, keep_setup=Z2_SETUP_TYPE, now_ts=now_ts)
+        narr_cfg, allowed_pairs, _ = self._active_narrative_gate()
+        if allowed_pairs is not None:
+            prof = "NARRATIVE_JSON_Z2_BOS" if narr_cfg else None
+            sqz_ok = bool(narr_cfg.get("allow_sqz", False)) if narr_cfg else True
+            self.store.archive_disallowed_z2_trades(allowed_pairs, keep_setup=Z2_SETUP_TYPE, now_ts=now_ts, profile_name=prof, allow_sqz=sqz_ok)
+        elif hasattr(self.store, "set_kv") and self.store.get_kv("dry_profile") != "DUAL_Z2_SQZ_V2":
+            self.store.set_kv("dry_profile", "DUAL_Z2_SQZ_V2")
         return reconcile_open_z2_trades(self.store, now_ts=now_ts)
 
     def step_once(self, now_ts: int | None = None, force_scan: bool = False) -> dict[str, Any]:
         t0 = time.perf_counter()
         now_i = int(time.time() if now_ts is None else now_ts)
         self.store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE, now_ts=now_i)
-        if Z2_ALLOWLIST_ENABLED:
-            self.store.archive_disallowed_z2_trades(Z2_ALLOWLIST_PAIRS, keep_setup=Z2_SETUP_TYPE, now_ts=now_i)
+        narr_cfg, allowed_pairs, active_syms = self._active_narrative_gate()
+        if allowed_pairs is not None:
+            prof = "NARRATIVE_JSON_Z2_BOS" if narr_cfg else None
+            sqz_ok = bool(narr_cfg.get("allow_sqz", False)) if narr_cfg else True
+            self.store.archive_disallowed_z2_trades(allowed_pairs, keep_setup=Z2_SETUP_TYPE, now_ts=now_i, profile_name=prof, allow_sqz=sqz_ok)
+        elif hasattr(self.store, "set_kv") and self.store.get_kv("dry_profile") != "DUAL_Z2_SQZ_V2":
+            self.store.set_kv("dry_profile", "DUAL_Z2_SQZ_V2")
         catchup = reconcile_open_z2_trades(self.store, now_ts=now_i)
 
         cur_bar = now_i // Z2_SPIKE_BAR_SEC
+        expected_close = cur_bar * Z2_SPIKE_BAR_SEC
         scanned_syms = 0
         synced = {"inserted": 0, "updated": 0, "closed": 0, "capped": 0}
-        if force_scan or cur_bar != self._last_scan_bar:
+        scan_targets: list[str] = []
+        is_full_scan = force_scan or cur_bar != self._last_scan_bar
+        if is_full_scan:
+            scan_targets = list(active_syms)
+        elif self._retry_syms and 0 <= (now_i - expected_close) <= 300:
+            active_set = set(active_syms)
+            scan_targets = sorted(s for s in self._retry_syms if s in active_set)
+
+        if scan_targets:
             all_sigs: list[dict[str, Any]] = []
-            with ThreadPoolExecutor(max_workers=min(8, max(1, len(self.symbols)))) as pool:
-                for res_list in pool.map(lambda s: _safe_scan_z2(s, now_i), self.symbols):
+            def _scan_one(s_in: str) -> dict[str, Any]:
+                if narr_cfg is not None:
+                    ni = get_asset_narrative(s_in, narr_cfg)
+                    return _safe_scan_z2_state(
+                        s_in,
+                        now_i,
+                        narrative_bias=ni["narrative"],
+                        allow_sqz=bool(narr_cfg.get("allow_sqz", False)),
+                        enabled=bool(ni.get("enabled", True)),
+                    )
+                return _safe_scan_z2_state(s_in, now_i)
+
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(scan_targets)))) as pool:
+                for target_sym, state_res in zip(scan_targets, pool.map(_scan_one, scan_targets)):
                     scanned_syms += 1
-                    all_sigs.extend(res_list)
+                    all_sigs.extend(state_res["signals"])
+                    sym_u = state_res.get("sym") or _clean_z2_symbol(target_sym)
+                    self._watches_by_sym[sym_u] = list(state_res.get("watches") or [])
+                    last_c = state_res.get("lastClosedAt")
+                    if state_res.get("dataUnavailable") or (last_c is not None and int(last_c) < expected_close):
+                        self._retry_syms.add(sym_u)
+                    else:
+                        self._retry_syms.discard(sym_u)
             if all_sigs:
                 synced = self.store.sync_z2_trades(
                     all_sigs,
@@ -824,20 +1391,31 @@ class LiqZ2DryTracker:
                     risk_usd=self.risk_usd,
                     sudo_tp_r=Z2_SUDO_TP_R,
                     cluster_max_trades=Z2_CLUSTER_MAX_TRADES,
-                    allowed_pairs=Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None,
+                    allowed_pairs=allowed_pairs,
                     now_ts=now_i,
                 )
             self._last_scan_bar = cur_bar
 
+        sorted_watches = sorted(
+            [w for ws in self._watches_by_sym.values() for w in ws],
+            key=lambda x: (-int(x.get("spikeAt") or 0), -float(x.get("liquidationUsd") or 0.0), str(x.get("sym") or "")),
+        )
         pnl_sum = self.store.get_dry_pnl_summary()
+        strat_prof = (
+            f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R)"
+            if narr_cfg is not None
+            else (
+                f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E233 · PM288 Day-VWAP · "
+                f"Z2 {Z2_SL_ATR_MULT:.2f}A + SQZ {SQZ_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R)"
+            )
+        )
         snap = {
             "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
             "mode": "DRY",
-            "strategy_profile": (
-                f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E89 · "
-                "30m Liq Z>2 Latest · 1.25 ATR / 3.0R)"
-            ),
+            "strategy_profile": strat_prof,
             "symbols_scanned": scanned_syms,
+            "watch_count": len(sorted_watches),
+            "watches": sorted_watches,
             "catchup": catchup,
             "synced": synced,
             "pnl_summary": pnl_sum,
@@ -845,6 +1423,20 @@ class LiqZ2DryTracker:
         }
         self.store.set_kv("latest_snapshot", snap)
         return snap
+
+
+def _safe_scan_z2_state(
+    sym: str,
+    now_ts: int,
+    *,
+    narrative_bias: str | None = None,
+    allow_sqz: bool | None = None,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    try:
+        return scan_symbol_z2_state(sym, now_ts=now_ts, narrative_bias=narrative_bias, allow_sqz=allow_sqz, enabled=enabled)
+    except Exception:
+        return {"sym": _clean_z2_symbol(sym), "signals": [], "watches": [], "lastClosedAt": None}
 
 
 def _safe_scan_z2(sym: str, now_ts: int) -> list[dict[str, Any]]:

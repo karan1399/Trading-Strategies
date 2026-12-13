@@ -1038,6 +1038,124 @@ def compute_er_target_risk_usd(
     return round(min(raw_target, headroom), 2), round(headroom, 2), round(conv, 4)
 
 
+def _make_pytorch_seq_er_net(n_tab: int, n_seq_ch: int = 8):
+    """Instantiate hybrid Conv1D+GRU + Tabular ResMLP SmoothL1 Expected-R architecture."""
+    import torch
+    import torch.nn as nn
+
+    class FootprintSeqERNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Sequential(
+                nn.Conv1d(n_seq_ch, 24, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.Dropout(0.15),
+            )
+            self.gru = nn.GRU(24, 24, batch_first=True)
+            self.tab_net = nn.Sequential(
+                nn.Linear(n_tab, 48),
+                nn.LayerNorm(48),
+                nn.GELU(),
+                nn.Dropout(0.25),
+                nn.Linear(48, 32),
+                nn.LayerNorm(32),
+                nn.GELU(),
+            )
+            self.head = nn.Sequential(
+                nn.Dropout(0.20),
+                nn.Linear(24 + 32, 16),
+                nn.GELU(),
+                nn.Linear(16, 1),
+            )
+
+        def forward(self, tab: torch.Tensor, seq: torch.Tensor) -> torch.Tensor:
+            s = self.conv(seq.transpose(1, 2)).transpose(1, 2)
+            _, h_n = self.gru(s)
+            return self.head(torch.cat([h_n[-1], self.tab_net(tab)], dim=1)).squeeze(-1)
+
+    return FootprintSeqERNet()
+
+
+def _train_pytorch_seq_er_model(
+    x_tab_tr: np.ndarray,
+    x_seq_tr: np.ndarray,
+    y_er_tr: np.ndarray,
+    sample_weight: np.ndarray | None = None,
+    epochs: int = 20,
+    seed: int = 2026,
+) -> tuple[Any, Any, StandardScaler]:
+    """Train hybrid Conv1D+GRU Sequence + Tabular ResMLP predicting Expected R with optional sample weights."""
+    from sklearn.impute import SimpleImputer
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, TensorDataset
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    imp = SimpleImputer(strategy="median")
+    scl = StandardScaler()
+    xt_tr = np.clip(scl.fit_transform(imp.fit_transform(x_tab_tr)), -6.0, 6.0).astype(np.float32)
+    sw = np.ones(len(y_er_tr), dtype=np.float32) if sample_weight is None else np.asarray(sample_weight, dtype=np.float32)
+
+    model = _make_pytorch_seq_er_net(xt_tr.shape[1], x_seq_tr.shape[2])
+    ds = TensorDataset(
+        torch.from_numpy(xt_tr),
+        torch.from_numpy(x_seq_tr.astype(np.float32, copy=False)),
+        torch.from_numpy(y_er_tr.astype(np.float32)),
+        torch.from_numpy(sw),
+    )
+    dl = DataLoader(ds, batch_size=256, shuffle=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=2.5e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    loss_fn = nn.SmoothL1Loss(beta=1.0, reduction="none")
+
+    model.train()
+    for _ in range(epochs):
+        for bt, bs, by, bw in dl:
+            opt.zero_grad()
+            pred = model(bt, bs)
+            loss = (loss_fn(pred, by) * bw).mean()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+    model.eval()
+    return model, imp, scl
+
+
+def _predict_pytorch_seq_er_model(
+    model: Any,
+    imp: Any,
+    scl: StandardScaler,
+    x_tab_te: np.ndarray,
+    x_seq_te: np.ndarray,
+) -> np.ndarray:
+    import torch
+
+    xt_te = np.clip(scl.transform(imp.transform(x_tab_te)), -6.0, 6.0).astype(np.float32)
+    model.eval()
+    with torch.no_grad():
+        preds = model(
+            torch.from_numpy(xt_te),
+            torch.from_numpy(x_seq_te.astype(np.float32, copy=False)),
+        ).numpy().astype(np.float64)
+    return preds
+
+
+def _compute_decay_weights(
+    ts_ref: int,
+    ts_train: np.ndarray,
+    half_life_years: float | None = 1.5,
+    decay_floor: float = 0.20,
+) -> np.ndarray:
+    """Causal exponential recency weights floored at decay_floor (1.0 if disabled)."""
+    if half_life_years is None or half_life_years <= 0:
+        return np.ones(len(ts_train), dtype=np.float64)
+    age_yrs = np.maximum(0.0, (float(ts_ref) - ts_train.astype(np.float64)) / (365.25 * 86400.0))
+    return np.maximum(float(decay_floor), np.exp(-math.log(2.0) * age_yrs / float(half_life_years)))
+
+
 def _ensure_pt_live_model(bundle: dict[str, Any]) -> Any:
     """Reconstitute FootprintSeqERNet from serialized state_dict if torch is installed; else return None."""
     if bundle.get("pt_model_live") is not None:
@@ -1046,13 +1164,11 @@ def _ensure_pt_live_model(bundle: dict[str, Any]) -> Any:
     if sd is None:
         return None
     try:
-        from exchange_feed.backtesting.ml_meta_engine import _make_pytorch_seq_er_net
+        n_tab = int(bundle.get("pt_n_tab", 36))
+        n_seq = int(bundle.get("pt_n_seq_ch", 12))
+        model = _make_pytorch_seq_er_net(n_tab, n_seq)
     except Exception:
         return None
-
-    n_tab = int(bundle.get("pt_n_tab", 36))
-    n_seq = int(bundle.get("pt_n_seq_ch", 12))
-    model = _make_pytorch_seq_er_net(n_tab, n_seq)
     model.load_state_dict(sd)
     model.eval()
     bundle["pt_model_live"] = model
@@ -1090,8 +1206,6 @@ def _predict_v3_matrix(
 
     pt_m = _ensure_pt_live_model(bundle)
     if pt_m is not None and bundle.get("pt_imp") is not None and bundle.get("pt_scl") is not None:
-        from exchange_feed.backtesting.ml_meta_engine import _predict_pytorch_seq_er_model
-
         seq_arr = np.nan_to_num(np.asarray(x_seq, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         per_m["PyTorch_SeqResNet_ER"] = _predict_pytorch_seq_er_model(
             pt_m, bundle["pt_imp"], bundle["pt_scl"], x_arr, seq_arr,
@@ -1170,7 +1284,6 @@ def fit_er_ensemble_v3(
     from sklearn.pipeline import Pipeline
     import xgboost as xgb
     from liquidation_terminal.engine.liq_fp_features import SEQ_CHANNELS, SEQ_LEN, UNIFIED_FEATURE_NAMES
-    from exchange_feed.backtesting.ml_meta_engine import _train_pytorch_seq_er_model
 
     fnames = list(UNIFIED_FEATURE_NAMES)
     x_arr = np.nan_to_num(np.asarray(x_tr, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
@@ -1771,7 +1884,6 @@ def train_and_save_ensemble_v3(
         extract_unified_features_at,
     )
     from liquidation_terminal.engine.liq_fp_live_engine import CORE_UNIVERSE
-    from exchange_feed.backtesting.ml_meta_engine import _compute_decay_weights
 
     con_sym = duckdb.connect()
     # Causal BTC 4H reference for cross-asset regime feature

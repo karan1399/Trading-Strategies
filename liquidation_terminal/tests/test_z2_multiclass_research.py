@@ -70,11 +70,12 @@ def test_atr14_matches_tracker():
 
 def test_ema89_is_causal_and_matches_tracker():
     trend = [{"time": 1_700_000_000 + i * 14400, "close": 100.0 + (i % 17)}
-             for i in range(200)]
+             for i in range(300)]
     cutoff = trend[-1]["time"] + 14400
     a = tracker._ema_trend_series_89(trend, cutoff)
     b = H.ema89_series(trend, cutoff)
     assert len(a) == len(b)
+    assert len(a) == 300 - tracker.Z2_TREND_EMA_PERIOD + 1
     for x, y in zip(a, b):
         assert x["ema"] == pytest.approx(y["ema"], rel=0, abs=1e-9)
         assert x["closeAt"] == pytest.approx(y["closeAt"], rel=0, abs=1e-9)
@@ -83,16 +84,15 @@ def test_ema89_is_causal_and_matches_tracker():
 def test_ema89_prefix_stability():
     """Truncating the future must not change the past EMA values."""
     trend = [{"time": 1_700_000_000 + i * 14400, "close": 100.0 + (i % 23)}
-             for i in range(200)]
-    cut = trend[120]["time"] + 14400
+             for i in range(300)]
+    cut = trend[260]["time"] + 14400
     full = H.ema89_series(trend, cut)
-    part = H.ema89_series(trend[:120], cut)
-    # `full` may include the bar at index 120 (close_at == cutoff is allowed);
-    # compare the shared prefix.  EMA89 needs 89 bars of warmup, so a
-    # 120-bar series emits 120 - 89 + 1 = 32 points.
+    part = H.ema89_series(trend[:260], cut)
+    # `full` may include the bar at index 260 (close_at == cutoff is allowed);
+    # compare the shared prefix after `Z2_TREND_EMA_PERIOD` warmup bars.
     n = min(len(full), len(part))
     full, part = full[:n], part[:n]
-    assert n == 32
+    assert n == 260 - tracker.Z2_TREND_EMA_PERIOD + 1
     for x, y in zip(full, part):
         assert x["ema"] == pytest.approx(y["ema"], rel=0, abs=1e-9)
 
@@ -119,15 +119,15 @@ def test_sl_wins_on_same_bar_tie():
 
 def test_tp_hit_gives_full_3r():
     bars = [{"time": 1_700_001_800, "high": 95.0, "low": 93.0, "close": 94.0}]
-    r = H.resolve_trade(_sig("short", 100.0, 102.0, 96.0), bars, 1_700_003_600)
+    r = H.resolve_trade(_sig("short", 100.0, 102.0, 95.0), bars, 1_700_003_600)
     assert r["reason"] == "TP"
-    assert r["realized_r"] == pytest.approx(3.0)
+    assert r["realized_r"] == pytest.approx(H.Z2_TP_R)
 
 
 def test_long_side_tp_and_sl():
     bars_tp = [{"time": 1_700_001_800, "high": 107.0, "low": 101.0, "close": 106.0}]
-    r = H.resolve_trade(_sig("long", 100.0, 98.0, 104.0), bars_tp, 1_700_003_600)
-    assert r["reason"] == "TP" and r["realized_r"] == pytest.approx(3.0)
+    r = H.resolve_trade(_sig("long", 100.0, 98.0, 105.0), bars_tp, 1_700_003_600)
+    assert r["reason"] == "TP" and r["realized_r"] == pytest.approx(H.Z2_TP_R)
     bars_sl = [{"time": 1_700_001_800, "high": 101.0, "low": 97.0, "close": 98.0}]
     r2 = H.resolve_trade(_sig("long", 100.0, 98.0, 104.0), bars_sl, 1_700_003_600)
     assert r2["reason"] == "SL" and r2["realized_r"] == -1.0

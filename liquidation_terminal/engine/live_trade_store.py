@@ -392,6 +392,8 @@ class LiveTradeStore:
         setup_type: str = "",
         payload: dict[str, Any] | None = None,
         ts: int | None = None,
+        *,
+        commit: bool = True,
     ) -> None:
         ts_i = int(time.time() if ts is None else ts)
         ts_s = _utc_iso(ts_i)
@@ -407,9 +409,10 @@ class LiveTradeStore:
             self._conn.execute(
                 "DELETE FROM trading_logs WHERE id < COALESCE((SELECT id FROM trading_logs ORDER BY id DESC LIMIT 1 OFFSET 5000), 0)"
             )
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
 
-    def mark_dry_ticks(self, quotes: dict[str, float] | None = None) -> list[dict[str, Any]]:
+    def mark_dry_ticks(self, quotes: dict[str, float] | None = None, *, evaluate_z2: bool = True) -> list[dict[str, Any]]:
         """Tick-only mark-to-market for open/pending DRY trades.
 
         Unlike update_open_marks (bar-close lifecycle: fills, SL/TP, Chandelier trail),
@@ -463,14 +466,15 @@ class LiveTradeStore:
                 if status == "DRY_OPEN":
                     r_now = ((px - entry_px) * d_sign) / dist
                     upnl = round(r_now * risk_usd, 2)
-                    next_max_r = max(cur_max_r, r_now)
-                    next_mae_r = min(cur_mae_r, r_now)
-                    next_sudo = cur_sudo or (r_now >= sudo_r_thr)
+                    is_z2_setup = setup_s in ("30M_DUAL_Z2_SQZ", "30M_LIQ_Z2_SH", "30M_LIQ_Z2_F3_SH", "30M_LIQ_Z2_4H_E89")
+                    can_track_excursion = evaluate_z2 or not is_z2_setup
+                    next_max_r = max(cur_max_r, r_now) if can_track_excursion else cur_max_r
+                    next_mae_r = min(cur_mae_r, r_now) if can_track_excursion else cur_mae_r
+                    next_sudo = cur_sudo or (can_track_excursion and r_now >= sudo_r_thr)
                     next_sudo_ts = cur_sudo_ts if cur_sudo else (int(now_ts_usd) if next_sudo else None)
 
-                    is_z2_setup = setup_s in ("30M_LIQ_Z2_SH", "30M_LIQ_Z2_F3_SH", "30M_LIQ_Z2_4H_E89")
-                    hit_live_tp = is_z2_setup and ((px >= tp_px) if is_long else (px <= tp_px))
-                    hit_live_sl = is_z2_setup and ((px <= orig_sl) if is_long else (px >= orig_sl))
+                    hit_live_tp = evaluate_z2 and is_z2_setup and ((px >= tp_px) if is_long else (px <= tp_px))
+                    hit_live_sl = evaluate_z2 and is_z2_setup and ((px <= orig_sl) if is_long else (px >= orig_sl))
                     if hit_live_sl or hit_live_tp:
                         if hit_live_sl:
                             ex_px = orig_sl
@@ -1199,32 +1203,61 @@ class LiveTradeStore:
 
     def archive_legacy_non_z2_dry_trades(
         self,
-        keep_setup: str = "30M_LIQ_Z2_SH",
+        keep_setup: str = "30M_DUAL_Z2_SQZ",
         force: bool = False,
         now_ts: int | None = None,
     ) -> int:
-        """Archive legacy multi-strategy DRY rows so Dry LIVE P&L tracks 30M_LIQ_Z2_SH exclusively."""
+        """Archive legacy DRY rows and clean untagged duplicates so Dry ledger matches active strategy."""
         now_i = int(time.time() if now_ts is None else now_ts)
+        rebal_clusters: set[int] = set()
         with self._lock:
-            need_migrate = (
+            need_setup_migrate = (
                 bool(force)
                 or (not self.get_kv("z2_sh_migrated_v1"))
                 or (self.get_kv("active_z2_setup") != keep_setup)
             )
-            if not need_migrate:
+            need_dedup = (keep_setup == "30M_DUAL_Z2_SQZ") and (not self.get_kv("dual_z2_sqz_dedup_v3"))
+            if not need_setup_migrate and not need_dedup:
                 return 0
-            cur = self._conn.execute(
-                """
-                UPDATE trades
-                SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0
-                WHERE mode = 'DRY' AND setup_type != ? AND status != 'DRY_ARCHIVED'
-                """,
-                (keep_setup,),
-            )
-            moved = int(cur.rowcount or 0)
-            self.set_kv("dry_profile", "Z2_SH_CRYPTO_4HE89")
-            self.set_kv("z2_sh_migrated_v1", True)
-            self.set_kv("active_z2_setup", keep_setup)
+            moved = 0
+            if need_setup_migrate:
+                cur = self._conn.execute(
+                    """
+                    UPDATE trades
+                    SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0
+                    WHERE mode = 'DRY' AND setup_type != ? AND status != 'DRY_ARCHIVED'
+                    """,
+                    (keep_setup,),
+                )
+                moved += int(cur.rowcount or 0)
+                self.set_kv("dry_profile", "DUAL_Z2_SQZ_V2" if keep_setup == "30M_DUAL_Z2_SQZ" else "Z2_ALL_LS_4HE233")
+                self.set_kv("z2_sh_migrated_v1", True)
+                self.set_kv("active_z2_setup", keep_setup)
+            if need_dedup:
+                # Archive legacy untagged rows and phantom :Z2: rows where liq_usd <= 0 (stems from stale UI sync of SQZ)
+                dup_rows = self._conn.execute(
+                    """
+                    SELECT id, confirm_bar_at FROM trades
+                    WHERE mode = 'DRY' AND setup_type = ? AND status != 'DRY_ARCHIVED'
+                      AND (
+                        (trade_key NOT LIKE '%:Z2:%' AND trade_key NOT LIKE '%:SQZ:%')
+                        OR (trade_key LIKE '%:Z2:%' AND COALESCE(liq_usd, 0.0) <= 0.0)
+                      )
+                    """,
+                    (keep_setup,),
+                ).fetchall()
+                if dup_rows:
+                    dup_ids = [int(r["id"]) for r in dup_rows]
+                    rebal_clusters = {int(r["confirm_bar_at"]) for r in dup_rows if r["confirm_bar_at"]}
+                    ph = ",".join("?" for _ in dup_ids)
+                    dcur = self._conn.execute(
+                        f"UPDATE trades SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0 WHERE id IN ({ph})",
+                        dup_ids,
+                    )
+                    moved += int(dcur.rowcount or 0)
+                self.set_kv("dual_z2_sqz_dedup_v3", True)
+            if rebal_clusters:
+                self._rebalance_z2_clusters(rebal_clusters, setup_type=keep_setup)
             self._conn.commit()
         if moved > 0:
             self.append_log(
@@ -1232,24 +1265,172 @@ class LiveTradeStore:
                 mode="DRY",
                 event_type="STRATEGY_MIGRATE",
                 setup_type=keep_setup,
-                message=f"Archived {moved} legacy non-Z>2 DRY row(s); Dry ledger locked exclusively to {keep_setup}",
+                message=f"Archived {moved} legacy/duplicate DRY row(s); Dry ledger locked exclusively to {keep_setup}",
                 payload={"archived": moved, "active_strategy": keep_setup},
                 ts=now_i,
             )
         return moved
 
+    def _rebalance_z2_clusters(
+        self,
+        touched_clusters: set[int] | list[int],
+        *,
+        setup_type: str = "30M_DUAL_Z2_SQZ",
+        cluster_cap: float = 6.0,
+        max_k: int = 3,
+        now_ts: int | None = None,
+        inserted_keys: set[str] | None = None,
+        updated_ids: set[int] | None = None,
+    ) -> tuple[int, int]:
+        """Re-apply Per-30m-Cluster Top-K risk cap while keeping settled DRY_CLOSED rows immutable."""
+        ins_k = inserted_keys if inserted_keys is not None else set()
+        upd_i = updated_ids if updated_ids is not None else set()
+        updated = 0
+        capped_now = 0
+        for cb_ts in sorted(touched_clusters):
+            cl_rows = self._conn.execute(
+                """
+                SELECT id, trade_key, sym, side, status, entry_price, sl_price, orig_sl_price,
+                       mark_price, risk_usd, realized_pnl_usd, realized_r, unrealized_pnl_usd,
+                       est_cost_usd, exit_reason, trail_phase, closed_ts, liq_usd, z_score,
+                       cluster_rank, cluster_size
+                FROM trades
+                WHERE mode='DRY' AND setup_type=? AND confirm_bar_at=?
+                  AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
+                """,
+                (setup_type, int(cb_ts)),
+            ).fetchall()
+            if not cl_rows:
+                continue
+            past_admission = now_ts is not None and int(now_ts) > int(cb_ts) + 3600
+
+            def _is_frozen_closed(row_obj) -> bool:
+                return (
+                    past_admission
+                    and str(row_obj["status"]) == "DRY_CLOSED"
+                    and str(row_obj["trade_key"]) not in ins_k
+                )
+
+            ordered = sorted(
+                cl_rows,
+                key=lambda r: (
+                    0 if _is_frozen_closed(r) else 1,
+                    -float(r["liq_usd"] or 0.0),
+                    -float(r["z_score"] or 0.0),
+                    str(r["sym"]).upper(),
+                    int(r["id"]),
+                ),
+            )
+            cl_size = len(ordered)
+            active_n = min(cl_size, max_k)
+            split_risk = round(cluster_cap / max(1, active_n), 2)
+
+            for rank_idx, cr in enumerate(ordered, start=1):
+                cid = int(cr["id"])
+                ckey = str(cr["trade_key"])
+                c_st = str(cr["status"])
+                if _is_frozen_closed(cr):
+                    # Immutable settled DRY_CLOSED row from an earlier cycle: never wipe PnL or alter risk
+                    continue
+                if rank_idx > max_k:
+                    need_cap = (
+                        c_st != "DRY_CAPPED"
+                        or abs(float(cr["risk_usd"] or 0.0)) > 1e-9
+                        or abs(float(cr["realized_pnl_usd"] or 0.0)) > 1e-9
+                        or abs(float(cr["unrealized_pnl_usd"] or 0.0)) > 1e-9
+                        or abs(float(cr["est_cost_usd"] or 0.0)) > 1e-9
+                        or str(cr["exit_reason"] or "") != "CLUSTER_CAPPED"
+                        or cr["cluster_rank"] != rank_idx
+                        or cr["cluster_size"] != cl_size
+                    )
+                    if need_cap:
+                        self._conn.execute(
+                            """
+                            UPDATE trades SET
+                                status='DRY_CAPPED', risk_usd=0.0,
+                                realized_pnl_usd=0.0, unrealized_pnl_usd=0.0,
+                                est_cost_usd=0.0, exit_reason='CLUSTER_CAPPED',
+                                trail_phase='CLUSTER_CAPPED',
+                                cluster_rank=?, cluster_size=?
+                            WHERE id=?
+                            """,
+                            (rank_idx, cl_size, cid),
+                        )
+                        if c_st != "DRY_CAPPED":
+                            capped_now += 1
+                            if ckey not in ins_k and cid not in upd_i:
+                                updated += 1
+                                upd_i.add(cid)
+                    continue
+
+                # Un-cap row if dedup reduced cluster size into top max_k
+                restored_status = c_st
+                restored_reason = str(cr["exit_reason"] or "")
+                restored_phase = str(cr["trail_phase"] or "")
+                if c_st == "DRY_CAPPED":
+                    restored_status = "DRY_CLOSED" if cr["closed_ts"] else "DRY_OPEN"
+                    restored_reason = restored_reason if restored_reason not in ("", "CLUSTER_CAPPED") else (
+                        "FULL_TP_HIT" if float(cr["realized_r"] or 0.0) > 0 else ("SL_HIT" if cr["closed_ts"] else "")
+                    )
+                    restored_phase = restored_reason or "ACTIVE"
+
+                c_entry = float(cr["entry_price"])
+                c_sl = float(cr["orig_sl_price"] or cr["sl_price"])
+                c_side = str(cr["side"]).lower()
+                new_cost = self._calc_z2_notional_cost(c_entry, c_sl, split_risk)
+                if restored_status == "DRY_CLOSED":
+                    new_real_pnl = round(float(cr["realized_r"] or 0.0) * split_risk, 2)
+                    new_upnl = 0.0
+                else:
+                    dist_c = max(abs(c_entry - c_sl), 1e-9)
+                    d_sign_c = 1.0 if c_side == "long" else -1.0
+                    mark_c = float(cr["mark_price"] or c_entry)
+                    r_flt_c = ((mark_c - c_entry) * d_sign_c) / dist_c
+                    new_real_pnl = 0.0
+                    new_upnl = round(r_flt_c * split_risk, 2)
+
+                need_recalc = (
+                    restored_status != c_st
+                    or abs(float(cr["risk_usd"] or 0.0) - split_risk) > 1e-6
+                    or abs(float(cr["realized_pnl_usd"] or 0.0) - new_real_pnl) > 1e-6
+                    or abs(float(cr["unrealized_pnl_usd"] or 0.0) - new_upnl) > 1e-6
+                    or abs(float(cr["est_cost_usd"] or 0.0) - new_cost) > 1e-6
+                    or cr["cluster_rank"] != rank_idx
+                    or cr["cluster_size"] != cl_size
+                )
+                if need_recalc:
+                    self._conn.execute(
+                        """
+                        UPDATE trades SET
+                            status=?, exit_reason=?, trail_phase=?,
+                            risk_usd=?, realized_pnl_usd=?, unrealized_pnl_usd=?,
+                            est_cost_usd=?, cluster_rank=?, cluster_size=?
+                        WHERE id=?
+                        """,
+                        (
+                            restored_status, restored_reason, restored_phase,
+                            split_risk, new_real_pnl, new_upnl, new_cost, rank_idx, cl_size, cid,
+                        ),
+                    )
+                    if ckey not in ins_k and cid not in upd_i:
+                        updated += 1
+                        upd_i.add(cid)
+        return updated, capped_now
+
     def archive_disallowed_z2_trades(
         self,
         allowed_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]],
-        keep_setup: str = "30M_LIQ_Z2_SH",
+        keep_setup: str = "30M_DUAL_Z2_SQZ",
         now_ts: int | None = None,
+        profile_name: str | None = None,
+        allow_sqz: bool = True,
     ) -> int:
-        """Archive DRY 30M_LIQ_Z2_SH trades outside the curated (sym, side) allowlist."""
+        """Archive DRY trades outside active allowed (sym, side) pairs (and SQZ rows when allow_sqz=False)."""
         now_i = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, sym, side FROM trades
+                SELECT id, sym, side, trade_key, liq_usd FROM trades
                 WHERE mode = 'DRY' AND setup_type = ? AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
                 """,
                 (keep_setup,),
@@ -1257,9 +1438,15 @@ class LiveTradeStore:
             drop_ids = [
                 int(r["id"])
                 for r in rows
-                if (str(r["sym"] or "").upper().strip(), str(r["side"] or "").lower().strip()) not in allowed_pairs
+                if ((str(r["sym"] or "").upper().strip(), str(r["side"] or "").lower().strip()) not in allowed_pairs)
+                or (
+                    not allow_sqz
+                    and (":SQZ:" in str(r["trade_key"] or "").upper() or float(r["liq_usd"] or 0.0) <= 0.0)
+                )
             ]
             if not drop_ids:
+                if profile_name:
+                    self.set_kv("dry_profile", str(profile_name))
                 return 0
             ph = ",".join("?" for _ in drop_ids)
             cur = self._conn.execute(
@@ -1267,7 +1454,7 @@ class LiveTradeStore:
                 drop_ids,
             )
             moved = int(cur.rowcount or 0)
-            self.set_kv("dry_profile", "Z2_CURATED_ALLOWLIST_36")
+            self.set_kv("dry_profile", str(profile_name or "Z2_CURATED_ALLOWLIST_36"))
             self._conn.commit()
         if moved > 0:
             self.append_log(
@@ -1292,7 +1479,7 @@ class LiveTradeStore:
         self,
         signals: list[dict[str, Any]],
         *,
-        setup_type: str = "30M_LIQ_Z2_SH",
+        setup_type: str = "30M_DUAL_Z2_SQZ",
         risk_usd: float = 6.0,
         sudo_tp_r: float = 1.25,
         cluster_max_trades: int = 3,
@@ -1341,9 +1528,23 @@ class LiveTradeStore:
                 sudo_ts_in = int(sig["sudoTpAt"]) if sig.get("sudoTpAt") else None
                 exit_at_in = int(sig["exitAt"]) if sig.get("exitAt") else None
                 exit_px_in = float(sig["exitPrice"]) if sig.get("exitPrice") else None
-                atr_v = float(sig.get("atr") or 0.0) or round(dist / 1.25, 8)
-                z_v = float(sig.get("zScore") or 0.0)
+                raw_tag = str(sig.get("setupTag") or sig.get("setup_tag") or sig.get("trail_rule") or "").upper().strip()
                 liq_v = float(sig.get("liquidationUsd") or 0.0)
+                if raw_tag == "SQZ":
+                    sig_tag = "SQZ"
+                elif raw_tag == "Z2":
+                    sig_tag = "Z2"
+                else:
+                    # Stale UI payloads omitting setupTag must match any existing SQZ row (or infer SQZ when liq_usd <= 0)
+                    sqz_key = f"DRY:{sym}:30M:{setup_type}:SQZ:{side}:{confirm_bar_at}"
+                    has_sqz = self._conn.execute(
+                        "SELECT 1 FROM trades WHERE trade_key = ? AND status != 'DRY_ARCHIVED'",
+                        (sqz_key,),
+                    ).fetchone()
+                    sig_tag = "SQZ" if (has_sqz or (setup_type == "30M_DUAL_Z2_SQZ" and liq_v <= 0.0)) else "Z2"
+                atr_div = 1.75 if sig_tag == "SQZ" else 2.25
+                atr_v = float(sig.get("atr") or 0.0) or round(dist / atr_div, 8)
+                z_v = float(sig.get("zScore") or sig.get("volZ") or 0.0)
                 fr_bps_v: float | None = None
                 if sig.get("frBps") is not None and not isinstance(sig.get("frBps"), bool):
                     try:
@@ -1362,7 +1563,7 @@ class LiveTradeStore:
 
                 risk_v = round(max(1.0, float(sig.get("risk_usd") or cluster_cap)), 2)
                 last_cts_in = int(exit_at_in or confirmed_at)
-                trade_key = f"DRY:{sym}:30M:{setup_type}:{side}:{confirm_bar_at}"
+                trade_key = f"DRY:{sym}:30M:{setup_type}:{sig_tag}:{side}:{confirm_bar_at}"
                 est_cost = self._calc_z2_notional_cost(entry_px, sl_px, risk_v)
                 d_sign = 1.0 if side == "long" else -1.0
                 default_tp_r = round(((tp_px - entry_px) * d_sign) / max(dist, 1e-9), 3)
@@ -1409,10 +1610,10 @@ class LiveTradeStore:
                         )
                         VALUES(
                             ?, 'DRY', ?, ?, '30M', ?, ?, 0.01,
-                            ?, ?, ?, ?, ?, 3.0,
+                            ?, ?, ?, ?, ?, ?,
                             ?, ?, ?, ?, ?, ?,
                             ?, ?, ?, ?, ?,
-                            ?, ?, 'Z2_F3_3R', ?, ?,
+                            ?, ?, ?, ?, ?,
                             ?, ?, ?,
                             ?, ?, ?, ?, ?,
                             ?, ?, ?
@@ -1420,10 +1621,10 @@ class LiveTradeStore:
                         """,
                         (
                             trade_key, sym, sym, setup_type, side,
-                            entry_px, sl_px, tp_px, sl_px, risk_v,
+                            entry_px, sl_px, tp_px, sl_px, risk_v, round(default_tp_r, 2),
                             db_status, confirmed_at, confirmed_at, ex_ts, ex_px, ex_px or entry_px,
                             real_pnl, real_r, upnl, round(max_r_in, 4), round(mae_r_in, 4),
-                            entry_px, sl_px, ex_reason or "ACTIVE", ex_reason,
+                            entry_px, sl_px, sig_tag, ex_reason or "ACTIVE", ex_reason,
                             atr_v, last_cts_in, est_cost,
                             1 if sudo_in else 0, sudo_ts_in, sudo_tp_r, spike_at, confirm_bar_at,
                             z_v, liq_v, fr_bps_v,
@@ -1534,100 +1735,18 @@ class LiveTradeStore:
                         updated += 1
                         updated_ids.add(tid)
 
-            # Enforce order-independent Per-30m-Cluster Top-3 Risk Cap ($6 / $3 / $2)
-            for cb_ts in sorted(touched_clusters):
-                cl_rows = self._conn.execute(
-                    """
-                    SELECT id, trade_key, sym, side, status, entry_price, sl_price, orig_sl_price,
-                           mark_price, risk_usd, realized_pnl_usd, realized_r, unrealized_pnl_usd,
-                           est_cost_usd, exit_reason, trail_phase, liq_usd, cluster_rank, cluster_size
-                    FROM trades
-                    WHERE mode='DRY' AND setup_type=? AND confirm_bar_at=?
-                      AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
-                    """,
-                    (setup_type, int(cb_ts)),
-                ).fetchall()
-                if not cl_rows:
-                    continue
-                ordered = sorted(
-                    cl_rows,
-                    key=lambda r: (-float(r["liq_usd"] or 0.0), str(r["sym"]).upper(), int(r["id"])),
-                )
-                cl_size = len(ordered)
-                active_n = min(cl_size, max_k)
-                split_risk = round(cluster_cap / max(1, active_n), 2)
-
-                for rank_idx, cr in enumerate(ordered, start=1):
-                    cid = int(cr["id"])
-                    ckey = str(cr["trade_key"])
-                    c_st = str(cr["status"])
-                    if rank_idx > max_k:
-                        need_cap = (
-                            c_st != "DRY_CAPPED"
-                            or abs(float(cr["risk_usd"] or 0.0)) > 1e-9
-                            or abs(float(cr["realized_pnl_usd"] or 0.0)) > 1e-9
-                            or abs(float(cr["unrealized_pnl_usd"] or 0.0)) > 1e-9
-                            or abs(float(cr["est_cost_usd"] or 0.0)) > 1e-9
-                            or str(cr["exit_reason"] or "") != "CLUSTER_CAPPED"
-                            or cr["cluster_rank"] != rank_idx
-                            or cr["cluster_size"] != cl_size
-                        )
-                        if need_cap:
-                            self._conn.execute(
-                                """
-                                UPDATE trades SET
-                                    status='DRY_CAPPED', risk_usd=0.0,
-                                    realized_pnl_usd=0.0, unrealized_pnl_usd=0.0,
-                                    est_cost_usd=0.0, exit_reason='CLUSTER_CAPPED',
-                                    trail_phase='CLUSTER_CAPPED',
-                                    cluster_rank=?, cluster_size=?
-                                WHERE id=?
-                                """,
-                                (rank_idx, cl_size, cid),
-                            )
-                            if c_st != "DRY_CAPPED":
-                                capped_now += 1
-                                if ckey not in inserted_keys and cid not in updated_ids:
-                                    updated += 1
-                                    updated_ids.add(cid)
-                        continue
-
-                    c_entry = float(cr["entry_price"])
-                    c_sl = float(cr["orig_sl_price"] or cr["sl_price"])
-                    c_side = str(cr["side"]).lower()
-                    new_cost = self._calc_z2_notional_cost(c_entry, c_sl, split_risk)
-                    if c_st == "DRY_CLOSED":
-                        new_real_pnl = round(float(cr["realized_r"] or 0.0) * split_risk, 2)
-                        new_upnl = 0.0
-                    else:
-                        dist_c = max(abs(c_entry - c_sl), 1e-9)
-                        d_sign_c = 1.0 if c_side == "long" else -1.0
-                        mark_c = float(cr["mark_price"] or c_entry)
-                        r_flt_c = ((mark_c - c_entry) * d_sign_c) / dist_c
-                        new_real_pnl = 0.0
-                        new_upnl = round(r_flt_c * split_risk, 2)
-
-                    need_recalc = (
-                        abs(float(cr["risk_usd"] or 0.0) - split_risk) > 1e-6
-                        or abs(float(cr["realized_pnl_usd"] or 0.0) - new_real_pnl) > 1e-6
-                        or abs(float(cr["unrealized_pnl_usd"] or 0.0) - new_upnl) > 1e-6
-                        or abs(float(cr["est_cost_usd"] or 0.0) - new_cost) > 1e-6
-                        or cr["cluster_rank"] != rank_idx
-                        or cr["cluster_size"] != cl_size
-                    )
-                    if need_recalc:
-                        self._conn.execute(
-                            """
-                            UPDATE trades SET
-                                risk_usd=?, realized_pnl_usd=?, unrealized_pnl_usd=?,
-                                est_cost_usd=?, cluster_rank=?, cluster_size=?
-                            WHERE id=?
-                            """,
-                            (split_risk, new_real_pnl, new_upnl, new_cost, rank_idx, cl_size, cid),
-                        )
-                        if ckey not in inserted_keys and cid not in updated_ids:
-                            updated += 1
-                            updated_ids.add(cid)
+            # Enforce order-independent Per-30m-Cluster Top-K Risk Cap
+            upd_rebal, cap_rebal = self._rebalance_z2_clusters(
+                touched_clusters,
+                setup_type=setup_type,
+                cluster_cap=cluster_cap,
+                max_k=max_k,
+                now_ts=now_i,
+                inserted_keys=inserted_keys,
+                updated_ids=updated_ids,
+            )
+            updated += upd_rebal
+            capped_now += cap_rebal
 
             self._conn.commit()
         return {"inserted": inserted, "updated": updated, "closed": closed_now, "capped": capped_now}
@@ -1635,9 +1754,9 @@ class LiveTradeStore:
     def get_z2_state_snapshot(
         self,
         limit: int = 2000,
-        setup_type: str = "30M_LIQ_Z2_SH",
+        setup_type: str = "30M_DUAL_Z2_SQZ",
     ) -> dict[str, Any]:
-        """Return persistent 30M_LIQ_Z2_SH trades & per-asset performance breakdown."""
+        """Return persistent DRY dual-edge trades & per-asset performance breakdown."""
         with self._lock:
             rows = [
                 dict(r)
@@ -1648,7 +1767,7 @@ class LiveTradeStore:
                            realized_pnl_usd, realized_r, unrealized_pnl_usd, max_r, mae_r,
                            sudo_tp_hit, sudo_tp_ts, sudo_tp_r, spike_at, confirm_bar_at,
                            z_score, liq_usd, closed_atr, last_tf_cts, exit_reason, est_cost_usd,
-                           fr_bps, cluster_rank, cluster_size
+                           fr_bps, cluster_rank, cluster_size, trail_rule AS setup_tag
                     FROM trades
                     WHERE mode='DRY' AND setup_type=? AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
                     ORDER BY opened_ts DESC, id DESC
@@ -1708,7 +1827,7 @@ class LiveTradeStore:
             sudo_rate_pct = round((b["sudo_tp"] / b["trades"]) * 100.0, 1) if b["trades"] > 0 else 0.0
             avg_mfe_r = round(b["mfe_sum"] / b["trades"], 2) if b["trades"] > 0 else 0.0
             hint = (
-                "Strong 3.0R" if (closed_n >= 2 and wr_pct >= 30.0)
+                "Strong 3.5R" if (closed_n >= 2 and wr_pct >= 28.0)
                 else ("High MFE (No BE)" if (b["sudo_only_sl"] >= 2 or (sudo_rate_pct - wr_pct >= 25.0 and b["trades"] >= 3))
                       else ("Widen SL / Low MFE" if (closed_n >= 3 and wr_pct < 20.0 and avg_mfe_r < 0.85)
                             else "Collecting sample"))

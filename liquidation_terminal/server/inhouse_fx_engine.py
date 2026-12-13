@@ -468,6 +468,42 @@ def _mt5_tf_const(mt5: Any, tf_k: str) -> Tuple[int, int]:
     return m.get(tf_k.lower(), (getattr(mt5, "TIMEFRAME_M15", 15), 15))
 
 
+_MT5_SERVER_OFFSET_CACHE: Dict[str, Any] = {"ts": 0.0, "offset": 0}
+
+
+def _detect_mt5_server_offset_sec(mt5: Any, ref_tick_time: int | None = None) -> int:
+    """Detect MT5 broker server clock offset vs real UTC in whole 15-min increments."""
+    now_i = int(time.time())
+    cached_ts = float(_MT5_SERVER_OFFSET_CACHE.get("ts") or 0.0)
+    if cached_ts > 0.0 and (now_i - cached_ts) < 300.0:
+        return int(_MT5_SERVER_OFFSET_CACHE.get("offset") or 0)
+    probe_ts = 0
+    try:
+        # Prefer 24/7 crypto quotes on MT5 so offset stays exact during weekend FX close.
+        for ref_sym in ("BTCUSD", "BTCUSD.a", "BTCUSDT"):
+            inf_b = mt5.symbol_info(ref_sym)
+            if inf_b is not None:
+                if not getattr(inf_b, "select", False):
+                    mt5.symbol_select(ref_sym, True)
+                tk_b = mt5.symbol_info_tick(ref_sym)
+                t_b = int(getattr(tk_b, "time", 0) or 0) if tk_b is not None else 0
+                if t_b > 0 and abs(t_b - now_i) <= 50400:
+                    probe_ts = t_b
+                    break
+    except Exception:
+        probe_ts = 0
+    if probe_ts <= 0 and ref_tick_time and abs(int(ref_tick_time) - now_i) <= 50400:
+        probe_ts = int(ref_tick_time)
+    if probe_ts <= 0:
+        return int(_MT5_SERVER_OFFSET_CACHE.get("offset") or 0)
+    offset_s = int(round((probe_ts - now_i) / 900.0) * 900)
+    if abs(offset_s) < 900 or abs(offset_s) > 50400:
+        offset_s = 0
+    _MT5_SERVER_OFFSET_CACHE["ts"] = float(now_i)
+    _MT5_SERVER_OFFSET_CACHE["offset"] = offset_s
+    return offset_s
+
+
 def fetch_mt5_fx_snapshot(pair: str) -> Optional[Dict[str, Any]]:
     """Fetch real-time MT5 L1 Bid/Ask, Spread, Swaps & Contract Specs thread-safely."""
     ck = f"mt5_snap:{pair}"
@@ -491,6 +527,8 @@ def fetch_mt5_fx_snapshot(pair: str) -> Optional[Dict[str, Any]]:
             ask = float(tk.ask) if float(tk.ask) > 0 else bid
             mid = 0.5 * (bid + ask)
             sp_bps = round(((ask - bid) / mid) * 10000.0, 3) if mid > 0 else 0.0
+            raw_tick_t = int(getattr(tk, "time", 0) or 0)
+            offset_s = _detect_mt5_server_offset_sec(mt5, raw_tick_t)
             out = {
                 "ok": True,
                 "mt5Symbol": msym,
@@ -508,7 +546,9 @@ def fetch_mt5_fx_snapshot(pair: str) -> Optional[Dict[str, Any]]:
                 "volumeMin": float(getattr(inf, "volume_min", 0.01) or 0.01),
                 "tickSize": float(getattr(inf, "trade_tick_size", 1e-5) or 1e-5),
                 "digits": int(getattr(inf, "digits", 5) or 5),
-                "tickTime": int(getattr(tk, "time", 0) or 0),
+                "tickTime": max(0, raw_tick_t - offset_s) if raw_tick_t > 0 else 0,
+                "rawTickTime": raw_tick_t,
+                "serverOffsetSec": offset_s,
             }
             return _cache_set(ck, out)
         except Exception:
@@ -530,6 +570,7 @@ def fetch_mt5_fx_bars(pair: str, tf_k: str, bars_needed: int) -> Tuple[List[Dict
             import MetaTrader5 as mt5  # type: ignore
             if not mt5.initialize():
                 return [], snap
+            offset_s = _detect_mt5_server_offset_sec(mt5, int(snap.get("rawTickTime") or snap.get("tickTime") or 0))
             tf_const, _bm = _mt5_tf_const(mt5, tf_k)
             cnt = max(48, min(3600, int(bars_needed) + 12))
             rates = mt5.copy_rates_from_pos(msym, tf_const, 0, cnt)
@@ -558,7 +599,7 @@ def fetch_mt5_fx_bars(pair: str, tf_k: str, bars_needed: int) -> Tuple[List[Dict
                 vol_base = rv if rv > 0 else tv
                 qvol = tv * max(unit_usd, 1.0)
                 out.append({
-                    "ts": int(r["time"]),
+                    "ts": int(r["time"]) - offset_s,
                     "o": o,
                     "h": h,
                     "l": l,
@@ -602,7 +643,8 @@ def fetch_mt5_fx_ticks(pair: str, hours_back: int = 8, max_ticks: int = 45000) -
             import MetaTrader5 as mt5  # type: ignore
             if not mt5.initialize():
                 return []
-            start_dt = int(time.time()) - max(1, int(hours_back)) * 3600
+            offset_s = _detect_mt5_server_offset_sec(mt5, int(snap.get("rawTickTime") or snap.get("tickTime") or 0))
+            start_dt = int(time.time()) + offset_s - max(1, int(hours_back)) * 3600
             raw = mt5.copy_ticks_from(msym, start_dt, max_ticks, mt5.COPY_TICKS_ALL)
             if raw is None or len(raw) == 0:
                 return []
@@ -619,7 +661,7 @@ def fetch_mt5_fx_ticks(pair: str, hours_back: int = 8, max_ticks: int = 45000) -
                 if ask <= 0:
                     ask = bid
                 mid = 0.5 * (bid + ask)
-                t_ms = int(tk["time_msc"]) if int(tk["time_msc"]) > 0 else int(tk["time"]) * 1000
+                t_ms = (int(tk["time_msc"]) if int(tk["time_msc"]) > 0 else int(tk["time"]) * 1000) - (offset_s * 1000)
                 # Lee-Ready / BBO quote-change direction:
                 # Upward mid/bid move = buyer lifting ask; downward move = seller hitting bid.
                 if prev_mid > 0:
@@ -1362,28 +1404,29 @@ def build_fx_liq_heatmap(
     tbvols = np.array([float(c.get("taker_buy_qvol") or 500.0) for c in candles], dtype=float)
     tss = [int(c["ts"]) for c in candles]
 
-    med_qv = float(np.median(qvols[qvols > 0])) if np.any(qvols > 0) else 100000.0
     atr_arr = np.maximum(highs - lows, spec["pip"])
-    med_atr = float(np.median(atr_arr))
 
     # Price grid bounded strictly by structural range +- padding around recent highs/lows
     lo_raw = float(np.min(lows))
     hi_raw = float(np.max(highs))
-    pad = max(med_atr * 2.5, (hi_raw - lo_raw) * 0.08, spec["pip"] * 25.0)
+    pad = max((hi_raw - lo_raw) * 0.08, spec["pip"] * 25.0)
     lo_y = lo_raw - pad
     hi_y = hi_raw + pad
 
     step_mult = 1.0 if model_id == 1 else (1.8 if model_id == 2 else 1.25)
-    base_step = max(spec["pip"] * 0.5 * step_mult * (1.0 + 0.25 * max(0.0, math.sqrt(bar_minutes / 15.0) - 1.0)), (hi_y - lo_y) / 180.0)
+    price_tick = spec["pip"] * 0.5 * step_mult * (1.0 + 0.25 * max(0.0, math.sqrt(bar_minutes / 15.0) - 1.0))
+    base_step = max(price_tick, (hi_y - lo_y) / 180.0)
     n_rows = max(85, min(170, int(round((hi_y - lo_y) / max(base_step, 1e-8))) + 1))
     step = (hi_y - lo_y) / max(1, n_rows - 1)
     y = np.array([lo_y + r * step for r in range(n_rows)], dtype=float)
-    y_center = y + 0.5 * step
+    y_center = y + 0.5 * price_tick
 
     # Build causal birth injections from confirmed L=3/R=2 pivots & session Highs/Lows
     # A pivot at idx j = i - 2 becomes causally known ONLY at bar i >= j + 2!
     mat = np.zeros((n_bars, n_rows), dtype=float)
-    cur = np.zeros(n_rows, dtype=float)
+    cur: dict[int, float] = {}
+    changes: dict[int, float] = {}
+    display_levels = np.zeros(n_rows, dtype=float)
     swept_long = np.zeros(n_bars, dtype=float)
     swept_short = np.zeros(n_bars, dtype=float)
     dois = np.zeros(n_bars, dtype=float)
@@ -1395,31 +1438,39 @@ def build_fx_liq_heatmap(
     sess_lo = 1e18
 
     hl_ctx = fetch_hl_fx_context(spec["hl_coin"]) if spec.get("hl_coin") else None
-    hl_scale = max(1.0, (hl_ctx["oiUsd"] / 2e5)) if (hl_ctx and hl_ctx.get("oiUsd")) else 1.0
-    base_pool_unit = max(med_qv * 0.65, 250000.0) * math.sqrt(max(hl_scale, 1.0))
 
     # Optional Kraken + HL real resting book depth snapshot stamped onto the latest bars cleanly
     mdata = fetch_fx_venue_market_data(pair, need_trades=False, need_depth=True)
     has_perp_or_clob = bool(hl_ctx or mdata["rawBooks"]["kraken"]["buy"] or mdata["rawBooks"]["kraken"]["sell"])
 
     def _inject_gaussian(px: float, total_usd: float, sigma_rows: float = 1.15) -> None:
-        ri_c = int(math.floor((px - lo_y) / step + 0.5))
+        center = int(math.floor(px / price_tick + 0.5))
         for off in range(-2, 3):
-            ri = ri_c + off
-            if 0 <= ri < n_rows:
-                w = math.exp(-0.5 * (off / sigma_rows) ** 2)
-                cur[ri] += total_usd * (w / 2.2)
+            key = center + off
+            weight = math.exp(-0.5 * (off / sigma_rows) ** 2)
+            amount = total_usd * (weight / 2.2)
+            cur[key] = cur.get(key, 0.0) + amount
+            changes[key] = changes.get(key, 0.0) + amount
 
     for i in range(n_bars):
+        changes.clear()
         lo_px, hi_px, ref_open = lows[i], highs[i], opens[i]
-        # 1. Clear swept stops/liquidity bins inside [lo_px, hi_px]
-        swept_mask = (y_center >= lo_px) & (y_center <= hi_px)
-        if np.any(swept_mask):
-            sv = cur[swept_mask]
-            syc = y_center[swept_mask]
-            swept_long[i] = float(np.sum(sv[syc < ref_open]))
-            swept_short[i] = float(np.sum(sv[syc >= ref_open]))
-        cur[swept_mask] = 0.0
+        prior = slice(max(0, i - 288), i)
+        past_qv = qvols[prior]
+        past_qv = past_qv[past_qv > 0]
+        med_qv = float(np.median(past_qv)) if past_qv.size else 100000.0
+        past_atr = atr_arr[prior]
+        med_atr = float(np.median(past_atr)) if past_atr.size else spec["pip"]
+        base_pool_unit = max(med_qv * 0.65, 250000.0)
+        for key in tuple(cur):
+            px = key * price_tick
+            if lo_px <= px <= hi_px:
+                amount = cur.pop(key)
+                changes[key] = -amount
+                if px < ref_open:
+                    swept_long[i] += amount
+                else:
+                    swept_short[i] += amount
 
         # 2. Check confirmed causal fractal pivots at j = i - 2 (looking back 3 bars before j, 2 bars after j -> zero future peek)
         if i >= 6:
@@ -1428,12 +1479,12 @@ def build_fx_liq_heatmap(
             if highs[j] == float(np.max(highs[j - 3 : j + 3])) and highs[j] > hi_px:
                 # Unswept swing high above current bar => resting buy-stops above
                 eq_bonus = 1.65 if np.any(np.abs(highs[max(0, j - 36) : j] - highs[j]) <= 0.45 * med_atr) else 1.0
-                _inject_gaussian(highs[j] + 0.5 * step, base_pool_unit * min(3.0, max(0.5, rel_vol)) * eq_bonus)
+                _inject_gaussian(highs[j] + 0.5 * price_tick, base_pool_unit * min(3.0, max(0.5, rel_vol)) * eq_bonus)
                 births_set.add(i)
                 dois[i] += qvols[j] / max(closes[j], 1e-6)
             if lows[j] == float(np.min(lows[j - 3 : j + 3])) and lows[j] < lo_px:
                 eq_bonus = 1.65 if np.any(np.abs(lows[max(0, j - 36) : j] - lows[j]) <= 0.45 * med_atr) else 1.0
-                _inject_gaussian(lows[j] - 0.5 * step, base_pool_unit * min(3.0, max(0.5, rel_vol)) * eq_bonus)
+                _inject_gaussian(lows[j] - 0.5 * price_tick, base_pool_unit * min(3.0, max(0.5, rel_vol)) * eq_bonus)
                 births_set.add(i)
                 dois[i] += qvols[j] / max(closes[j], 1e-6)
 
@@ -1443,10 +1494,10 @@ def build_fx_liq_heatmap(
         s_key = (tss[i] // 86400, s_bucket)
         if cur_sess_key is not None and s_key != cur_sess_key:
             if sess_hi > hi_px:
-                _inject_gaussian(sess_hi + 0.5 * step, base_pool_unit * 1.45)
+                _inject_gaussian(sess_hi + 0.5 * price_tick, base_pool_unit * 1.45)
                 births_set.add(i)
             if sess_lo < lo_px and sess_lo < 1e17:
-                _inject_gaussian(sess_lo - 0.5 * step, base_pool_unit * 1.45)
+                _inject_gaussian(sess_lo - 0.5 * price_tick, base_pool_unit * 1.45)
                 births_set.add(i)
             sess_hi, sess_lo = highs[i], lows[i]
         else:
@@ -1454,22 +1505,15 @@ def build_fx_liq_heatmap(
             sess_lo = min(sess_lo, lows[i])
         cur_sess_key = s_key
 
-        # 4. On Hyperliquid FX perps (`EURUSD`, `USDJPY`, `GBPUSD`) add modest causal OI leverage cloud around high-volume swings
-        if hl_ctx and hl_ctx.get("oiUsd") and (qvols[i] > 1.35 * med_qv):
-            tb_share = tbvols[i] / max(qvols[i], 1.0)
-            mid_i = 0.5 * (highs[i] + lows[i])
-            for _lev, off, w_t in mspec["tiers"]:
-                p_l = mid_i * (1.0 - off * 0.25)  # FX moves tighter than crypto -> 0.25x perp leverage band
-                p_s = mid_i * (1.0 + off * 0.25)
-                for tgt, tilt in ((p_l, max(0.4, tb_share)), (p_s, max(0.4, 1.0 - tb_share))):
-                    ri = int(math.floor((tgt - lo_y) / step + 0.5))
-                    if 0 <= ri < n_rows and not (lo_px <= y_center[ri] <= hi_px):
-                        cur[ri] += (base_pool_unit * 0.08) * w_t * tilt
+        # The latest venue book is applied after historical pools evolve.
+        for key, change in changes.items():
+            projected = int(np.clip(round((key * price_tick - lo_y) / step), 0, n_rows - 1))
+            display_levels[projected] += change
+        cur = {key: mass * 0.996 for key, mass in cur.items()}
+        display_levels *= 0.996
+        mat[i] = np.maximum(display_levels, 0.0)
 
-        # Gentle decay on aged un-touched pools (> ~60 bars) so fresh session magnets dominate
-        cur *= 0.996
-        mat[i] = cur
-
+    historical_tail = mat[-1].copy()
     # 5. Anchor genuine live Kraken + HL L2 book walls in final column so live resting liquidity displays identically
     if has_perp_or_clob and n_bars > 0:
         for v_name, bmap in mdata["rawBooks"].items():
@@ -1479,8 +1523,7 @@ def build_fx_liq_heatmap(
                         continue
                     ri = int(math.floor((px - lo_y) / step + 0.5))
                     if 0 <= ri < n_rows:
-                        cur[ri] += usd * 0.85
-        mat[-1] = cur
+                        mat[-1, ri] += usd * 0.85
 
     tail = mat[-1]
     split_r = int(np.searchsorted(y_center, last_price))
@@ -1532,6 +1575,7 @@ def build_fx_liq_heatmap(
         "_y": y,
         "_mat": mat,
         "_tail": tail,
+        "_historical_tail": historical_tail,
         "_dois": dois,
         "_swept_long": swept_long,
         "_swept_short": swept_short,

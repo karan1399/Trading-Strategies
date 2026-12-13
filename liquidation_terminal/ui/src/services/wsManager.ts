@@ -1,9 +1,9 @@
-import { fetchTerminal, sameChartQuery } from "./terminalApi";
+import { fetchTerminal, reportApiHealth, sameChartQuery } from "./terminalApi";
 import { hydrateBridgeBosSyms, hydrateBridgeForSelection, hydrateBridgeRadarPack, stopClientBridgeLoops, waitCompanionBridgeIfActive, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
-import { ASSET_META, FpBarEntry, FpSignal, isFxSym, isZ2EligibleCryptoSym, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
-import { isZ2AllowlistedPair, TP_R_MULTIPLE, TRADE_LOG_STORAGE_KEY, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
+import { ASSET_META, FpBarEntry, FpSignal, isFxSym, isZ2EligibleCryptoSym, LaddersPayload, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
+import { isZ2AllowlistedPair, SL_ATR_MULT, SQZ_SL_ATR_MULT, TP_R_MULTIPLE, TRADE_LOG_STORAGE_KEY, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 import { notifyBrowserSweep, playBosSignalChime, playSweepRadarChime } from "./audioAlerts";
 
@@ -236,6 +236,8 @@ let deepReq: { key: string; controller: AbortController } | null = null;
 let quantReq: { key: string; controller: AbortController } | null = null;
 let domReq: { key: string; controller: AbortController } | null = null;
 let whalesReq: { key: string; controller: AbortController } | null = null;
+let whaleBookmapReq: { key: string; controller: AbortController } | null = null;
+let laddersReq: { key: string; controller: AbortController } | null = null;
 let gexReq: { key: string; controller: AbortController } | null = null;
 let chartSeq = 0;
 let lastFpSpanKey = "";
@@ -998,83 +1000,117 @@ export function loadLiveEngine(): Promise<void> {
 }
 
 let dryTickInFlight = false;
+const Z2_SYNC_ENDPOINT = "/api/liq/z2-sync";
+const Z2_SYNC_RETRY_DELAYS = [2_000, 5_000, 15_000];
 let z2SyncInFlight = false;
+let z2SyncPending = false;
+let z2SyncFailures = 0;
+let z2SyncRetryTimer: ReturnType<typeof setTimeout> | undefined;
 
 function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
   if (!Array.isArray(z2Trades) || !z2Trades.length) return;
+  const stInit = useTerminalStore.getState();
+  const narrCfg = stInit.macroNarrativeConfig;
+  const narrOnly = Boolean(narrCfg?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY");
+  const narrAllowSqz = narrOnly ? Boolean(narrCfg?.allow_sqz) : true;
+  const pairOk = (symStr: string, sideStr: string, tagStr: string) => {
+    if (narrOnly) {
+      const cleanS = symStr.toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
+      const entry = narrCfg?.assets?.[cleanS];
+      if (entry?.enabled === false) return false;
+      const nav = String(entry?.narrative || "MIXED").toUpperCase();
+      if (nav !== "SHORT" && nav !== "LONG") return false;
+      if (!narrAllowSqz && tagStr === "SQZ") return false;
+      return sideStr === nav.toLowerCase();
+    }
+    return !Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(symStr, sideStr);
+  };
   const byKey = new Map<string, any>();
   for (const z of z2Trades) {
     const s = String(z.sym || "").toUpperCase();
     const sd = String(z.side || "").toLowerCase();
     const cb = Number(z.confirm_bar_at || 0);
     const st = String(z.status || "");
-    if (s && isZ2EligibleCryptoSym(s) && (sd === "short" || sd === "long") && (!Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(s, sd)) && cb > 0 && st !== "DRY_ARCHIVED") {
-      byKey.set(`${s}:${sd}:${cb}`, z);
+    const rawTag = String(z.setup_tag || z.trail_rule || "Z2").toUpperCase();
+    const tag = rawTag === "SQZ" ? "SQZ" : "Z2";
+    if (s && isZ2EligibleCryptoSym(s) && (sd === "short" || sd === "long") && pairOk(s, sd, tag) && cb > 0 && st !== "DRY_ARCHIVED") {
+      byKey.set(`${s}:${tag}:${sd}:${cb}`, z);
     }
   }
-  if (!byKey.size) return;
+  if (!byKey.size && !narrOnly) return;
   const st0 = useTerminalStore.getState();
   const cur = st0.tradeSpikeSignals;
   const regMap = st0.tradeSpikeRegime || {};
   let dirty = false;
   const seenKeys = new Set<string>();
-  const next = cur
-    .filter((sig) => isZ2EligibleCryptoSym(sig.sym) && (sig.side === "short" || sig.side === "long") && (!Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(sig.sym, sig.side)))
-    .map((sig) => {
-      const k = `${sig.sym}:${sig.side}:${sig.confirmBarAt}`;
-      seenKeys.add(k);
-      const m = byKey.get(k);
-      if (!m) return sig;
-      const dbSt = String(m.status || "");
-      const dbReason = String(m.exit_reason || "");
-      const dbMaxR = Number(m.max_r ?? 0);
-      const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
-      const wantStatus = (dbSt === "DRY_CLOSED"
-        ? (dbReason === "FULL_TP_HIT" || Number(m.realized_r || 0) > 0
-          ? "TP"
-          : (dbReason === "SL_HIT" || Number(m.realized_r ?? 0) < 0)
-            ? "SL"
-            : dbSudo ? "SUDO_TP" : "SL")
-        : sig.tradeStatus) as "RUNNING" | "TP" | "SUDO_TP" | "SL";
-      const nextFrBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : sig.frBps;
-      const nextRiskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : sig.riskUsd;
-      const nextCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : sig.estCostUsd;
-      const nextRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : sig.clusterRank;
-      const nextClusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : sig.clusterSize;
-      const nextCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof nextRank === "number" && nextRank > 3);
-      const nextE89 = Number(sig.ema233 || 0) > 0 ? Number(sig.ema233) : Number(regMap[sig.sym]?.ema233 || 0);
-      if (
-        wantStatus !== sig.tradeStatus ||
-        dbSudo !== Boolean(sig.sudoTpHit) ||
-        dbMaxR > Number(sig.maxR ?? 0) + 0.01 ||
-        nextRiskUsd !== sig.riskUsd ||
-        nextCapped !== Boolean(sig.clusterCapped) ||
-        nextFrBps !== sig.frBps ||
-        nextE89 !== Number(sig.ema233 || 0)
-      ) {
-        dirty = true;
-        return {
-          ...sig,
-          tradeStatus: wantStatus,
-          ema89: nextE89,
-          ema233: nextE89,
-          sudoTpHit: dbSudo || sig.sudoTpHit,
-          sudoTpAt: Number(m.sudo_tp_ts || sig.sudoTpAt || 0) || undefined,
-          maxR: Math.max(Number(sig.maxR ?? 0), dbMaxR),
-          maeR: Math.min(Number(sig.maeR ?? 0), Number(m.mae_r ?? 0)),
-          exitAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || sig.exitAt) : sig.exitAt,
-          exitPrice: dbSt === "DRY_CLOSED" ? (Number(m.exit_price || 0) || sig.exitPrice) : sig.exitPrice,
-          realizedR: dbSt === "DRY_CLOSED" ? (Number(m.realized_r ?? (wantStatus === "TP" ? TP_R_MULTIPLE : -1))) : sig.realizedR,
-          frBps: nextFrBps,
-          riskUsd: nextRiskUsd,
-          estCostUsd: nextCostUsd,
-          clusterRank: nextRank,
-          clusterSize: nextClusterSize,
-          clusterCapped: nextCapped,
-        };
-      }
-      return sig;
-    });
+  const next: typeof cur = [];
+  for (const sig of cur) {
+    if (!isZ2EligibleCryptoSym(sig.sym) || (sig.side !== "short" && sig.side !== "long") || !pairOk(sig.sym, sig.side, sig.setupTag === "SQZ" ? "SQZ" : "Z2")) {
+      continue;
+    }
+    const sigTag = sig.setupTag === "SQZ" ? "SQZ" : "Z2";
+    const k = `${sig.sym}:${sigTag}:${sig.side}:${sig.confirmBarAt}`;
+    if (seenKeys.has(k)) {
+      dirty = true;
+      continue;
+    }
+    seenKeys.add(k);
+    const m = byKey.get(k);
+    if (!m) {
+      next.push(sig);
+      continue;
+    }
+    const dbSt = String(m.status || "");
+    const dbReason = String(m.exit_reason || "");
+    const dbMaxR = Number(m.max_r ?? 0);
+    const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
+    const wantStatus = (dbSt === "DRY_CLOSED"
+      ? (dbReason === "FULL_TP_HIT" || Number(m.realized_r || 0) > 0
+        ? "TP"
+        : (dbReason === "SL_HIT" || Number(m.realized_r ?? 0) < 0)
+          ? "SL"
+          : dbSudo ? "SUDO_TP" : "SL")
+      : sig.tradeStatus) as "RUNNING" | "TP" | "SUDO_TP" | "SL";
+    const nextFrBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : sig.frBps;
+    const nextRiskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : sig.riskUsd;
+    const nextCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : sig.estCostUsd;
+    const nextRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : sig.clusterRank;
+    const nextClusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : sig.clusterSize;
+    const nextCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof nextRank === "number" && nextRank > 3);
+    const nextE89 = Number(sig.ema233 || 0) > 0 ? Number(sig.ema233) : Number(regMap[sig.sym]?.ema233 || 0);
+    if (
+      wantStatus !== sig.tradeStatus ||
+      dbSudo !== Boolean(sig.sudoTpHit) ||
+      dbMaxR > Number(sig.maxR ?? 0) + 0.01 ||
+      nextRiskUsd !== sig.riskUsd ||
+      nextCapped !== Boolean(sig.clusterCapped) ||
+      nextFrBps !== sig.frBps ||
+      nextE89 !== Number(sig.ema233 || 0)
+    ) {
+      dirty = true;
+      next.push({
+        ...sig,
+        tradeStatus: wantStatus,
+        ema89: nextE89,
+        ema233: nextE89,
+        sudoTpHit: dbSudo || sig.sudoTpHit,
+        sudoTpAt: Number(m.sudo_tp_ts || sig.sudoTpAt || 0) || undefined,
+        maxR: Math.max(Number(sig.maxR ?? 0), dbMaxR),
+        maeR: Math.min(Number(sig.maeR ?? 0), Number(m.mae_r ?? 0)),
+        exitAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || sig.exitAt) : sig.exitAt,
+        exitPrice: dbSt === "DRY_CLOSED" ? (Number(m.exit_price || 0) || sig.exitPrice) : sig.exitPrice,
+        realizedR: dbSt === "DRY_CLOSED" ? (Number(m.realized_r ?? (wantStatus === "TP" ? TP_R_MULTIPLE : -1))) : sig.realizedR,
+        frBps: nextFrBps,
+        riskUsd: nextRiskUsd,
+        estCostUsd: nextCostUsd,
+        clusterRank: nextRank,
+        clusterSize: nextClusterSize,
+        clusterCapped: nextCapped,
+      });
+    } else {
+      next.push(sig);
+    }
+  }
   if (next.length !== cur.length) dirty = true;
   for (const [k, m] of byKey) {
     if (seenKeys.has(k)) continue;
@@ -1101,7 +1137,7 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
           ? "SL"
           : dbSudo ? "SUDO_TP" : "SL")
       : "RUNNING") as "RUNNING" | "TP" | "SUDO_TP" | "SL";
-    const sudoPx = Number((entry + (side === "long" ? 1 : -1) * 1.25 * riskDist).toFixed(8));
+    const sudoPx = Number((entry + (side === "long" ? 1 : -1) * Number(m.sudo_tp_r || 1.25) * riskDist).toFixed(8));
     const zScoreVal = Number(m.z_score || 0);
     const tierVal: "A" | "B" | "C" = zScoreVal >= 3 ? "A" : "B";
     const clusterRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : undefined;
@@ -1110,12 +1146,18 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const estCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : undefined;
     const frBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : undefined;
     const clusterCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof clusterRank === "number" && clusterRank > 3);
+    const rawTag = String(m.setup_tag || m.trail_rule || "Z2").toUpperCase();
+    const setupTag: "Z2" | "SQZ" = rawTag === "SQZ" ? "SQZ" : "Z2";
+    const slAtrMult = setupTag === "SQZ" ? SQZ_SL_ATR_MULT : SL_ATR_MULT;
     dirty = true;
     next.push({
-      id: `${sym}:${side}:${spikeAt}`,
+      id: setupTag === "SQZ" ? `${sym}:SQZ:${side}:${spikeAt}` : `${sym}:${side}:${spikeAt}`,
       sym,
       side,
       liqSide: side,
+      setupTag,
+      slAtrMult,
+      tpRMult: Number(m.expected_r || TP_R_MULTIPLE),
       spikeAt,
       spikeHigh: entry,
       spikeLow: entry,
@@ -1163,38 +1205,70 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
   }
   if (dirty) {
     next.sort((a, b) => Number(b.confirmedAt || 0) - Number(a.confirmedAt || 0));
-    const sliced = next.slice(0, 750);
+    const sliced = next.slice(0, 2000);
     useTerminalStore.setState({ tradeSpikeSignals: sliced });
     try { localStorage.setItem(TRADE_LOG_STORAGE_KEY, JSON.stringify(sliced)); } catch {}
   }
 }
 
-export async function syncZ2SignalsToBackend(signals: any[]) {
-  if (z2SyncInFlight || !Array.isArray(signals) || !signals.length) return;
+export function syncZ2SignalsToBackend() {
+  z2SyncPending = true;
+  if (z2SyncRetryTimer === undefined) void flushZ2Sync();
+}
+
+export function retryZ2Sync() {
+  clearTimeout(z2SyncRetryTimer);
+  z2SyncRetryTimer = undefined;
+  z2SyncFailures = 0;
+  return flushZ2Sync();
+}
+
+async function flushZ2Sync() {
+  if (z2SyncInFlight || !z2SyncPending) return;
+  z2SyncPending = false;
+  const { tradeSpikeSignals } = useTerminalStore.getState();
+  if (!tradeSpikeSignals.length) {
+    reportApiHealth(Z2_SYNC_ENDPOINT);
+    z2SyncFailures = 0;
+    return;
+  }
   z2SyncInFlight = true;
+  let synced = false;
   try {
     const csrfTok = document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
-    const resp = await fetchTerminal("/api/liq/z2-sync", {
+    const resp = await fetchTerminal(Z2_SYNC_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
-      body: JSON.stringify({ signals: signals.slice(0, 400) }),
+      body: JSON.stringify({ signals: tradeSpikeSignals.slice(0, 500) }),
     }, 25_000);
     const j = await resp.json();
-    if (j?.ok) {
-      useTerminalStore.setState({
-        dryPnlTick: {
-          ts: Date.now(),
-          marks: j.marks && typeof j.marks === "object" ? j.marks : {},
-          trades: Array.isArray(j.trades) ? j.trades : [],
-          summary: j.summary || null,
-          z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
-          z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
-        },
-      });
-      if (Array.isArray(j.z2_trades)) reconcileLocalSignalsWithBackendZ2(j.z2_trades);
+    useTerminalStore.setState({
+      dryPnlTick: {
+        ts: Date.now(),
+        marks: j.marks && typeof j.marks === "object" ? j.marks : {},
+        trades: Array.isArray(j.trades) ? j.trades : [],
+        summary: j.summary || null,
+        z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
+        z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
+      },
+    });
+    if (Array.isArray(j.z2_trades)) reconcileLocalSignalsWithBackendZ2(j.z2_trades);
+    z2SyncFailures = 0;
+    synced = true;
+  } catch (error) {
+    z2SyncPending = true;
+    if (error instanceof TypeError || (error instanceof Error && error.name === "AbortError")) {
+      const delay = Z2_SYNC_RETRY_DELAYS[z2SyncFailures++];
+      if (delay !== undefined) {
+        z2SyncRetryTimer = setTimeout(() => {
+          z2SyncRetryTimer = undefined;
+          void flushZ2Sync();
+        }, delay);
+      }
     }
-  } catch {} finally {
+  } finally {
     z2SyncInFlight = false;
+    if (synced && z2SyncPending) void flushZ2Sync();
   }
 }
 
@@ -1439,6 +1513,95 @@ export async function loadWhales() {
   }
 }
 
+export async function loadWhaleBookmap(force = false) {
+  const s = useTerminalStore.getState();
+  const reqSym = s.sym;
+  const tf = s.tf || "15m";
+  const win = s.win || "3d";
+  const minUsd = Math.max(10_000, Number(s.bookmapMinUsd || 250_000));
+  const market = s.bookmapMarket || "all";
+  const exchange = s.bookmapExchange || "all";
+  const bandPct = Number(s.bookmapBandPct ?? 2);
+  const reqKey = `${reqSym}:${tf}:${win}:${minUsd}:${market}:${exchange}:${bandPct}`;
+  if (!force && whaleBookmapReq?.key === reqKey) return;
+  whaleBookmapReq?.controller.abort();
+  const controller = new AbortController();
+  whaleBookmapReq = { key: reqKey, controller };
+  useTerminalStore.setState({ whaleBookmapLoading: true });
+  try {
+    await waitCompanionBridgeIfActive();
+    if (whaleBookmapReq?.controller !== controller) return;
+    const url =
+      `/api/liq/whale-bookmap?sym=${encodeURIComponent(reqSym)}` +
+      `&tf=${encodeURIComponent(tf)}` +
+      `&window=${encodeURIComponent(win)}` +
+      `&min_usd=${minUsd}` +
+      `&market=${encodeURIComponent(market)}` +
+      `&exchange=${encodeURIComponent(exchange)}` +
+      `&band_pct=${bandPct}`;
+    const resp = await fetchTerminal(url, { signal: controller.signal }, 18_000);
+    const j = await resp.json();
+    if (whaleBookmapReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
+    if (j?.ok) {
+      useTerminalStore.setState({ whaleBookmapData: j, whaleBookmapLoading: false });
+      _chartHooks?.onRedrawOverlay();
+    } else {
+      useTerminalStore.setState({ whaleBookmapLoading: false });
+    }
+  } catch (err: any) {
+    if (whaleBookmapReq?.controller === controller && err?.name !== "AbortError") {
+      useTerminalStore.setState({ whaleBookmapLoading: false });
+    }
+  } finally {
+    if (whaleBookmapReq?.controller === controller) {
+      whaleBookmapReq = null;
+      useTerminalStore.setState({ whaleBookmapLoading: false });
+    }
+  }
+}
+
+export async function loadLadders() {
+  const s = useTerminalStore.getState();
+  const reqSym = s.sym;
+  const gran = s.laddersGranularity || "fine";
+  const tf = s.tf || "30m";
+  const win = s.win || "24h";
+  const model = s.model || 1;
+  const mode = s.mode || "coin";
+  const reqKey = `${reqSym}:${gran}:${tf}:${win}:${model}:${mode}`;
+  if (laddersReq?.key === reqKey) return;
+  laddersReq?.controller.abort();
+  const controller = new AbortController();
+  laddersReq = { key: reqKey, controller };
+  useTerminalStore.setState({ laddersLoading: true });
+  try {
+    const url =
+      `/api/liq/ladders?sym=${encodeURIComponent(reqSym)}` +
+      `&granularity=${encodeURIComponent(gran)}` +
+      `&tf=${encodeURIComponent(tf)}` +
+      `&window=${encodeURIComponent(win)}` +
+      `&model=${model}` +
+      `&mode=${encodeURIComponent(mode)}`;
+    const resp = await fetchTerminal(url, { signal: controller.signal });
+    const j = (await resp.json()) as LaddersPayload;
+    if (laddersReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
+    if (j?.ok) {
+      useTerminalStore.setState({ laddersData: j, laddersLoading: false });
+    } else {
+      useTerminalStore.setState({ laddersLoading: false });
+    }
+  } catch (err: any) {
+    if (laddersReq?.controller === controller && err?.name !== "AbortError") {
+      useTerminalStore.setState({ laddersLoading: false });
+    }
+  } finally {
+    if (laddersReq?.controller === controller) {
+      laddersReq = null;
+      useTerminalStore.setState({ laddersLoading: false });
+    }
+  }
+}
+
 export async function loadGexLevels() {
   const s = useTerminalStore.getState();
   const reqSym = s.sym;
@@ -1660,6 +1823,7 @@ export function disconnectAllWs() {
   quantReq?.controller.abort(); quantReq = null;
   domReq?.controller.abort(); domReq = null;
   whalesReq?.controller.abort(); whalesReq = null;
+  laddersReq?.controller.abort(); laddersReq = null;
   gexReq?.controller.abort(); gexReq = null;
 }
 
@@ -1701,6 +1865,8 @@ export async function loadAll(fit = false) {
     () => loadIcebergs(),
     () => loadDeepTrades(),
     () => loadWhales(),
+    () => loadWhaleBookmap(),
+    () => loadLadders(),
     () => loadGexLevels(),
   ];
   if (!s.sweepRadar && !s.sweepRadarLoading) {
@@ -1743,6 +1909,23 @@ export async function runDryEngineAction(body: Record<string, any>, timeoutMs = 
   if (!resp.ok || !j.ok) throw new Error(j.error || "Dry-run action failed");
   ++engineRevision;
   useTerminalStore.setState({ liveEngine: j, engineLastReceivedAt: Date.now(), engineError: null });
+  _chartHooks?.onEngineOrPinChanged();
+  return j;
+}
+
+export async function toggleNarrativeAsset(sym: string, enabled: boolean) {
+  const csrfTok = document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
+  const resp = await fetchTerminal("/api/liq/narrative-toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
+    body: JSON.stringify({ sym, enabled }),
+  });
+  const j = await resp.json();
+  if (!resp.ok || !j.ok || !j.config) {
+    throw new Error(j?.error || `Could not toggle ${sym}`);
+  }
+  useTerminalStore.setState({ macroNarrativeConfig: j.config });
+  void loadDryTick();
   _chartHooks?.onEngineOrPinChanged();
   return j;
 }

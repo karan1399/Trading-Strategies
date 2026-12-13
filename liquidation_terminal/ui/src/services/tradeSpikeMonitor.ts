@@ -30,7 +30,7 @@ interface MarketScan {
   inFlight: boolean;
   watches: ReturnType<typeof scanLiquidationSpikeSignals>["watches"];
   kissWatches: (ActiveBosWatch & { sym: string })[];
-  regime?: { allowedSide: "short" | "long"; ema233: number; price: number; frBps?: number | null };
+  regime?: { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeEnabled?: boolean; narrativeReason?: string };
   trend?: { candles: PriceCandle[]; expiresAt: number };
   lastClosedAt?: number;
   lastWasFallback?: boolean;
@@ -42,6 +42,33 @@ interface ChartFeed<Candle> {
   trendCandles?: PriceCandle[];
   klineFallback?: boolean;
   klineVenue?: string;
+  narrativeOnly?: boolean;
+  narrative?: "SHORT" | "LONG" | "MIXED" | "NONE";
+  narrativeEnabled?: boolean;
+  narrativeTradeable?: boolean;
+  narrativeReason?: string;
+  allowSqz?: boolean;
+}
+
+const normNarrSym = (s: string) => String(s || "").trim().toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
+
+function filterSignalsByNarrative(
+  signals: readonly TradeSpikeSignal[],
+  cfg: ReturnType<typeof useTerminalStore.getState>["macroNarrativeConfig"],
+): TradeSpikeSignal[] {
+  if (!cfg) return [...signals];
+  const narrOnly = cfg.mode === "NARRATIVE_JSON_Z2_BOS_ONLY";
+  const allowSqz = Boolean(cfg.allow_sqz);
+  return signals.filter((sig) => {
+    const entry = cfg.assets?.[normNarrSym(sig.sym)];
+    if (entry?.enabled === false) return false;
+    if (!narrOnly) return true;
+    if (!entry) return false;
+    const nav = String(entry.narrative || "MIXED").toUpperCase();
+    if (nav !== "SHORT" && nav !== "LONG") return false;
+    if (!allowSqz && sig.setupTag === "SQZ") return false;
+    return sig.side === nav.toLowerCase();
+  });
 }
 
 let loadedLog = false;
@@ -50,7 +77,7 @@ function hydrateLog() {
   if (loadedLog) return;
   loadedLog = true;
   try {
-    localStorage.removeItem("liquidationSpikeTradeLog.v9");
+    localStorage.removeItem("liquidationSpikeTradeLog.v12");
     const saved = JSON.parse(localStorage.getItem(LOG_KEY) || "[]");
     if (!Array.isArray(saved)) return;
     const rows = saved.filter((item) => typeof item?.id === "string" && typeof item.sym === "string" &&
@@ -61,7 +88,8 @@ function hydrateLog() {
       Number.isFinite(item.confirmedAt) &&
       Number.isFinite(item.sl) && Number.isFinite(item.tp2r) &&
       Object.hasOwn(SPIKE_SOURCES, item.source));
-    useTerminalStore.setState({ tradeSpikeSignals: rows.slice(0, TRADE_LOG_LIMIT) });
+    const filtered = filterSignalsByNarrative(rows, useTerminalStore.getState().macroNarrativeConfig);
+    useTerminalStore.setState({ tradeSpikeSignals: filtered.slice(0, TRADE_LOG_LIMIT) });
   } catch {}
 }
 
@@ -77,7 +105,7 @@ async function fetchSpikeFeed(sym: string, signal: AbortSignal): Promise<ChartFe
 }
 
 function cacheTrend(market: MarketScan, rawTrend: readonly PriceCandle[], generatedAt: number, now: number) {
-  const candles = rawTrend.filter((bar) => bar.time + TREND_BAR_SECONDS <= generatedAt)
+  const candles = rawTrend.filter((bar) => bar.isClosed !== false && bar.time + TREND_BAR_SECONDS <= generatedAt)
     .map(({ time, open, high, low, close, qvol }) => ({ time, open, high, low, close, qvol }));
   const nextClose = (Math.floor(generatedAt / TREND_BAR_SECONDS) + 1) * TREND_BAR_SECONDS;
   const latestClose = (candles.at(-1)?.time ?? 0) + TREND_BAR_SECONDS;
@@ -100,8 +128,7 @@ function scheduleBackendZ2Sync(signals: TradeSpikeSignal[]) {
   if (z2SyncTimer) window.clearTimeout(z2SyncTimer);
   z2SyncTimer = window.setTimeout(() => {
     z2SyncTimer = 0;
-    const latest = useTerminalStore.getState().tradeSpikeSignals;
-    if (latest.length) void syncZ2SignalsToBackend(latest);
+    syncZ2SignalsToBackend();
   }, 1200);
 }
 
@@ -115,22 +142,26 @@ function updateLog(
   cutoff?: number,
 ) {
   const state = useTerminalStore.getState();
+  const cfg = state.macroNarrativeConfig;
+  const scopedSignals = filterSignalsByNarrative(signals, cfg);
+  const baseExisting = filterSignalsByNarrative(state.tradeSpikeSignals, cfg);
   const dismissed = readDismissedTradeSpikes();
   const existingAlertIds = new Set(state.tradeSpikeAlerts.map((a) => a.signal.id));
   const candleCtx = sym && candles?.length
     ? { sym, candles, cutoff: cutoff ?? now, reconcile: reconcileTradeAgainstCandles }
     : undefined;
-  const { log, fresh } = mergeTradeSpikeSignals(state.tradeSpikeSignals, signals, startedAt, now, dismissed, candleCtx);
-  if (log === state.tradeSpikeSignals) return;
+  const { log, fresh } = mergeTradeSpikeSignals(baseExisting, scopedSignals, startedAt, now, dismissed, candleCtx);
+  const finalLog = filterSignalsByNarrative(log, cfg);
+  if (finalLog.length === state.tradeSpikeSignals.length && finalLog.every((x, i) => x === state.tradeSpikeSignals[i])) return;
   const alerts = (allowAlert && state.replayBarIdx < 0 ? fresh : [])
     .filter((sig) => !existingAlertIds.has(sig.id));
   for (const sig of alerts) rememberDismissedTradeSpike(sig.id);
   useTerminalStore.setState({
-    tradeSpikeSignals: log,
+    tradeSpikeSignals: finalLog,
     tradeSpikeAlerts: [...alerts.reverse().map((signal) => ({ signal, seenAt: now })), ...state.tradeSpikeAlerts].slice(0, 3),
   });
-  try { localStorage.setItem(LOG_KEY, JSON.stringify(log)); } catch {}
-  scheduleBackendZ2Sync(log);
+  try { localStorage.setItem(LOG_KEY, JSON.stringify(finalLog)); } catch {}
+  scheduleBackendZ2Sync(finalLog);
   if (alerts.length && state.tradeSpikeSound) {
     playBosSignalChime("confirm", alerts[0].side === "long" ? "buy" : "sell", true);
   }
@@ -154,11 +185,11 @@ export function monitorTradeSpikes() {
     const coverage: TradeSpikeCoverage = { total: markets.size, ready: 0, pending: 0, delayed: 0, unavailable: 0 };
     const watches: MarketScan["watches"] = [];
     const kissWatches: (ActiveBosWatch & { sym: string })[] = [];
-    const regimeMap: Record<string, { allowedSide: "short" | "long"; ema233: number; price: number; frBps?: number | null }> = {};
+    const regimeMap: Record<string, { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeEnabled?: boolean; narrativeReason?: string }> = {};
     for (const [mktSym, market] of markets.entries()) {
       coverage[market.status]++;
       if (market.regime) regimeMap[mktSym] = market.regime;
-      if (market.status === "ready") {
+      if (market.status === "ready" || (market.status === "delayed" && market.watches.length > 0)) {
         watches.push(...market.watches);
         kissWatches.push(...market.kissWatches);
       }
@@ -210,11 +241,46 @@ export function monitorTradeSpikes() {
       if (lifecycle.signal.aborted) return;
       const checkedAt = Math.floor(Date.now() / 1000);
       market.lastCheckedAt = checkedAt;
+      const storeCfg = useTerminalStore.getState().macroNarrativeConfig;
+      const narrMode = Boolean(feed.narrativeOnly || storeCfg?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY");
+      const cfgEntry = storeCfg?.assets?.[normNarrSym(sym)];
+      const effNarr = (feed.narrative ?? cfgEntry?.narrative ?? (narrMode ? "NONE" : undefined)) as "SHORT" | "LONG" | "MIXED" | "NONE" | undefined;
+      const effEnabled = cfgEntry?.enabled !== undefined ? Boolean(cfgEntry.enabled) : (feed.narrativeEnabled !== undefined ? Boolean(feed.narrativeEnabled) : true);
+      const effAllowSqz = feed.allowSqz !== undefined ? Boolean(feed.allowSqz) : (storeCfg ? Boolean(storeCfg.allow_sqz) : true);
+      if (!effEnabled || (narrMode && effNarr !== "SHORT" && effNarr !== "LONG")) {
+        const expectedClose = Math.floor(checkedAt / SPIKE_BAR_SECONDS) * SPIKE_BAR_SECONDS;
+        market.status = "ready";
+        market.watches = [];
+        market.kissWatches = [];
+        market.failures = 0;
+        market.lastClosedAt = expectedClose;
+        market.regime = {
+          allowedSide: null,
+          ema233: 0,
+          price: Number(feed.candles.at(-1)?.close || 0),
+          narrative: effNarr,
+          narrativeEnabled: effEnabled,
+          narrativeReason: !effEnabled
+            ? "Paused: Liq BOS switch OFF"
+            : (feed.narrativeReason ?? cfgEntry?.reason ?? "Filtered: MIXED / not in narrative JSON"),
+        };
+        market.dueAt = checkedAt + 120;
+        updateLog([], startedAt, checkedAt, false, sym, feed.candles, Math.min(feed.generatedAt, checkedAt));
+        return;
+      }
       const liqSpec = resolveLiqZConfig(useTerminalStore.getState().liqZMode);
-      const result = scanLiquidationSpikeSignals(sym, feed.candles, trend, Math.min(feed.generatedAt, checkedAt), liqSpec);
+      const result = scanLiquidationSpikeSignals(
+        sym,
+        feed.candles,
+        trend,
+        Math.min(feed.generatedAt, checkedAt),
+        liqSpec,
+        undefined,
+        narrMode ? { narrativeBias: effNarr, allowSqz: effAllowSqz } : undefined,
+      );
       const expectedClose = Math.floor(checkedAt / SPIKE_BAR_SECONDS) * SPIKE_BAR_SECONDS;
       const delay = result.lastClosedAt == null ? Infinity : expectedClose - result.lastClosedAt;
-      const hasMatureHistory = trend.length >= TREND_EMA_PERIOD && result.eligibleBars > 0;
+      const hasMatureHistory = narrMode ? result.eligibleBars > 0 : (trend.length >= TREND_EMA_PERIOD && result.eligibleBars > 0);
       const ready = hasMatureHistory && result.trendReady && delay === 0;
       const keepPrimaryWatches = Boolean(
         feed.klineFallback &&
@@ -222,11 +288,18 @@ export function monitorTradeSpikes() {
         market.status === "ready" &&
         market.lastClosedAt === result.lastClosedAt,
       );
+      const keepDelayedWatches = hasMatureHistory && result.trendReady && delay > 0 && delay <= 2 * SPIKE_BAR_SECONDS;
       if (!keepPrimaryWatches) {
         market.status = ready ? "ready" : hasMatureHistory ? "delayed" : "unavailable";
-        market.watches = ready ? result.watches : [];
-        market.regime = result.allowedSide && result.latestEma233 > 0
-          ? { allowedSide: result.allowedSide, ema233: result.latestEma233, price: result.latestPrice, frBps: result.latestFrBps }
+        market.watches = (ready || keepDelayedWatches) ? result.watches : [];
+        market.regime = result.allowedSide
+          ? {
+              allowedSide: result.allowedSide,
+              ema233: result.latestEma233,
+              price: result.latestPrice,
+              frBps: result.latestFrBps,
+              ...(narrMode ? { narrative: effNarr, narrativeEnabled: effEnabled, narrativeReason: feed.narrativeReason ?? cfgEntry?.reason } : { narrativeEnabled: effEnabled }),
+            }
           : undefined;
         market.lastClosedAt = result.lastClosedAt ?? undefined;
         market.lastWasFallback = Boolean(feed.klineFallback);
@@ -234,13 +307,14 @@ export function monitorTradeSpikes() {
       market.kissWatches = [];
       market.failures = 0;
       const nearClose = checkedAt - expectedClose < 120;
+      const hasWatch = market.watches.length > 0;
       market.dueAt = feed.klineFallback
         ? checkedAt + 20
         : !hasMatureHistory
           ? checkedAt + 1800
           : !ready && nearClose && delay <= SPIKE_BAR_SECONDS
-            ? checkedAt + 30
-            : nextTradeSpikePoll(checkedAt, market.position);
+            ? checkedAt + (hasWatch ? 15 : 30)
+            : nextTradeSpikePoll(checkedAt, market.position, hasWatch);
       if (!keepPrimaryWatches) {
         updateLog(result.signals, startedAt, checkedAt, ready, sym, feed.candles, Math.min(feed.generatedAt, checkedAt));
       }
@@ -265,8 +339,21 @@ export function monitorTradeSpikes() {
     const st = useTerminalStore.getState();
     // Yield browser HTTP/1.1 sockets while primary chart + panel waves are syncing.
     if (st.syncing) return;
+    const cfg = st.macroNarrativeConfig;
+    const cfgOnly = Boolean(cfg?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY" && cfg.assets && Object.keys(cfg.assets).length > 0);
     const active = st.sym;
-    if (!markets.has(active) && (Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(active) : isZ2EligibleCryptoSym(active))) {
+    if (cfgOnly) {
+      const cfgSyms = new Set(Object.keys(cfg!.assets));
+      if (!cfgSyms.has(normNarrSym(active))) {
+        // Keep active chart symbol's regime status updated even if excluded
+      }
+      for (const k of [...markets.keys()]) {
+        if (!cfgSyms.has(normNarrSym(k)) && k !== active) markets.delete(k);
+      }
+      for (const cs of cfgSyms) {
+        if (!markets.has(cs)) addMarket(cs);
+      }
+    } else if (!markets.has(active) && (Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(active) : isZ2EligibleCryptoSym(active))) {
       addMarket(active);
       publish();
     }
@@ -277,7 +364,7 @@ export function monitorTradeSpikes() {
       return;
     }
     const candidate = [...markets].filter(([, market]) => !market.inFlight && market.dueAt <= now)
-      .sort(([, a], [, b]) => a.dueAt - b.dueAt || a.position - b.position)[0];
+      .sort(([, a], [, b]) => (b.watches.length > 0 ? 1 : 0) - (a.watches.length > 0 ? 1 : 0) || a.dueAt - b.dueAt || a.position - b.position)[0];
     if (candidate) void poll(...candidate, now);
     if (inFlight < MAX_IN_FLIGHT) {
       const hasPending = [...markets.values()].some((m) => !m.inFlight && m.dueAt <= now && m.status === "pending");
@@ -285,6 +372,30 @@ export function monitorTradeSpikes() {
     }
   };
   const unsubSym = useTerminalStore.subscribe((st, prev) => {
+    if (st.macroNarrativeConfig !== prev.macroNarrativeConfig && st.macroNarrativeConfig) {
+      const nextCfg = st.macroNarrativeConfig;
+      const nextLog = filterSignalsByNarrative(st.tradeSpikeSignals, nextCfg);
+      if (nextLog.length !== st.tradeSpikeSignals.length) {
+        useTerminalStore.setState({ tradeSpikeSignals: nextLog });
+        try { localStorage.setItem(LOG_KEY, JSON.stringify(nextLog)); } catch {}
+      }
+      for (const [k, m] of markets.entries()) {
+        const entry = nextCfg.assets?.[normNarrSym(k)];
+        const nav = entry?.narrative;
+        const isOff = entry?.enabled === false || (nextCfg.mode === "NARRATIVE_JSON_Z2_BOS_ONLY" && nav !== "SHORT" && nav !== "LONG");
+        if (isOff) {
+          m.watches = [];
+          m.kissWatches = [];
+          if (m.regime) {
+            m.regime = { ...m.regime, allowedSide: null, narrativeEnabled: entry?.enabled !== false };
+          }
+        }
+        m.dueAt = 0;
+      }
+      publish();
+      pump();
+      return;
+    }
     if (st.liqZMode !== prev.liqZMode) {
       for (const m of markets.values()) {
         m.dueAt = 0;
@@ -308,6 +419,31 @@ export function monitorTradeSpikes() {
       }
     }
   });
+  const syncNarrativeConfig = async () => {
+    try {
+      const resp = await fetchTerminal("/api/liq/narrative-config", { signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(10_000)]) });
+      if (!resp.ok) return;
+      const jsonCfg = await resp.json();
+      if (!jsonCfg || typeof jsonCfg !== "object" || !jsonCfg.ok) return;
+      const prevCfg = useTerminalStore.getState().macroNarrativeConfig;
+      const changed = prevCfg?.updated_at_utc !== jsonCfg.updated_at_utc || JSON.stringify(prevCfg?.assets) !== JSON.stringify(jsonCfg.assets);
+      const nextLog = filterSignalsByNarrative(useTerminalStore.getState().tradeSpikeSignals, jsonCfg);
+      useTerminalStore.setState({ macroNarrativeConfig: jsonCfg, tradeSpikeSignals: nextLog });
+      try { localStorage.setItem(LOG_KEY, JSON.stringify(nextLog)); } catch {}
+      if (changed) {
+        for (const [k, m] of markets.entries()) {
+          const entry = jsonCfg.assets?.[normNarrSym(k)];
+          const nav = entry?.narrative;
+          if (entry?.enabled === false || (nav !== "SHORT" && nav !== "LONG")) m.watches = [];
+          m.dueAt = 0;
+        }
+        publish();
+        pump();
+      }
+    } catch {}
+  };
+  void syncNarrativeConfig();
+  const narrTimer = window.setInterval(() => void syncNarrativeConfig(), 60_000);
   publish();
   pump();
   const existingLog = useTerminalStore.getState().tradeSpikeSignals;
@@ -322,6 +458,7 @@ export function monitorTradeSpikes() {
     lifecycle.abort();
     unsubSym();
     window.clearInterval(timer);
+    window.clearInterval(narrTimer);
     document.removeEventListener("visibilitychange", pump);
     window.removeEventListener("pointerdown", unlockSound);
   };

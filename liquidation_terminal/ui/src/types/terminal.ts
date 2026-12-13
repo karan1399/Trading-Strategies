@@ -476,6 +476,148 @@ export interface WhalesPayload {
   generatedAt: number;
 }
 
+export interface BookmapWallRow {
+  id: string;
+  exchange: string;
+  marketType: "Perp" | "Spot" | string;
+  side: "bid" | "ask";
+  price: number;
+  distPct: number;
+  initialUsd: number;
+  remainingUsd: number;
+  filledUsd: number;
+  usd: number;
+  fillCount: number;
+  startAt: number;
+  updatedAt: number;
+  endAt: number | null;
+  ageSec: number;
+  status: "Open" | "Partially filled" | "Filled" | "Cancelled" | string;
+  isOpen: boolean;
+}
+
+export interface BookmapLargeTradeRow {
+  id: string;
+  ts: number;
+  price: number;
+  usd: number;
+  side: "buy" | "sell";
+  exchange: string;
+}
+
+export interface BookmapExchangeSummary {
+  exchange: string;
+  marketType: string;
+  bidUsd: number;
+  askUsd: number;
+  netUsd: number;
+  count: number;
+}
+
+export interface WhaleBookmapPayload {
+  ok: boolean;
+  sym: string;
+  tf: string;
+  window: string;
+  minUsd: number;
+  market: "all" | "futures" | "spot" | string;
+  exchange: string;
+  bandPct: number;
+  supported: boolean;
+  reason?: string;
+  lastPrice: number;
+  supportedExchanges: string[];
+  imbalance: {
+    bidUsd: number;
+    askUsd: number;
+    totalBidUsd: number;
+    totalAskUsd: number;
+    bidPct: number;
+    askPct: number;
+    bandPct: number;
+  };
+  nearestAsk: BookmapWallRow | null;
+  nearestBid: BookmapWallRow | null;
+  largestWall: BookmapWallRow | null;
+  openCount: number;
+  historyCount: number;
+  placed1h: number;
+  cancelled1h: number;
+  wallStructure: string;
+  byExchange: BookmapExchangeSummary[];
+  openWalls: BookmapWallRow[];
+  historyWalls: BookmapWallRow[];
+  bookmapBands: BookmapWallRow[];
+  largeTrades: BookmapLargeTradeRow[];
+  generatedAt: number;
+}
+
+export type LadderGranularity = "fine" | "medium" | "coarse";
+
+export interface LadderLevelRow {
+  price: number;
+  minPrice: number;
+  maxPrice: number;
+  distPct: number;
+  belowUsd: number;
+  aboveUsd: number;
+  cumBelowUsd: number;
+  cumAboveUsd: number;
+  belowCount: number;
+  aboveCount: number;
+  sources: string[];
+}
+
+export interface LadderBookSeries {
+  levels: LadderLevelRow[];
+  belowBars: number[];
+  aboveBars: number[];
+  cumBelow: number[];
+  cumAbove: number[];
+  currentIndex: number;
+  maxBarValue: number;
+  maxCumulativeValue: number;
+  stepSize: number;
+  totalBelowUsd: number;
+  totalAboveUsd: number;
+}
+
+export interface StopLiqDominoPair {
+  direction: "above" | "below";
+  kind: "BULLISH_SQUEEZE_DOMINO" | "BEARISH_FLUSH_DOMINO" | string;
+  ignitionStopPx: number;
+  ignitionStopUsd: number;
+  stopDistPct: number;
+  liqWallPx: number;
+  liqWallUsd: number;
+  liqDistPct: number;
+  gapPct: number;
+  combinedUsd: number;
+  score: number;
+  sources: string[];
+}
+
+export interface LaddersPayload {
+  ok: boolean;
+  available: boolean;
+  sym: string;
+  mark: number;
+  granularity: LadderGranularity;
+  maxLeverage?: number;
+  liquidations: LadderBookSeries;
+  stops: LadderBookSeries;
+  dominoes: {
+    above: StopLiqDominoPair[];
+    below: StopLiqDominoPair[];
+    all: StopLiqDominoPair[];
+  };
+  hlWhaleStops?: { wallet: string; side: string; price: number; usd: number; orderType: string }[];
+  hlWhaleLiqs?: { wallet: string; side: string; liqPx: number; usd: number; leverage?: number | null }[];
+  coverageNote?: string;
+  generatedAt: number;
+  reason?: string;
+}
+
 export interface DomLevelRow {
   price: number;
   side: "buy" | "sell";

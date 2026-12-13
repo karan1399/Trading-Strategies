@@ -15,6 +15,7 @@ import {
   IcebergOrderEvent,
   isFxSym,
   LadderPreview,
+  LaddersPayload,
   LiqTapeEvent,
   normalizeSym,
   QuantTelemetryPayload,
@@ -23,6 +24,7 @@ import {
   SweepRadarPayload,
   SweepTimingPayload,
   WhalesPayload,
+  WhaleBookmapPayload,
 } from "../types/terminal";
 import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
 import { resolveLayoutDefault, sanitizeLayoutSnapshot } from "../utils/layoutSanitizer";
@@ -49,7 +51,7 @@ export interface LayoutSnapshot {
   heatPalette: "deepcharts" | "neon" | "classic";
   chartTheme: "obsidian" | "legend" | "emerald";
   chartLabels: "compact" | "detailed";
-  chartType: "candles" | "footprint" | "fp_liq";
+  chartType: "candles" | "footprint" | "fp_liq" | "bookmap";
   fpClusterMode: FpClusterMode;
   fpTickMult: FpTickMult;
   fpShowVa: boolean;
@@ -123,6 +125,30 @@ export interface LadderViewState {
   rows: LadderViewRow[];
 }
 
+export interface MacroNarrativeAssetEntry {
+  narrative: "SHORT" | "LONG" | "MIXED";
+  group?: string;
+  enabled?: boolean;
+  tradeable?: boolean;
+  reason?: string;
+  next_catalyst?: string;
+  updated_at_utc?: string;
+  toggle_updated_at_utc?: string;
+}
+
+export interface MacroNarrativeConfig {
+  ok: boolean;
+  mode: string;
+  skip_mixed?: boolean;
+  allow_sqz?: boolean;
+  updated_at_utc?: string;
+  last_check_utc?: string;
+  regime_summary?: string;
+  latest_ff_headlines?: string[];
+  disabled_assets?: string[];
+  assets: Record<string, MacroNarrativeAssetEntry>;
+}
+
 export interface TerminalState {
   sym: string;
   tf: string;
@@ -134,7 +160,7 @@ export interface TerminalState {
   heatPalette: "deepcharts" | "neon" | "classic";
   chartTheme: "obsidian" | "legend" | "emerald";
   chartLabels: "compact" | "detailed";
-  chartType: "candles" | "footprint" | "fp_liq";
+  chartType: "candles" | "footprint" | "fp_liq" | "bookmap";
   fpClusterMode: FpClusterMode;
   fpTickMult: FpTickMult;
   fpImbRatio: number;
@@ -155,12 +181,13 @@ export interface TerminalState {
   showFpDrawer: boolean;
   zenMode: boolean;
 
-  sideTab: "liq" | "ice" | "dom" | "whales" | "sweep" | "trade" | "risk" | "institutions";
+  sideTab: "liq" | "ice" | "dom" | "whales" | "stops" | "sweep" | "trade" | "risk" | "institutions";
   liveKissWatches: (ActiveBosWatch & { sym: string })[];
   liveKissSignals: (FpSignal & { sym: string })[];
   tradeSpikeSignals: TradeSpikeSignal[];
   tradeSpikeWatches: LiquidationSpike[];
-  tradeSpikeRegime: Record<string, { allowedSide: "short" | "long"; ema233: number; price: number }>;
+  tradeSpikeRegime: Record<string, { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeReason?: string }>;
+  macroNarrativeConfig: MacroNarrativeConfig | null;
   tradeSpikeCoverage: TradeSpikeCoverage;
   tradeSpikeAlerts: { signal: TradeSpikeSignal; seenAt: number }[];
   dismissTradeSpikeAlert: (id: string) => void;
@@ -250,7 +277,7 @@ export interface TerminalState {
   // Unified Global Threshold & Link Filter
   globalMinUsd: number;
   linkThresholds: boolean;
-  setUnifiedThreshold: (usd: number, sourceKey?: "global" | "liq" | "ice" | "whale" | "deep") => void;
+  setUnifiedThreshold: (usd: number, sourceKey?: "global" | "liq" | "ice" | "whale" | "bookmap" | "deep") => void;
 
   // Liquidations slice
   liqTapeRows: LiqTapeEvent[];
@@ -277,14 +304,32 @@ export interface TerminalState {
   iceSeeded: boolean;
   bigIceBanner: { text: string; isBuy: boolean } | null;
 
-  // Live Hyperliquid / Hyperdash Whales slice
+  // Live Hyperliquid / Hyperdash + CoinGlass Multi-Venue Whale Orderbook & Bookmap slices
   whalesData: WhalesPayload | null;
   whalesLoading: boolean;
   whalesScope: "sym" | "all";
   whalesFilter: "all" | "named" | "dir" | "smart";
-  whalesView: "orders" | "wallets";
+  whalesView: "cg_book" | "cg_history" | "orders" | "wallets";
   whalesMinUsd: number;
   customWhaleRaw: string;
+
+  whaleBookmapData: WhaleBookmapPayload | null;
+  whaleBookmapLoading: boolean;
+  bookmapMinUsd: number;
+  bookmapMarket: "all" | "futures" | "spot";
+  bookmapExchange: string;
+  bookmapBandPct: number;
+  bookmapShowBids: boolean;
+  bookmapShowAsks: boolean;
+  bookmapShowTrades: boolean;
+  bookmapShowCancelled: boolean;
+  selectedBookmapWallId: string | null;
+
+  // Hyperdash-style Liquidations & Stops Ladder slice
+  laddersData: LaddersPayload | null;
+  laddersLoading: boolean;
+  laddersView: "stops" | "liquidations";
+  laddersGranularity: "fine" | "medium" | "coarse";
 
   // Actions
   setSym: (sym: string) => void;
@@ -297,7 +342,7 @@ export interface TerminalState {
   setHeatPalette: (p: "deepcharts" | "neon" | "classic") => void;
   setChartTheme: (t: "obsidian" | "legend" | "emerald") => void;
   setChartLabels: (labels: TerminalState["chartLabels"]) => void;
-  setChartType: (ct: "candles" | "footprint" | "fp_liq") => void;
+  setChartType: (ct: "candles" | "footprint" | "fp_liq" | "bookmap") => void;
   setFpClusterMode: (m: FpClusterMode) => void;
   setFpTickMult: (mult: FpTickMult) => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
@@ -381,6 +426,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   tradeSpikeSignals: [],
   tradeSpikeWatches: [],
   tradeSpikeRegime: {},
+  macroNarrativeConfig: null,
   tradeSpikeCoverage: { total: 0, ready: 0, pending: 0, delayed: 0, unavailable: 0 },
   tradeSpikeAlerts: [],
   dismissTradeSpikeAlert: (id) => {
@@ -493,11 +539,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       const nextBigLiq = link || sourceKey === "liq" ? Math.max(0, clean) : s.bigLiqThreshUsd;
       const nextIce = link || sourceKey === "ice" ? Math.max(5000, clean) : s.iceThreshUsd;
       const nextWhales = link || sourceKey === "whale" ? Math.max(1000, clean) : s.whalesMinUsd;
+      const nextBookmap = link || sourceKey === "bookmap" ? Math.max(10000, clean) : s.bookmapMinUsd;
       const nextDeep = link || sourceKey === "deep" ? Math.max(5000, clean) : s.deepTradesMinUsd;
       if (link) lsSet("globalMinUsd", String(clean));
       lsSet("bigLiqThreshUsd", String(nextBigLiq));
       lsSet("iceThreshUsd", String(nextIce));
       lsSet("whalesMinUsd", String(nextWhales));
+      lsSet("bookmapMinUsd", String(nextBookmap));
       lsSet("deepTradesMinUsd", String(nextDeep));
       // Purge any stale banner/prints/rows below the newly raised threshold immediately!
       const prunedLiqs = nextBigLiq > 0 ? s.liqTapeRows.filter((r) => r.usd >= nextBigLiq) : s.liqTapeRows;
@@ -507,6 +555,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         bigLiqThreshUsd: nextBigLiq,
         iceThreshUsd: nextIce,
         whalesMinUsd: nextWhales,
+        bookmapMinUsd: nextBookmap,
         deepTradesMinUsd: nextDeep,
         liqTapeRows: prunedLiqs,
         deepTrades: prunedDeep,
@@ -544,9 +593,26 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   whalesLoading: false,
   whalesScope: "sym",
   whalesFilter: "all",
-  whalesView: "orders",
+  whalesView: "cg_book",
   whalesMinUsd: Number(lsGet("whalesMinUsd", "25000")),
   customWhaleRaw: lsGet("customWhaleRaw", ""),
+
+  whaleBookmapData: null,
+  whaleBookmapLoading: false,
+  bookmapMinUsd: Number(lsGet("bookmapMinUsd", "500000")),
+  bookmapMarket: "all",
+  bookmapExchange: "all",
+  bookmapBandPct: 2,
+  bookmapShowBids: true,
+  bookmapShowAsks: true,
+  bookmapShowTrades: true,
+  bookmapShowCancelled: true,
+  selectedBookmapWallId: null,
+
+  laddersData: null,
+  laddersLoading: false,
+  laddersView: (lsGet("laddersView", "stops") === "liquidations" ? "liquidations" : "stops"),
+  laddersGranularity: (["fine", "medium", "coarse"].includes(lsGet("laddersGranularity", "fine")) ? lsGet("laddersGranularity", "fine") as "fine" | "medium" | "coarse" : "fine"),
 
   setSym: (sym) => {
     const clean = normalizeSym(sym);
@@ -587,6 +653,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       deepTradesSeeded: false,
       bigDeepBanner: null,
       whalesData: null,
+      whaleBookmapData: null,
+      selectedBookmapWallId: null,
+      laddersData: null,
       liveDelta: 0,
       liveMinDelta: 0,
       liveMaxDelta: 0,
@@ -634,6 +703,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setFilterState: (patch) => {
     if (patch.liqZMode) lsSet("liqZMode", patch.liqZMode);
     if (patch.chartTheme) lsSet("chartTheme", patch.chartTheme);
+    if (patch.laddersView) lsSet("laddersView", patch.laddersView);
+    if (patch.laddersGranularity) lsSet("laddersGranularity", patch.laddersGranularity);
     set(patch);
   },
   saveLayout: () => {

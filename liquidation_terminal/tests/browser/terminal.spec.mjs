@@ -160,13 +160,13 @@ test('order-flow views and tape filters are usable; unavailable APIs remain expl
   await page.locator('#liqThreshSel').selectOption('500000');
   await expect(page.locator('#liveLiqList')).toContainText('No matching liquidations');
   await page.locator('#tradeSignalsBtn').click();
-  await expect(page.getByRole('region', { name: 'Scrollable signals and watches' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Scrollable Wait and Confirmed 30m Z>2 setups' })).toBeVisible();
   const sound = page.getByRole('switch', { name: 'Trade signal sound' });
   const old = await sound.getAttribute('aria-checked');
   await sound.click();
   await expect(sound).toHaveAttribute('aria-checked', old === 'true' ? 'false' : 'true');
-  await page.getByRole('button', { name: 'Strategy rules' }).click();
-  await expect(page.locator('.trade-signals-panel')).toContainText('1H EMA 89 & 1H EMA 233');
+  await page.getByRole('button', { name: 'Setup rules' }).click();
+  await expect(page.locator('.trade-signals-panel')).toContainText(/JSON NARRATIVE ONLY|4H E233 L\+S/);
 });
 
 test('each analytics drawer opens, including explicit quant-unavailable state', async ({ page }) => {
@@ -203,12 +203,53 @@ test('HTML gateway failure is actionable and Retry chart recovers to real render
   await expect(page.locator('.chart-empty')).toHaveCount(0);
   await page.mouse.move(0, 0);
   await expect(page.locator('.chart-readout')).toContainText('Close');
-  await page.locator('.api-health-banner > summary').click();
-  await expect(page.locator('.api-health-banner')).not.toContainText('/api/liq/chart:');
+  await expect.poll(async () => (await page.locator('.api-health-banner').allTextContents()).join('')).not.toContain('/api/liq/chart:');
+});
+
+test('an interrupted Z2 sync retries and the API health button can replay it', async ({ page }) => {
+  await page.route('**/api/liq/narrative-config', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: false, mode: 'LEGACY_EMA', assets: {} }),
+    });
+  });
+  await page.addInitScript(() => {
+    if (location.hostname !== '127.0.0.1') return;
+    const barAt = Math.floor(Date.now() / 1800_000) * 1800 - 3600;
+    localStorage.setItem('liquidationSpikeTradeLog.v13', JSON.stringify([{
+      id: 'test-z2-retry', sym: 'BTC', side: 'long', setupTag: 'Z2', source: 'synth_of',
+      spikeAt: barAt - 1800, spikeLow: 39900, spikeHigh: 40100, confirmBarAt: barAt,
+      confirmedAt: barAt + 1800, confirmClose: 40100, sl: 39900, tp2r: 40600,
+      atr: 100, tradeStatus: 'RUNNING', zScore: 2.8, liquidationUsd: 100000,
+    }]));
+  });
+  let recovered = false;
+  const calls = [];
+  await page.route('**/api/liq/z2-sync', async route => {
+    calls.push(route.request().postDataJSON());
+    if (!recovered) {
+      await route.abort('failed');
+      return;
+    }
+    await route.fulfill({ json: { ok: true, z2_trades: [] } });
+  });
+  await page.goto('/');
+  const banner = page.locator('.api-health-banner');
+  await expect(banner).toContainText('/api/liq/z2-sync');
+  await expect.poll(() => calls.length).toBeGreaterThanOrEqual(2);
+  const beforeRetry = calls.length;
+  recovered = true;
+  await banner.locator('summary').click();
+  await banner.getByRole('button', { name: 'Retry data APIs' }).click();
+  await expect.poll(() => calls.length, { timeout: 4_000 }).toBeGreaterThan(beforeRetry);
+  expect(calls.at(-1).signals.some(signal => signal.id === 'test-z2-retry')).toBe(true);
+  await expect.poll(async () => (await banner.allTextContents()).join('')).not.toContain('/api/liq/z2-sync');
 });
 
 test('mobile chart, settings, order-flow navigation and error diagnostics fit viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/api/liq/quant?**', route => route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'TEST: mobile diagnostics banner' }) }));
   await openChart(page);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByRole('button', { name: 'Order flow', exact: true }).click();

@@ -124,14 +124,14 @@ def test_archive_legacy_non_z2_dry_trades_keeps_live_and_z2_untouched(tmp_path: 
             opened_ts=now - 1800,
         )
 
-        # 30M_LIQ_Z2_SH DRY trade must remain DRY_OPEN
+        # 30M_DUAL_Z2_SQZ DRY trade must remain DRY_OPEN while legacy 30M_LIQ_Z2_SH gets archived cleanly
         store.sync_z2_trades([_seed_z2_signal(sym="ETH", confirm_bar_at=now - 3600)], now_ts=now)
 
         archived = store.archive_legacy_non_z2_dry_trades(now_ts=now)
         assert archived == 3
-        assert store.get_kv("dry_profile") == "Z2_SH_CRYPTO_4HE89"
+        assert store.get_kv("dry_profile") == "DUAL_Z2_SQZ_V2"
         assert store.get_kv("z2_sh_migrated_v1") is True
-        assert store.get_kv("active_z2_setup") == "30M_LIQ_Z2_SH"
+        assert store.get_kv("active_z2_setup") == "30M_DUAL_Z2_SQZ"
         # Idempotent second run returns 0
         assert store.archive_legacy_non_z2_dry_trades(now_ts=now + 60) == 0
 
@@ -144,7 +144,7 @@ def test_archive_legacy_non_z2_dry_trades_keeps_live_and_z2_untouched(tmp_path: 
         assert "PILLAR_CASCADE_MOM" not in db_statuses
         assert "WT_LIQ_1H_CONT" not in db_statuses
         assert "30M_LIQ_Z2_4H_E89" not in db_statuses
-        assert db_statuses.get("30M_LIQ_Z2_SH") == "DRY_OPEN"
+        assert db_statuses.get("30M_DUAL_Z2_SQZ") == "DRY_OPEN"
 
         pnl = store.get_dry_pnl_summary()
         assert pnl["dry_closed_pnl_usd"] == 0.0
@@ -423,9 +423,10 @@ def test_z2_notional_10bps_cost_and_sudo_exit_reason_heal(tmp_path: Path) -> Non
 def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch) -> None:
     assert len(z2_mod.ALL_Z2_SYMBOLS) == 112
     assert len(z2_mod.DEFAULT_Z2_CRYPTO_SYMS) == 112
-    assert z2_mod.Z2_SETUP_TYPE == "30M_LIQ_Z2_SH"
+    assert z2_mod.Z2_SETUP_TYPE == "30M_DUAL_Z2_SQZ"
     assert z2_mod.Z2_SHORT_ONLY is False
-    assert z2_mod.Z2_ALLOWLIST_ENABLED is True
+    assert z2_mod.Z2_ALLOWLIST_ENABLED is False
+    assert z2_mod.Z2_TREND_EMA_PERIOD == 233
     assert len(z2_mod.Z2_ALLOWLIST_SYMBOLS) == 36
     assert len(z2_mod.Z2_ALLOWLIST_PAIRS) == 36
     assert z2_mod.is_z2_allowlisted("AVAX", "short") is True
@@ -434,8 +435,14 @@ def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch)
     assert z2_mod.is_z2_allowlisted("ZEC", "long") is True
     assert z2_mod.is_z2_allowlisted("USDJPY", "long") is False
     assert z2_mod.is_z2_allowlisted("INJ", "short") is False
-    assert z2_mod.Z2_SL_ATR_MULT == 1.25
-    assert z2_mod.Z2_TP_R == 3.0
+    assert z2_mod.Z2_PRIMARY_WIN == 288
+    assert z2_mod.Z2_SL_ATR_MULT == 2.25
+    assert z2_mod.Z2_TP_R == 3.5
+    assert z2_mod.Z2_SHORT_MIN_Z == 2.0
+    assert z2_mod.Z2_LONG_MIN_Z == 3.0
+    assert z2_mod.Z2_CONFIRMATION_BARS == 12
+    assert z2_mod.SQZ_SL_ATR_MULT == 1.75
+    assert z2_mod.SQZ_TP_R == 2.5
     assert z2_mod.Z2_USE_FUNDING_GATE is False
     assert z2_mod.Z2_MIN_FUNDING_RATE is None
     assert "PAXG" in z2_mod.ALL_Z2_SYMBOLS
@@ -452,7 +459,7 @@ def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch)
     store = LiveTradeStore(tmp_path / "tracker.db")
     try:
         tr = z2_mod.LiqZ2DryTracker(store)
-        assert tr.symbols == list(z2_mod.Z2_ALLOWLIST_SYMBOLS)
+        assert tr.symbols == list(z2_mod.ALL_Z2_SYMBOLS)
 
         # Verify sync_z2_trades(allowed_pairs) & archive_disallowed_z2_trades enforce the curated 36-pair allowlist
         t_bar = 1_760_000_000 - (1_760_000_000 % 1800)
@@ -480,15 +487,15 @@ def test_z2_all_asset_universe_and_tracker_defaults(tmp_path: Path, monkeypatch)
 def _build_f3_feed_fixture(
     *,
     is_bear: bool = True,
-    n_4h: int = 110,
+    n_4h: int = 260,
     n_30m: int = 120,
     seam_split: int | None = None,
 ) -> tuple[int, list[dict], list[dict]]:
     t0_4h = 1_760_000_000 - (1_760_000_000 % 14400)
     trend_candles = []
     for k in range(n_4h):
-        # Strictly bearish or bullish monotonic 4H EMA89 setup
-        px = (2000.0 - k * 2.5) if is_bear else (2000.0 + k * 2.5)
+        # Strictly bearish or bullish monotonic 4H EMA233 setup within realistic 5-6 ATR proximity
+        px = (2000.0 - k * 0.15) if is_bear else (2000.0 + k * 0.15)
         trend_candles.append({"time": t0_4h + k * 14400, "open": px + 1.0, "high": px + 2.0, "low": px - 2.0, "close": px, "qvol": 1e7})
 
     last_4h_close = float(trend_candles[-1]["close"])
@@ -497,7 +504,7 @@ def _build_f3_feed_fixture(
     candles_30m = []
     for i in range(n_30m):
         ts = t_start_30m + i * 1800
-        base_px = (last_4h_close - 15.0) if is_bear else (last_4h_close + 15.0)
+        base_px = (last_4h_close - 5.0) if is_bear else (last_4h_close + 5.0)
         src = "synth_mv" if (seam_split is not None and i < seam_split) else "synth_wt"
         # Alternate slightly non-zero liq values so recent96 >= 10 positive vals
         liq_s = 12_000.0 + (i % 5) * 1500.0
@@ -508,7 +515,7 @@ def _build_f3_feed_fixture(
             "high": base_px + 2.0,
             "low": base_px - 2.0,
             "close": base_px,
-            "qvol": 20_000_000.0,
+            "qvol": 10_000_000.0 + (i % 5) * 400_000.0,
             "atr": 4.0,
             "synthShortLiqUsd": liq_s,
             "synthLongLiqUsd": liq_l,
@@ -538,10 +545,11 @@ def test_posmed_log1p_zscore_and_bug4_seam_fallback(monkeypatch) -> None:
     z_btc = z2_mod._compute_side_posmed_log1p_z(btc_hist, 14_980_000.0, win=288)
     assert z_btc > 2.0, f"expected BTC $14.98M wave to clear Z>2.0 under E0_POSMED_W288, got {z_btc:.3f}"
 
-    # Bug 4 seam fallback: 90 synth_mv bars followed by 10 synth_wt bars -> bar 92 has only 2 synth_wt bars prior
+    # ID 04 strict source isolation: 90 synth_mv bars followed by 10 synth_wt bars -> bar 92 has only 2 same-source bars prior
+    # Must NOT pool across mismatched sources; only fires once 48+ same-source bars exist in the recent window.
     _, trend_c, c30 = _build_f3_feed_fixture(is_bear=True, n_30m=105, seam_split=90)
     spike_px = float(c30[92]["close"])
-    c30[92].update({"high": spike_px + 4.0, "low": spike_px - 1.0, "close": spike_px + 1.0, "synthShortLiqUsd": 8_000_000.0})
+    c30[92].update({"high": spike_px + 4.0, "low": spike_px - 1.0, "close": spike_px + 1.0, "qvol": 22_000_000.0, "synthShortLiqUsd": 8_000_000.0})
     c30[93].update({"high": spike_px + 1.0, "low": spike_px - 5.0, "close": spike_px - 3.0, "fr": 0.0002})
 
     cutoff = c30[-1]["time"] + 1800
@@ -550,6 +558,9 @@ def test_posmed_log1p_zscore_and_bug4_seam_fallback(monkeypatch) -> None:
         "build_spike_feed_payload",
         lambda sym, tf="30m", window="14d": {"ok": True, "sym": sym, "generatedAt": cutoff, "candles": c30, "trendCandles": trend_c},
     )
+    assert z2_mod.scan_symbol_z2_signals("BTC", now_ts=cutoff) == []
+    for row_b in c30:
+        row_b["liqSource"] = "synth_wt"
     sigs = z2_mod.scan_symbol_z2_signals("BTC", now_ts=cutoff)
     assert len(sigs) == 1
     assert sigs[0]["confirmBarAt"] == c30[93]["time"]
@@ -557,41 +568,40 @@ def test_posmed_log1p_zscore_and_bug4_seam_fallback(monkeypatch) -> None:
 
 
 def test_f3_dual_side_higher_z_reset_causal_fr_gate_and_geometry(monkeypatch) -> None:
-    # 1. Bullish regime (> 4H EMA89) with Long Liq Z>2 + upward close > spikeHigh emits valid LONG signal across FX/TradFi/Crypto!
+    # 1. Bullish regime (> 4H EMA233) with Long Liq Z>3 below Day VWAP + BOS < Day VWAP emits valid LONG signal
     _, trend_bull, c30_bull = _build_f3_feed_fixture(is_bear=False, n_30m=120)
     b_px = float(c30_bull[105]["close"])
-    c30_bull[105].update({"high": b_px + 2.0, "low": b_px - 5.0, "close": b_px, "synthLongLiqUsd": 25_000_000.0})
-    c30_bull[106].update({"high": b_px + 10.0, "low": b_px, "close": b_px + 8.0, "atr": 4.0, "fr": None})
+    c30_bull[105].update({"high": b_px - 1.5, "low": b_px - 5.5, "close": b_px - 3.5, "qvol": 25_000_000.0, "synthLongLiqUsd": 25_000_000.0})
+    c30_bull[106].update({"high": b_px - 0.2, "low": b_px - 3.8, "close": b_px - 0.8, "atr": 4.0, "fr": None})
     cutoff_b = c30_bull[-1]["time"] + 1800
     monkeypatch.setattr(
         z2_mod,
         "build_spike_feed_payload",
         lambda sym, tf="30m", window="14d": {"ok": True, "sym": sym, "generatedAt": cutoff_b, "candles": c30_bull, "trendCandles": trend_bull},
     )
-    # Unfiltered scan confirms LONG on USDJPY when allowlist disabled; default allowlist blocks USDJPY and permits curated Long ZEC!
-    assert z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b) == []
+    # Default unfiltered dynamic L+S confirms LONG on all 112 assets (USDJPY + ZEC); optional apply_allowlist=True still blocks USDJPY!
+    assert z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b, apply_allowlist=True) == []
     zec_sigs = z2_mod.scan_symbol_z2_signals("ZEC", now_ts=cutoff_b)
     assert len(zec_sigs) == 1 and zec_sigs[0]["side"] == "long"
 
-    bull_sigs = z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b, apply_allowlist=False)
+    bull_sigs = z2_mod.scan_symbol_z2_signals("USDJPY", now_ts=cutoff_b)
     assert len(bull_sigs) == 1
     bs = bull_sigs[0]
     assert bs["sym"] == "USDJPY"
     assert bs["side"] == "long"
-    assert bs["confirmClose"] == b_px + 8.0
-    assert bs["sl"] == (b_px - 5.0) - 1.25 * 4.0
-    assert bs["tp2r"] == bs["confirmClose"] + 3.0 * abs(bs["confirmClose"] - bs["sl"])
+    assert bs["setupTag"] == "Z2"
+    assert bs["confirmClose"] == b_px - 0.8
+    assert bs["sl"] == (b_px - 0.8) - 2.25 * 4.0
+    assert bs["tp2r"] == bs["confirmClose"] + 3.5 * abs(bs["confirmClose"] - bs["sl"])
 
-    # 2. Bearish regime: shifts watch to latest Z>2 spike (bar 103) even when weaker than bar 102,
-    # confirms immediately on close below bar 103's spikeLow regardless of negative/None/low funding,
-    # and consumes watch cleanly on break.
+    # 2. Bearish regime: shifts watch to latest valid Z>2 spike (bar 103), confirms with compact 2.0 ATR Close SL & 2.5R TP
     def _run_with_fr(fr_bar104, fr_bar105=0.0003):
         _, trend_bear, c30 = _build_f3_feed_fixture(is_bear=True, n_30m=120)
         s_px = float(c30[102]["close"])
-        # Bar 102: huge Z spike ($25M) with spikeLow = s_px - 2.0, high = s_px + 6.0
-        c30[102].update({"high": s_px + 6.0, "low": s_px - 2.0, "close": s_px + 1.0, "synthShortLiqUsd": 25_000_000.0})
+        # Bar 102: huge Z spike ($25M) with spikeLow = s_px - 2.0, high = s_px + 6.0 (range=8.0=2.0 ATR < 2.5 ATR)
+        c30[102].update({"high": s_px + 6.0, "low": s_px - 2.0, "close": s_px + 1.0, "qvol": 25_000_000.0, "synthShortLiqUsd": 25_000_000.0})
         # Bar 103: newer Z>2 spike ($2.5M) with spikeLow = s_px - 0.5 -> MUST shift watch to bar 103!
-        c30[103].update({"high": s_px + 3.0, "low": s_px - 0.5, "close": s_px + 0.5, "synthShortLiqUsd": 2_500_000.0})
+        c30[103].update({"high": s_px + 3.0, "low": s_px - 0.5, "close": s_px + 0.5, "qvol": 25_000_000.0, "synthShortLiqUsd": 2_500_000.0})
         # Bar 104: closes at s_px - 1.5 (above bar 102's s_px - 2.0, below bar 103's s_px - 0.5) -> triggers confirm!
         c30[104].update({"high": s_px, "low": s_px - 3.0, "close": s_px - 1.5, "atr": 4.0, "fr": fr_bar104})
         # Bar 105: closes even lower; must NOT fire duplicate signal after bar 104 consumed watch
@@ -614,24 +624,23 @@ def test_f3_dual_side_higher_z_reset_causal_fr_gate_and_geometry(monkeypatch) ->
     assert sigs_neg[0]["spikeAt"] == c30_neg[103]["time"]
     assert sigs_neg[0]["frBps"] == -1.2
 
-    # Confirms on positive funding (+0.6 bps) too and checks SL/TP geometry
+    # Confirms on positive funding (+0.6 bps) too and checks Close + 2.25 ATR SL / 3.5R TP geometry
     sigs_ok, c30_ok = _run_with_fr(0.00006)
     assert len(sigs_ok) == 1
     sg = sigs_ok[0]
     assert sg["spikeAt"] == c30_ok[103]["time"]  # shifted to latest Z>2 bar 103!
     assert sg["confirmBarAt"] == c30_ok[104]["time"]
     assert sg["frBps"] == 0.6
-    # latest_z2 on bar 103 had high = s_px + 3.0, atr = 4.0 => SL = (s_px + 3.0) + 1.25 * 4.0
-    exp_sl = float(c30_ok[103]["high"]) + 1.25 * 4.0
+    exp_sl = float(c30_ok[104]["close"]) + 2.25 * 4.0
     assert sg["sl"] == exp_sl
     exp_risk = abs(exp_sl - float(c30_ok[104]["close"]))
-    assert sg["tp2r"] == float(c30_ok[104]["close"]) - 3.0 * exp_risk
-    assert abs(sg["tp2r"] - sg["confirmClose"]) / exp_risk == 3.0
+    assert sg["tp2r"] == float(c30_ok[104]["close"]) - 3.5 * exp_risk
+    assert abs(sg["tp2r"] - sg["confirmClose"]) / exp_risk == 3.5
 
-    # Verify evaluate_bar_bracket_progression uses 3.0R TP and NO BE lock after +1.25R
+    # Verify evaluate_bar_bracket_progression uses 3.5R TP and NO BE lock after +1.25R
     cb_t = sg["confirmBarAt"]
     entry_p, sl_p, tp_p = sg["confirmClose"], sg["sl"], sg["tp2r"]
-    # Bar 1 hits +1.5R (beyond +1.25R sudo), pulls back past entry (would fail BE lock) without hitting SL, Bar 2 hits 3.0R TP
+    # Bar 1 hits +1.5R (beyond +1.25R sudo), pulls back past entry (would fail BE lock) without hitting SL, Bar 2 hits 3.5R TP
     bars_replay = [
         {"time": cb_t + 1800, "high": entry_p + 0.1 * exp_risk, "low": entry_p - 1.5 * exp_risk, "close": entry_p},
         {"time": cb_t + 3600, "high": entry_p, "low": tp_p - 0.1, "close": tp_p},
@@ -641,5 +650,278 @@ def test_f3_dual_side_higher_z_reset_causal_fr_gate_and_geometry(monkeypatch) ->
         candles=bars_replay, start_after_bar_ts=cb_t, now_ts=cb_t + 7200,
     )
     assert res_prog["exit_reason"] == "FULL_TP_HIT"
-    assert res_prog["realized_r"] == 3.0
+    assert res_prog["realized_r"] == 3.5
     assert res_prog["sudo_tp_hit"] is True
+
+
+def test_z2_watches_published_and_lagged_wait_retry(tmp_path: Path, monkeypatch) -> None:
+    """Backend tracker persists active Wait watches in latest_snapshot and retries lagged Wait symbols within bar."""
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    _, trend_bear, c30 = _build_f3_feed_fixture(is_bear=True, n_4h=260, n_30m=108)
+    s_px = float(c30[102]["close"])
+    c30[102].update({"high": s_px + 3.0, "low": s_px - 3.0, "close": s_px + 0.5, "qvol": 25_000_000.0, "synthShortLiqUsd": 8_000_000.0})
+    # Keep bars 103..105 above spike low so the watch stays armed (no breakout confirm yet)
+    for k in (103, 104, 105):
+        c30[k].update({"high": s_px + 2.0, "low": s_px - 2.0, "close": s_px + 0.4})
+
+    # Initially return candles missing the newest bar so lastClosedAt < expected_close (simulated bar rollover lag)
+    cutoff_initial = c30[-1]["time"] + 1800
+    call_count = {"n": 0}
+
+    def fake_feed(sym: str, tf: str = "30m", window: str = "14d"):
+        call_count["n"] += 1
+        sub = c30[:-1] if call_count["n"] == 1 else c30
+        return {"ok": True, "sym": sym, "generatedAt": cutoff_initial, "candles": sub, "trendCandles": trend_bear}
+
+    monkeypatch.setattr(z2_mod, "build_spike_feed_payload", fake_feed)
+    db_path = tmp_path / "wait_track.db"
+    store = LiveTradeStore(db_path)
+    try:
+        tracker = z2_mod.LiqZ2DryTracker(store=store, symbols=["SOL"])
+        snap1 = tracker.step_once(now_ts=cutoff_initial + 5)
+        assert snap1["watch_count"] == 1
+        assert snap1["watches"][0]["sym"] == "SOL"
+        assert snap1["watches"][0]["side"] == "short"
+        assert "SOL" in tracker._retry_syms
+
+        # Now add confirm break on c30[-2] and step_once within 300s of bar close (same cur_bar!): retry MUST catch it!
+        c30[-2].update({"close": s_px - 5.0, "low": s_px - 6.0})
+        snap2 = tracker.step_once(now_ts=cutoff_initial + 45)
+        assert snap2["symbols_scanned"] == 1
+        assert snap2["watch_count"] == 0
+        assert len(store.get_z2_state_snapshot()["z2_trades"]) == 1
+    finally:
+        store.close()
+
+
+def test_dual_rank_filters_and_sqz_edge_persistence(tmp_path: Path, monkeypatch) -> None:
+    """Verify Rank-IC giant-candle/vol/stretch rejection + SQZ compression coil & breakout persistence."""
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    _, trend_bear, c30 = _build_f3_feed_fixture(is_bear=True, n_4h=260, n_30m=115)
+    base_px = float(c30[96]["close"])
+    # 1. Wide spike candle (>= 2.5 ATR = 10.0) must arm & confirm when VolZ and E233 stretch pass
+    assert z2_mod.Z2_MAX_SPK_RANGE_ATR is None
+    c30[96].update({"high": base_px + 8.0, "low": base_px - 4.0, "close": base_px + 2.5, "qvol": 25_000_000.0, "synthShortLiqUsd": 20_000_000.0})
+    c30[97].update({"close": base_px - 6.0})
+    cutoff = c30[-1]["time"] + 1800
+    monkeypatch.setattr(
+        z2_mod,
+        "build_spike_feed_payload",
+        lambda sym, tf="30m", window="14d": {"ok": True, "sym": sym, "generatedAt": cutoff, "candles": c30, "trendCandles": trend_bear},
+    )
+    wide_sigs = z2_mod.scan_symbol_z2_signals("ETH", now_ts=cutoff)
+    assert len(wide_sigs) == 1
+    assert wide_sigs[0]["setupTag"] == "Z2"
+    assert wide_sigs[0]["spikeAt"] == c30[96]["time"]
+
+    # 2. SQZ compression (ATR60p <= 0.30) + high-volume 8-bar low break -> SQZ signal + SQLite setup_tag='SQZ'
+    _, trend_sqz, c30_s = _build_f3_feed_fixture(is_bear=True, n_4h=260, n_30m=115)
+    for idx_k, bar_k in enumerate(c30_s):
+        bar_k["atr"] = 2.0 if idx_k >= 95 else 4.0
+    brk_px = float(c30_s[105]["low"]) - 1.5
+    c30_s[106].update({"high": brk_px + 2.0, "low": brk_px - 0.5, "close": brk_px, "qvol": 32_000_000.0})
+    cutoff_s = c30_s[-1]["time"] + 1800
+    monkeypatch.setattr(
+        z2_mod,
+        "build_spike_feed_payload",
+        lambda sym, tf="30m", window="14d": {"ok": True, "sym": sym, "generatedAt": cutoff_s, "candles": c30_s, "trendCandles": trend_sqz},
+    )
+    sqz_state = z2_mod.scan_symbol_z2_state("TSLA", now_ts=cutoff_s)
+    sqz_sigs = [s for s in sqz_state["signals"] if s.get("setupTag") == "SQZ"]
+    assert len(sqz_sigs) == 1
+    assert sqz_sigs[0]["sl"] == brk_px + 1.75 * 2.0
+    assert sqz_sigs[0]["tp2r"] == brk_px - 2.5 * (1.75 * 2.0)
+
+    store = LiveTradeStore(tmp_path / "dual_sqz.db")
+    try:
+        assert z2_mod.Z2_MAX_EMA233_ATR == 25.0
+        sync_out = store.sync_z2_trades(sqz_sigs, setup_type=z2_mod.Z2_SETUP_TYPE, now_ts=cutoff_s)
+        assert sync_out["inserted"] == 1
+        snap = store.get_z2_state_snapshot()
+        assert snap["z2_trades"][0]["setup_tag"] == "SQZ"
+        assert snap["z2_trades"][0]["expected_r"] == 2.5
+
+        # Regression: legacy untagged UI sync payloads or stale 6-part duplicates must not double-count clusters
+        store._conn.execute(
+            """
+            INSERT INTO trades(
+                trade_key, mode, sym, mt5_symbol, tf, setup_type, side, lots,
+                entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
+                status, opened_ts, filled_ts, trail_rule, confirm_bar_at, z_score, liq_usd
+            ) VALUES (?, 'DRY', 'TSLA', 'TSLA', '30M', ?, 'short', 0.01, ?, ?, ?, ?, 0.0, 2.5, 'DRY_CAPPED', ?, ?, 'Z2', ?, 2.5, 0.0)
+            """,
+            (
+                f"DRY:TSLA:30M:{z2_mod.Z2_SETUP_TYPE}:short:{sqz_sigs[0]['confirmBarAt']}",
+                z2_mod.Z2_SETUP_TYPE,
+                sqz_sigs[0]["confirmClose"],
+                sqz_sigs[0]["sl"],
+                sqz_sigs[0]["tp2r"],
+                sqz_sigs[0]["sl"],
+                cutoff_s,
+                cutoff_s,
+                sqz_sigs[0]["confirmBarAt"],
+            ),
+        )
+        store._conn.commit()
+        archived_dup = store.archive_legacy_non_z2_dry_trades(keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=cutoff_s + 60)
+        assert archived_dup >= 1
+        assert store.archive_legacy_non_z2_dry_trades(keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=cutoff_s + 120) == 0
+        after_dedup = store.get_z2_state_snapshot()["z2_trades"]
+        assert len(after_dedup) == 1
+        assert after_dedup[0]["setup_tag"] == "SQZ"
+        assert after_dedup[0]["cluster_size"] == 1
+    finally:
+        store.close()
+
+
+def test_p0_gap_stop_fill_closed_tail_and_immutable_settled_ledger(tmp_path: Path) -> None:
+    # 1. ID 10: Adverse gap-through stop fill must use bar open, NEVER a phantom stop above bar high
+    res_gap = z2_mod.evaluate_bar_bracket_progression(
+        side="long",
+        entry_px=100.0,
+        sl_px=99.0,
+        tp_px=103.0,
+        candles=[{"time": 1_760_000_000, "open": 90.0, "high": 95.0, "low": 89.0, "close": 94.0}],
+        start_after_bar_ts=1_759_998_200,
+        now_ts=1_760_003_600,
+    )
+    assert res_gap["resolved"] is True
+    assert res_gap["gap_filled"] is True
+    assert res_gap["exit_price"] == 90.0
+    assert res_gap["realized_r"] == -10.0
+
+    # 2. ID 09: Closed tail bar (isClosed=True / tail_is_forming=False) confirms immediately without needing a successor
+    _, trend_c, c30 = _build_f3_feed_fixture(is_bear=True, n_30m=96)
+    s_px = float(c30[-2]["close"])
+    c30[-2].update({"high": s_px + 3.0, "low": s_px - 1.0, "close": s_px + 0.5, "qvol": 25_000_000.0, "synthShortLiqUsd": 20_000_000.0})
+    c30[-1].update({"high": s_px, "low": s_px - 4.0, "close": s_px - 2.5, "fr": 0.0001, "isClosed": True})
+    cutoff_f = c30[-1]["time"] + 1800
+    closed_tail_out = z2_mod.scan_candles_z2_state("BTC", c30, trend_c, cutoff_f, tail_is_forming=False)
+    assert len(closed_tail_out["signals"]) == 1
+    assert closed_tail_out["signals"][0]["confirmBarAt"] == c30[-1]["time"]
+
+    # 3. ID 03: Already-settled DRY_CLOSED rows stay immutable when late signals arrive after the admission window
+    store = LiveTradeStore(tmp_path / "immutable_closed.db")
+    try:
+        cb = 1_760_000_400
+        s_sol = _seed_z2_signal(sym="SOL", confirm_bar_at=cb, entry=100.0, sl=104.0, tp=88.0, status="TP", liq_usd=2_000_000.0)
+        store.sync_z2_trades([s_sol], risk_usd=6.0, now_ts=cb + 1800)
+        # Seed 2 more open slots filling Top-3 capacity (SOL, AVAX, XRP)
+        s_avax = _seed_z2_signal(sym="AVAX", confirm_bar_at=cb, entry=20.0, sl=20.4, tp=18.8, status="TP", liq_usd=1_500_000.0)
+        s_xrp = _seed_z2_signal(sym="XRP", confirm_bar_at=cb, entry=1.0, sl=1.04, tp=0.88, status="TP", liq_usd=1_200_000.0)
+        store.sync_z2_trades([s_avax, s_xrp], risk_usd=6.0, now_ts=cb + 1800)
+        # Much later (past admission cb+3600), a massive lagged BTC signal arrives for old cb!
+        s_btc_late = _seed_z2_signal(sym="BTC", confirm_bar_at=cb, entry=50000.0, sl=51000.0, tp=47000.0, status="TP", liq_usd=99_000_000.0)
+        store.sync_z2_trades([s_btc_late], risk_usd=6.0, now_ts=cb + 10800)
+        by_s = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}
+        assert by_s["SOL"]["status"] == "DRY_CLOSED" and by_s["SOL"]["realized_pnl_usd"] == 6.0
+        assert by_s["BTC"]["status"] == "DRY_CAPPED"
+    finally:
+        store.close()
+
+
+def test_win90_w96_zscore_catches_post_storm_spikes_vs_posmed288() -> None:
+    """Backend defaults to posmed288-source-v4 (W=288) with exact bar/batch parity while keeping win90_log1p_z helper intact."""
+    from liquidation_terminal.engine.z2_scores import (
+        Z2_SCORE_VERSION,
+        posmed_log1p_z,
+        score_z2_bar,
+        score_z2_batch,
+        win90_log1p_z,
+    )
+
+    assert Z2_SCORE_VERSION == "posmed288-source-v4"
+    base_ts = 1_760_000_000
+    rows = []
+    for i in range(290):
+        liq_s = 140_000.0 + (i % 4) * 30_000.0
+        if 100 <= i <= 185:
+            liq_s = 6_000_000.0 + (i % 5) * 1_500_000.0
+        elif i == 288:
+            liq_s = 2_200_000.0
+        rows.append({
+            "time": base_ts + i * 1800,
+            "qvol": 10_000_000.0 + (i % 5) * 400_000.0,
+            "synthLongLiqUsd": 90_000.0,
+            "synthShortLiqUsd": liq_s,
+            "liqSource": "synth_of_runtime",
+            "isClosed": True,
+        })
+    hist_288 = [r["synthShortLiqUsd"] for r in rows[:288]]
+    z_pm = posmed_log1p_z(hist_288, rows[288]["synthShortLiqUsd"], win=288)
+    z_w90 = win90_log1p_z(hist_288, rows[288]["synthShortLiqUsd"], win=96, win_q=0.90)
+    assert z_pm < 2.0
+    assert z_w90 > 2.0
+
+    sc_bar = score_z2_bar(rows, 288)
+    sc_batch = score_z2_batch(rows)[288]
+    assert sc_bar["version"] == Z2_SCORE_VERSION
+    assert sc_bar["short"]["eligible"] is True
+    assert abs(sc_bar["short"]["z"] - z_pm) < 1e-12
+    assert abs(sc_batch["short"]["z"] - sc_bar["short"]["z"]) < 1e-12
+
+    # Clean 288-bar baseline triggers > 2.0σ cleanly under default posmed288-source-v4
+    calm_rows = [{**r, "synthShortLiqUsd": 18_000_000.0 if idx == 288 else (140_000.0 + (idx % 4) * 30_000.0)} for idx, r in enumerate(rows)]
+    calm_sc = score_z2_bar(calm_rows, 288)
+    assert calm_sc["short"]["z"] > 2.0
+    assert abs(score_z2_batch(calm_rows)[288]["short"]["z"] - calm_sc["short"]["z"]) < 1e-12
+
+
+def test_pm288_asymmetric_z_and_causal_day_vwap_gates(monkeypatch) -> None:
+    """Verify causal UTC-day VWAP gating, Long Z>3 asymmetric cutoff, forming-bar Day VWAP, and midnight reset."""
+    # 1. Exact UTC midnight reset verification
+    ts_day1_last = 1_760_054_400 - 1800  # 23:30 UTC
+    ts_day2_first = 1_760_054_400        # 00:00 UTC next day
+    assert ts_day2_first % 86400 == 0
+    d, spv, sv, v1 = z2_mod._advance_utc_day_vwap(None, 0.0, 0.0, {"time": ts_day1_last, "high": 202.0, "low": 198.0, "close": 200.0, "volUsd": 1e6})
+    assert abs(v1 - 200.0) < 1e-9
+    d2, spv2, sv2, v2 = z2_mod._advance_utc_day_vwap(d, spv, sv, {"time": ts_day2_first, "high": 102.0, "low": 98.0, "close": 100.0, "volUsd": 1e6})
+    assert d2 == ts_day2_first // 86400 and abs(v2 - 100.0) < 1e-9  # reset to new day's anchor!
+
+    # 2. Short spike <= Day VWAP must NOT arm Watch or Signal
+    _, trend_bear, c30_s = _build_f3_feed_fixture(is_bear=True, n_30m=120)
+    s_px = float(c30_s[105]["close"])
+    c30_s[105].update({"high": s_px + 2.0, "low": s_px - 2.0, "close": s_px - 0.5, "qvol": 25_000_000.0, "synthShortLiqUsd": 25_000_000.0})
+    c30_s[106].update({"close": s_px - 4.0})
+    cutoff_s = c30_s[-1]["time"] + 1800
+    assert z2_mod.scan_candles_z2_state("BTC", c30_s, trend_bear, cutoff_s)["signals"] == []
+    assert z2_mod.scan_candles_z2_state("BTC", c30_s, trend_bear, c30_s[106]["time"])["watches"] == []
+
+    # 3. Long with 2.0 < Z <= 3.0 must NOT arm/confirm, while same Day-VWAP setup with Z > 3.0 confirms;
+    #    AND if LONG BOS close >= Day VWAP, watch is consumed without confirming!
+    _, trend_bull, c30_l = _build_f3_feed_fixture(is_bear=False, n_30m=120)
+    b_px = float(c30_l[105]["close"])
+    # Craft moderate Long-Liq (~2.5σ: baseline ~14k, ln(1 + 22k/14k) ~ 0.94, vs baseline ~0.69 -> Δ/0.15 ≈ 2.4σ)
+    for k in range(105):
+        c30_l[k]["synthLongLiqUsd"] = 12_000.0 if k % 2 == 0 else 16_000.0
+    c30_l[105].update({"high": b_px - 1.5, "low": b_px - 5.5, "close": b_px - 3.5, "qvol": 25_000_000.0, "synthLongLiqUsd": 23_500.0})
+    sc_mid = z2_mod.score_z2_bar(c30_l, 105)["long"]
+    assert 2.0 < sc_mid["z"] <= 3.0
+    c30_l[106].update({"high": b_px - 0.2, "low": b_px - 3.8, "close": b_px - 0.8, "atr": 4.0})
+    cutoff_l = c30_l[-1]["time"] + 1800
+    assert z2_mod.scan_candles_z2_state("ETH", c30_l, trend_bull, cutoff_l)["signals"] == []
+
+    # Raising Z > 3.0 while BOS closes >= Day VWAP cancels watch cleanly
+    c30_l[105]["synthLongLiqUsd"] = 500_000.0
+    assert z2_mod.score_z2_bar(c30_l, 105)["long"]["z"] > 3.0
+    c30_l[106]["close"] = b_px + 1.5  # > Day VWAP!
+    cross_out = z2_mod.scan_candles_z2_state("ETH", c30_l, trend_bull, cutoff_l)
+    assert cross_out["signals"] == [] and cross_out["watches"] == []
+
+    # Keeping BOS close < Day VWAP confirms LONG!
+    c30_l[106]["close"] = b_px - 0.8
+    ok_out = z2_mod.scan_candles_z2_state("ETH", c30_l, trend_bull, cutoff_l)
+    assert len(ok_out["signals"]) == 1
+    assert ok_out["signals"][0]["side"] == "long"
+
+    # 4. Forming-bar Day VWAP preview watch blocks spike <= Day VWAP for SHORT
+    _, trend_f, c30_f = _build_f3_feed_fixture(is_bear=True, n_30m=106)
+    f_px = float(c30_f[-1]["close"])
+    c30_f[-1].update({"isClosed": False, "close": f_px - 0.4, "qvol": 20_000_000.0, "synthShortLiqUsd": 20_000_000.0})
+    f_cut_bad = int(c30_f[-1]["time"]) + 900
+    assert z2_mod.scan_candles_z2_state("BTC", c30_f, trend_f, f_cut_bad, tail_is_forming=True)["watches"] == []
+    c30_f[-1]["close"] = f_px + 0.8
+    w_ok = z2_mod.scan_candles_z2_state("BTC", c30_f, trend_f, f_cut_bad, tail_is_forming=True)["watches"]
+    assert len(w_ok) == 1 and w_ok[0].get("isForming") is True

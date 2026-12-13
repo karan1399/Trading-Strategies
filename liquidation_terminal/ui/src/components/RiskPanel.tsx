@@ -43,7 +43,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
     setPeakEquity(base + Math.max(0, Number.isFinite(realizedPnl) ? realizedPnl : 0));
   }, [cfg.equity]);
 
-  // Auto-fill from 30m Liq Z>2 Long (> 4H E89) or Short (< 4H E89) setups across all catalog assets
+  // Auto-fill from 30m Liq Z>2 Long (> 4H E233) or Short (< 4H E233) setups across all catalog assets
   const activeF3Eligible = isZ2EligibleCryptoSym(sym);
   const candidate = useMemo<{ kind: "watch" | "confirm"; side: "buy" | "sell"; entry: number; stop: number; target: number; prob?: number } | null>(() => {
     if (!activeF3Eligible) return null;
@@ -185,7 +185,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
             <strong>No signal to size</strong>
             <span>
               {activeF3Eligible
-                ? `Enter entry/stop/target manually, or wait for a 30m Liq Z>2 setup (< 4H E89 Short / > 4H E89 Long) on ${sym}.`
+                ? `Enter entry/stop/target manually, or wait for a 30m Liq Z>2 setup (< 4H E233 Short / > 4H E233 Long) on ${sym}.`
                 : `Enter valid symbol levels manually or select a catalog asset.`}
             </span>
           </div>

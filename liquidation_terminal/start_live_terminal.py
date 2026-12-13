@@ -38,6 +38,7 @@ if str(ROOT) not in sys.path:
 from liquidation_terminal.engine.liq_fp_live_engine import LiqFpLiveEngine, build_expanded_universe  # noqa: E402
 from liquidation_terminal.engine.liq_z2_tracker import LiqZ2DryTracker, Z2_SETUP_TYPE  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
+from liquidation_terminal.engine.macro_narrative import is_narrative_json_mode  # noqa: E402
 import liquidation_terminal.server.inhouse_liq_server as srv_mod  # noqa: E402
 
 P3_PURE_SETUPS = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT", "EMA_SHELF_LIQ_BOUNCE"}
@@ -288,9 +289,10 @@ def main() -> int:
         ensure_ui_built()
         srv = srv_mod.ReusableThreadingHTTPServer((args.host, args.port), srv_mod.LiqHandler)
         srv.execution_control_enabled = not args.ui_only
+        srv.z2_backend_authoritative = not args.ui_only
         threading.Thread(target=_warm_primary_caches_bg, daemon=True, name="cache-warm-bg").start()
         if not args.ui_only:
-            tracker = LiqZ2DryTracker(store=store)
+            tracker = LiqZ2DryTracker(store=store, narrative_only=is_narrative_json_mode())
             worker = threading.Thread(target=run_engine_loop, args=(tracker, args.poll_sec, stop_ev), daemon=True)
             worker.start()
 

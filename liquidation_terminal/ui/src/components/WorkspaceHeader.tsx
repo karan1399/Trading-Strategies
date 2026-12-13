@@ -6,7 +6,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
 import {
-  loadAll, loadDeepTrades, loadFootprintBars, loadIcebergs, loadLiqTape, loadWhales, toggleExecutionSwitch,
+  loadAll, loadDeepTrades, loadFootprintBars, loadIcebergs, loadLiqTape, loadWhaleBookmap, loadWhales, toggleExecutionSwitch,
 } from "../services/wsManager";
 import { TerminalState, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym } from "../types/terminal";
@@ -288,6 +288,7 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
     showEmaRibbon: state.showEmaRibbon, showVwap: state.showVwap, showGex: state.showGex,
     showKeyLevels: state.showKeyLevels, showProfile: state.showProfile, showSignals: state.showSignals,
     showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
+    bookmapMinUsd: state.bookmapMinUsd,
     enabledSigTypes: state.enabledSigTypes,
     tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
     tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
@@ -305,13 +306,15 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
   const chart = useTerminalStore.getState();
   const setChartType = (mode: TerminalState["chartType"]) => {
     chart.setChartType(mode);
-    if (mode !== "candles") void loadFootprintBars();
+    if (mode === "footprint" || mode === "fp_liq") void loadFootprintBars();
+    if (mode === "bookmap") void loadWhaleBookmap();
   };
   const refreshFilters = () => {
     void loadLiqTape();
     void loadIcebergs();
     void loadDeepTrades();
     void loadWhales();
+    void loadWhaleBookmap(true);
   };
 
   return (
@@ -320,8 +323,47 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
         <div className="chart-title"><CandlestickChart size={17} /><h1>Market chart</h1></div>
         <div className="chart-primary-controls">
           <Segmented id="tfGrp" label="Timeframe" options={TFS.map((tf) => [tf, tf] as const)} value={s.tf} onChange={chart.setTf} />
-          <Segmented id="chartTypeGrp" label="Chart type" options={[[ "candles", "Candles" ], [ "footprint", "Footprint" ], [ "fp_liq", "FP + Liq" ]]}
+          <Segmented id="chartTypeGrp" label="Chart type" options={[[ "candles", "Candles" ], [ "footprint", "Footprint" ], [ "fp_liq", "FP + Liq" ], [ "bookmap", "Bookmap" ]]}
             value={s.chartType} onChange={setChartType} />
+          {(s.chartType === "bookmap" || s.showWhaleOrders) && (
+            <div className="inline-flex items-center gap-1 ml-1 px-1.5 py-0.5 rounded-md bg-[#090d16]/90 border border-sky-400/20 text-[10px] font-mono">
+              <span className="text-[#8b94a8] font-sans">Walls</span>
+              <select
+                id="toolbarWallMinSel"
+                aria-label="Minimum whale wall size"
+                value={s.bookmapMinUsd}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  try { localStorage.setItem("bookmapMinUsd", String(val)); } catch {}
+                  chart.setFilterState({ bookmapMinUsd: val, ...(chart.linkThresholds ? { whalesMinUsd: val } : {}) });
+                  window.setTimeout(() => void loadWhaleBookmap(true), 10);
+                }}
+                className="h-5 px-1 rounded bg-[#060913] border border-teal-400/35 text-[#eef4ff]"
+              >
+                {[25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000].map((v) => (
+                  <option key={v} value={v}>&ge; {fmtUsd(v)}</option>
+                ))}
+              </select>
+              {([500_000, 1_000_000, 2_000_000] as const).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    try { localStorage.setItem("bookmapMinUsd", String(preset)); } catch {}
+                    chart.setFilterState({ bookmapMinUsd: preset, ...(chart.linkThresholds ? { whalesMinUsd: preset } : {}) });
+                    window.setTimeout(() => void loadWhaleBookmap(true), 10);
+                  }}
+                  className={`px-1.5 py-0.5 rounded border text-[9.5px] transition ${
+                    s.bookmapMinUsd === preset
+                      ? "bg-teal-400/25 text-teal-200 border-teal-400/50 font-bold"
+                      : "bg-white/[0.04] text-[#8b94a8] border-white/10 hover:text-white"
+                  }`}
+                >
+                  {fmtUsd(preset)}+
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
       <div className="chart-actions">
@@ -358,9 +400,9 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
               <label>Chart labels<select value={s.chartLabels} onChange={(e) => chart.setChartLabels(e.target.value as TerminalState["chartLabels"])}><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>
               <label>Indicator panes<select id="subBtn" value={s.subMode} onChange={(e) => chart.setSubMode(e.target.value as TerminalState["subMode"])}>{PANES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
               <label>Global minimum<select id="globalThreshSel" value={s.globalMinUsd} onChange={(e) => { chart.setUnifiedThreshold(Number(e.target.value), "global"); refreshFilters(); }}>
-                <option value={0}>All notionals</option>{[10000, 25000, 50000, 100000, 250000, 500000, 1000000].map((usd) => <option key={usd} value={usd}>{fmtUsd(usd)}+</option>)}
+                <option value={0}>All notionals</option>{[10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2000000, 5000000].map((usd) => <option key={usd} value={usd}>{fmtUsd(usd)}+</option>)}
               </select></label>
-              {s.chartType !== "candles" && <>
+              {(s.chartType === "footprint" || s.chartType === "fp_liq") && <>
                 <label>Footprint cluster<select id="fpClusterModeGrp" value={s.fpClusterMode} onChange={(e) => chart.setFpClusterMode(e.target.value as TerminalState["fpClusterMode"])}><option value="bid_ask">Bid × ask</option><option value="delta_profile">Delta profile</option><option value="vol_delta">Volume + delta</option><option value="heat_ladder">Heat ladder</option></select></label>
                 <label>Footprint tick<select id="fpTickMultGrp" value={s.fpTickMult} onChange={(e) => { chart.setFpTickMult(Number(e.target.value) as TerminalState["fpTickMult"]); void loadFootprintBars(); }}>{[0, 0.5, 1, 2, 5, 10].map((tick) => <option key={tick} value={tick}>{tick ? `${tick}×` : "Auto"}</option>)}</select></label>
               </>}
@@ -378,7 +420,7 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
                 chart.setFilterState({ linkThresholds: next });
                 if (next) { chart.setUnifiedThreshold(s.globalMinUsd, "global"); refreshFilters(); }
               }} />Link thresholds</label>
-              {s.chartType !== "candles" && <>
+              {(s.chartType === "footprint" || s.chartType === "fp_liq") && <>
                 <label><input type="checkbox" checked={s.fpShowVa} onChange={() => chart.toggleFlag("fpShowVa")} />70% value area</label>
                 <label><input type="checkbox" checked={s.fpShowImb} onChange={() => chart.toggleFlag("fpShowImb")} />300% imbalance</label>
                 <label><input type="checkbox" checked={s.fpShowFooterStats} onChange={() => chart.toggleFlag("fpShowFooterStats")} />Footprint matrix</label>

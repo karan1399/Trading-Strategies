@@ -64,7 +64,7 @@ export const LIQ_Z_MODES: Record<LiqZMode, LiqZModeSpec> = {
     window: 96,
     secondaryWindow: null,
     winQuantile: 0.90,
-    shortLabel: "24h 96w",
+    shortLabel: "96w p90",
     badgeLabel: "R96w",
   },
 };
@@ -270,7 +270,7 @@ export function computeLiqZScore(
 export function computeLiqZScoreWithMode(
   candles: any[] | null | undefined,
   targetIdx: number,
-  mode: LiqZMode = "w288_unwin",
+  mode: LiqZMode = "w96_win90",
 ): (LiqZResult & { mode: LiqZMode }) | null {
   const spec = resolveLiqZConfig(mode);
   const primary = computeLiqZScore(candles, targetIdx, spec.window, spec.winQuantile);

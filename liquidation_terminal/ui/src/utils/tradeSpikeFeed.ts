@@ -1,6 +1,6 @@
 import type { LiquidationCandle, TradeSpikeSignal } from "./liquidationSpikeSignal";
 
-export const TRADE_LOG_LIMIT = 750;
+export const TRADE_LOG_LIMIT = 2000;
 const BAR_SECONDS = 30 * 60;
 
 export interface TradeSpikeCoverage {
@@ -18,6 +18,11 @@ export interface CandleSyncContext {
   reconcile?: (signal: TradeSpikeSignal, candles: readonly LiquidationCandle[], cutoff: number) => TradeSpikeSignal;
 }
 
+function tradeConfirmKey(row: TradeSpikeSignal): string {
+  const tag = row.setupTag === "SQZ" ? "SQZ" : "Z2";
+  return `${row.sym}:${tag}:${row.side}:${Number(row.confirmBarAt || 0)}`;
+}
+
 export function mergeTradeSpikeSignals(
   prior: TradeSpikeSignal[],
   scanned: TradeSpikeSignal[],
@@ -27,14 +32,29 @@ export function mergeTradeSpikeSignals(
   candleCtx?: CandleSyncContext,
 ) {
   const scannedById = new Map(scanned.map((r) => [r.id, r]));
+  const scannedByKey = new Map<string, TradeSpikeSignal>();
+  for (const r of scanned) {
+    const ck = tradeConfirmKey(r);
+    if (!scannedByKey.has(ck)) scannedByKey.set(ck, r);
+  }
   let changed = false;
   const updatedPrior: TradeSpikeSignal[] = [];
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
   for (const prev of prior) {
-    const freshRow = scannedById.get(prev.id);
+    const prevKey = tradeConfirmKey(prev);
+    if (seenIds.has(prev.id) || (prev.confirmBarAt > 0 && seenKeys.has(prevKey))) {
+      changed = true;
+      continue;
+    }
+    const freshRow = scannedById.get(prev.id) ?? (prev.confirmBarAt > 0 ? scannedByKey.get(prevKey) : undefined);
     if (freshRow) {
-      seen.add(prev.id);
+      seenIds.add(prev.id);
+      seenIds.add(freshRow.id);
+      seenKeys.add(prevKey);
+      seenKeys.add(tradeConfirmKey(freshRow));
       if (
+        freshRow.id !== prev.id ||
         freshRow.tradeStatus !== prev.tradeStatus ||
         freshRow.exitAt !== prev.exitAt ||
         Boolean(freshRow.sudoTpHit) !== Boolean(prev.sudoTpHit) ||
@@ -61,13 +81,16 @@ export function mergeTradeSpikeSignals(
           changed = true;
         }
       }
-      seen.add(prev.id);
+      seenIds.add(prev.id);
+      if (prev.confirmBarAt > 0) seenKeys.add(prevKey);
       updatedPrior.push(nextPrev);
     }
   }
   const additions = scanned.filter((row) => {
-    if (seen.has(row.id)) return false;
-    seen.add(row.id);
+    const ck = tradeConfirmKey(row);
+    if (seenIds.has(row.id) || (row.confirmBarAt > 0 && seenKeys.has(ck))) return false;
+    seenIds.add(row.id);
+    if (row.confirmBarAt > 0) seenKeys.add(ck);
     return true;
   });
   if (!additions.length && !changed) return { log: prior, fresh: [] };
@@ -82,7 +105,7 @@ export function mergeTradeSpikeSignals(
   return { log, fresh };
 }
 
-export function nextTradeSpikePoll(now: number, position: number) {
-  // Spread requests across the candle boundary instead of refreshing the full catalog at once.
-  return (Math.floor(now / BAR_SECONDS) + 1) * BAR_SECONDS + 3 + position;
+export function nextTradeSpikePoll(now: number, position: number, hasWatch = false) {
+  // Poll armed Wait-list markets immediately after each 30m close; spread idle markets afterward.
+  return (Math.floor(now / BAR_SECONDS) + 1) * BAR_SECONDS + (hasWatch ? 2 : 4 + position);
 }

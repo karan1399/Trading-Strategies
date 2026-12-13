@@ -8,7 +8,7 @@ export const LAYOUT_ENUMS: Record<string, ReadonlySet<string | number>> = {
   heatPalette: new Set(["deepcharts", "neon", "classic"]),
   chartTheme: new Set(["obsidian", "legend", "emerald"]),
   chartLabels: new Set(["compact", "detailed"]),
-  chartType: new Set(["candles", "footprint", "fp_liq"]),
+  chartType: new Set(["candles", "footprint", "fp_liq", "bookmap"]),
   fpClusterMode: new Set(["bid_ask", "delta_profile", "vol_delta", "heat_ladder", "vol_profile"]),
   fpTickMult: new Set([0, 0.5, 1, 2, 5, 10]),
   subMode: new Set(["all", "liqs", "wt", "oicvd", "off"]),
