@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from liquidation_terminal.engine import liq_z2_tracker as z2_mod
 from liquidation_terminal.engine import macro_narrative as narr_mod
 from liquidation_terminal.engine.live_trade_store import LiveTradeStore
@@ -45,7 +47,51 @@ def _candles_z2_fixture(*, side: str = "short", px: float = 100.0) -> list[dict]
     return rows
 
 
-def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch) -> None:
+# Deterministic fallback mirroring the operator's live data/macro_narrative.json
+# for clean clones / CI where the gitignored file is absent. Whenever the real
+# file IS present it is loaded and validated directly instead (see the
+# `narrative_cfg_path` fixture below) — this fixture only reproduces the
+# narrative state the assertions below depend on:
+#   BTC/ETH/XAU/XAG SHORT tradeable · USDCHF LONG · USDJPY MIXED blocked.
+DETERMINISTIC_NARRATIVE_FIXTURE: dict = {
+    "version": 1,
+    "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+    "skip_mixed": True,
+    "allow_sqz": False,
+    "assets": {
+        "BTC": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "Fed tightening + elevated VIX risk-off"},
+        "ETH": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "High-beta liquidity drag under tight Fed policy"},
+        "SOL": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "High-beta liquidity bleed tracking BTC"},
+        "XRP": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "Macro deleveraging pressure on altcoin flows"},
+        "XAU": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "Hawkish Fed, DXY >= 104.5 and US10Y >= 4.75%"},
+        "XAG": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "Dual rate/risk-off drag on silver"},
+        "USDCHF": {"narrative": "LONG", "tradeable": True, "enabled": True, "reason": "SNB zero-rate hold vs Fed carry spread"},
+        "USDJPY": {"narrative": "MIXED", "tradeable": False, "enabled": True, "reason": "MoF/Katayama verbal warning vs US10Y carry"},
+        "EURUSD": {"narrative": "MIXED", "tradeable": False, "enabled": True, "reason": "ECB hike pricing vs DXY strength"},
+        "GBPUSD": {"narrative": "MIXED", "tradeable": False, "enabled": True, "reason": "BoE hike consensus vs UK GDP stagnation"},
+        "AUDUSD": {"narrative": "MIXED", "tradeable": False, "enabled": True, "reason": "RBA pause vs high VIX"},
+        "USDCAD": {"narrative": "MIXED", "tradeable": False, "enabled": True, "reason": "BoC hikes vs DXY strength"},
+        "NZDUSD": {"narrative": "MIXED", "tradeable": False, "enabled": True, "reason": "RBNZ measured-pace pushback"},
+    },
+}
+
+
+@pytest.fixture
+def narrative_cfg_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Validate the real data/macro_narrative.json whenever present; deterministic fixture otherwise."""
+    if narr_mod.MACRO_NARRATIVE_PATH.is_file():
+        narr_mod.invalidate_macro_narrative_cache()
+        yield narr_mod.MACRO_NARRATIVE_PATH
+        narr_mod.invalidate_macro_narrative_cache()
+        return
+    fixture_path = tmp_path / "macro_narrative_fixture.json"
+    fixture_path.write_text(json.dumps(DETERMINISTIC_NARRATIVE_FIXTURE, indent=2), encoding="utf-8")
+    monkeypatch.setattr(narr_mod, "MACRO_NARRATIVE_PATH", fixture_path)
+    yield fixture_path
+    narr_mod.invalidate_macro_narrative_cache()
+
+
+def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch, narrative_cfg_path: Path) -> None:
     cfg = narr_mod.load_macro_narrative()
     assert cfg["ok"] is True
     assert cfg["mode"] == "NARRATIVE_JSON_Z2_BOS_ONLY"
@@ -126,8 +172,8 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch)
         store.close()
 
 
-def test_ff_cron_evaluator_flips_narratives_on_macro_shift() -> None:
-    cfg = json.loads(narr_mod.MACRO_NARRATIVE_PATH.read_text(encoding="utf-8"))
+def test_ff_cron_evaluator_flips_narratives_on_macro_shift(narrative_cfg_path: Path) -> None:
+    cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
     for ent in (cfg.get("assets") or {}).values():
         if isinstance(ent, dict):
             ent["enabled"] = True
@@ -225,10 +271,10 @@ def test_narrative_mode_rejects_sub_05_volz_and_shifts_on_qualified_volz() -> No
     assert res["watches"][0]["triggerPrice"] == 44.17
 
 
-def test_ff_deep_detail_and_full_article_reader_detects_conflicts() -> None:
+def test_ff_deep_detail_and_full_article_reader_detects_conflicts(narrative_cfg_path: Path) -> None:
     from datetime import datetime, timezone
 
-    cfg = json.loads(narr_mod.MACRO_NARRATIVE_PATH.read_text(encoding="utf-8"))
+    cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
     for ent in (cfg.get("assets") or {}).values():
         if isinstance(ent, dict):
             ent["enabled"] = True
