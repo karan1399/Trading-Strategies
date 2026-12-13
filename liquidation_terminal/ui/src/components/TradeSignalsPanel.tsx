@@ -438,7 +438,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
     const meta = new Map<string, SignalClusterMeta>();
     for (const bucket of byBar.values()) {
-      bucket.sort((a, b) => (b.liquidationUsd || 0) - (a.liquidationUsd || 0) || (b.zScore || 0) - (a.zScore || 0) || a.sym.localeCompare(b.sym));
+      bucket.sort((a, b) => (b.zScore || 0) - (a.zScore || 0) || (b.liquidationUsd || 0) - (a.liquidationUsd || 0) || a.sym.localeCompare(b.sym));
       const localSize = bucket.length;
       const shareCount = Math.min(3, Math.max(1, localSize));
       const baseRisk = Number((VIRT_RISK_USD / shareCount).toFixed(2));
@@ -716,7 +716,8 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     const riskStr = riskUsd % 1 === 0 ? riskUsd.toFixed(0) : riskUsd.toFixed(2);
     const tpR = Number(signal.realizedR ?? TP_R_MULTIPLE);
     const tpUsd = isCapped ? 0 : (meta?.realizedPnlUsd ?? tpR * riskUsd);
-    const slUsd = isCapped ? 0 : Math.abs(meta?.realizedPnlUsd ?? riskUsd);
+    const slR = Number(signal.realizedR ?? -1);
+    const slUsd = isCapped ? 0 : Math.abs(meta?.realizedPnlUsd ?? (slR * riskUsd));
     const resolvedE89 = Number(signal.ema233 || 0) > 0
       ? Number(signal.ema233)
       : Number(regimeMap[signal.sym]?.ema233 || 0);
@@ -839,14 +840,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                 title={`Crossed >= +${SUDO_TP_R_MULTIPLE}R Sudo TP (Peak +${peakR.toFixed(2)}R) before reversing to raw SL`}
               >
                 {isCapped
-                  ? `CAPPED · SUDO +${SUDO_TP_R_MULTIPLE.toFixed(2)}R · SL $0.00`
-                  : `SUDO +${SUDO_TP_R_MULTIPLE.toFixed(2)}R (Pk +${peakR.toFixed(2)}R) · SL -$${slUsd.toFixed(2)}`}
+                  ? `CAPPED · SUDO +${SUDO_TP_R_MULTIPLE.toFixed(2)}R · SL $0.00${slR < -1 ? ` · ${slR.toFixed(2)}R` : ""}`
+                  : `SUDO +${SUDO_TP_R_MULTIPLE.toFixed(2)}R (Pk +${peakR.toFixed(2)}R) · SL -$${slUsd.toFixed(2)}${slR < -1 ? ` · ${slR.toFixed(2)}R` : ""}`}
               </span>
             ) : (
               <span className={`sig-pnl-chip ${isCapped ? "is-wait" : "is-neg"}`}>
                 {isCapped
-                  ? "CAPPED SL $0.00 · -1.00R"
-                  : `SL HIT -$${slUsd.toFixed(2)} · -1.00R`}
+                  ? `CAPPED SL $0.00 · ${slR.toFixed(2)}R`
+                  : `SL HIT -$${slUsd.toFixed(2)} · ${slR.toFixed(2)}R`}
               </span>
             )}
             {isRunning && !alreadyInDb && !isCapped && Number(signal.confirmClose) > 0 && Number(signal.sl) > 0 && Number(signal.tp2r) > 0 && (
