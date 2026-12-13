@@ -1,10 +1,11 @@
 """Cross-language (Python <-> TypeScript) parity gates for the Z2 engine.
 
-The committed golden fixture `fixtures/cross_lang_parity_z2.json` was generated
-from the PYTHON reference implementations (z2_scores + liq_z2_tracker). This
-test re-derives every fixture field from the live Python code and asserts zero
-divergence — any drift in the Python scoring/bracket maths fails here, while
-`cross_lang_parity.test.mjs` pins the TypeScript side to the same golden file.
+The committed golden fixture `fixtures/cross_lang_parity_z2.json` carries the
+deterministic history SPEC (both harnesses regenerate the identical 700-bar
+long/short liquidation histories from it), the 4 liq-Z mode cases with expected
+z values derived from the PYTHON reference implementations, and the
+gap-through-SL bracket cases. Any drift in either language's scoring/bracket
+maths fails its harness here with zero tolerated field divergences.
 """
 from __future__ import annotations
 
@@ -22,6 +23,21 @@ def _load() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
+def _history(spec: dict) -> list[float]:
+    """Regenerate the deterministic history: base + (i % cycleLen) * cycleStep, plus spikeAdd when i % spikeEvery == spikeOffset."""
+    n = int(spec["n"])
+    base = float(spec["base"])
+    cycle_len = int(spec["cycleLen"])
+    cycle_step = float(spec["cycleStep"])
+    spike_every = int(spec["spikeEvery"])
+    spike_offset = int(spec["spikeOffset"])
+    spike_add = float(spec["spikeAdd"])
+    return [
+        base + (i % cycle_len) * cycle_step + (spike_add if i % spike_every == spike_offset else 0.0)
+        for i in range(n)
+    ]
+
+
 def _python_mode_z(mode: str, hist_l: list[float], hist_s: list[float], cur_l: float, cur_s: float) -> tuple[float, float]:
     if mode == "w96_win90":
         return win90_log1p_z(hist_l, cur_l), win90_log1p_z(hist_s, cur_s)
@@ -35,10 +51,12 @@ def _python_mode_z(mode: str, hist_l: list[float], hist_s: list[float], cur_l: f
 
 def test_cross_lang_parity_all_four_liq_z_modes_match_python_reference() -> None:
     fx = _load()
-    hl = fx["liq_z_modes"]["historyLong700"]
-    hs = fx["liq_z_modes"]["historyShort700"]
+    hl = _history(fx["history_spec"]["long"])
+    hs = _history(fx["history_spec"]["short"])
+    assert len(hl) == len(hs) == 700
+    assert hl[0] == 2200.0 and hl[37] == 2760.0 and hs[5] == 3350.0 and hs[46] == 3590.0
     divergences: list[str] = []
-    for case in fx["liq_z_modes"]["cases"]:
+    for case in fx["liq_z_cases"]:
         n = int(case["nHist"])
         zl, zs = _python_mode_z(case["mode"], hl[:n], hs[:n], float(case["currentLong"]), float(case["currentShort"]))
         if round(zl, 10) != case["expected"]["zLong"]:
