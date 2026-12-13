@@ -6,15 +6,36 @@ import { computeSeparateLiqZScoresWithMode } from "../ui/src/utils/liqZScore.ts"
 
 const FIXTURE = JSON.parse(readFileSync(new URL("./fixtures/cross_lang_parity_z2.json", import.meta.url), "utf8"));
 
+// Deterministic history shared with the Python harness:
+// value(i) = base + (i % cycleLen) * cycleStep + (i % spikeEvery === spikeOffset ? spikeAdd : 0)
+function history(spec) {
+  const out = [];
+  for (let i = 0; i < spec.n; i++) {
+    out.push(
+      spec.base + (i % spec.cycleLen) * spec.cycleStep +
+      (i % spec.spikeEvery === spec.spikeOffset ? spec.spikeAdd : 0),
+    );
+  }
+  return out;
+}
+
+const HIST_L = history(FIXTURE.history_spec.long);
+const HIST_S = history(FIXTURE.history_spec.short);
+
 // ---- Cross-language parity: all 4 liq-Z modes vs the Python-generated golden fixture ----
 
 test("cross-language parity: all 4 liq-Z modes match the Python golden fixture with 0 field divergences", () => {
-  const { historyLong700, historyShort700, cases } = FIXTURE.liq_z_modes;
+  assert.equal(HIST_L.length, 700);
+  assert.equal(HIST_S.length, 700);
+  assert.equal(HIST_L[0], 2200.0);
+  assert.equal(HIST_L[37], 2760.0);
+  assert.equal(HIST_S[5], 3350.0);
+  assert.equal(HIST_S[46], 3590.0);
   const divergences = [];
-  for (const c of cases) {
+  for (const c of FIXTURE.liq_z_cases) {
     const candles = [];
     for (let i = 0; i < c.nHist; i++) {
-      candles.push({ synthLongLiqUsd: historyLong700[i], synthShortLiqUsd: historyShort700[i] });
+      candles.push({ synthLongLiqUsd: HIST_L[i], synthShortLiqUsd: HIST_S[i] });
     }
     candles.push({ synthLongLiqUsd: c.currentLong, synthShortLiqUsd: c.currentShort });
     const res = computeSeparateLiqZScoresWithMode(candles, c.nHist, c.mode);
