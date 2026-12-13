@@ -3,7 +3,7 @@ import { hydrateBridgeBosSyms, hydrateBridgeForSelection, hydrateBridgeRadarPack
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
 import { useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, FpBarEntry, FpSignal, isFxSym, isZ2EligibleCryptoSym, LaddersPayload, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
-import { isZ2AllowlistedPair, SL_ATR_MULT, SQZ_SL_ATR_MULT, TP_R_MULTIPLE, TRADE_LOG_STORAGE_KEY, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
+import { isZ2AllowlistedPair, resolveDbTradeOutcomeStatus, SL_ATR_MULT, SQZ_SL_ATR_MULT, TP_R_MULTIPLE, TRADE_LOG_STORAGE_KEY, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 import { notifyBrowserSweep, playBosSignalChime, playSweepRadarChime } from "./audioAlerts";
 
@@ -308,14 +308,14 @@ function renderLiveLadderToStore() {
         inVa: price >= metrics.val - tick * 0.25 && price <= metrics.vah + tick * 0.25,
       }));
     const finParts: string[] = [];
-    if (metrics.zeroTop) finParts.push("FIN TOP (0×)");
+    if (metrics.zeroTop) finParts.push("FIN TOP (0\u00d7)");
     else if (metrics.unfinishedTop) finParts.push("UNFIN TOP");
-    if (metrics.zeroBot) finParts.push("FIN BOT (0×)");
+    if (metrics.zeroBot) finParts.push("FIN BOT (0\u00d7)");
     else if (metrics.unfinishedBot) finParts.push("UNFIN BOT");
     patch.ladderView = {
       modeLbl: "LIVE BAR",
-      subtitle: `${s.sym} ${s.tf.toUpperCase()} · POC ${isFxSym(s.sym) ? "" : "$"}${fmtPx(metrics.poc, s.data?.priceStep, s.data?.priceDecimals)} · step ${tick}`,
-      finNote: finParts.length ? finParts.join(" · ") : null,
+      subtitle: `${s.sym} ${s.tf.toUpperCase()} \u00b7 POC ${isFxSym(s.sym) ? "" : "$"}${fmtPx(metrics.poc, s.data?.priceStep, s.data?.priceDecimals)} \u00b7 step ${tick}`,
+      finNote: finParts.length ? finParts.join(" \u00b7 ") : null,
       pocPrice: metrics.poc,
       vah: metrics.vah,
       val: metrics.val,
@@ -927,7 +927,7 @@ export async function loadSignals() {
           const lastLad = sd.recentLadders[lastKey];
           const pocTag =
             lastLad?.pocPrice != null
-              ? ` · POC ${isFxSym(reqSym) ? "" : "$"}${fmtPx(lastLad.pocPrice, cur.data?.priceStep, cur.data?.priceDecimals)}`
+              ? ` \u00b7 POC ${isFxSym(reqSym) ? "" : "$"}${fmtPx(lastLad.pocPrice, cur.data?.priceStep, cur.data?.priceDecimals)}`
               : "";
           useTerminalStore.getState().showLadderPreview(
             lastLad,
@@ -1076,13 +1076,15 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const dbReason = String(m.exit_reason || "");
     const dbMaxR = Number(m.max_r ?? 0);
     const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
-    const wantStatus = (dbSt === "DRY_CLOSED"
-      ? (dbReason === "FULL_TP_HIT" || Number(m.realized_r || 0) > 0
-        ? "TP"
-        : (dbReason === "SL_HIT" || Number(m.realized_r ?? 0) < 0)
-          ? "SL"
-          : dbSudo ? "SUDO_TP" : "SL")
-      : sig.tradeStatus) as "RUNNING" | "TP" | "SUDO_TP" | "SL";
+    // Fixed precedence: SUDO_TP_HIT (or latched sudo) must win over a negative
+    // realized_r so DB-hydrated SUDO_TP rows never collapse to "SL".
+    const wantStatus = resolveDbTradeOutcomeStatus(
+      dbSt === "DRY_CLOSED",
+      dbReason,
+      m.realized_r,
+      dbSudo,
+      sig.tradeStatus,
+    );
     const nextFrBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : sig.frBps;
     const nextRiskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : sig.riskUsd;
     const nextCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : sig.estCostUsd;
@@ -1159,13 +1161,15 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const dbSt = String(m.status || "DRY_OPEN");
     const dbReason = String(m.exit_reason || "");
     const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
-    const tStatus = (dbSt === "DRY_CLOSED"
-      ? (dbReason === "FULL_TP_HIT" || Number(m.realized_r || 0) > 0
-        ? "TP"
-        : (dbReason === "SL_HIT" || Number(m.realized_r ?? 0) < 0)
-          ? "SL"
-          : dbSudo ? "SUDO_TP" : "SL")
-      : "RUNNING") as "RUNNING" | "TP" | "SUDO_TP" | "SL";
+    // Fixed precedence (same as merge path above): SUDO_TP_HIT / sudo flag
+    // outranks a negative realized_r; only plain SL_HIT rows hydrate as "SL".
+    const tStatus = resolveDbTradeOutcomeStatus(
+      dbSt === "DRY_CLOSED",
+      dbReason,
+      m.realized_r,
+      dbSudo,
+      "RUNNING",
+    );
     const sudoPx = Number((entry + (side === "long" ? 1 : -1) * Number(m.sudo_tp_r || 1.25) * riskDist).toFixed(8));
     const zScoreVal = Number(m.z_score || 0);
     const tierVal: "A" | "B" | "C" = zScoreVal >= 3 ? "A" : "B";
@@ -1724,11 +1728,11 @@ export function evaluateSweepZoneAlerts(nowMs: number = Date.now()) {
       if (nowMs - prev > 15 * 60 * 1000) {
         _alertedSweepStages.set(kNow, nowMs);
         playSweepRadarChime("sweeping_now", z.side, s.soundAlertsOn, false);
-        const title = `⚡ ${sym} SWEEPING ${z.side.toUpperCase()} ZONE NOW`;
+        const title = `\u26a1 ${sym} SWEEPING ${z.side.toUpperCase()} ZONE NOW`;
         const pfx = isFxSym(sym) ? "" : "$";
         const dec = sym === useTerminalStore.getState().sym ? useTerminalStore.getState().data?.priceDecimals : undefined;
         const step = sym === useTerminalStore.getState().sym ? useTerminalStore.getState().data?.priceStep : undefined;
-        const sub = `${pfx}${fmtPx(z.zone_low, step, dec)}–${pfx}${fmtPx(z.zone_high, step, dec)} (${fmtUsd(z.zone_usd)}) · Check 1m Footprint!`;
+        const sub = `${pfx}${fmtPx(z.zone_low, step, dec)}\u2013${pfx}${fmtPx(z.zone_high, step, dec)} (${fmtUsd(z.zone_usd)}) \u00b7 Check 1m Footprint!`;
         notifyBrowserSweep(title, sub);
         useTerminalStore.setState((cur) => ({
           hitToasts: [{ id: `${kNow}:${nowMs}`, title, subtitle: sub, side: z.side }, ...cur.hitToasts].slice(0, 4),
@@ -1743,11 +1747,11 @@ export function evaluateSweepZoneAlerts(nowMs: number = Date.now()) {
       if (nowMs - prev > 20 * 60 * 1000) {
         _alertedSweepStages.set(kPre, nowMs);
         playSweepRadarChime("warning", z.side, s.soundAlertsOn, false);
-        const title = `⏱ ${sym} ${z.side.toUpperCase()} SWEEP IN ~${fmtReverseTimer(remSec)}`;
+        const title = `\u23f1 ${sym} ${z.side.toUpperCase()} SWEEP IN ~${fmtReverseTimer(remSec)}`;
         const pfx = isFxSym(sym) ? "" : "$";
         const dec = sym === useTerminalStore.getState().sym ? useTerminalStore.getState().data?.priceDecimals : undefined;
         const step = sym === useTerminalStore.getState().sym ? useTerminalStore.getState().data?.priceStep : undefined;
-        const sub = `Zone ${pfx}${fmtPx(z.zone_low, step, dec)}–${pfx}${fmtPx(z.zone_high, step, dec)} (${fmtUsd(z.zone_usd)}) · P(4h)=${Math.round(z.sweep_prob["4h"] * 100)}%`;
+        const sub = `Zone ${pfx}${fmtPx(z.zone_low, step, dec)}\u2013${pfx}${fmtPx(z.zone_high, step, dec)} (${fmtUsd(z.zone_usd)}) \u00b7 P(4h)=${Math.round(z.sweep_prob["4h"] * 100)}%`;
         notifyBrowserSweep(title, sub);
         useTerminalStore.setState((cur) => ({
           hitToasts: [{ id: `${kPre}:${nowMs}`, title, subtitle: sub, side: z.side }, ...cur.hitToasts].slice(0, 4),
