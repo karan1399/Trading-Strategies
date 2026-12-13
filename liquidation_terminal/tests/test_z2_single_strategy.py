@@ -447,6 +447,103 @@ def test_z2_cluster_cap_top3_and_order_independence(tmp_path: Path) -> None:
         store_batch.close()
 
 
+def test_z2_cluster_admission_ranks_by_z_score_before_liq_usd(tmp_path: Path) -> None:
+    """Patch 0003: Top-3 cluster admission sorts by z_score FIRST (signal quality),
+    with liq_usd only as the secondary tiebreak — mirroring the TradeSignalsPanel
+    bucket sort `(b.zScore||0)-(a.zScore||0) || (b.liquidationUsd||0)-(a.liquidationUsd||0) || sym ASC`."""
+    store = LiveTradeStore(tmp_path / "zrank.db")
+    try:
+        cb = 1_760_000_400
+        # 4 same-bar shorts: the SMALLEST liq_usd row (AVAX $2M) carries the
+        # HIGHEST z_score (3.9). Legacy liq_usd-first ranking admitted
+        # BTC/ETH/SOL and capped AVAX; z_score-first ranking must admit
+        # AVAX/BTC/ETH and cap SOL despite SOL's larger liq_usd.
+        s_btc = _seed_z2_signal(sym="BTC", confirm_bar_at=cb, entry=50000.0, sl=51000.0, tp=46500.0, status="RUNNING", liq_usd=25_000_000.0, z_score=2.6)
+        s_eth = _seed_z2_signal(sym="ETH", confirm_bar_at=cb, entry=2000.0, sl=2040.0, tp=1860.0, status="RUNNING", liq_usd=15_000_000.0, z_score=2.5)
+        s_sol = _seed_z2_signal(sym="SOL", confirm_bar_at=cb, entry=100.0, sl=104.0, tp=86.0, status="RUNNING", liq_usd=10_000_000.0, z_score=2.4)
+        s_avax = _seed_z2_signal(sym="AVAX", confirm_bar_at=cb, entry=20.0, sl=20.4, tp=16.6, status="RUNNING", liq_usd=2_000_000.0, z_score=3.9)
+
+        store.sync_z2_trades([s_sol, s_eth, s_btc, s_avax], risk_usd=6.0, now_ts=cb + 1800)
+
+        snap = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}
+        assert snap["AVAX"]["cluster_rank"] == 1 and snap["AVAX"]["status"] == "DRY_OPEN" and snap["AVAX"]["risk_usd"] == 2.0
+        assert snap["BTC"]["cluster_rank"] == 2 and snap["BTC"]["status"] == "DRY_OPEN" and snap["BTC"]["risk_usd"] == 2.0
+        assert snap["ETH"]["cluster_rank"] == 3 and snap["ETH"]["status"] == "DRY_OPEN" and snap["ETH"]["risk_usd"] == 2.0
+        assert snap["SOL"]["cluster_rank"] == 4 and snap["SOL"]["status"] == "DRY_CAPPED"
+        assert snap["SOL"]["risk_usd"] == 0.0 and snap["SOL"]["exit_reason"] == "CLUSTER_CAPPED"
+
+        # Equal-z_score ties must still fall through to liq_usd then sym ASC
+        # (keeps the legacy tie-break ladder intact below the new primary key).
+        s_ada = _seed_z2_signal(sym="ADA", confirm_bar_at=cb, entry=0.5, sl=0.51, tp=0.465, status="RUNNING", liq_usd=9_000_000.0, z_score=2.4)
+        s_dot = _seed_z2_signal(sym="DOT", confirm_bar_at=cb, entry=5.0, sl=5.1, tp=4.65, status="RUNNING", liq_usd=9_000_000.0, z_score=2.4)
+        store.sync_z2_trades([s_ada, s_dot], risk_usd=6.0, now_ts=cb + 1800)
+        snap2 = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}
+        # z=2.4 tie between SOL/ADA/DOT: liq_usd 10M(SOL) > 9M(ADA=DOT) -> SOL rank 4,
+        # then ADA rank 5 above DOT rank 6 via sym ASC.
+        assert snap2["SOL"]["cluster_rank"] == 4
+        assert snap2["ADA"]["cluster_rank"] == 5 and snap2["ADA"]["status"] == "DRY_CAPPED"
+        assert snap2["DOT"]["cluster_rank"] == 6 and snap2["DOT"]["status"] == "DRY_CAPPED"
+    finally:
+        store.close()
+
+
+def test_sync_z2_trades_honours_gap_through_sl_realized_r(tmp_path: Path) -> None:
+    """F01/F02: finite negative realizedR (gap-through-SL fill) must be persisted on
+    SL / SUDO_TP inserts AND on DRY_OPEN -> DRY_CLOSED updates instead of -1.0."""
+    store = LiveTradeStore(tmp_path / "gapr.db")
+    try:
+        cb = 1_760_000_400
+        # Gap fill below SL: entry 100, SL 101, gap open 97.8 -> realizedR = -3.2
+        sig_sl = _seed_z2_signal(sym="BTC", confirm_bar_at=cb, entry=100.0, sl=101.0, tp=96.5, status="SL", liq_usd=8_000_000.0)
+        sig_sl.update({
+            "realizedR": -3.2,
+            "exitPrice": 97.8,
+            "exitAt": cb + 3600,
+            "maeR": -3.2,
+        })
+        store.sync_z2_trades([sig_sl], risk_usd=6.0, now_ts=cb + 3600)
+        row = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}["BTC"]
+        assert row["status"] == "DRY_CLOSED" and row["exit_reason"] == "SL_HIT"
+        assert row["realized_r"] == -3.2
+        assert row["realized_pnl_usd"] == round(-3.2 * 6.0, 2)  # -19.2, NOT -6.0
+        assert row["exit_price"] == 97.8
+
+        # SUDO_TP gap fill: tracker reports SUDO_TP_HIT with worse-than -1R gap R
+        # (own cluster bar cb+1800 so the $6 cap is not split across rows)
+        sig_sudo = _seed_z2_signal(sym="ETH", confirm_bar_at=cb + 1800, entry=2000.0, sl=2040.0, tp=1860.0, status="SUDO_TP", liq_usd=9_000_000.0)
+        sig_sudo.update({
+            "realizedR": -2.11,
+            "exitPrice": 1955.6,
+            "exitAt": cb + 3600,
+            "maxR": 1.4,
+            "sudoTpHit": True,
+        })
+        store.sync_z2_trades([sig_sudo], risk_usd=6.0, now_ts=cb + 3600)
+        row_sudo = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}["ETH"]
+        assert row_sudo["exit_reason"] == "SUDO_TP_HIT" and row_sudo["realized_r"] == -2.11
+        assert row_sudo["realized_pnl_usd"] == round(-2.11 * 6.0, 2)
+
+        # DRY_OPEN -> DRY_CLOSED transition must honour the gap R too
+        sig_run = _seed_z2_signal(sym="SOL", confirm_bar_at=cb + 3600, entry=100.0, sl=104.0, tp=86.0, status="RUNNING", liq_usd=7_000_000.0)
+        store.sync_z2_trades([sig_run], risk_usd=6.0, now_ts=cb + 5400)
+        open_row = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}["SOL"]
+        assert open_row["status"] == "DRY_OPEN"
+        sig_close = {**sig_run, "tradeStatus": "SL", "realizedR": -1.55, "exitPrice": 106.6, "exitAt": cb + 7200, "maeR": -1.55}
+        store.sync_z2_trades([sig_close], risk_usd=6.0, now_ts=cb + 7200)
+        closed_row = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}["SOL"]
+        assert closed_row["status"] == "DRY_CLOSED" and closed_row["exit_reason"] == "SL_HIT"
+        assert closed_row["realized_r"] == -1.55
+        assert closed_row["realized_pnl_usd"] == round(-1.55 * 6.0, 2)
+
+        # Absent / non-finite / non-negative realizedR still falls back to hard -1.0
+        sig_legacy = _seed_z2_signal(sym="DOGE", confirm_bar_at=cb + 5400, entry=0.2, sl=0.21, tp=0.165, status="SL", liq_usd=5_000_000.0)
+        store.sync_z2_trades([sig_legacy], risk_usd=6.0, now_ts=cb + 7200)
+        legacy_row = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}["DOGE"]
+        assert legacy_row["realized_r"] == -1.0 and legacy_row["realized_pnl_usd"] == -6.0
+    finally:
+        store.close()
+
+
 def test_z2_notional_10bps_cost_and_sudo_exit_reason_heal(tmp_path: Path) -> None:
     store = LiveTradeStore(tmp_path / "cost_and_bug3.db")
     try:
