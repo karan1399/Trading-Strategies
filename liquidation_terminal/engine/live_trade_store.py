@@ -1355,8 +1355,10 @@ class LiveTradeStore:
                 cl_rows,
                 key=lambda r: (
                     0 if _is_frozen_closed(r) else 1,
-                    -float(r["liq_usd"] or 0.0),
+                    # Patch 0003: Z-score first (signal quality), liq_usd as the
+                    # secondary tiebreak — matches TradeSignalsPanel cluster sort.
                     -float(r["z_score"] or 0.0),
+                    -float(r["liq_usd"] or 0.0),
                     str(r["sym"]).upper(),
                     int(r["id"]),
                 ),
@@ -1515,6 +1517,24 @@ class LiveTradeStore:
         sl_pct = abs(entry_px - sl_px) / max(entry_px, 1e-12)
         return round(risk_v * (0.0010 / max(sl_pct, 1e-4)), 2)
 
+    @staticmethod
+    def _gap_realized_r(sig: dict[str, Any]) -> float | None:
+        """Finite negative realizedR from the tracker (gap-through-SL fill).
+
+        Mirrors `liq_z2_tracker.evaluate_bar_bracket_progression`: raw SL touch
+        reports exactly -1.0 while a bar opening beyond the SL reports the true
+        (more negative) fill R. Returns None for absent/non-finite/non-negative
+        payloads so callers fall back to the legacy hard -1.0.
+        """
+        raw = sig.get("realizedR")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return round(v, 4) if math.isfinite(v) and v < 0.0 else None
+
     def sync_z2_trades(
         self,
         signals: list[dict[str, Any]],
@@ -1626,8 +1646,10 @@ class LiveTradeStore:
                         sudo_in = True
                         upnl = 0.0
                     elif t_status in ("SL", "SUDO_TP"):
-                        real_r = -1.0
-                        real_pnl = round(-1.0 * risk_v, 2)
+                        # Honour finite negative realizedR (gap-through-SL fill) instead of hard-coding -1.0
+                        gap_rr = self._gap_realized_r(sig)
+                        real_r = gap_rr if gap_rr is not None else -1.0
+                        real_pnl = round(real_r * risk_v, 2)
                         ex_px = exit_px_in or sl_px
                         ex_ts = exit_at_in or now_i
                         db_status = "DRY_CLOSED"
@@ -1702,7 +1724,9 @@ class LiveTradeStore:
                         best_sudo = True
                         best_max_r = max(best_max_r, real_r)
                     else:
-                        real_r = -1.0
+                        # Honour finite negative realizedR (gap-through-SL fill) instead of hard-coding -1.0
+                        gap_rr = self._gap_realized_r(sig)
+                        real_r = gap_rr if gap_rr is not None else -1.0
                         ex_px = exit_px_in or sl_px
                         ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or best_sudo) else "SL_HIT"
                         best_sudo = ex_reason == "SUDO_TP_HIT"
