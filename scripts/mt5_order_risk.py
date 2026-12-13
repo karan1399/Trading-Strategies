@@ -4,8 +4,8 @@ from decimal import Decimal
 from math import isfinite
 
 STRESS = Decimal("1.20")
-HARD_CAP_USD = Decimal("25.00")  # Canonical MT5-02 ceiling (authorized by operator for high-confluence setups up to $25.00).
-ACCOUNT_LOGIN = 5126976
+HARD_CAP_USD = Decimal("25.00")  # Per-trade MT5 SL risk cap authorized on Blueberry #5132026.
+ACCOUNT_LOGIN = 5132026
 
 
 def validate_bracket(entry, stop, target, buy, bid, ask):
@@ -22,18 +22,21 @@ def validate_bracket(entry, stop, target, buy, bid, ask):
         raise ValueError("Supplied target must deliver at least 2.00R in the trade direction")
 
 
-def size_order(mt5, info, entry, stop, buy, target_usd, cap_usd, lots=None):
+def size_order(mt5, info, entry, stop, buy, target_usd, cap_usd, lots=None, stress=None):
     account = mt5.account_info()
     if account is None or account.login != ACCOUNT_LOGIN or account.currency != "USD":
         raise ValueError("Configured Blueberry USD account unavailable")
     if not all(isfinite(x) and x > 0 for x in (entry, stop, target_usd, cap_usd)):
         raise ValueError("Entry, stop and risk budgets must be positive and finite")
+    stress_mult = STRESS if stress is None else Decimal(str(stress))
+    if not stress_mult.is_finite() or stress_mult < Decimal("1"):
+        raise ValueError("Stress multiplier must be finite and >= 1.0")
     cap = min(Decimal(str(cap_usd)), HARD_CAP_USD)
     budget = min(Decimal(str(target_usd)), cap)
     entry_decimal, stop_decimal = Decimal(str(entry)), Decimal(str(stop))
     if (buy and stop_decimal >= entry_decimal) or (not buy and stop_decimal <= entry_decimal):
         raise ValueError("Stop must be beyond entry on the adverse side")
-    stressed_exit = entry_decimal + STRESS * (stop_decimal - entry_decimal)
+    stressed_exit = entry_decimal + stress_mult * (stop_decimal - entry_decimal)
     if stressed_exit <= 0:
         raise ValueError("Stressed exit price is invalid")
     if not all(isfinite(x) and x > 0 for x in (info.volume_min, info.volume_max, info.volume_step)):

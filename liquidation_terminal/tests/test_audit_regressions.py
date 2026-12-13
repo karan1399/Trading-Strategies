@@ -57,7 +57,7 @@ def _http_json(url: str) -> tuple[int, Dict[str, Any]]:
 # 1. Verified Equity, Intraday DD Breaker Protection & Negative-EV Quant Gate
 # ---------------------------------------------------------------------------
 def test_wrong_account_and_nan_equity_never_poison_dd_breaker(tmp_path):
-    """Wrong MT5 login (#11808165 $100k demo) or NaN equity must never anchor peak_eq and trip DD on #5126976."""
+    """Wrong MT5 login (#11808165 $100k demo) or NaN equity must never anchor peak_eq and trip DD on #5132026."""
     store = LiveTradeStore(tmp_path / "dd_guard.db")
     try:
         store.set_execution_enabled(True, actor="test")
@@ -93,7 +93,7 @@ def test_wrong_account_and_nan_equity_never_poison_dd_breaker(tmp_path):
         store.check_and_enforce_breakers(st["equity"], now_ts=1_796_500_010)
         assert store.get_kv("dd_anchor") is None
 
-        # Real verified account (#5126976 with $2,466) connects right after: must NOT trip false 97.5% DD!
+        # Real verified account (#5132026 with $2,466) connects right after: must NOT trip false 97.5% DD!
         exec_real, reason_real = store.check_and_enforce_breakers(2466.0, now_ts=1_796_500_060)
         assert exec_real is True
         assert reason_real is None

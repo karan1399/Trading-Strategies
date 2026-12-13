@@ -1210,10 +1210,25 @@ def scan_candles_z2_state(
 
     htf_last = trend[trend_idx] if trend_idx >= 0 else None
     last_eval_bar: dict[str, Any] | None = None
-    for b_cand in reversed(candles):
+    last_eval_idx = -1
+    for idx_c in range(len(candles) - 1, -1, -1):
+        b_cand = candles[idx_c]
         if int(b_cand.get("time") or 0) + Z2_SPIKE_BAR_SEC <= cutoff:
             last_eval_bar = b_cand
+            last_eval_idx = idx_c
             break
+    last_closed_bar_out: dict[str, Any] | None = None
+    if last_eval_bar is not None and last_eval_idx >= 0:
+        b_atr = float(atrs[last_eval_idx] or 0.0) if last_eval_idx < len(atrs) else 0.0
+        if b_atr <= 0.0:
+            b_atr = max(float(last_eval_bar.get("high") or 0.0) - float(last_eval_bar.get("low") or 0.0), float(last_eval_bar.get("close") or 0.0) * 0.002)
+        last_closed_bar_out = {
+            "bar_close_ts": int(last_eval_bar.get("time") or 0) + Z2_SPIKE_BAR_SEC,
+            "high": float(last_eval_bar.get("high") or 0.0),
+            "low": float(last_eval_bar.get("low") or 0.0),
+            "close": float(last_eval_bar.get("close") or 0.0),
+            "atr": b_atr,
+        }
     trend_ready = bool(htf_last and last_closed_at is not None and last_closed_at - htf_last["closeAt"] <= 2 * Z2_TREND_BAR_SEC)
     latest_ema233 = float(htf_last["ema"]) if htf_last else 0.0
     latest_price = (
@@ -1257,6 +1272,7 @@ def scan_candles_z2_state(
         "signals": signals,
         "watches": active_watches,
         "lastClosedAt": last_closed_at,
+        "lastClosedBar": last_closed_bar_out,
         "allowedSide": allowed_side,
         "ema233": latest_ema233,
         "price": latest_price,
@@ -1294,6 +1310,11 @@ class LiqZ2DryTracker:
         symbols: list[str] | tuple[str, ...] | None = None,
         risk_usd: float = Z2_CLUSTER_CAP_USD,
         narrative_only: bool = False,
+        *,
+        enable_live_execution: bool = False,
+        mt5_mod: Any = None,
+        per_trade_risk_usd: float = 25.0,
+        max_book_risk_usd: float = 75.0,
     ) -> None:
         self.store = store
         self.narrative_only = bool(narrative_only)
@@ -1306,7 +1327,18 @@ class LiqZ2DryTracker:
         self.risk_usd = float(risk_usd)
         self._last_scan_bar: int = 0
         self._watches_by_sym: dict[str, list[dict[str, Any]]] = {}
+        self._closed_bars_by_sym: dict[str, dict[str, Any]] = {}
         self._retry_syms: set[str] = set()
+        self.live_executor: Any = None
+        if enable_live_execution or mt5_mod is not None:
+            from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor
+
+            self.live_executor = Z2LiveExecutor(
+                store=store,
+                mt5_mod=mt5_mod,
+                per_trade_risk_usd=float(per_trade_risk_usd),
+                max_book_risk_usd=float(max_book_risk_usd),
+            )
 
     def _active_narrative_gate(self) -> tuple[dict[str, Any] | None, frozenset[tuple[str, str]] | None, list[str]]:
         if not self.narrative_only:
@@ -1359,8 +1391,8 @@ class LiqZ2DryTracker:
             active_set = set(active_syms)
             scan_targets = sorted(s for s in self._retry_syms if s in active_set)
 
+        all_sigs: list[dict[str, Any]] = []
         if scan_targets:
-            all_sigs: list[dict[str, Any]] = []
             def _scan_one(s_in: str) -> dict[str, Any]:
                 if narr_cfg is not None:
                     ni = get_asset_narrative(s_in, narr_cfg)
@@ -1379,6 +1411,8 @@ class LiqZ2DryTracker:
                     all_sigs.extend(state_res["signals"])
                     sym_u = state_res.get("sym") or _clean_z2_symbol(target_sym)
                     self._watches_by_sym[sym_u] = list(state_res.get("watches") or [])
+                    if state_res.get("lastClosedBar"):
+                        self._closed_bars_by_sym[sym_u] = dict(state_res["lastClosedBar"])
                     last_c = state_res.get("lastClosedAt")
                     if state_res.get("dataUnavailable") or (last_c is not None and int(last_c) < expected_close):
                         self._retry_syms.add(sym_u)
@@ -1396,6 +1430,14 @@ class LiqZ2DryTracker:
                 )
             self._last_scan_bar = cur_bar
 
+        live_out: dict[str, Any] = {}
+        if self.live_executor is not None:
+            live_out = self.live_executor.step(
+                signals=all_sigs,
+                closed_bars_by_sym=self._closed_bars_by_sym,
+                now_ts=now_i,
+            )
+
         sorted_watches = sorted(
             [w for ws in self._watches_by_sym.values() for w in ws],
             key=lambda x: (-int(x.get("spikeAt") or 0), -float(x.get("liquidationUsd") or 0.0), str(x.get("sym") or "")),
@@ -1411,7 +1453,7 @@ class LiqZ2DryTracker:
         )
         snap = {
             "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
-            "mode": "DRY",
+            "mode": str(live_out.get("mode") or "DRY"),
             "strategy_profile": strat_prof,
             "symbols_scanned": scanned_syms,
             "watch_count": len(sorted_watches),
@@ -1421,6 +1463,18 @@ class LiqZ2DryTracker:
             "pnl_summary": pnl_sum,
             "scan_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
+        if live_out:
+            snap.update({
+                "mt5_status": live_out.get("mt5_status") or {},
+                "equity_usd": float(live_out.get("equity_usd") or 0.0),
+                "sizing_equity_usd": float(live_out.get("equity_usd") or 0.0) or self.store.get_paper_equity_usd(10000.0),
+                "book_risk_usd": float(live_out.get("book_risk_usd") or 0.0),
+                "max_book_risk_usd": float(live_out.get("max_book_risk_usd") or 75.0),
+                "open_positions": live_out.get("open_positions") or [],
+                "pending_orders": live_out.get("pending_orders") or [],
+                "trail_edits": live_out.get("trail_edits") or [],
+                "recent_actions": live_out.get("recent_actions") or [],
+            })
         self.store.set_kv("latest_snapshot", snap)
         return snap
 

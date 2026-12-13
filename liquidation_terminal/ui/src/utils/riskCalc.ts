@@ -19,7 +19,7 @@ export interface RiskConfig {
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   equity: 5000,
   equityRiskCeiling: 0.01,
-  perTradeRiskUsd: 5,
+  perTradeRiskUsd: 25,
   minExpectedR: 2.0,
   maxConcurrent: 2,
   exposureCapPct: 1.0,

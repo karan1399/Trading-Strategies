@@ -10,7 +10,7 @@ Safety & Persistence Guarantees:
   - Resets UI execution switch to OFF (DRY RUN · LOG ONLY) on every fresh launcher/PC reboot
   - Persists switch changes across browser refreshes, plus all DRY/LIVE trades, PnL, and logs in
     `engine/data/live_trades.db`
-  - Only punches real orders on Blueberry Markets MT5 #5126976 when UI switch is ON AND MT5 Algo
+  - Only punches real orders on Blueberry Markets MT5 #5132026 when UI switch is ON AND MT5 Algo
     Trading button is green (`trade_allowed == True`); logs DRY paper trades otherwise
 """
 from __future__ import annotations
@@ -168,10 +168,13 @@ def run_engine_loop(tracker: LiqZ2DryTracker, poll_sec: int, stop_ev: threading.
                 first = False
             srv_mod.invalidate_live_engine_cache()
             pnl_s = st.get("pnl_summary") or {}
+            mt5_s = st.get("mt5_status") or {}
             print(
-                f"[{st.get('updated_at', '')}] Z2_30M_ONLY open={pnl_s.get('dry_open', 0)} "
-                f"closed={pnl_s.get('dry_closed', 0)} pnl=${float(pnl_s.get('dry_total_pnl_usd', 0.0)):+.2f} "
-                f"({st.get('scan_ms', 0.0):.0f}ms)",
+                f"[{st.get('updated_at', '')}] {st.get('mode', 'DRY')} Z2_30M_ONLY "
+                f"dry_open={pnl_s.get('dry_open', 0)} dry_pnl=${float(pnl_s.get('dry_total_pnl_usd', 0.0)):+.2f} "
+                f"mt5={mt5_s.get('reason', 'N/A')} eq=${float(st.get('equity_usd') or 0.0):.2f} "
+                f"risk=${float(st.get('book_risk_usd') or 0.0):.2f}/${float(st.get('max_book_risk_usd') or 75.0):.0f} "
+                f"live_pos={len(st.get('open_positions') or [])} ({st.get('scan_ms', 0.0):.0f}ms)",
                 flush=True,
             )
         except Exception as exc:
@@ -292,7 +295,14 @@ def main() -> int:
         srv.z2_backend_authoritative = not args.ui_only
         threading.Thread(target=_warm_primary_caches_bg, daemon=True, name="cache-warm-bg").start()
         if not args.ui_only:
-            tracker = LiqZ2DryTracker(store=store, narrative_only=is_narrative_json_mode())
+            tracker = LiqZ2DryTracker(
+                store=store,
+                narrative_only=is_narrative_json_mode(),
+                risk_usd=25.0,
+                enable_live_execution=True,
+                per_trade_risk_usd=25.0,
+                max_book_risk_usd=75.0,
+            )
             worker = threading.Thread(target=run_engine_loop, args=(tracker, args.poll_sec, stop_ev), daemon=True)
             worker.start()
 

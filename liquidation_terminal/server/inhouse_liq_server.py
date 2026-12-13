@@ -439,7 +439,11 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "equity_verified": equity_verified,
         "book_risk_usd": state.get("book_risk_usd", 0.0),
         "dry_book_risk_usd": db_snap.get("dry_book_risk_usd", 0.0),
-        "max_book_risk_usd": max(float(HARD_CAP_USD), round(paper_eq * 0.03, 2)),
+        "max_book_risk_usd": (
+            round(float(state["max_book_risk_usd"]), 2)
+            if (equity_verified and state.get("max_book_risk_usd"))
+            else max(float(HARD_CAP_USD), round(paper_eq * 0.03, 2))
+        ),
         "core_universe": CORE_UNIVERSE,
         "universe": exp_univ,
         "asset_tfs": state.get("asset_tfs", {}),
