@@ -1217,7 +1217,10 @@ class LiveTradeStore:
                 or (self.get_kv("active_z2_setup") != keep_setup)
             )
             need_dedup = (keep_setup == "30M_DUAL_Z2_SQZ") and (not self.get_kv("dual_z2_sqz_dedup_v3"))
-            if not need_setup_migrate and not need_dedup:
+            need_pm288_epoch = (keep_setup == "30M_DUAL_Z2_SQZ") and (
+                not self.get_kv("pm288_z2_epoch_v1") or not self.get_kv("pm288_z2_keyfree_v1")
+            )
+            if not need_setup_migrate and not need_dedup and not need_pm288_epoch:
                 return 0
             moved = 0
             if need_setup_migrate:
@@ -1248,7 +1251,7 @@ class LiveTradeStore:
                 ).fetchall()
                 if dup_rows:
                     dup_ids = [int(r["id"]) for r in dup_rows]
-                    rebal_clusters = {int(r["confirm_bar_at"]) for r in dup_rows if r["confirm_bar_at"]}
+                    rebal_clusters |= {int(r["confirm_bar_at"]) for r in dup_rows if r["confirm_bar_at"]}
                     ph = ",".join("?" for _ in dup_ids)
                     dcur = self._conn.execute(
                         f"UPDATE trades SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0 WHERE id IN ({ph})",
@@ -1256,6 +1259,43 @@ class LiveTradeStore:
                     )
                     moved += int(dcur.rowcount or 0)
                 self.set_kv("dual_z2_sqz_dedup_v3", True)
+            if need_pm288_epoch:
+                # Archive retired w96_win90 2.5R :Z2: rows (keep :SQZ: 2.5R and live PM288 3.5R / custom test fixtures)
+                old_z2_rows = self._conn.execute(
+                    """
+                    SELECT id, confirm_bar_at FROM trades
+                    WHERE mode = 'DRY' AND setup_type = ?
+                      AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
+                      AND COALESCE(trail_rule, '') != 'SQZ'
+                      AND trade_key NOT LIKE '%:SQZ:%'
+                      AND ABS(COALESCE(expected_r, 0.0) - 2.5) < 0.05
+                    """,
+                    (keep_setup,),
+                ).fetchall()
+                if old_z2_rows:
+                    old_ids = [int(r["id"]) for r in old_z2_rows]
+                    rebal_clusters |= {int(r["confirm_bar_at"]) for r in old_z2_rows if r["confirm_bar_at"]}
+                    ph_o = ",".join("?" for _ in old_ids)
+                    ocur = self._conn.execute(
+                        f"UPDATE trades SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0 WHERE id IN ({ph_o})",
+                        old_ids,
+                    )
+                    moved += int(ocur.rowcount or 0)
+                # Free trade_key slots held by archived retired 2.5R :Z2: rows so live 3.5R PM288 trades can insert cleanly
+                self._conn.execute(
+                    """
+                    UPDATE trades
+                    SET trade_key = trade_key || ':ARCH25R:' || CAST(id AS TEXT)
+                    WHERE mode = 'DRY' AND setup_type = ? AND status = 'DRY_ARCHIVED'
+                      AND COALESCE(trail_rule, '') != 'SQZ'
+                      AND trade_key NOT LIKE '%:SQZ:%'
+                      AND trade_key NOT LIKE '%:ARCH25R:%'
+                      AND ABS(COALESCE(expected_r, 0.0) - 2.5) < 0.05
+                    """,
+                    (keep_setup,),
+                )
+                self.set_kv("pm288_z2_epoch_v1", True)
+                self.set_kv("pm288_z2_keyfree_v1", True)
             if rebal_clusters:
                 self._rebalance_z2_clusters(rebal_clusters, setup_type=keep_setup)
             self._conn.commit()
@@ -1567,6 +1607,8 @@ class LiveTradeStore:
                 est_cost = self._calc_z2_notional_cost(entry_px, sl_px, risk_v)
                 d_sign = 1.0 if side == "long" else -1.0
                 default_tp_r = round(((tp_px - entry_px) * d_sign) / max(dist, 1e-9), 3)
+                if setup_type == "30M_DUAL_Z2_SQZ" and sig_tag == "Z2" and abs(default_tp_r - 2.5) < 0.05:
+                    continue
                 touched_clusters.add(confirm_bar_at)
 
                 row = self._conn.execute(

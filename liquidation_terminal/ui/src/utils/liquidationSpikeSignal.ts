@@ -97,7 +97,7 @@ export const MIN_FUNDING_RATE: number | null = null;
 export const LOG1P_SD_FLOOR = 0.15;
 export const ALLOWLIST_MODE = Z2_ALLOWLIST_ENABLED;
 export const Z2_SETUP_TYPE = "30M_DUAL_Z2_SQZ";
-export const TRADE_LOG_STORAGE_KEY = "liquidationSpikeTradeLog.v13";
+export const TRADE_LOG_STORAGE_KEY = "liquidationSpikeTradeLog.v14";
 
 export const CONFLUENCE_MIN = 0;
 export const CLV_GATE = 0.3;
@@ -877,7 +877,7 @@ export function scanLiquidationSpikeSignals(
       }
 
       const z2 = curZ2BySide[side];
-      const volOk = Boolean(narrRaw) || (barVolZ !== null && barVolZ >= Z2_MIN_VOL_Z);
+      const volOk = barVolZ !== null && barVolZ >= Z2_MIN_VOL_Z;
       if (!z2Confirmed && trendOk && z2 &&
           (Z2_MAX_SPK_RANGE_ATR === null || barRngAtr < Z2_MAX_SPK_RANGE_ATR) &&
           volOk &&
@@ -1118,7 +1118,7 @@ export function scanLiquidationSpikeSignals(
             ? Math.max(zPrimary, computeSideRobustLogZ(rawSideVals, liquidationUsd, liqZSpec.secondaryWindow, liqZSpec.winQuantile))
             : zPrimary;
           const fMinZ = isShort ? Z2_SHORT_MIN_Z : Z2_LONG_MIN_Z;
-          const fVolOk = Boolean(narrRaw) || (fVolZ !== null && fVolZ >= Z2_MIN_VOL_Z);
+          const fVolOk = fVolZ !== null && fVolZ >= Z2_MIN_VOL_Z;
           if (
             sideZ > fMinZ &&
             dayVwapSpikeOk(side, formingBar.close, formingDayVwap) &&

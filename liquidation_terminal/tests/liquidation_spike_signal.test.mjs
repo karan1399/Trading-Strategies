@@ -854,7 +854,7 @@ test("supports synth_of_runtime adaptive notional floor and emits forming-bar Z>
   assert.ok((out.watches[0].zScore ?? 0) > 2.0);
 });
 
-test("narrativeBias shifts watch to latest closed Z>2 spike even when VolZ < 0.5", () => {
+test("narrativeBias rejects low-volume VolZ < 0.5 chop and shifts watch once VolZ >= 0.5 qualifies", () => {
   const sample = fixture("short");
   for (let i = 86; i <= 99; i++) {
     sample.candles[i].high = 44.2;
@@ -869,6 +869,14 @@ test("narrativeBias shifts watch to latest closed Z>2 spike even when VolZ < 0.5
   sample.candles[99].close = 44.47;
   sample.candles[99].qvol = 9_500_000;
   sample.candles[99].synthShortLiqUsd = 1_900_000;
+  const lowVolOut = scanLiquidationSpikeSignals("XAG", sample.candles, sample.trend, sample.candles[100].time, undefined, false, {
+    narrativeBias: "SHORT",
+    allowSqz: false,
+  });
+  assert.equal(lowVolOut.watches.length, 0);
+
+  // Expanding quote volume to VolZ >= 0.5 arms & shifts the watch to bar 99
+  sample.candles[99].qvol = 22_000_000;
   const out = scanLiquidationSpikeSignals("XAG", sample.candles, sample.trend, sample.candles[100].time, undefined, false, {
     narrativeBias: "SHORT",
     allowSqz: false,

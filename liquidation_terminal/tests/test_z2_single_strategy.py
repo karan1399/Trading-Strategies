@@ -154,6 +154,63 @@ def test_archive_legacy_non_z2_dry_trades_keeps_live_and_z2_untouched(tmp_path: 
         store.close()
 
 
+def test_archive_pm288_epoch_drops_25r_z2_keeps_sqz_and_35r_z2(tmp_path: Path) -> None:
+    store = LiveTradeStore(tmp_path / "pm288_epoch.db")
+    try:
+        now = 1_797_160_000
+        store.set_kv("z2_sh_migrated_v1", True)
+        store.set_kv("active_z2_setup", z2_mod.Z2_SETUP_TYPE)
+        store.set_kv("dual_z2_sqz_dedup_v3", True)
+
+        # Seed retired 2.5R :Z2: row directly (simulating pre-PM288 w96_win90 trade left in SQLite)
+        store._conn.execute(
+            """
+            INSERT INTO trades(
+                trade_key, mode, sym, mt5_symbol, tf, setup_type, side, lots,
+                entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
+                status, opened_ts, filled_ts, trail_rule, confirm_bar_at, z_score, liq_usd
+            ) VALUES (?, 'DRY', 'BTC', 'BTC', '30M', ?, 'short', 0.01, 47868.2, 48302.25, 46783.075, 48302.25, 6.0, 2.5, 'DRY_CLOSED', ?, ?, 'Z2', ?, 2.15, 1409534.7)
+            """,
+            (f"DRY:BTC:30M:{z2_mod.Z2_SETUP_TYPE}:Z2:short:{now - 7200}", z2_mod.Z2_SETUP_TYPE, now - 7200, now - 7200, now - 7200),
+        )
+        store._conn.commit()
+
+        # Sync valid 3.5R :Z2:, valid 2.5R :SQZ:, and attempt stale 2.5R :Z2: payload via sync_z2_trades
+        sync_res = store.sync_z2_trades(
+            [
+                _seed_z2_signal(sym="ETH", confirm_bar_at=now - 3600, entry=1500.0, sl=1522.5, tp=1421.25),
+                {
+                    **_seed_z2_signal(sym="SOL", confirm_bar_at=now - 5400, entry=100.0, sl=103.5, tp=91.25, liq_usd=0.0),
+                    "setupTag": "SQZ",
+                },
+                _seed_z2_signal(sym="XRP", confirm_bar_at=now - 1800, entry=1.0, sl=1.04, tp=0.90),
+            ],
+            setup_type=z2_mod.Z2_SETUP_TYPE,
+            now_ts=now,
+        )
+        assert sync_res["inserted"] == 2
+
+        moved = store.archive_legacy_non_z2_dry_trades(keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=now)
+        assert moved == 1
+        assert store.get_kv("pm288_z2_epoch_v1") is True
+        assert store.get_kv("pm288_z2_keyfree_v1") is True
+        assert store.archive_legacy_non_z2_dry_trades(keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=now + 60) == 0
+
+        # Valid 3.5R PM288 trade on the same confirm_bar_at as the archived 2.5R row MUST insert without key collision
+        reins = store.sync_z2_trades(
+            [_seed_z2_signal(sym="BTC", confirm_bar_at=now - 7200, entry=47800.0, sl=48300.0, tp=46050.0)],
+            setup_type=z2_mod.Z2_SETUP_TYPE,
+            now_ts=now + 60,
+        )
+        assert reins["inserted"] == 1
+
+        snap = store.get_z2_state_snapshot(limit=50, setup_type=z2_mod.Z2_SETUP_TYPE)
+        syms = {(r["sym"], r["setup_tag"], r["expected_r"]) for r in snap["z2_trades"]}
+        assert syms == {("BTC", "Z2", 3.5), ("ETH", "Z2", 3.5), ("SOL", "SQZ", 2.5)}
+    finally:
+        store.close()
+
+
 def test_reconcile_open_z2_trades_downtime_catchup(tmp_path: Path, monkeypatch) -> None:
     store = LiveTradeStore(tmp_path / "z2_catchup.db")
     try:

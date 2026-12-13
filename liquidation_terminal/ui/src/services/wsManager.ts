@@ -1033,6 +1033,12 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const st = String(z.status || "");
     const rawTag = String(z.setup_tag || z.trail_rule || "Z2").toUpperCase();
     const tag = rawTag === "SQZ" ? "SQZ" : "Z2";
+    const ePx = Number(z.entry_price || 0);
+    const sPx = Number(z.orig_sl_price || z.sl_price || 0);
+    const tPx = Number(z.tp_price || 0);
+    const rDist = Math.abs(ePx - sPx);
+    const expR = Number(z.expected_r ?? (rDist > 0 && tPx > 0 ? Math.abs(tPx - ePx) / rDist : 0));
+    if (tag === "Z2" && Math.abs(expR - 2.5) < 0.05) continue;
     if (s && isZ2EligibleCryptoSym(s) && (sd === "short" || sd === "long") && pairOk(s, sd, tag) && cb > 0 && st !== "DRY_ARCHIVED") {
       byKey.set(`${s}:${tag}:${sd}:${cb}`, z);
     }
@@ -1049,6 +1055,12 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
       continue;
     }
     const sigTag = sig.setupTag === "SQZ" ? "SQZ" : "Z2";
+    const sigRiskD = Math.abs(Number(sig.confirmClose || 0) - Number(sig.sl || 0));
+    const sigExpR = Number(sig.tpRMult ?? (sigRiskD > 0 ? Math.abs(Number(sig.tp2r || 0) - Number(sig.confirmClose || 0)) / sigRiskD : 0));
+    if (sigTag === "Z2" && Math.abs(sigExpR - 2.5) < 0.05) {
+      dirty = true;
+      continue;
+    }
     const k = `${sig.sym}:${sigTag}:${sig.side}:${sig.confirmBarAt}`;
     if (seenKeys.has(k)) {
       dirty = true;
@@ -1078,6 +1090,14 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const nextClusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : sig.clusterSize;
     const nextCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof nextRank === "number" && nextRank > 3);
     const nextE89 = Number(sig.ema233 || 0) > 0 ? Number(sig.ema233) : Number(regMap[sig.sym]?.ema233 || 0);
+    const mSl = Number(m.orig_sl_price || m.sl_price || sig.sl || 0);
+    const mTp = Number(m.tp_price || sig.tp2r || 0);
+    const mAtr = Number(m.closed_atr || sig.atr || 0);
+    const mDist = Math.abs(Number(m.entry_price || sig.confirmClose || 0) - mSl);
+    const nextSlAtrMult = mAtr > 0 && mDist > 0 ? Number((mDist / mAtr).toFixed(2)) : sig.slAtrMult;
+    const nextTpRMult = typeof m.expected_r === "number" && Number.isFinite(m.expected_r) && m.expected_r > 0
+      ? Number(m.expected_r)
+      : (mDist > 0 && mTp > 0 ? Number((Math.abs(mTp - Number(m.entry_price || sig.confirmClose || 0)) / mDist).toFixed(2)) : sig.tpRMult);
     if (
       wantStatus !== sig.tradeStatus ||
       dbSudo !== Boolean(sig.sudoTpHit) ||
@@ -1085,11 +1105,20 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
       nextRiskUsd !== sig.riskUsd ||
       nextCapped !== Boolean(sig.clusterCapped) ||
       nextFrBps !== sig.frBps ||
-      nextE89 !== Number(sig.ema233 || 0)
+      nextE89 !== Number(sig.ema233 || 0) ||
+      Math.abs(mSl - Number(sig.sl || 0)) > 1e-8 ||
+      Math.abs(mTp - Number(sig.tp2r || 0)) > 1e-8 ||
+      nextSlAtrMult !== sig.slAtrMult ||
+      nextTpRMult !== sig.tpRMult
     ) {
       dirty = true;
       next.push({
         ...sig,
+        sl: mSl || sig.sl,
+        tp2r: mTp || sig.tp2r,
+        atr: mAtr || sig.atr,
+        slAtrMult: nextSlAtrMult,
+        tpRMult: nextTpRMult,
         tradeStatus: wantStatus,
         ema89: nextE89,
         ema233: nextE89,
@@ -1148,7 +1177,8 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     const clusterCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof clusterRank === "number" && clusterRank > 3);
     const rawTag = String(m.setup_tag || m.trail_rule || "Z2").toUpperCase();
     const setupTag: "Z2" | "SQZ" = rawTag === "SQZ" ? "SQZ" : "Z2";
-    const slAtrMult = setupTag === "SQZ" ? SQZ_SL_ATR_MULT : SL_ATR_MULT;
+    const closedAtr = Number(m.closed_atr || 0);
+    const slAtrMult = closedAtr > 0 ? Number((riskDist / closedAtr).toFixed(2)) : (setupTag === "SQZ" ? SQZ_SL_ATR_MULT : SL_ATR_MULT);
     dirty = true;
     next.push({
       id: setupTag === "SQZ" ? `${sym}:SQZ:${side}:${spikeAt}` : `${sym}:${side}:${spikeAt}`,

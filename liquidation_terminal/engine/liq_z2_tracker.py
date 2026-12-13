@@ -979,7 +979,7 @@ def scan_candles_z2_state(
                     watches.pop(s_side, None)
 
             if (not z2_confirmed) and trend_ok and s_side in cur_z2:
-                vol_ok = True if narr_u is not None else (bar_vol_z is not None and bar_vol_z >= Z2_MIN_VOL_Z)
+                vol_ok = bar_vol_z is not None and bar_vol_z >= Z2_MIN_VOL_Z
                 if (Z2_MAX_SPK_RANGE_ATR is None or bar_rng_atr < Z2_MAX_SPK_RANGE_ATR) and vol_ok and d_e233_atr <= Z2_MAX_EMA233_ATR:
                     z2 = cur_z2[s_side]
                     watches[s_side] = {
@@ -1177,7 +1177,7 @@ def scan_candles_z2_state(
                 f_trend_ok = f_bear if s_side == "short" else f_bull
                 f_sc = f_scores.get(s_side)
                 f_min_z = Z2_MIN_Z_BY_SIDE.get(s_side, Z2_SHORT_MIN_Z)
-                f_vol_ok = True if narr_u is not None else (f_vol_z is not None and f_vol_z >= Z2_MIN_VOL_Z)
+                f_vol_ok = f_vol_z is not None and f_vol_z >= Z2_MIN_VOL_Z
                 if (
                     f_trend_ok
                     and f_sc

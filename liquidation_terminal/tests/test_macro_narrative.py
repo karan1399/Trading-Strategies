@@ -93,8 +93,8 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch)
     try:
         t_bar = c30_short[97]["time"]
         store.sync_z2_trades([
-            {"sym": "USDJPY", "side": "short", "spikeAt": t_bar - 1800, "confirmBarAt": t_bar, "confirmedAt": t_bar + 1800, "confirmClose": 161.0, "sl": 162.0, "tp2r": 158.5, "liquidationUsd": 5e6},
-            {"sym": "BTC", "side": "short", "spikeAt": t_bar - 1800, "confirmBarAt": t_bar, "confirmedAt": t_bar + 1800, "confirmClose": 46000.0, "sl": 46500.0, "tp2r": 44750.0, "liquidationUsd": 8e6},
+            {"sym": "USDJPY", "side": "short", "spikeAt": t_bar - 1800, "confirmBarAt": t_bar, "confirmedAt": t_bar + 1800, "confirmClose": 161.0, "sl": 162.0, "tp2r": 157.5, "liquidationUsd": 5e6},
+            {"sym": "BTC", "side": "short", "spikeAt": t_bar - 1800, "confirmBarAt": t_bar, "confirmedAt": t_bar + 1800, "confirmClose": 46000.0, "sl": 46500.0, "tp2r": 44250.0, "liquidationUsd": 8e6},
             {"sym": "ETH", "side": "short", "setupTag": "SQZ", "spikeAt": t_bar - 1800, "confirmBarAt": t_bar, "confirmedAt": t_bar + 1800, "confirmClose": 1430.0, "sl": 1450.0, "tp2r": 1380.0, "liquidationUsd": 0.0},
         ], setup_type=z2_mod.Z2_SETUP_TYPE, now_ts=t_bar + 2000)
         assert len(store.get_z2_state_snapshot()["z2_trades"]) == 3
@@ -194,7 +194,7 @@ def test_synth_of_runtime_adaptive_floor_and_forming_short_watch() -> None:
     assert w["zScore"] > 2.0
 
 
-def test_narrative_mode_shifts_watch_to_latest_z2_even_with_sub_05_volz() -> None:
+def test_narrative_mode_rejects_sub_05_volz_and_shifts_on_qualified_volz() -> None:
     c30 = _candles_z2_fixture(side="short", px=44.0)
     c30[96].update({"low": 43.58, "high": 44.10, "close": 43.95})
     # Bar 97 does not confirm below 43.58; Bar 99 hits newer Z>2 spike with sub-0.5 VolZ and higher low 44.17
@@ -211,6 +211,12 @@ def test_narrative_mode_shifts_watch_to_latest_z2_even_with_sub_05_volz() -> Non
     for k in range(100, len(c30)):
         c30[k].update({"high": 44.60, "low": 44.20, "close": 44.40})
     trend = [{"time": 1_750_000_000 + k * 14400, "close": 47.0} for k in range(260)]
+    low_vol_res = z2_mod.scan_candles_z2_state(
+        "XAG", c30, trend, c30[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False
+    )
+    assert len(low_vol_res["watches"]) == 0
+
+    c30[99]["qvol"] = 22_000_000.0  # Expanding VolZ >= 0.5 qualifies watch shift
     res = z2_mod.scan_candles_z2_state(
         "XAG", c30, trend, c30[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False
     )

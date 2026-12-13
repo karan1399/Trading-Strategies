@@ -1077,14 +1077,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             ) : activeSymNarr === "SHORT" ? (
               <span
                 className="px-1 py-0.5 rounded bg-[#ff3b6b]/15 text-[#ff8aa6] font-semibold truncate"
-                title={narrAssetEntry?.reason || `${sym} JSON narrative SHORT (S-Liq Z>2 + BOS only)`}
+                title={narrAssetEntry?.reason || `${sym} JSON narrative SHORT (S-Liq Z>2 + Spike > Day VWAP → BOS < Low, VolZ >= 0.5)`}
               >
                 {sym} · NARRATIVE: SHORT (Z2 + BOS)
               </span>
             ) : activeSymNarr === "LONG" ? (
               <span
                 className="px-1 py-0.5 rounded bg-[#00e5a8]/15 text-[#00e5a8] font-semibold truncate"
-                title={narrAssetEntry?.reason || `${sym} JSON narrative LONG (L-Liq Z>2 + BOS only)`}
+                title={narrAssetEntry?.reason || `${sym} JSON narrative LONG (L-Liq Z>3 + Spike < Day VWAP → BOS < Day VWAP, VolZ >= 0.5)`}
               >
                 {sym} · NARRATIVE: LONG (Z2 + BOS)
               </span>
@@ -1103,7 +1103,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           ) : activeAllowedSide === "long" && activeRegime ? (
             <span
               className="px-1 py-0.5 rounded bg-[#00e5a8]/15 text-[#00e5a8] font-semibold truncate"
-              title={`4H EMA233 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Long active via L-Liq Z>2)`}
+              title={`4H EMA233 = ${fmtPx(activeRegime.ema233)} vs Price ${fmtPx(activeRegime.price)} (Long active via L-Liq Z>3 + Day VWAP)`}
             >
               {sym} &gt; 4H E233 · {allowlistOnly && !isZ2AllowlistedPair(sym, "long") ? "LONG BLOCKED (SHORT-ONLY ALLOW)" : "LONG ACTIVE"}
             </span>
@@ -1157,7 +1157,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           <div className="trade-rule">
             {narrOnlyMode ? (
               <p>
-                <b>JSON NARRATIVE ONLY (PM288 + DAY-VWAP + BOS · MIXED BLOCKED):</b> Signals use <code>data/macro_narrative.json</code> (updated via ForexFactory news cron) ONLY. SHORT arms S-Liq Z&gt;2.0 above UTC Day VWAP + close below spike low; LONG arms L-Liq Z&gt;3.0 below Day VWAP + BOS close below Day VWAP; MIXED blocked. SL = Close &plusmn; {SL_ATR_MULT.toFixed(2)} ATR, TP = {TP_R_MULTIPLE.toFixed(1)}R.
+                <b>JSON NARRATIVE ONLY (PM288 + DAY-VWAP + BOS · MIXED BLOCKED):</b> Signals use <code>data/macro_narrative.json</code> (updated via ForexFactory news cron) ONLY. SHORT arms S-Liq Z&gt;2.0 above UTC Day VWAP + close below spike low (VolZ&ge;0.5); LONG arms L-Liq Z&gt;3.0 below Day VWAP + BOS close below Day VWAP (VolZ&ge;0.5); MIXED blocked. SL = Close &plusmn; {SL_ATR_MULT.toFixed(2)} ATR, TP = {TP_R_MULTIPLE.toFixed(1)}R.
               </p>
             ) : (
               <p>
@@ -1454,7 +1454,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             <span>
               {exclOnlySelected
                 ? `${sym} filtered out by active class/side/edge filter.`
-                : "Requires 4H E233 trend alignment + either Z2 (<2.5 ATR Liq Z>2, VolZ>=0.5, <=12b) or SQZ (ATR60p<=30%, VolZ>=1.0, 8b break)."}
+                : "Requires 4H E233 trend alignment + either Z2 (Liq Z>2 Short / Z>3 Long, Day VWAP, VolZ>=0.5, <=12b) or SQZ (ATR60p<=30%, VolZ>=1.0, 8b break)."}
             </span>
             {(marketOnly || classFilter !== "all" || sideFilter !== "both" || edgeFilter !== "all" || viewTab !== "all") && (
               <button

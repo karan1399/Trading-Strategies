@@ -78,6 +78,7 @@ function hydrateLog() {
   loadedLog = true;
   try {
     localStorage.removeItem("liquidationSpikeTradeLog.v12");
+    localStorage.removeItem("liquidationSpikeTradeLog.v13");
     const saved = JSON.parse(localStorage.getItem(LOG_KEY) || "[]");
     if (!Array.isArray(saved)) return;
     const rows = saved.filter((item) => typeof item?.id === "string" && typeof item.sym === "string" &&
@@ -150,7 +151,25 @@ function updateLog(
   const candleCtx = sym && candles?.length
     ? { sym, candles, cutoff: cutoff ?? now, reconcile: reconcileTradeAgainstCandles }
     : undefined;
-  const { log, fresh } = mergeTradeSpikeSignals(baseExisting, scopedSignals, startedAt, now, dismissed, candleCtx);
+  let prunedExisting = baseExisting;
+  if (candleCtx && candles && candles.length > 60) {
+    const normSym = String(sym).toUpperCase().replace(/USDT$/, "");
+    const winSpkStart = Number(candles[48]?.time ?? candles[0]?.time ?? 0);
+    const activeKeys = new Set(
+      scopedSignals.map((s) => `${s.sym}:${s.setupTag === "SQZ" ? "SQZ" : "Z2"}:${s.side}:${s.confirmBarAt}`),
+    );
+    prunedExisting = baseExisting.filter((prev) => {
+      if (String(prev.sym || "").toUpperCase().replace(/USDT$/, "") !== normSym) return true;
+      const pk = `${prev.sym}:${prev.setupTag === "SQZ" ? "SQZ" : "Z2"}:${prev.side}:${prev.confirmBarAt}`;
+      if (activeKeys.has(pk)) return true;
+      // If spike bar + 288-bar baseline fell inside active scan window, stale prior-epoch / disallowed rows must drop
+      if (Number(prev.spikeAt || 0) >= winSpkStart && Number(prev.confirmBarAt || 0) <= candleCtx.cutoff) {
+        return false;
+      }
+      return true;
+    });
+  }
+  const { log, fresh } = mergeTradeSpikeSignals(prunedExisting, scopedSignals, startedAt, now, dismissed, candleCtx);
   const finalLog = filterSignalsByNarrative(log, cfg);
   if (finalLog.length === state.tradeSpikeSignals.length && finalLog.every((x, i) => x === state.tradeSpikeSignals[i])) return;
   const alerts = (allowAlert && state.replayBarIdx < 0 ? fresh : [])
