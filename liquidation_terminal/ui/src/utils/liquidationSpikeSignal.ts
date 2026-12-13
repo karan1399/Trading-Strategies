@@ -536,11 +536,21 @@ function advanceTradeOnBar(
 
   const hitSl = isLong ? bar.low <= active.sl : bar.high >= active.sl;
   if (hitSl) {
+    // Gap-through-SL parity with liq_z2_tracker.evaluate_bar_bracket_progression:
+    // a bar OPENING beyond the SL fills at its open (true negative realizedR),
+    // not at the SL price; a plain touch still exits at the SL for exactly -1R.
+    const op = Number(bar.open || 0);
+    const gapFilled = op > 0 && (isLong ? op < active.sl : op > active.sl);
+    const exitPx = op > 0 ? (isLong ? Math.min(op, active.sl) : Math.max(op, active.sl)) : active.sl;
+    const realR = gapFilled
+      ? Number((((exitPx - active.confirmClose) * dSign) / dist).toFixed(4))
+      : -1.0;
     active.tradeStatus = active.sudoTpHit ? "SUDO_TP" : "SL";
     active.exitBarAt = bar.time;
     active.exitAt = confirmAt;
-    active.exitPrice = active.sl;
-    active.realizedR = -1.0;
+    active.exitPrice = exitPx;
+    active.realizedR = realR;
+    active.maeR = Math.min(Number(active.maeR ?? 0), realR);
     return true;
   }
 
@@ -589,6 +599,27 @@ export function reconcileTradeAgainstCandles(
     if (advanceTradeOnBar(copy, bar, barTs)) break;
   }
   return copy;
+}
+
+/**
+ * Resolve a DB-hydrated z2 trade row into the UI trade outcome status.
+ * Precedence (wsManager hydration fix): FULL_TP_HIT reason or positive
+ * realized_r -> "TP"; SUDO_TP_HIT reason or latched sudo flag -> "SUDO_TP"
+ * (even when realized_r is negative — raw SL reversal OR gap-through-SL fill);
+ * otherwise "SL". Open rows fall back to `openStatus` (live signal status or
+ * RUNNING) so a negative realized_r can never collapse a SUDO_TP_HIT row to SL.
+ */
+export function resolveDbTradeOutcomeStatus(
+  dbClosed: boolean,
+  dbReason: string,
+  realizedR: number | null | undefined,
+  sudoHit: boolean,
+  openStatus: "RUNNING" | "TP" | "SUDO_TP" | "SL",
+): "RUNNING" | "TP" | "SUDO_TP" | "SL" {
+  if (!dbClosed) return openStatus;
+  if (dbReason === "FULL_TP_HIT" || Number(realizedR || 0) > 0) return "TP";
+  if (dbReason === "SUDO_TP_HIT" || sudoHit) return "SUDO_TP";
+  return "SL";
 }
 
 export interface NarrativeScanOptions {
