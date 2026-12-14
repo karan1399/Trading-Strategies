@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal
 import logging
 import math
 from pathlib import Path
@@ -116,7 +115,7 @@ _SPECIAL_MT5_CANDIDATES: dict[str, tuple[str, ...]] = {
     "XLM": ("XLMUSD.p", "XLMUSD.pi", "XLMUSD"),
     "TRX": ("TRXUSD.p", "TRXUSD.pi", "TRXUSD"),
     "BNB": ("BNBUSD.p", "BNBUSD.pi", "BNBUSD"),
-    "AVAX": ("AVXUSD.p", "AVAXUSD.p", "AVAXUSD.pi"),
+    "AVAX": ("AVXUSD.p", "AVXUSD.p", "AVAXUSD.pi"),
     "UNI": ("UNIUSD.p", "UNIUSD.pi", "UNIUSD"),
     "XPT": ("XPTUSD.pi", "XPTUSD.p", "XPTUSD"),
     "XPD": ("XPDUSD.pi", "XPDUSD.p", "XPDUSD"),
@@ -562,6 +561,11 @@ class Z2LiveExecutor:
             rec = dict(pos_trail.get(str(tk)) or {})
             existing_logical = float(rec.get("logical_sl") or 0.0)
             is_engine = magic_v == ENGINE_MAGIC
+            # Engine-managed positions already carry their own cushioned catastrophic
+            # server SL (placed at entry and kept in sync by the trailing pass): never
+            # strip it back to 0.0 — only foreign/manual positions get adopted here.
+            if is_engine and existing_logical > 0.0:
+                continue
             trailing_flag = bool(rec.get("trailing")) if "trailing" in rec else is_engine
             target_logical = srv_sl if (existing_logical <= 0.0 or (not trailing_flag)) else existing_logical
 
@@ -582,11 +586,20 @@ class Z2LiveExecutor:
             if armed_msc > 0:
                 self._last_tick_msc[tk] = max(self._last_tick_msc.get(tk, 0), armed_msc)
 
+            # Foreign/manual positions are adopted onto terminal Bid-SL management but
+            # keep a cushioned catastrophic broker SL (never sl=0.0 naked): the shield
+            # (min(0.65R, max(2.5x spread, 0.10R))) stays outside normal spread noise so
+            # the terminal logical SL still governs day-to-day exits.
+            entry_px_a = float(p_rec.get("entry") or 0.0)
+            adopt_dist = abs(entry_px_a - target_logical) if entry_px_a > 0.0 else 0.0
+            adopt_srv_sl = compute_spread_safe_server_sl(
+                str(p_rec.get("side") or "long"), target_logical, live_sp, adopt_dist, digits
+            )
             res = mt5.order_send({
                 "action": int(getattr(mt5, "TRADE_ACTION_SLTP", 6)),
                 "position": tk,
                 "symbol": msym,
-                "sl": 0.0,
+                "sl": float(adopt_srv_sl),
                 "tp": float(cur_tp),
             })
             rc = int(getattr(res, "retcode", -1) or -1) if res is not None else -1
@@ -608,7 +621,7 @@ class Z2LiveExecutor:
                 "orig_sl": float(rec.get("orig_sl") or target_logical),
                 "orig_logical_sl": float(rec.get("orig_logical_sl") or target_logical),
                 "logical_sl": target_logical,
-                "server_sl": 0.0,
+                "server_sl": float(adopt_srv_sl),
                 "sl_armed_tick_msc": armed_msc,
                 "entry_spread": round(live_sp, 6),
                 "entry_sp_bps": round(sp_bps_v, 2),
@@ -626,7 +639,7 @@ class Z2LiveExecutor:
             changed = True
             self.store.append_log(
                 "INFO", "LIVE", "BID_SL_ADOPT",
-                f"ADOPT BID-SL {msym} tk={tk} (magic={magic_v}) mt5SL {srv_sl:.6g}->0.0 · terminalSL={target_logical:.6g} tp={cur_tp:.6g}",
+                f"ADOPT BID-SL {msym} tk={tk} (magic={magic_v}) mt5SL {srv_sl:.6g}->{adopt_srv_sl:.6g} · terminalSL={target_logical:.6g} tp={cur_tp:.6g}",
                 sym=sym, tf="30M", setup_type="30M_DUAL_Z2_SQZ",
                 payload={"ticket": tk, "magic": magic_v, "msym": msym, "logical_sl": target_logical, "old_server_sl": srv_sl, "tp": cur_tp, "trailing": trailing_flag},
                 ts=now_ts,
@@ -831,7 +844,7 @@ class Z2LiveExecutor:
                         f"LOGICAL_SL_CLOSE_ERR rc={rc} {msym} tk={tk} bid={trigger_bid:.6g}",
                         {"ticket": tk, "retcode": rc, "bid": trigger_bid, "logical_sl": logical_sl},
                         now_i,
-                        event_type="LOGICAL_SL_CLOSE_ERR",
+                        event_type="LOGICAL SL_CLOSE_ERR",
                     )
             self._last_sl_monitor["checks_total"] = int(self._last_sl_monitor.get("checks_total", 0)) + 1
             self._last_sl_monitor["tracked_positions"] = tracked_cnt
@@ -955,6 +968,31 @@ class Z2LiveExecutor:
             changed_trail = True
 
             if cur_sl <= 0.0:
+                # Never leave a live engine position without a broker-side catastrophic SL:
+                # restore the cushioned server stop whenever MT5 reports sl=0 (broker
+                # cleared it, restart orphan, or a legacy pure-Bid-SL position).
+                srv_restore = compute_spread_safe_server_sl(
+                    side, new_logical_sl, live_sp, abs(entry - orig_logical_sl), digits
+                )
+                restore_valid = (srv_restore > cur_px + stops_lvl) if is_short else (srv_restore < cur_px - stops_lvl)
+                if restore_valid:
+                    res_restore = mt5.order_send({
+                        "action": int(getattr(mt5, "TRADE_ACTION_SLTP", 6)),
+                        "position": tk,
+                        "symbol": msym,
+                        "sl": float(srv_restore),
+                        "tp": float(cur_tp),
+                    })
+                    rc_restore = int(getattr(res_restore, "retcode", -1) or -1) if res_restore is not None else -1
+                    if rc_restore in (int(getattr(mt5, "TRADE_RETCODE_DONE", 10009)), int(getattr(mt5, "TRADE_RETCODE_PLACED", 10008))):
+                        pos_trail[str(tk)]["server_sl"] = float(srv_restore)
+                        self._log_throttled(
+                            f"SLRESTORE:{tk}:{last_cts}", sym,
+                            f"CATASTROPHIC_SL_RESTORE {msym} ticket={tk} srvSL={srv_restore:.6g} (logical={new_logical_sl:.6g})",
+                            {"ticket": tk, "server_sl": float(srv_restore), "logical_sl": float(new_logical_sl)},
+                            now_ts,
+                            event_type="SL_RESTORE",
+                        )
                 if not logical_tightened:
                     continue
                 edit_obj = {
@@ -1022,7 +1060,7 @@ class Z2LiveExecutor:
                 with self.store._lock:
                     self.store._conn.execute(
                         "UPDATE trades SET trail_sl=?, trail_phase=?, max_r=?, best_px=? WHERE mode='LIVE' AND ticket=?",
-                        (new_sl, phase, round(max_r, 4), round(new_best, digits), tk),
+                        (new_logical_sl, phase, round(max_r, 4), round(new_best, digits), tk),
                     )
                     self.store._conn.commit()
             else:
@@ -1060,7 +1098,15 @@ class Z2LiveExecutor:
             and int(s.get("confirmBarAt") or 0) > 0
             and 0 <= (now_ts - int(s.get("confirmedAt") or (int(s["confirmBarAt"]) + 1800))) <= self.signal_max_age_sec
         ]
-        fresh.sort(key=lambda s: (-float(s.get("liquidationUsd") or 0.0), -abs(float(s.get("zScore") or 0.0)), str(s.get("sym") or "")))
+        # Punch priority mirrors the store's Patch-0003 cluster admission: Z2 tag first
+        # (SQZ z-scores are ATRp*100 pseudo-z and must never outrank a real liquidation
+        # Z), then |z| DESC, then liq_usd DESC.
+        fresh.sort(key=lambda s: (
+            0 if str(s.get("setupTag") or "Z2").upper().strip() == "Z2" else 1,
+            -abs(float(s.get("zScore") or 0.0)),
+            -float(s.get("liquidationUsd") or 0.0),
+            str(s.get("sym") or ""),
+        ))
         punched_per_bar: dict[int, int] = {}
         broker_tz_off = _detect_broker_clock_offset_sec(
             mt5, now_ts, sample_syms=tuple(str(p.get("symbol") or "") for p in pos_out[:3]),
@@ -1109,6 +1155,19 @@ class Z2LiveExecutor:
 
             msym = _resolve_mt5_symbol(mt5, sym)
             if (msym, side) in open_engine_legs:
+                continue
+
+            cooldown_fn = getattr(self.store, "has_symbol_loss_cooldown", None)
+            if callable(cooldown_fn) and cooldown_fn(sym, now_ts):
+                self._log_throttled(
+                    f"COOLDOWN:{cb}:{sym}",
+                    sym,
+                    f"LIVE_SKIP_SYMBOL_COOLDOWN {sym} {side}: 3 consecutive LIVE losses within 24h (Q-8)",
+                    {"sym": sym, "side": side, "confirm_bar_at": cb},
+                    now_ts,
+                    event_type="SYMBOL_COOLDOWN",
+                )
+                actions.append({"sym": sym, "side": side, "status": "SYMBOL_LOSS_COOLDOWN"})
                 continue
 
             info = mt5.symbol_info(msym)
@@ -1179,7 +1238,11 @@ class Z2LiveExecutor:
 
             tp_r = max(2.01, float(sig.get("tpRMult") or 3.5))
             logical_sl = round((live_entry - sl_dist) if is_buy else (live_entry + sl_dist), digits)
-            live_sl = 0.0  # Pure terminal-tracked Bid-SL; never place spread-vulnerable S/L on MT5
+            # Catastrophic broker-side SL cushioned far beyond the tight logical Bid-SL
+            # (shield = min(0.65R, max(2.5x live spread, 0.10R))): bounds the loss if the
+            # 500ms tick watcher, the terminal process, or the algo-trading link dies,
+            # while staying outside normal spread noise so the terminal logical SL governs.
+            live_sl = compute_spread_safe_server_sl(side, logical_sl, live_spread, sl_dist, digits)
             live_tp = round((live_entry + tp_r * sl_dist) if is_buy else (live_entry - tp_r * sl_dist), digits)
             stops_lvl = float(getattr(info, "trade_stops_level", 0) or 0) * point
             if abs(live_entry - logical_sl) <= stops_lvl or abs(live_tp - live_entry) <= stops_lvl:
@@ -1204,7 +1267,7 @@ class Z2LiveExecutor:
                 trade_cap_usd = round(min(self.per_trade_risk_usd, headroom), 2)
                 lots, risk_usd = size_order(
                     mt5, info, live_entry, logical_sl, is_buy,
-                    target_usd=target_usd, cap_usd=trade_cap_usd, stress=Decimal("1.00"),
+                    target_usd=target_usd, cap_usd=trade_cap_usd,
                 )
             except ValueError as exc:
                 self._log_throttled(f"VETO:{msym}:{cb}", sym, f"LIVE_VETO {msym} {side}: {exc}", {"msym": msym, "err": str(exc)}, now_ts)
@@ -1232,12 +1295,15 @@ class Z2LiveExecutor:
                         continue
                     lots, risk_usd = size_order(
                         mt5, info, live_entry, logical_sl, is_buy,
-                        target_usd=target_usd, cap_usd=headroom, lots=max_lots, stress=Decimal("1.00"),
+                        target_usd=target_usd, cap_usd=headroom, lots=max_lots,
                     )
                     req_margin = float(mt5.order_calc_margin(otype, msym, float(lots), float(live_entry)) or 0.0)
             else:
                 req_margin = 0.0
 
+            # Scale entry slippage tolerance with the live spread: a fixed 35 points is
+            # sub-tolerance on high-priced 2-digit symbols (BTCUSD.pi 1pt = $0.01).
+            entry_dev_pts = min(2500, max(50, int(round(3.0 * live_spread / max(point, 1e-9)))))
             res = mt5.order_send({
                 "action": int(getattr(mt5, "TRADE_ACTION_DEAL", 1)),
                 "symbol": msym,
@@ -1246,7 +1312,7 @@ class Z2LiveExecutor:
                 "price": float(live_entry),
                 "sl": float(live_sl),
                 "tp": float(live_tp),
-                "deviation": 35,
+                "deviation": int(entry_dev_pts),
                 "magic": ENGINE_MAGIC,
                 "comment": Z2_LIVE_COMMENT,
                 "type_time": int(getattr(mt5, "ORDER_TIME_GTC", 0)),
@@ -1262,7 +1328,14 @@ class Z2LiveExecutor:
             tk_id = int(getattr(res, "order", 0) or getattr(res, "deal", 0) or 0)
             if tk_id <= 0 and hasattr(mt5, "positions_get"):
                 for np in (mt5.positions_get() or []):
-                    if str(getattr(np, "symbol", "")) == msym and int(getattr(np, "magic", 0) or 0) == ENGINE_MAGIC:
+                    # Match symbol + magic + SIDE: the engine may hold opposite-side legs
+                    # on the same MT5 symbol, and attributing the fill to the wrong
+                    # ticket would corrupt that leg's logical-SL tracking.
+                    if (
+                        str(getattr(np, "symbol", "")) == msym
+                        and int(getattr(np, "magic", 0) or 0) == ENGINE_MAGIC
+                        and int(getattr(np, "type", -1)) == int(otype)
+                    ):
                         tk_id = int(getattr(np, "ticket", 0) or 0)
                         break
 
@@ -1297,7 +1370,7 @@ class Z2LiveExecutor:
                     "orig_sl": logical_sl,
                     "orig_logical_sl": logical_sl,
                     "logical_sl": logical_sl,
-                    "server_sl": 0.0,
+                    "server_sl": float(live_sl),
                     "sl_armed_tick_msc": entry_tick_msc,
                     "entry_spread": live_spread,
                     "entry_sp_bps": round(sp_bps, 2),
@@ -1321,12 +1394,12 @@ class Z2LiveExecutor:
             punched_per_bar[cb] = punched_per_bar.get(cb, 0) + 1
             self.store.append_log(
                 "TRADE", "LIVE", "ENTRY",
-                f"LIVE {sym} ({msym}) {side.upper()} {lots} lots @ {fill_px:.6g} bidSL={logical_sl:.6g} mt5SL=0 TP={live_tp:.6g} risk=${risk_usd:.2f} tk={tk_id}",
+                f"LIVE {sym} ({msym}) {side.upper()} {lots} lots @ {fill_px:.6g} bidSL={logical_sl:.6g} mt5SL={live_sl:.6g} TP={live_tp:.6g} risk=${risk_usd:.2f} tk={tk_id}",
                 sym=sym, tf="30M", setup_type="30M_DUAL_Z2_SQZ",
-                payload={"ticket": tk_id, "lots": float(lots), "entry": fill_px, "logical_sl": logical_sl, "sl": 0.0, "tp": live_tp, "risk_usd": float(risk_usd)},
+                payload={"ticket": tk_id, "lots": float(lots), "entry": fill_px, "logical_sl": logical_sl, "sl": float(live_sl), "tp": live_tp, "risk_usd": float(risk_usd)},
                 ts=now_ts,
             )
-            actions.append({"sym": sym, "msym": msym, "side": side, "lots": float(lots), "ticket": tk_id, "logical_sl": logical_sl, "sl": 0.0, "risk_usd": float(risk_usd), "status": "PLACED"})
+            actions.append({"sym": sym, "msym": msym, "side": side, "lots": float(lots), "ticket": tk_id, "logical_sl": logical_sl, "sl": float(live_sl), "risk_usd": float(risk_usd), "status": "PLACED"})
 
         if trail_dirty:
             self.store.set_kv("pos_trail", pos_trail)
