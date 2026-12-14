@@ -1333,7 +1333,7 @@ class LiveTradeStore:
                 SELECT id, trade_key, sym, side, status, entry_price, sl_price, orig_sl_price,
                        mark_price, risk_usd, realized_pnl_usd, realized_r, unrealized_pnl_usd,
                        est_cost_usd, exit_reason, trail_phase, closed_ts, liq_usd, z_score,
-                       cluster_rank, cluster_size
+                       trail_rule, cluster_rank, cluster_size
                 FROM trades
                 WHERE mode='DRY' AND setup_type=? AND confirm_bar_at=?
                   AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
@@ -1355,6 +1355,10 @@ class LiveTradeStore:
                 cl_rows,
                 key=lambda r: (
                     0 if _is_frozen_closed(r) else 1,
+                    # Z2 entries first: SQZ rows carry ATRp*100 pseudo z-scores which must
+                    # never outrank a real liquidation Z inside a mixed cluster
+                    # (Patch 0003 follow-up).
+                    1 if str(r["trail_rule"] or "").upper() == "SQZ" else 0,
                     # Patch 0003: Z-score first (signal quality), liq_usd as the
                     # secondary tiebreak — matches TradeSignalsPanel cluster sort.
                     -float(r["z_score"] or 0.0),

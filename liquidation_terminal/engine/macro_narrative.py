@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,10 @@ from typing import Any, Mapping
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MACRO_NARRATIVE_PATH = REPO_ROOT / "data" / "macro_narrative.json"
 VALID_NARRATIVES = frozenset(("SHORT", "LONG", "MIXED"))
+
+# The narrative cron runs every 4h; 6+ consecutive missed evaluations (26h) mean the
+# LONG/SHORT/MIXED gate is operating on stale macro data and must fail closed.
+NARRATIVE_STALE_TTL_SEC = 26 * 3600
 
 _CACHE_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
@@ -105,6 +110,39 @@ def load_macro_narrative(path: Path | None = None) -> dict[str, Any]:
         _CACHE_STATE["key"] = cache_key
         _CACHE_STATE["data"] = out
     return out
+
+
+def narrative_age_sec(
+    cfg: Mapping[str, Any] | None = None,
+    path: Path | None = None,
+    *,
+    now_ts: float | None = None,
+) -> float | None:
+    """Seconds since the cron last evaluated narratives (`last_check_utc` heartbeat).
+
+    Falls back to the file mtime when the heartbeat field is absent. Returns None when
+    the age cannot be established (missing/unreadable file, unparsable heartbeat).
+    """
+    now = datetime.now(timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    c = cfg if cfg is not None else load_macro_narrative(path)
+    if not isinstance(c, Mapping) or not c.get("ok"):
+        return None
+    raw = c.get("last_check_utc")
+    if raw:
+        try:
+            dt = datetime.fromisoformat(str(raw))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age = now - dt.timestamp()
+            if math.isfinite(age):
+                return max(0.0, age)
+        except (TypeError, ValueError):
+            pass
+    target = Path(path) if path is not None else MACRO_NARRATIVE_PATH
+    try:
+        return max(0.0, now - target.stat().st_mtime)
+    except OSError:
+        return None
 
 
 def is_narrative_json_mode(cfg: Mapping[str, Any] | None = None, path: Path | None = None) -> bool:

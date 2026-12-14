@@ -1234,15 +1234,18 @@ def test_z2_live_executor_5132026_sizing_interlocks_trail_and_close(tmp_path: Pa
         deals_sent = [r for r in mt5_f.sent if r["action"] == mt5_f.TRADE_ACTION_DEAL]
         assert len(deals_sent) == 1
         assert deals_sent[0]["symbol"] == "BTCUSD.pi"
-        # Pure terminal-tracked Bid-SL: MT5 receives sl=0.0 (zero spread-spike stopouts), tp=46250.0, exact $25.00 risk on 0.05 lots
-        assert deals_sent[0]["volume"] == 0.05
-        assert deals_sent[0]["sl"] == 0.0 and deals_sent[0]["tp"] == 46250.0
+        # Terminal logical Bid-SL governs exits; MT5 carries the cushioned catastrophic
+        # SL (48500 + 50 = 48550, shield = 0.1R = 50 > 2.5x spread = 37.5), tp=46250.0.
+        # 1.20x stress sizing: 0.04 lots x $600 stressed = $24.00 <= $25 budget.
+        assert deals_sent[0]["volume"] == 0.04
+        assert deals_sent[0]["sl"] == 48550.0 and deals_sent[0]["tp"] == 46250.0
         placed_btcs = [a for a in out4["recent_actions"] if a["sym"] == "BTC" and a["status"] == "PLACED"]
-        assert len(placed_btcs) == 1 and placed_btcs[0]["logical_sl"] == 48500.0 and placed_btcs[0]["sl"] == 0.0
-        assert out4["open_positions"][0]["sl"] == 0.0 and out4["open_positions"][0]["sl_mode"] == "BID_LOGICAL"
+        assert len(placed_btcs) == 1 and placed_btcs[0]["logical_sl"] == 48500.0 and placed_btcs[0]["sl"] == 48550.0
+        assert out4["open_positions"][0]["sl"] == 48550.0 and out4["open_positions"][0]["sl_mode"] == "BID_LOGICAL"
         assert any(a["sym"] == "SOL" and "PIT-18" in a["status"] for a in out4["recent_actions"])
 
-        # 5. Advance closed 30m bar to +2.10R MFE -> logical_sl ratchets in terminal to BE+0.35R (47825.0) with MT5 sl still 0.0!
+        # 5. Advance closed 30m bar to +2.10R MFE -> logical ratchets to BE+0.35R (47825.0) and the
+        # broker-side catastrophic SL tightens to the cushioned level (47825 + 50 = 47875.0)!
         mt5_f._now = now_i + 1860
         mt5_f.px_by_sym["BTCUSD.pi"] = (47095.0, 47110.0)
         out5 = ex.step(
@@ -1252,8 +1255,8 @@ def test_z2_live_executor_5132026_sizing_interlocks_trail_and_close(tmp_path: Pa
         )
         assert len(out5["trail_edits"]) == 1
         assert out5["trail_edits"][0]["logical_sl"] == 47825.0
-        assert out5["trail_edits"][0]["new_sl"] == 0.0
-        assert mt5_f.positions[0].sl == 0.0
+        assert out5["trail_edits"][0]["new_sl"] == 47875.0
+        assert mt5_f.positions[0].sl == 47875.0
         row_trail = store.get_dashboard_snapshot()["db_trades"][0]
         assert row_trail["trail_sl"] == 47825.0 and row_trail["trail_phase"] == "BE_+0.35R"
 
@@ -1371,22 +1374,22 @@ def test_z2_live_executor_spread_gate_max_4_positions_and_10_to_15_risk(tmp_path
         sigs_gate = [
             # Vetoed by live bps spread gate: 20.8 bps > 10.0 bps BTC ceiling (even though 100/750 = 13.3% <= 20% SL)
             {"sym": "BTC", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
-             "confirmClose": 48000.0, "sl": 48750.0, "tp2r": 45375.0, "tpRMult": 3.5, "atr": 333.3, "zScore": 3.5, "liquidationUsd": 9_000_000.0},
+             "confirmClose": 48000.0, "sl": 48750.0, "tp2r": 45375.0, "tpRMult": 3.5, "atr": 333.3, "zScore": 4.0, "liquidationUsd": 9_000_000.0},
             # Vetoed by FX spread gate: 9.3 bps > 5.0 bps FX ceiling (even though 0.0008/0.0050 = 16% <= 20% SL)
             {"sym": "USDCHF", "side": "long", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
-             "confirmClose": 0.86080, "sl": 0.85580, "tp2r": 0.87830, "tpRMult": 3.5, "atr": 0.0022, "zScore": 3.2, "liquidationUsd": 8_000_000.0},
-            # Vetoed by Gate 11: min 0.01 XAU lot on $25 SL risks $25 > $15 max risk cap
+             "confirmClose": 0.86080, "sl": 0.85580, "tp2r": 0.87830, "tpRMult": 3.5, "atr": 0.0022, "zScore": 3.9, "liquidationUsd": 8_000_000.0},
+            # Vetoed by Gate 11: min 0.01 XAU lot on $30 stressed (1.2x $25) SL risks $30 > $15 max risk cap
             {"sym": "XAU", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
-             "confirmClose": 3700.0, "sl": 3725.0, "tp2r": 3612.5, "tpRMult": 3.5, "atr": 11.1, "zScore": 3.5, "liquidationUsd": 7_000_000.0},
-            # Punched slot #3 (low z=2.0 -> targets $10.00 risk on ETH SL=$25 -> 0.40 lots = $10.00)
-            {"sym": "ETH", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
-             "confirmClose": 1500.0, "sl": 1525.0, "tp2r": 1412.5, "tpRMult": 3.5, "atr": 11.1, "zScore": 2.0, "liquidationUsd": 6_000_000.0},
-            # Punched slot #4 (high z=3.5 -> targets $15.00 risk on AUDUSD SL=0.0025 -> 0.06 lots = $15.00)
+             "confirmClose": 3700.0, "sl": 3725.0, "tp2r": 3612.5, "tpRMult": 3.5, "atr": 11.1, "zScore": 3.8, "liquidationUsd": 7_000_000.0},
+            # Punched slot #3 (z=3.5 -> $15.00 target on AUDUSD SL=0.0025 -> 1.2x stress -> 0.05 lots = $15.00)
             {"sym": "AUDUSD", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
              "confirmClose": 0.65000, "sl": 0.65250, "tp2r": 0.64125, "tpRMult": 3.5, "atr": 0.0011, "zScore": 3.5, "liquidationUsd": 5_000_000.0},
+            # Punched slot #4 (low z=2.0 -> $10.00 target on ETH SL=$25 -> 1.2x stress -> 0.33 lots = $9.90)
+            {"sym": "ETH", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
+             "confirmClose": 1500.0, "sl": 1525.0, "tp2r": 1412.5, "tpRMult": 3.5, "atr": 11.1, "zScore": 2.0, "liquidationUsd": 6_000_000.0},
             # Rejected by max 4 running positions cap (2 manual + 2 auto = 4/4)
             {"sym": "NZDUSD", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
-             "confirmClose": 0.54000, "sl": 0.54250, "tp2r": 0.53125, "tpRMult": 3.5, "atr": 0.0011, "zScore": 3.5, "liquidationUsd": 4_000_000.0},
+             "confirmClose": 0.54000, "sl": 0.54250, "tp2r": 0.53125, "tpRMult": 3.5, "atr": 0.0011, "zScore": 1.5, "liquidationUsd": 4_000_000.0},
         ]
 
         out = ex.step(signals=sigs_gate, closed_bars_by_sym={}, now_ts=now_i + 60)
@@ -1395,11 +1398,12 @@ def test_z2_live_executor_spread_gate_max_4_positions_and_10_to_15_risk(tmp_path
         assert out["max_open_positions"] == 4
         assert len(mt5_f.positions) == 4  # 2 manual + 2 auto = strict max 4 running positions
         placed = [a for a in out["recent_actions"] if a["status"] == "PLACED"]
-        assert [(a["sym"], a["risk_usd"]) for a in placed] == [("ETH", 10.0), ("AUDUSD", 15.0)]
-        assert all(a["sl"] == 0.0 and a["logical_sl"] > 0.0 for a in placed)
+        # Punch order is z-first (Patch 0003 parity): AUDUSD (z=3.5) before ETH (z=2.0).
+        assert [(a["sym"], a["risk_usd"]) for a in placed] == [("AUDUSD", 15.0), ("ETH", 9.9)]
+        assert all(a["sl"] > 0.0 and a["logical_sl"] > 0.0 for a in placed)
         assert len(out["open_positions"]) == 4
-        assert all(p["sl"] == 0.0 and p["sl_mode"] == "BID_LOGICAL" and p["logical_sl"] > 0.0 for p in out["open_positions"])
-        assert round(out["book_risk_usd"], 2) == 47.4
+        assert all(p["sl"] > 0.0 and p["sl_mode"] == "BID_LOGICAL" and p["logical_sl"] > 0.0 for p in out["open_positions"])
+        assert round(out["book_risk_usd"], 2) == 43.15  # $22.40 manual + $12.50 AUDUSD + $8.25 ETH (1R to logical)
         assert out["sl_monitor"]["tracked_positions"] == 4
         assert any(a["sym"] == "BTC" and "SPREAD_GATE_VETO" in a["status"] for a in out["recent_actions"])
         assert any(a["sym"] == "USDCHF" and "SPREAD_GATE_VETO" in a["status"] for a in out["recent_actions"])
@@ -1601,8 +1605,9 @@ def test_z2_live_executor_spread_spike_shield_and_logical_sl_close(tmp_path: Pat
         out = ex.step(signals=sigs, closed_bars_by_sym={}, now_ts=now_i)
         assert len(mt5_f.positions) == 2
         eth_act = next(a for a in out["recent_actions"] if a["sym"] == "ETH")
-        assert eth_act["logical_sl"] == 1500.0 and eth_act["sl"] == 0.0
-        assert all(p.sl == 0.0 and p.tp != 0.0 for p in mt5_f.positions)
+        assert eth_act["logical_sl"] == 1500.0 and eth_act["sl"] == 1507.50  # cushioned: 2.5x spread shield
+        assert {p.sl for p in mt5_f.positions} == {1507.50, 0.86085}
+        assert all(p.tp != 0.0 for p in mt5_f.positions)
 
         # 1. Ask spread blows out on ETH (Bid=1497.0 < 1500, Ask=1503.5 > 1500); Bid rollover spike on USDCHF (Bid=0.86095, Ask=0.86295, wide!)
         mt5_f._now = now_i + 30
@@ -1811,10 +1816,10 @@ def test_z2_live_executor_index_cfd_routing_and_scaled_proxy_sl_trail(tmp_path: 
         }]
         out = ex.step(signals=sigs, closed_bars_by_sym={}, now_ts=now_i)
         act = out["recent_actions"][0]
-        assert act["status"] == "PLACED" and act["msym"] == "SP500.p" and act["sl"] == 0.0
-        # Scaled SL ~ 7105 + 30.0 = 7135.0; MT5 SL = 0.0 (terminal-tracked); Risk <= $15 (0.04 lots -> $12.00)
+        assert act["status"] == "PLACED" and act["msym"] == "SP500.p" and act["sl"] == 7138.0  # cushioned catastrophic SL (+3.0)
+        # Scaled SL ~ 7105 + 30.0 = 7135.0 (terminal logical); 1.20x stress sizing -> 0.03 lots ($10.80)
         assert 7134.0 <= act["logical_sl"] <= 7136.0
-        assert act["lots"] == 0.04 and act["risk_usd"] <= 15.0
+        assert act["lots"] == 0.03 and act["risk_usd"] <= 15.0
 
         # Mild M30 close on SPY (708.0 = ~+0.83R) must NOT trigger phantom +100R BE lock!
         edits = ex._manage_trailing_stops(
@@ -1823,7 +1828,7 @@ def test_z2_live_executor_index_cfd_routing_and_scaled_proxy_sl_trail(tmp_path: 
             out["open_positions"],
             now_i + 1800,
         )
-        assert edits == [] and mt5_f.positions[0].sl == 0.0
+        assert edits == [] and mt5_f.positions[0].sl == 7138.0
         assert ex.store.get_kv("pos_trail")["950001"]["logical_sl"] == act["logical_sl"]
     finally:
         store.close()
@@ -1924,9 +1929,9 @@ def test_z2_live_executor_intrabar_bid_touch_and_wide_pit18_shield(tmp_path: Pat
         out = ex.step(signals=sigs, closed_bars_by_sym={}, now_ts=now_i)
         act = out["recent_actions"][0]
         assert act["status"] == "PLACED"
-        assert act["logical_sl"] == 58.00 and act["sl"] == 0.0
+        assert act["logical_sl"] == 58.00 and act["sl"] == 58.45  # full 2.5x-spread shield (0.45)
         assert out["open_positions"][0]["sl_mode"] == "BID_LOGICAL"
-        assert mt5_f.positions[0].sl == 0.0 and mt5_f.positions[0].tp == 54.50
+        assert mt5_f.positions[0].sl == 58.45 and mt5_f.positions[0].tp == 54.50
         assert out["open_positions"][0]["sym"] == "SOL"
 
         # Poll 1: live Bid still 57.10, no intrabar touch since armed_msc (pre-entry 58.20 tick ignored!)
@@ -2069,7 +2074,8 @@ def test_fx_tradfi_weekend_gap_preserves_open_trades_and_resolves_catchup(tmp_pa
 
 
 def test_z2_live_executor_adopts_manual_positions_to_pure_bid_sl(tmp_path: Path) -> None:
-    """Manual magic=0 positions have MT5 SL cleared to 0.0 (TP kept), preserve risk, ignore Ask blowouts, and close on real Bid touch."""
+    """Manual magic=0 positions are adopted onto terminal Bid-SL with a cushioned catastrophic
+    broker SL (TP kept), preserve risk, ignore Ask blowouts, and close on real Bid touch."""
     from types import SimpleNamespace
     from liquidation_terminal.engine.live_trade_store import LiveTradeStore
     from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor
@@ -2155,13 +2161,15 @@ def test_z2_live_executor_adopts_manual_positions_to_pure_bid_sl(tmp_path: Path)
         ex = Z2LiveExecutor(store, mt5_mod=mt5_f)
         out = ex.step(signals=[], closed_bars_by_sym={"SOL": {"bar_close_ts": now_i, "low": 51.0, "high": 57.5, "atr": 0.4}}, now_ts=now_i)
 
-        # Both manual positions migrated: MT5 sl==0.0, TP untouched, logical_sl exact, risk_usd preserved
+        # Both manual positions adopted: cushioned catastrophic MT5 SL (never naked 0.0),
+        # TP untouched, logical_sl exact, risk_usd preserved
         assert len(mt5_f.positions) == 2
-        assert all(p.sl == 0.0 and p.tp > 0.0 for p in mt5_f.positions)
+        assert all(p.sl > 0.0 and p.tp > 0.0 for p in mt5_f.positions)
+        assert {p.sl for p in mt5_f.positions} == {48425.00, 58.99}  # logical + min(0.65R, 2.5x spread) cushions
         assert out["sl_monitor"]["tracked_positions"] == 2
         assert out["trail_edits"] == []  # manual trailing=False untouched by closed-bar trail
-        assert round(out["book_risk_usd"], 2) == 30.4  # $5.50 BTC + $24.90 SOL
-        assert all(p["sl_mode"] == "BID_LOGICAL" and p["sl"] == 0.0 for p in out["open_positions"])
+        assert round(out["book_risk_usd"], 2) == 30.4  # $5.50 BTC + $24.90 SOL (1R to logical)
+        assert all(p["sl_mode"] == "BID_LOGICAL" and p["sl"] > 0.0 for p in out["open_positions"])
 
         # Wide Ask blowout on SOL (Bid=58.25 < 58.45, Ask=58.65 > 58.45) must hold!
         mt5_f.now_msc = now_msc + 500
@@ -2177,5 +2185,104 @@ def test_z2_live_executor_adopts_manual_positions_to_pure_bid_sl(tmp_path: Path)
         assert [p.ticket for p in mt5_f.positions] == [21073644]
     finally:
         store.close()
+
+
+def test_z2_live_executor_uncapped_dry_parity(tmp_path: Path) -> None:
+    """When max_open_positions=0 and max_book_risk_usd=0.0, 5th/6th signals punch uncapped like DRY mode."""
+    from types import SimpleNamespace
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+    from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor
+
+    now_i = 1_797_267_660
+    cb_fresh = (now_i - (now_i % 1800)) - 1800
+
+    class FakeUncappedMT5:
+        TRADE_ACTION_DEAL = 1
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        ORDER_TIME_GTC = 0
+        ORDER_FILLING_FOK = 0
+        ORDER_FILLING_IOC = 1
+        TRADE_RETCODE_DONE = 10009
+        TRADE_RETCODE_PLACED = 10008
+
+        def __init__(self) -> None:
+            self._next_tk = 90001
+            self.positions = [
+                SimpleNamespace(ticket=21073644, symbol="BTCUSD.pi", type=1, volume=0.01, price_open=47820.0, sl=48370.0, tp=45600.0, profit=12.0, magic=0, comment=""),
+                SimpleNamespace(ticket=21073649, symbol="BTCUSD.pi", type=1, volume=0.03, price_open=47806.66, sl=48370.0, tp=45600.0, profit=36.0, magic=0, comment=""),
+                SimpleNamespace(ticket=21087045, symbol="SOLUSD.p", type=1, volume=0.30, price_open=57.62, sl=58.45, tp=54.50, profit=22.0, magic=0, comment=""),
+                SimpleNamespace(ticket=21107071, symbol="ETHUSD.pi", type=1, volume=0.30, price_open=1462.91, sl=1520.0, tp=1400.0, profit=6.0, magic=0, comment=""),
+            ]
+            self.quotes = {
+                "BTCUSD.pi": (46555.0, 46570.0, 1.0, 0.01),
+                "SOLUSD.p": (56.64, 56.88, 100.0, 0.1),
+                "ETHUSD.pi": (1439.2, 1442.5, 1.0, 0.01),
+                "SP500.p": (7020.0, 7020.77, 10.0, 0.01),
+                "JP225.p": (58250.0, 58256.0, 0.06, 0.01),
+            }
+
+        def initialize(self, **kw): return True
+        def last_error(self): return (1, "OK")
+        def terminal_info(self): return SimpleNamespace(trade_allowed=True)
+        def account_info(self):
+            return SimpleNamespace(
+                login=5132026, currency="USD", balance=2500.0, equity=2576.0,
+                margin_free=900.0, margin_level=220.0, server="BlueberryMarketsSVG-Live", company="Blueberry",
+            )
+        def symbol_select(self, sym, enable=True): return sym in self.quotes
+        def symbol_info(self, sym):
+            if sym not in self.quotes:
+                return None
+            _, _, cs, vmin = self.quotes[sym]
+            return SimpleNamespace(
+                name=sym, visible=True, trade_mode=4, volume_min=vmin, volume_max=100.0, volume_step=vmin,
+                digits=2, point=0.01, trade_stops_level=0, filling_mode=3, trade_contract_size=cs,
+            )
+        def symbol_info_tick(self, sym):
+            b, a, _, _ = self.quotes[sym]
+            return SimpleNamespace(bid=b, ask=a, time=now_i, time_msc=now_i * 1000)
+        def order_calc_profit(self, otype, sym, vol, op, cl):
+            diff = (cl - op) if otype == self.ORDER_TYPE_BUY else (op - cl)
+            _, _, cs, _ = self.quotes[sym]
+            return round(diff * vol * cs, 4)
+        def order_calc_margin(self, otype, sym, vol, op): return round(50.0 * vol, 2)
+        def positions_get(self, **kw): return list(self.positions)
+        def orders_get(self, **kw): return []
+        def history_deals_get(self, d0, d1, **kw): return []
+        def order_send(self, req):
+            if req["action"] == 6:
+                return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, order=req["position"], comment="SLTP")
+            tk = self._next_tk
+            self._next_tk += 1
+            self.positions.append(SimpleNamespace(
+                ticket=tk, symbol=req["symbol"], type=req["type"], volume=req["volume"],
+                price_open=req["price"], sl=req["sl"], tp=req["tp"], profit=0.0,
+                magic=req["magic"], comment=req["comment"],
+            ))
+            return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, order=tk, deal=tk, price=req["price"], comment="OK")
+
+    mt5_f = FakeUncappedMT5()
+    store = LiveTradeStore(tmp_path / "uncapped_dry_parity.db")
+    try:
+        store.set_execution_enabled(True, actor="test", now_ts=now_i - 5)
+        ex = Z2LiveExecutor(store, mt5_mod=mt5_f, max_book_risk_usd=0.0, max_open_positions=0)
+        assert ex.max_open_positions == 0
+        assert ex.max_book_risk_usd == 0.0
+        sigs = [
+            {"sym": "SPY", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": cb_fresh + 1800,
+             "confirmClose": 704.23, "sl": 708.91, "tp2r": 687.84, "tpRMult": 3.5, "atr": 2.08, "zScore": 3.78, "liquidationUsd": 331_549.0},
+            {"sym": "JP225", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": cb_fresh + 1800,
+             "confirmClose": 58461.0, "sl": 58889.46, "tp2r": 56961.38, "tpRMult": 3.5, "atr": 190.43, "zScore": 3.08, "liquidationUsd": 210_000.0},
+        ]
+        out = ex.step(signals=sigs, closed_bars_by_sym={}, now_ts=now_i)
+        assert out["max_open_positions"] == 0
+        assert out["max_book_risk_usd"] == 0.0
+        placed = [a for a in out["recent_actions"] if a["status"] == "PLACED"]
+        assert {a["sym"] for a in placed} == {"SPY", "JP225"}
+        assert len(mt5_f.positions) == 6
+    finally:
+        store.close()
+
 
 

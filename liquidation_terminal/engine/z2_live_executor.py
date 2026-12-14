@@ -115,7 +115,7 @@ _SPECIAL_MT5_CANDIDATES: dict[str, tuple[str, ...]] = {
     "XLM": ("XLMUSD.p", "XLMUSD.pi", "XLMUSD"),
     "TRX": ("TRXUSD.p", "TRXUSD.pi", "TRXUSD"),
     "BNB": ("BNBUSD.p", "BNBUSD.pi", "BNBUSD"),
-    "AVAX": ("AVXUSD.p", "AVXUSD.p", "AVAXUSD.pi"),
+    "AVAX": ("AVXUSD.p", "AVAXUSD.p", "AVAXUSD.pi"),
     "UNI": ("UNIUSD.p", "UNIUSD.pi", "UNIUSD"),
     "XPT": ("XPTUSD.pi", "XPTUSD.p", "XPTUSD"),
     "XPD": ("XPDUSD.pi", "XPDUSD.p", "XPDUSD"),
@@ -296,7 +296,7 @@ def _canonical_sym_from_mt5(msym: str) -> str:
 
 
 class Z2LiveExecutor:
-    """Manages MT5 #5132026 telemetry, $10-$15/trade auto-punching, spread gate, max 4 positions, and monotonic trailing SL."""
+    """Manages MT5 #5132026 telemetry, $10-$15/trade auto-punching, spread gate, optional/uncapped position limits, and monotonic trailing SL."""
 
     def __init__(
         self,
@@ -305,8 +305,8 @@ class Z2LiveExecutor:
         mt5_mod: Any = None,
         min_trade_risk_usd: float | None = None,
         per_trade_risk_usd: float = Z2_LIVE_PER_TRADE_RISK_USD,
-        max_book_risk_usd: float = Z2_LIVE_MAX_BOOK_RISK_USD,
-        max_open_positions: int = Z2_LIVE_MAX_OPEN_POSITIONS,
+        max_book_risk_usd: float | None = Z2_LIVE_MAX_BOOK_RISK_USD,
+        max_open_positions: int | None = Z2_LIVE_MAX_OPEN_POSITIONS,
         max_spread_bps_by_sym: dict[str, float] | None = None,
         default_max_spread_bps: float | None = None,
         signal_max_age_sec: int = Z2_LIVE_SIGNAL_MAX_AGE_SEC,
@@ -320,8 +320,14 @@ class Z2LiveExecutor:
         else:
             raw_min = float(min_trade_risk_usd)
         self.min_trade_risk_usd = max(1.0, min(raw_min, self.per_trade_risk_usd))
-        self.max_open_positions = max(1, int(max_open_positions))
-        self.max_book_risk_usd = max(self.per_trade_risk_usd, float(max_book_risk_usd))
+        self.max_open_positions = (
+            0 if (max_open_positions is None or int(max_open_positions) <= 0)
+            else int(max_open_positions)
+        )
+        self.max_book_risk_usd = (
+            0.0 if (max_book_risk_usd is None or float(max_book_risk_usd) <= 0.0)
+            else max(self.per_trade_risk_usd, float(max_book_risk_usd))
+        )
         self.max_spread_bps_by_sym = dict(max_spread_bps_by_sym or {})
         self.default_max_spread_bps = (
             float(default_max_spread_bps) if default_max_spread_bps is not None else Z2_LIVE_DEFAULT_SPREAD_CEILING_BPS
@@ -560,20 +566,28 @@ class Z2LiveExecutor:
             magic_v = int(p_rec.get("magic") or 0)
             rec = dict(pos_trail.get(str(tk)) or {})
             existing_logical = float(rec.get("logical_sl") or 0.0)
+            existing_server = float(rec.get("server_sl") or 0.0)
             is_engine = magic_v == ENGINE_MAGIC
             # Engine-managed positions already carry their own cushioned catastrophic
             # server SL (placed at entry and kept in sync by the trailing pass): never
             # strip it back to 0.0 — only foreign/manual positions get adopted here.
             if is_engine and existing_logical > 0.0:
                 continue
-            trailing_flag = bool(rec.get("trailing")) if "trailing" in rec else is_engine
-            target_logical = srv_sl if (existing_logical <= 0.0 or (not trailing_flag)) else existing_logical
 
             info = mt5.symbol_info(msym)
             tick = mt5.symbol_info_tick(msym)
             if info is not None and int(getattr(info, "trade_mode", 0) or 0) != 4:
                 continue
             digits = int(getattr(info, "digits", 2) or 2) if info is not None else 2
+            point = float(getattr(info, "point", 10 ** (-digits)) or 10 ** (-digits)) if info is not None else 10 ** (-digits)
+            sl_tol = max(point, 10 ** (-digits))
+            # Already-adopted manual position: once `server_sl` matches MT5, never
+            # re-cushion it again (otherwise every poll compounds compute_spread_safe_server_sl).
+            if existing_logical > 0.0 and existing_server > 0.0 and abs(srv_sl - existing_server) <= sl_tol:
+                continue
+
+            trailing_flag = bool(rec.get("trailing")) if "trailing" in rec else is_engine
+            target_logical = srv_sl if (existing_logical <= 0.0 or (not trailing_flag)) else existing_logical
             target_logical = round(target_logical, digits)
             live_bid = float(getattr(tick, "bid", 0.0) or p_rec.get("live_bid") or 0.0) if tick is not None else float(p_rec.get("live_bid") or 0.0)
             live_ask = float(getattr(tick, "ask", 0.0) or p_rec.get("live_ask") or 0.0) if tick is not None else float(p_rec.get("live_ask") or 0.0)
@@ -844,7 +858,7 @@ class Z2LiveExecutor:
                         f"LOGICAL_SL_CLOSE_ERR rc={rc} {msym} tk={tk} bid={trigger_bid:.6g}",
                         {"ticket": tk, "retcode": rc, "bid": trigger_bid, "logical_sl": logical_sl},
                         now_i,
-                        event_type="LOGICAL SL_CLOSE_ERR",
+                        event_type="LOGICAL_SL_CLOSE_ERR",
                     )
             self._last_sl_monitor["checks_total"] = int(self._last_sl_monitor.get("checks_total", 0)) + 1
             self._last_sl_monitor["tracked_positions"] = tracked_cnt
@@ -1131,7 +1145,7 @@ class Z2LiveExecutor:
             if exists:
                 continue
 
-            if live_open_count >= self.max_open_positions:
+            if self.max_open_positions > 0 and live_open_count >= self.max_open_positions:
                 self._log_throttled(
                     f"MAXPOS:{cb}:{sym}",
                     sym,
@@ -1147,11 +1161,14 @@ class Z2LiveExecutor:
                 })
                 continue
 
-            headroom = round(max(0.0, self.max_book_risk_usd - committed), 2)
-            if headroom < 1.0:
-                self._log_throttled(f"CAP:{cb}:{sym}", sym, f"LIVE_SKIP_CAP {sym} {side}: committed=${committed:.2f} >= cap=${self.max_book_risk_usd:.2f}", {"committed": committed, "cap": self.max_book_risk_usd}, now_ts)
-                actions.append({"sym": sym, "side": side, "status": "BOOK_RISK_CAP_REACHED"})
-                continue
+            if self.max_book_risk_usd > 0.0:
+                headroom = round(max(0.0, self.max_book_risk_usd - committed), 2)
+                if headroom < 1.0:
+                    self._log_throttled(f"CAP:{cb}:{sym}", sym, f"LIVE_SKIP_CAP {sym} {side}: committed=${committed:.2f} >= cap=${self.max_book_risk_usd:.2f}", {"committed": committed, "cap": self.max_book_risk_usd}, now_ts)
+                    actions.append({"sym": sym, "side": side, "status": "BOOK_RISK_CAP_REACHED"})
+                    continue
+            else:
+                headroom = round(self.per_trade_risk_usd, 2)
 
             msym = _resolve_mt5_symbol(mt5, sym)
             if (msym, side) in open_engine_legs:

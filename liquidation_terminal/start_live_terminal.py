@@ -16,6 +16,7 @@ Safety & Persistence Guarantees:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -48,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Single-file P3 Live Engine + Legend Pro Terminal Launcher")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=3057)
-    ap.add_argument("--poll-sec", type=int, default=60)
+    ap.add_argument("--poll-sec", type=int, default=20)
     ap.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
     ap.add_argument("--ui-only", action="store_true", help="Serve analytics without starting or arming the trading worker")
@@ -155,16 +156,22 @@ def run_logical_sl_watcher(
     tracker: LiqZ2DryTracker,
     stop_ev: threading.Event,
     interval_sec: float = 0.5,
+    book_refresh_sec: float = 3.0,
 ) -> None:
-    """Dedicated sub-second continuous Bid-touch SL monitor loop isolated from HTTP scan latency."""
+    """Dedicated sub-second continuous Bid-touch SL monitor + 3s live MT5 PnL refresh loop."""
     poll_s = max(0.25, float(interval_sec))
+    refresh_s = max(1.0, float(book_refresh_sec))
+    last_book_refresh = time.monotonic()
     while not stop_ev.is_set():
         try:
             le = getattr(tracker, "live_executor", None)
             st = getattr(tracker, "store", None)
-            if le is not None and st is not None and st.get_execution_enabled():
-                closed_hits = le.monitor_logical_stops()
-                if closed_hits:
+            if le is not None and st is not None:
+                exec_on = bool(st.get_execution_enabled())
+                closed_hits = le.monitor_logical_stops() if exec_on else []
+                now_mono = time.monotonic()
+                if closed_hits or (now_mono - last_book_refresh) >= refresh_s:
+                    last_book_refresh = now_mono
                     now_i = int(time.time())
                     mt5_st, raw_eq, brk_r, _mf, _ml, pos_o, ord_o, dls = le.probe_and_snapshot_book(now_i)
                     st.update_open_marks(
@@ -177,13 +184,17 @@ def run_logical_sl_watcher(
                     snap = dict(st.get_kv("latest_snapshot") or {})
                     if snap:
                         snap.update({
+                            "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
                             "mt5_status": mt5_st,
                             "equity_usd": float(raw_eq if mt5_st.get("account_match") else 0.0),
+                            "sizing_equity_usd": float(raw_eq if mt5_st.get("account_match") else 0.0) or snap.get("sizing_equity_usd", 0.0),
                             "book_risk_usd": float(brk_r),
                             "open_positions": pos_o,
                             "pending_orders": ord_o,
                             "sl_monitor": le.get_sl_monitor_status() if hasattr(le, "get_sl_monitor_status") else snap.get("sl_monitor", {}),
                         })
+                        if hasattr(st, "get_dry_pnl_summary"):
+                            snap["pnl_summary"] = st.get_dry_pnl_summary()
                         st.set_kv("latest_snapshot", snap)
                     srv_mod.invalidate_live_engine_cache()
         except Exception as exc_tick:
@@ -215,12 +226,16 @@ def run_engine_loop(
             srv_mod.invalidate_live_engine_cache()
             pnl_s = st.get("pnl_summary") or {}
             mt5_s = st.get("mt5_status") or {}
+            max_risk_cfg = float(st["max_book_risk_usd"]) if st.get("max_book_risk_usd") is not None else 0.0
+            max_pos_cfg = int(st["max_open_positions"]) if st.get("max_open_positions") is not None else 0
+            risk_cap_s = f"${max_risk_cfg:.0f}" if max_risk_cfg > 0.0 else "NOCAP"
+            pos_cap_s = str(max_pos_cfg) if max_pos_cfg > 0 else "NOCAP"
             print(
                 f"[{st.get('updated_at', '')}] {st.get('mode', 'DRY')} Z2_30M_ONLY "
                 f"dry_open={pnl_s.get('dry_open', 0)} dry_pnl=${float(pnl_s.get('dry_total_pnl_usd', 0.0)):+.2f} "
                 f"mt5={mt5_s.get('reason', 'N/A')} eq=${float(st.get('equity_usd') or 0.0):.2f} "
-                f"risk=${float(st.get('book_risk_usd') or 0.0):.2f}/${float(st.get('max_book_risk_usd') or 60.0):.0f} "
-                f"live_pos={len(st.get('open_positions') or [])}/{int(st.get('max_open_positions') or 4)} ({st.get('scan_ms', 0.0):.0f}ms)",
+                f"risk=${float(st.get('book_risk_usd') or 0.0):.2f}/{risk_cap_s} "
+                f"live_pos={len(st.get('open_positions') or [])}/{pos_cap_s} ({st.get('scan_ms', 0.0):.0f}ms)",
                 flush=True,
             )
         except Exception as exc:
@@ -373,8 +388,8 @@ def main() -> int:
                 enable_live_execution=True,
                 min_trade_risk_usd=10.0,
                 per_trade_risk_usd=15.0,
-                max_book_risk_usd=60.0,
-                max_open_positions=4,
+                max_book_risk_usd=0.0,
+                max_open_positions=0,
             )
             worker = threading.Thread(
                 target=run_engine_loop,

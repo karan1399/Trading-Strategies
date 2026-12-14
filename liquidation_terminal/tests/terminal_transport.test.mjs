@@ -166,4 +166,37 @@ test("preview proxy wrapped 200 JSON with upstreamStatus=502 surfaces structured
   await assert.rejects(fetchTerminal("/api/liq/dom?sym=SOL"), /Terminal request failed \(HTTP 502\)/);
 });
 
+test("transient GET TypeError retries once silently without tripping degraded banner, while POST never retries", async (t) => {
+  const { getApiIssues, reportApiHealth } = await import("../ui/src/services/terminalApi.ts");
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+    reportApiHealth("/api/liq/spike-feed");
+    reportApiHealth("/api/liq/live-engine/toggle");
+  });
+
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls === 1) throw new TypeError("Failed to fetch");
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const okResp = await fetchTerminal("/api/liq/spike-feed?sym=SPY");
+  assert.equal((await okResp.json()).ok, true);
+  assert.equal(calls, 2);
+  assert.equal(getApiIssues().some((i) => i.endpoint === "/api/liq/spike-feed"), false);
+
+  let postCalls = 0;
+  globalThis.fetch = async () => {
+    postCalls++;
+    throw new TypeError("Failed to fetch");
+  };
+  await assert.rejects(
+    fetchTerminal("/api/liq/live-engine/toggle", { method: "POST", body: "{}" }),
+    /Failed to fetch/,
+  );
+  assert.equal(postCalls, 1);
+  assert.equal(getApiIssues().find((i) => i.endpoint === "/api/liq/live-engine/toggle")?.message, "Failed to fetch");
+});
+
 

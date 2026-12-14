@@ -33,9 +33,11 @@ from typing import Any
 
 from liquidation_terminal.engine.live_trade_store import LiveTradeStore
 from liquidation_terminal.engine.macro_narrative import (
+    NARRATIVE_STALE_TTL_SEC,
     get_asset_narrative,
     is_narrative_json_mode,
     load_macro_narrative,
+    narrative_age_sec,
     narrative_all_symbols,
     narrative_allowed_pairs,
 )
@@ -1340,8 +1342,8 @@ class LiqZ2DryTracker:
         mt5_mod: Any = None,
         min_trade_risk_usd: float = 10.0,
         per_trade_risk_usd: float = 15.0,
-        max_book_risk_usd: float = 60.0,
-        max_open_positions: int = 4,
+        max_book_risk_usd: float | None = 60.0,
+        max_open_positions: int | None = 4,
     ) -> None:
         self.store = store
         self._narrative_only_pref: bool | None = None if narrative_only is None else bool(narrative_only)
@@ -1370,8 +1372,8 @@ class LiqZ2DryTracker:
                 mt5_mod=mt5_mod,
                 min_trade_risk_usd=float(min_trade_risk_usd),
                 per_trade_risk_usd=float(per_trade_risk_usd),
-                max_book_risk_usd=float(max_book_risk_usd),
-                max_open_positions=int(max_open_positions),
+                max_book_risk_usd=0.0 if max_book_risk_usd is None else float(max_book_risk_usd),
+                max_open_positions=0 if max_open_positions is None else int(max_open_positions),
             )
 
     def _active_narrative_gate(self) -> tuple[dict[str, Any] | None, frozenset[tuple[str, str]] | None, list[str], bool]:
@@ -1382,6 +1384,19 @@ class LiqZ2DryTracker:
         if is_narrative_json_mode(cfg):
             self.narrative_only = True
             self._narrative_was_active = True
+            age_s = narrative_age_sec(cfg)
+            if age_s is not None and age_s > NARRATIVE_STALE_TTL_SEC:
+                # Fail-closed on a dead 4h narrative cron: stale LONG/SHORT/MIXED states
+                # must never keep gating live (or dry) signal admission.
+                now_stale = int(time.time())
+                if now_stale - self._last_fail_closed_warn_ts >= 60:
+                    self._last_fail_closed_warn_ts = now_stale
+                    print(
+                        f"[LiqZ2DryTracker] FAIL-CLOSED: macro_narrative.json stale "
+                        f"({age_s / 3600.0:.1f}h since last cron evaluation > {NARRATIVE_STALE_TTL_SEC // 3600}h TTL); halting new signals",
+                        flush=True,
+                    )
+                return (cfg, None, [], True)
             allowed_pairs = narrative_allowed_pairs(cfg)
             all_narr_syms = list(narrative_all_symbols(cfg))
             self.symbols = all_narr_syms
@@ -1524,11 +1539,16 @@ class LiqZ2DryTracker:
             key=lambda x: (-int(x.get("spikeAt") or 0), -float(x.get("liquidationUsd") or 0.0), str(x.get("sym") or "")),
         )
         pnl_sum = self.store.get_dry_pnl_summary()
+        cap_lbl = (
+            f"Max {int(live_out['max_open_positions'])} Pos"
+            if live_out and int(live_out.get("max_open_positions") or 0) > 0
+            else ("No Cap" if live_out else "Max 4 Pos")
+        )
         strat_prof = (
             "NARRATIVE_FAIL_CLOSED (macro_narrative.json corrupt/unavailable — new signals halted)"
             if fail_closed
             else (
-                f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R · $10-$15 Risk · Max 4 Pos · Spread Gate)"
+                f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R · $10-$15 Risk · {cap_lbl} · Spread Gate)"
                 if narr_cfg is not None
                 else (
                     f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E233 · PM288 Day-VWAP · "
@@ -1554,10 +1574,10 @@ class LiqZ2DryTracker:
                 "equity_usd": float(live_out.get("equity_usd") or 0.0),
                 "sizing_equity_usd": float(live_out.get("equity_usd") or 0.0) or self.store.get_paper_equity_usd(10000.0),
                 "book_risk_usd": float(live_out.get("book_risk_usd") or 0.0),
-                "max_book_risk_usd": float(live_out.get("max_book_risk_usd") or 60.0),
+                "max_book_risk_usd": float(live_out["max_book_risk_usd"]) if live_out.get("max_book_risk_usd") is not None else 60.0,
                 "min_trade_risk_usd": float(live_out.get("min_trade_risk_usd") or 10.0),
                 "per_trade_risk_usd": float(live_out.get("per_trade_risk_usd") or 15.0),
-                "max_open_positions": int(live_out.get("max_open_positions") or 4),
+                "max_open_positions": int(live_out["max_open_positions"]) if live_out.get("max_open_positions") is not None else 4,
                 "spread_gate": live_out.get("spread_gate") or {"enabled": True, "max_sl_ratio": 0.20},
                 "sl_monitor": live_out.get("sl_monitor") or {},
                 "open_positions": live_out.get("open_positions") or [],

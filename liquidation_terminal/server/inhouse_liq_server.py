@@ -442,12 +442,12 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "dry_book_risk_usd": db_snap.get("dry_book_risk_usd", 0.0),
         "min_trade_risk_usd": float(state.get("min_trade_risk_usd") or 10.0),
         "per_trade_risk_usd": float(state.get("per_trade_risk_usd") or 15.0),
-        "max_open_positions": int(state.get("max_open_positions") or 4),
+        "max_open_positions": int(state["max_open_positions"]) if state.get("max_open_positions") is not None else 4,
         "spread_gate": state.get("spread_gate") or {"enabled": True, "max_sl_ratio": 0.20},
         "sl_monitor": state.get("sl_monitor") or {},
         "max_book_risk_usd": (
             round(float(state["max_book_risk_usd"]), 2)
-            if (equity_verified and state.get("max_book_risk_usd"))
+            if (equity_verified and state.get("max_book_risk_usd") is not None)
             else max(float(HARD_CAP_USD), round(paper_eq * 0.03, 2))
         ),
         "core_universe": CORE_UNIVERSE,
@@ -690,7 +690,7 @@ def _require_market_price(payload: Dict[str, Any], price_key: str) -> Dict[str, 
 
 class LiqHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 10.0
+    timeout = 75.0
 
     def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
         try:
@@ -712,6 +712,8 @@ class LiqHandler(BaseHTTPRequestHandler):
             if code >= 400:
                 self.close_connection = True
                 self.send_header("Connection", "close")
+            else:
+                self.send_header("Keep-Alive", "timeout=65, max=200")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -941,7 +943,7 @@ class LiqHandler(BaseHTTPRequestHandler):
 
                 payload = CACHE.get_or_build(
                     ("spike-feed-30m", sym, bar_30m, narr_key),
-                    ttl_s=6.0 if time.time() % 1800 < 120 else 45.0,
+                    ttl_s=20.0 if time.time() % 1800 < 120 else 45.0,
                     builder=_build_sf,
                 )
                 self._send_json(200, payload)
@@ -1891,10 +1893,17 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         import socket
         try:
             request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            request.settimeout(35.0)
+            request.settimeout(75.0)
         except Exception:
             pass
         super().finish_request(request, client_address)
+
+    def handle_error(self, request, client_address) -> None:
+        import sys
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def main() -> int:

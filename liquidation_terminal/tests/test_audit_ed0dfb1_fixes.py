@@ -13,6 +13,7 @@ with their code commits in this series.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -225,6 +226,93 @@ def test_a06_symbol_loss_cooldown_veto(tmp_path: Path) -> None:
         store.close()
 
 
+def test_a05_narrative_staleness_ttl_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """A dead 4h narrative cron must fail the gate CLOSED: >26h since last_check_utc
+    halts new signals even though the file itself is freshly written."""
+    from datetime import datetime, timedelta, timezone
+    import os
+
+    from liquidation_terminal.engine import liq_z2_tracker as z2_mod
+    from liquidation_terminal.engine import macro_narrative as narr_mod
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    stale_iso = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat(timespec="seconds")
+    cfg = {
+        "version": 1,
+        "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+        "skip_mixed": True,
+        "allow_sqz": False,
+        "last_check_utc": stale_iso,
+        "assets": {"BTC": {"narrative": "SHORT", "enabled": True, "tradeable": True}},
+    }
+    cfg_path = tmp_path / "macro_narrative.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(narr_mod, "MACRO_NARRATIVE_PATH", cfg_path)
+    narr_mod.invalidate_macro_narrative_cache()
+
+    age = narr_mod.narrative_age_sec()
+    assert age is not None and age > narr_mod.NARRATIVE_STALE_TTL_SEC
+
+    store = LiveTradeStore(tmp_path / "a05_stale.db")
+    try:
+        tr = z2_mod.LiqZ2DryTracker(store, narrative_only=True)
+        _cfg, allowed_pairs, active_syms, fail_closed = tr._active_narrative_gate()
+        assert fail_closed is True and allowed_pairs is None and active_syms == []
+    finally:
+        store.close()
+
+    cfg["last_check_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    narr_mod.invalidate_macro_narrative_cache()
+    store2 = LiveTradeStore(tmp_path / "a05_fresh.db")
+    try:
+        tr2 = z2_mod.LiqZ2DryTracker(store2, narrative_only=True)
+        _cfg2, allowed_pairs2, active_syms2, fail_closed2 = tr2._active_narrative_gate()
+        assert fail_closed2 is False
+        assert allowed_pairs2 == frozenset({("BTC", "short")})
+        assert active_syms2 == ["BTC"]
+    finally:
+        store2.close()
+
+    del cfg["last_check_utc"]
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    old_ts = datetime.now(timezone.utc).timestamp() - 30 * 3600
+    os.utime(cfg_path, (old_ts, old_ts))
+    narr_mod.invalidate_macro_narrative_cache()
+    age2 = narr_mod.narrative_age_sec()
+    assert age2 is not None and age2 > narr_mod.NARRATIVE_STALE_TTL_SEC
+
+
+def test_a09_cluster_admission_ranks_z2_before_sqz_pseudo_z(tmp_path: Path) -> None:
+    """SQZ rows carry ATRp*100 pseudo z-scores (~20-30) which must never outrank a real
+    liquidation Z (2-5) inside a mixed same-bar cluster (Patch 0003 follow-up)."""
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    def _seed(sym: str, entry: float, sl: float, tp: float, liq: float, z: float, tag: str) -> dict:
+        return {
+            "sym": sym, "side": "short", "spikeAt": 1_759_998_600, "confirmBarAt": 1_760_000_400,
+            "confirmedAt": 1_760_002_200, "confirmClose": entry, "sl": sl, "tp2r": tp,
+            "atr": 20.0, "zScore": z, "liquidationUsd": liq, "tradeStatus": "RUNNING",
+            "risk_usd": 6.0, "setupTag": tag,
+        }
+
+    store = LiveTradeStore(tmp_path / "a09.db")
+    try:
+        cb = 1_760_000_400
+        s_z2 = _seed("BTC", 50000.0, 51000.0, 46500.0, 2_000_000.0, 2.4, "Z2")
+        s_z2b = _seed("ETH", 2000.0, 2040.0, 1860.0, 1_000_000.0, 2.2, "Z2")
+        s_sqz = _seed("SOL", 100.0, 104.0, 86.0, 0.0, 28.4, "SQZ")
+        store.sync_z2_trades([s_sqz, s_z2, s_z2b], risk_usd=6.0, cluster_max_trades=2, now_ts=cb + 1800)
+        snap = {r["sym"]: r for r in store.get_z2_state_snapshot()["z2_trades"]}
+        assert snap["BTC"]["cluster_rank"] == 1 and snap["BTC"]["status"] == "DRY_OPEN" and snap["BTC"]["risk_usd"] == 3.0
+        assert snap["ETH"]["cluster_rank"] == 2 and snap["ETH"]["status"] == "DRY_OPEN" and snap["ETH"]["risk_usd"] == 3.0
+        assert snap["SOL"]["cluster_rank"] == 3 and snap["SOL"]["status"] == "DRY_CAPPED"
+        assert snap["SOL"]["risk_usd"] == 0.0 and snap["SOL"]["exit_reason"] == "CLUSTER_CAPPED"
+    finally:
+        store.close()
+
+
+
 def test_a04_launcher_pins_narrative_fail_closed_gate(monkeypatch, tmp_path):
     """The production launcher must pin narrative_only=True so a missing or corrupt
     macro_narrative.json fails CLOSED (no new signals) instead of silently widening
@@ -270,3 +358,52 @@ def test_a04_launcher_pins_narrative_fail_closed_gate(monkeypatch, tmp_path):
     assert launcher.main() == 0
     assert captured.get("narrative_only") is True
     assert not list(tmp_path.glob("*.engine.lock"))
+
+
+def test_a01_manual_adoption_does_not_compound_server_sl(tmp_path: Path) -> None:
+    """Manual positions (`magic=0`) with a broker SL must be cushioned ONCE per manual change,
+    never re-cushioned in an exponential loop on every subsequent poll."""
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+    from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor
+
+    now_i = 1_797_320_000
+    now_i -= now_i % 1800
+    mt5_f = _mk_fake_mt5(now_i, {"JP225.p": (58469.0, 58475.0)}, first_tk=21110385)()
+    mt5_f.positions.append(SimpleNamespace(
+        ticket=21110385, symbol="JP225.p", type=mt5_f.ORDER_TYPE_SELL, volume=1.0,
+        price_open=58493.5, sl=58907.88, tp=57093.45, profit=0.0,
+        magic=0, comment="", time=now_i - 60, time_msc=(now_i - 60) * 1000,
+    ))
+    store = LiveTradeStore(tmp_path / "a01_manual.db")
+    try:
+        store.set_execution_enabled(True, actor="test", now_ts=now_i)
+        ex = Z2LiveExecutor(store, mt5_mod=mt5_f)
+        # Poll 1 adopts once and cushions 58907.88 -> 58907.88 + max(2.5*6, 0.10*414.38) = 58949.32
+        ex.step(signals=[], closed_bars_by_sym={}, now_ts=now_i)
+        assert mt5_f.positions[0].sl == 58949.32
+        rec1 = store.get_kv("pos_trail")["21110385"]
+        assert rec1["orig_logical_sl"] == 58907.88
+        assert rec1["logical_sl"] == 58907.88
+        assert rec1["server_sl"] == 58949.32
+        sltp_count_after_first = len([r for r in mt5_f.sent if r["action"] == mt5_f.TRADE_ACTION_SLTP])
+        assert sltp_count_after_first == 1
+
+        # Polls 2..5 must NOT modify MT5 SL or overwrite logical_sl again.
+        for k in range(1, 5):
+            ex.step(signals=[], closed_bars_by_sym={}, now_ts=now_i + k * 20)
+        assert mt5_f.positions[0].sl == 58949.32
+        rec2 = store.get_kv("pos_trail")["21110385"]
+        assert rec2["logical_sl"] == 58907.88
+        assert rec2["server_sl"] == 58949.32
+        assert len([r for r in mt5_f.sent if r["action"] == mt5_f.TRADE_ACTION_SLTP]) == 1
+
+        # If trader manually tightens MT5 SL to 58800.0, adopt that new level ONCE and stop.
+        mt5_f.positions[0].sl = 58800.0
+        ex.step(signals=[], closed_bars_by_sym={}, now_ts=now_i + 120)
+        # shield = min(0.65*306.5, max(2.5*6, 0.10*306.5)) = 30.65 -> 58830.65
+        assert mt5_f.positions[0].sl == 58830.65
+        ex.step(signals=[], closed_bars_by_sym={}, now_ts=now_i + 140)
+        assert mt5_f.positions[0].sl == 58830.65
+        assert len([r for r in mt5_f.sent if r["action"] == mt5_f.TRADE_ACTION_SLTP]) == 2
+    finally:
+        store.close()

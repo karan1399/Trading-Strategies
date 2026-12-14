@@ -1142,7 +1142,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                   <>
                     MT5 Eq: <strong className="text-[#00e5a8]">{fmtUsd(Number(le.equity_usd || 0))}</strong>
                     <span className="text-[#9db0d1] ml-1">
-                      · Pos {Number((le.open_positions || []).length)}/{Number(le.max_open_positions || 4)} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 10)}–${Number(le.per_trade_risk_usd ?? 15)} · Spread Gate ON
+                      · Pos {Number((le.open_positions || []).length)}{Number(le.max_open_positions ?? 4) > 0 ? `/${Number(le.max_open_positions ?? 4)}` : " (No Cap)"} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 10)}–${Number(le.per_trade_risk_usd ?? 15)} · Spread Gate ON
                     </span>
                   </>
                 ) : (

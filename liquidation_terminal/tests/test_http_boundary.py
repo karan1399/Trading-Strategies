@@ -264,3 +264,20 @@ def test_health_exposes_bridge_recent_flag(terminal_http):
     payload = json.loads(raw)
     assert payload["ok"] is True
     assert isinstance(payload.get("bridge_recent"), bool)
+
+
+def test_http_keep_alive_advertises_long_timeout_and_reuses_socket(terminal_http):
+    request, _, port = terminal_http
+    status, raw, headers = request(path="/health", method="GET")
+    assert status == 200
+    assert "timeout=65" in headers.get("Keep-Alive", "")
+    assert server.LiqHandler.timeout >= 75.0
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        for _ in range(2):
+            conn.request("GET", "/health", headers={"Host": "127.0.0.1"})
+            resp = conn.getresponse()
+            assert resp.status == 200
+            assert json.loads(resp.read())["ok"] is True
+    finally:
+        conn.close()

@@ -1250,6 +1250,43 @@ def _build_upcoming_catalysts(upcoming_events: list[Mapping[str, Any]], now_ts: 
     return by_ccy
 
 
+# Absolute crypto regime thresholds (BTC $, VIX, Fed %, DXY). Defaults preserve the
+# historical calibration; override per-deployment via macro_narrative.json:
+#   {"macro_state": {"regime_thresholds": {"btc_bull": 95000.0, "btc_bear": 92000.0, ...}}}
+# AUDIT NOTE (ed0dfb1 review): absolute BTC levels silently mis-calibrate as price
+# drifts far from the 48.5k-50k band — recalibrate to the live regime or replace with
+# momentum-relative gates before trusting the crypto narrative output.
+_CRYPTO_REGIME_DEFAULTS: dict[str, float] = {
+    "btc_bull": 50000.0,
+    "btc_bear": 48500.0,
+    "vix_calm": 19.0,
+    "vix_riskoff": 21.0,
+    "usd_r_dovish": 3.75,
+    "usd_r_hawkish": 4.00,
+    "dxy_soft": 103.5,
+    "dxy_strong": 104.5,
+    "dxy_long_cap": 104.0,
+}
+
+
+def _crypto_regime_levels(cfg: Mapping[str, Any] | None) -> dict[str, float]:
+    """Merge `macro_state.regime_thresholds` overrides onto the crypto regime defaults."""
+    overrides: dict[str, float] = {}
+    try:
+        ms = cfg.get("macro_state") if isinstance(cfg, Mapping) else None
+        if isinstance(ms, Mapping):
+            ov = ms.get("regime_thresholds")
+            if isinstance(ov, Mapping):
+                overrides = {
+                    str(k): float(v)
+                    for k, v in ov.items()
+                    if k in _CRYPTO_REGIME_DEFAULTS and isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+    except Exception:
+        overrides = {}
+    return {**_CRYPTO_REGIME_DEFAULTS, **overrides}
+
+
 def _score_crypto_with_etf(
     sym: str,
     *,
@@ -1263,22 +1300,24 @@ def _score_crypto_with_etf(
     cb_prem: Mapping[str, Any] | None,
     dxy_strong: bool | None = None,
     vix_riskoff: bool | None = None,
+    levels: Mapping[str, float] | None = None,
 ) -> tuple[str, str, float, dict[str, Any]]:
     """Fuse macro liquidity regime, CoinGlass ETF multi-horizon flows (% AUM), and Coinbase Premium."""
-    eff_dxy_strong = (dxy >= 104.5) if dxy_strong is None else bool(dxy_strong)
-    eff_vix_riskoff = (vix >= 21.0) if vix_riskoff is None else bool(vix_riskoff)
+    lv = dict(_CRYPTO_REGIME_DEFAULTS if levels is None else levels)
+    eff_dxy_strong = (dxy >= lv["dxy_strong"]) if dxy_strong is None else bool(dxy_strong)
+    eff_vix_riskoff = (vix >= lv["vix_riskoff"]) if vix_riskoff is None else bool(vix_riskoff)
     macro_bull = (
         float(cry_art.get("bull", 0.0)) * 0.25
-        + (4.0 if btc >= 50000.0 else 0.0)
-        + (2.5 if vix < 19.0 else 0.0)
-        + (1.5 if usd_r < 3.75 else 0.0)
-        + (1.0 if dxy < 103.5 else 0.0)
+        + (4.0 if btc >= lv["btc_bull"] else 0.0)
+        + (2.5 if vix < lv["vix_calm"] else 0.0)
+        + (1.5 if usd_r < lv["usd_r_dovish"] else 0.0)
+        + (1.0 if dxy < lv["dxy_soft"] else 0.0)
     )
     macro_bear = (
         min(3.5, float(cry_art.get("bear", 0.0)) * 0.25)
-        + (3.5 if btc < 48500.0 else 0.0)
+        + (3.5 if btc < lv["btc_bear"] else 0.0)
         + (3.0 if eff_vix_riskoff else 0.0)
-        + (2.5 if usd_r >= 4.00 else 0.0)
+        + (2.5 if usd_r >= lv["usd_r_hawkish"] else 0.0)
         + (0.8 if eff_dxy_strong else 0.0)
     )
 
@@ -1407,19 +1446,19 @@ def _score_crypto_with_etf(
         and etf_bull >= 3.2
     )
 
-    # Preserve backwards-compatible BTC >= $50k & VIX < 19 pause unless strong institutional ETF flows confirm LONG
-    if btc >= 50000.0 and vix < 19.0:
+    # Preserve backwards-compatible BTC >= bull-level & calm-VIX pause unless strong institutional ETF flows confirm LONG
+    if btc >= lv["btc_bull"] and vix < lv["vix_calm"]:
         if strong_etf_inflow and net >= 3.0 and conflict < 0.55:
-            reason = f"BTC >= $50k (${btc:,.0f}), VIX {vix:.1f} & sustained ETF inflows — {etf_frag}."
+            reason = f"BTC ${btc:,.0f} >= {lv['btc_bull']:,.0f}, VIX {vix:.1f} & sustained ETF inflows — {etf_frag}."
             return "LONG", reason, net, ev
-        reason = f"BTC >= $50k (${btc:,.0f}) with VIX < 19 ({vix:.1f}) — tightening downtrend paused{(' (' + etf_frag + ')') if etf_frag else ''}."
+        reason = f"BTC ${btc:,.0f} >= {lv['btc_bull']:,.0f} with calm VIX ({vix:.1f}) — tightening downtrend paused{(' (' + etf_frag + ')') if etf_frag else ''}."
         return "MIXED", reason, net, ev
 
     if conflict >= 0.68 and abs(net) < 2.5:
         reason = f"MIXED — Macro/Fed ({usd_r:.2f}%, VIX {vix:.2f}) clashes with {etf_frag or 'bounce flows'} (conflict {conflict:.2f})."
         return "MIXED", reason, net, ev
 
-    if net <= -2.0 and (btc < 48500.0 or usd_r >= 4.00 or etf_bear > etf_bull):
+    if net <= -2.0 and (btc < lv["btc_bear"] or usd_r >= lv["usd_r_hawkish"] or etf_bear > etf_bull):
         base_map = {
             "BTC": f"Warsh Fed {usd_r:.2f}% (+2027 hike dot), VIX {vix:.2f} risk-off & BTC ${btc:,.0f} (<$48.5k)",
             "ETH": f"High-beta VIX drag ({vix:.2f}) & tight Fed {usd_r:.2f}% liquidity while BTC <$48.5k (${btc:,.0f})",
@@ -1431,7 +1470,7 @@ def _score_crypto_with_etf(
         reason = f"{prefix}; {etf_frag}." if etf_frag else f"{prefix}."
         return "SHORT", reason, net, ev
 
-    if net >= 2.5 and dxy < 104.0 and conflict < 0.55:
+    if net >= 2.5 and dxy < lv["dxy_long_cap"] and conflict < 0.55:
         reason = f"Macro easing (DXY {dxy:.2f}, Fed {usd_r:.2f}%) + positive {etf_frag or 'flows'}."
         return "LONG", reason, net, ev
 
@@ -1726,6 +1765,10 @@ def evaluate_narrative_updates(
     cad_r = float(rates.get("CAD", 2.75))
     nzd_r = float(rates.get("NZD", 3.00))
 
+    # Config-driven crypto regime levels (override via macro_state.regime_thresholds)
+    crypto_lv = _crypto_regime_levels(nxt)
+    macro_st["regime_thresholds_effective"] = dict(crypto_lv)
+
     # Build upcoming catalyst label helper
     def _cat_for(*ccys: str, extra: str = "") -> str | None:
         items: list[str] = []
@@ -1820,6 +1863,7 @@ def evaluate_narrative_updates(
                 cb_prem=etf_cb_prem,
                 dxy_strong=dxy_strong,
                 vix_riskoff=vix_riskoff,
+                levels=crypto_lv,
             )
             cat_extra = f"CoinGlass {cs} ETF" if cs in etf_assets_map else "Spot ETF flows"
             _set_nav(cs, c_nav, c_reason, next_cat=_cat_for("USD", extra=cat_extra), score=c_score, evidence=c_ev)
@@ -2039,10 +2083,10 @@ def evaluate_narrative_updates(
             _set_nav("XAG", "MIXED", f"MIXED — DXY ({dxy:.2f}) / US10Y ({us10y:.2f}%) in transition band.")
 
         crypto_fb_syms = [cs for cs in ("BTC", "ETH", "SOL", "XRP", "HYPE", "XMR", "DASH", "YFI", "AAVE", "BCH") if cs in assets]
-        if btc >= 50000.0 and vix < 19.0:
+        if btc >= crypto_lv["btc_bull"] and vix < crypto_lv["vix_calm"]:
             for cs in crypto_fb_syms:
-                _set_nav(cs, "MIXED", f"BTC >= $50k (${btc:,.0f}) with VIX < 19 ({vix:.1f}) — tightening downtrend paused (MIXED).")
-        elif btc < 48500.0 and usd_r >= 4.00 and vix_riskoff:
+                _set_nav(cs, "MIXED", f"BTC ${btc:,.0f} >= {crypto_lv['btc_bull']:,.0f} with calm VIX ({vix:.1f}) — tightening downtrend paused (MIXED).")
+        elif btc < crypto_lv["btc_bear"] and usd_r >= crypto_lv["usd_r_hawkish"] and vix_riskoff:
             for cs in crypto_fb_syms:
                 cur_r = str(assets.get(cs, {}).get("reason") or f"Warsh tightening + elevated VIX ({vix:.2f}) risk-off.")
                 _set_nav(cs, "SHORT", cur_r)

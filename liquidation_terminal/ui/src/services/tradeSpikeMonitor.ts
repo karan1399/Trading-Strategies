@@ -95,7 +95,7 @@ function hydrateLog() {
 }
 
 async function fetchSpikeFeed(sym: string, signal: AbortSignal): Promise<ChartFeed<LiquidationCandle>> {
-  const response = await fetchTerminal(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal });
+  const response = await fetchTerminal(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal }, 35_000);
   if (!response.ok) throw new Error(`Spike feed error ${response.status}`);
   const feed = await response.json();
   if (!feed.ok || feed.stale || !Array.isArray(feed.candles) || !feed.candles.length ||
@@ -344,7 +344,7 @@ export function monitorTradeSpikes() {
       market.lastCheckedAt = Math.floor(Date.now() / 1000);
       market.failures++;
       market.status = market.failures < 3 ? "delayed" : "unavailable";
-      market.dueAt = Math.floor(Date.now() / 1000) + Math.min(300, 30 * 2 ** (market.failures - 1));
+      market.dueAt = Math.floor(Date.now() / 1000) + (market.failures === 1 ? 8 : Math.min(300, 30 * 2 ** (market.failures - 2)));
     } finally {
       inFlight--;
       market.inFlight = false;

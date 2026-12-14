@@ -14,6 +14,24 @@ export function reportApiHealth(input: string, message?: string) {
   for (const listener of listeners) listener();
 }
 
+const isIdempotentGet = (init: RequestInit) => !init.method || init.method.toUpperCase() === "GET";
+const isTransientFetchError = (err: unknown) => err instanceof TypeError;
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 // Every poll has a deadline covering BOTH headers and JSON decoding. A stalled
 // request must not permanently occupy a loader's single-flight slot.
 export async function fetchTerminal(input: string, init: RequestInit = {}, timeoutMs = 22_000) {
@@ -22,8 +40,21 @@ export async function fetchTerminal(input: string, init: RequestInit = {}, timeo
   if (init.signal?.aborted) abort();
   else init.signal?.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(abort, timeoutMs);
+  const allowRetry = isIdempotentGet(init);
   try {
-    const response = await fetch(input, { ...init, signal: controller.signal });
+    let response: Response;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await fetch(input, { ...init, signal: controller.signal });
+        break;
+      } catch (err) {
+        if (attempt === 0 && allowRetry && !controller.signal.aborted && isTransientFetchError(err)) {
+          await sleepWithSignal(250, controller.signal);
+          continue;
+        }
+        throw err;
+      }
+    }
     let payload: any;
     try {
       payload = await response.json();
