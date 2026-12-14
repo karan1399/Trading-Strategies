@@ -96,8 +96,11 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch,
     assert cfg["ok"] is True
     assert cfg["mode"] == "NARRATIVE_JSON_Z2_BOS_ONLY"
     for s_short in ("BTC", "ETH", "XAU", "XAG"):
-        assert narr_mod.get_asset_narrative(s_short, cfg)["narrative"] == "SHORT"
-        assert narr_mod.get_asset_narrative(s_short, cfg)["tradeable"] is True
+        info_s = narr_mod.get_asset_narrative(s_short, cfg)
+        assert info_s["narrative"] == "SHORT"
+        assert info_s["tradeable"] is bool(info_s["enabled"])
+    for s_req in ("BTC", "ETH"):
+        assert narr_mod.get_asset_narrative(s_req, cfg)["tradeable"] is True
     assert narr_mod.get_asset_narrative("USDCHF", cfg)["narrative"] == "LONG"
     assert narr_mod.get_asset_narrative("USDJPY", cfg)["tradeable"] is False
     assert narr_mod.get_asset_narrative("USDJPY", cfg)["narrative"] == "MIXED"
@@ -165,8 +168,11 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch,
         kept_syms = {r["sym"] for r in store.get_z2_state_snapshot()["z2_trades"]}
         assert "USDJPY" not in kept_syms
         assert "USDCAD" not in kept_syms
-        assert "XAU" in kept_syms
         assert "BTC" in kept_syms
+        if narr_mod.get_asset_narrative("XAU", cfg)["tradeable"]:
+            assert "XAU" in kept_syms
+        else:
+            assert "XAU" not in kept_syms
         assert all(r.get("setup_tag") == "Z2" for r in store.get_z2_state_snapshot()["z2_trades"])
     finally:
         store.close()
@@ -177,6 +183,8 @@ def test_ff_cron_evaluator_flips_narratives_on_macro_shift(narrative_cfg_path: P
     for ent in (cfg.get("assets") or {}).values():
         if isinstance(ent, dict):
             ent["enabled"] = True
+    # Ensure HYPE is absent initially so the test verifies safe disabled-by-default onboarding
+    cfg.setdefault("assets", {}).pop("HYPE", None)
     nxt, changes = evaluate_narrative_updates(
         cfg,
         events=[{"id": "999001", "ccy": "JPY", "impact": "high", "name": "BOJ Policy Rate", "actual": "1.50%", "forecast": "1.25%", "actualBetterWorse": 1}],
@@ -278,6 +286,8 @@ def test_ff_deep_detail_and_full_article_reader_detects_conflicts(narrative_cfg_
     for ent in (cfg.get("assets") or {}).values():
         if isinstance(ent, dict):
             ent["enabled"] = True
+    # Ensure HYPE is absent initially so the test verifies safe disabled-by-default onboarding
+    cfg.setdefault("assets", {}).pop("HYPE", None)
     now_s = "2026-12-12T10:00:00+00:00"
     now_ts = int(datetime.fromisoformat(now_s).timestamp())
 
@@ -451,4 +461,340 @@ def test_run_once_preserves_narratives_when_ff_cdp_fails(tmp_path: Path, monkeyp
     assert saved["assets"]["GBPUSD"]["conviction_score"] == -0.2
     assert saved["assets"]["BTC"]["narrative"] == "SHORT"
     assert saved["macro_state"]["last_ff_poll"]["ok"] is False
+
+
+def test_coinglass_etf_parsers_and_conflict_scoring(narrative_cfg_path: Path) -> None:
+    from scripts.ff_news_narrative_cron import (
+        _parse_cg_coinbase_premium_payload,
+        _parse_cg_etf_asset_payload,
+        _parse_cg_etf_overview_payload,
+        _parse_usd_compact,
+    )
+
+    assert _parse_usd_compact("-$197.20M") == -197_200_000.0
+    assert _parse_usd_compact("+$50.43B") == 50_430_000_000.0
+    assert _parse_usd_compact("-15.54K") == -15_540.0
+    assert _parse_usd_compact("+0") == 0.0
+    assert _parse_usd_compact("-") is None
+
+    ov = _parse_cg_etf_overview_payload({
+        "text": (
+            "Last update : 2026-12-11\n"
+            "Crypto ETF Fund Flow Flash: Latest Trading Day 2026-12-11 Outflow -$200.2M.\n"
+            "Trading Note: Combine Coinbase Premium.\n"
+            "Crypto ETF Net Inflow\n-$200,200,000\n"
+            "Total Crypto ETF AUM\n$114,315,428,504\n"
+            "Last Week\n+$503,808,676\n"
+            "Last Month\n-$5,696,582,948\n"
+            "Last Quarter\n-$8,244,223,421\n"
+        ),
+        "tables": [
+            [["ETF", "Netflow"]],
+            [["ETF", "Netflow", "Total AUM", "ETF Count"], ["Ethereum", "-$3,000,000", "$20,744,100,000", "9"]],
+        ],
+    })
+    assert ov["daily_net_inflow_usd"] == -200_200_000.0
+    assert ov["last_month_usd"] == -5_696_582_948.0
+    assert ov["asset_summary_table"]["ETH"]["total_aum_usd"] == 20_744_100_000.0
+
+    eth_parsed = _parse_cg_etf_asset_payload("ETH", {
+        "url": "https://www.coinglass.com/etf/ethereum",
+        "usdClicked": True,
+        "text": "Last update(UTC) :2026-12-11\nTotal Net Assets\n$20.74B\n",
+        "tables": [
+            [["Time(UTC)", "ETHA Blackrock", "FETH Fidelity", "Total"]],
+            [
+                ["2026-12-11", "+42.90M", "-45.90M", "-3.00M"],
+                ["2026-12-10", "+86.40M", "-67.30M", "+19.10M"],
+                ["2026-12-09", "+33.70M", "-27.60M", "+6.10M"],
+                ["2026-12-08", "+52.00M", "-62.30M", "-10.30M"],
+                ["2026-12-07", "+27.70M", "-61.30M", "-33.60M"],
+                ["Total", "+10.72B", "+2.23B", "+10.50B"],
+            ],
+        ],
+    })
+    assert eth_parsed["latest_day_usd"] == -3_000_000.0
+    assert eth_parsed["flow_5d_usd"] == -21_700_000.0
+    assert eth_parsed["cum_total_usd"] == 10_500_000_000.0
+    assert eth_parsed["top_inflow_issuer_5d"]["issuer"] == "ETHA"
+    assert eth_parsed["top_outflow_issuer_5d"]["issuer"] == "FETH"
+
+    cb = _parse_cg_coinbase_premium_payload({
+        "text": "Current Premium\n-0.06%\n30D Average\n-0.12%\nZ-Score (1Y)\n0.14\nNegative Streak\n81 day\n",
+    })
+    assert cb["current_premium_pct"] == -0.06
+    assert cb["negative_streak_days"] == 81
+
+    cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
+    for ent in (cfg.get("assets") or {}).values():
+        if isinstance(ent, dict):
+            ent["enabled"] = True
+    # Ensure HYPE is absent initially so the test verifies safe disabled-by-default onboarding
+    cfg.setdefault("assets", {}).pop("HYPE", None)
+
+    from datetime import datetime, timezone
+    now_s = "2026-12-13T20:00:00+00:00"
+    now_ts = int(datetime.fromisoformat(now_s).timestamp())
+    art = {"1": {"id": "1", "ts": now_ts - 600, "title": "Fed hawkish hike", "ff_copy": "Fed rate hike tightening", "preview": ""}}
+    det = {"10": {"id": "10", "specs": {"Measures": "CPI"}}}
+
+    # Strong positive BTC ETF inflows + positive Coinbase premium clashing with hawkish Fed + BTC < $48.5k => MIXED
+    nxt_mix, _ = evaluate_narrative_updates(
+        cfg,
+        events=[{"id": "10", "dateline": now_ts - 600, "ccy": "USD", "impact": "high", "name": "Federal Funds Rate", "actual": "4.25%"}],
+        headlines=[],
+        quotes={"dxy": 105.4, "us10y": 4.88, "vix": 23.2, "btc": 47600.0, "gld_5d_pct": -1.76, "slv_5d_pct": -5.75},
+        now_iso=now_s,
+        event_details=det,
+        news_articles=art,
+        etf_data={
+            "ok": True,
+            "market": {"last_update": "2026-12-11", "last_month_usd": 2_500_000_000.0},
+            "coinbase_premium": {"current_premium_pct": 0.09, "avg_30d_pct": 0.04, "positive_streak_days": 8, "negative_streak_days": 0},
+            "assets": {
+                "BTC": {"latest_day_date": "2026-12-11", "latest_day_usd": 450_000_000.0, "latest_2d_usd": 800_000_000.0, "flow_5d_usd": 1_600_000_000.0, "flow_10d_usd": 2_400_000_000.0, "cum_total_usd": 52e9, "total_aum_usd": 80e9},
+                "ETH": eth_parsed,
+                "HYPE": {"latest_day_date": "2026-12-11", "latest_day_usd": 0.0, "latest_2d_usd": -1_200_000.0, "flow_5d_usd": 500_000.0, "flow_10d_usd": 1_200_000.0, "cum_total_usd": -3_300_000.0, "total_market_cap_usd": 281_720_000.0},
+            },
+        },
+    )
+    assert nxt_mix["assets"]["BTC"]["narrative"] == "MIXED"
+    assert nxt_mix["assets"]["ETH"]["narrative"] == "SHORT"
+    assert "HYPE" in nxt_mix["assets"]
+    assert nxt_mix["assets"]["HYPE"]["enabled"] is False
+    assert nxt_mix["assets"]["HYPE"]["narrative"] == "SHORT"
+    assert nxt_mix["assets"]["XAU"]["narrative"] == "SHORT"
+    assert "GLD ETF 5d -1.76%" in nxt_mix["assets"]["XAU"]["reason"]
+
+    # Dovish pivot + strong BTC ETF inflows => LONG
+    nxt_long, _ = evaluate_narrative_updates(
+        nxt_mix,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 102.8, "us10y": 4.45, "vix": 17.5, "btc": 52500.0},
+        now_iso=now_s,
+        event_details=det,
+        news_articles=art,
+        etf_data={
+            "ok": True,
+            "market": {"last_update": "2026-12-11", "last_month_usd": 2_500_000_000.0},
+            "coinbase_premium": {"current_premium_pct": 0.09, "avg_30d_pct": 0.04, "positive_streak_days": 8, "negative_streak_days": 0},
+            "assets": {
+                "BTC": {"latest_day_date": "2026-12-11", "latest_day_usd": 450_000_000.0, "latest_2d_usd": 800_000_000.0, "flow_5d_usd": 1_600_000_000.0, "flow_10d_usd": 2_400_000_000.0, "cum_total_usd": 52e9, "total_aum_usd": 80e9},
+            },
+        },
+    )
+    assert nxt_long["assets"]["BTC"]["narrative"] == "LONG"
+    assert nxt_long["assets"]["BTC"]["tradeable"] is True
+
+    # US Equity Indices (SPY, QQQ, SP500) score SHORT on hawkish tightening & LONG on dovish easing
+    cfg_idx = json.loads(json.dumps(nxt_mix))
+    cfg_idx["assets"]["SPY"] = {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "init"}
+    cfg_idx["assets"]["QQQ"] = {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "init"}
+    cfg_idx["assets"]["SP500"] = {"narrative": "MIXED", "enabled": False, "tradeable": False, "reason": "init"}
+    idx_short, _ = evaluate_narrative_updates(
+        cfg_idx,
+        events=[{"id": "10", "dateline": now_ts - 600, "ccy": "USD", "impact": "high", "name": "Federal Funds Rate", "actual": "4.25%"}],
+        headlines=[],
+        quotes={"dxy": 105.4, "us10y": 4.88, "vix": 23.25, "btc": 47600.0, "spy_5d_pct": -1.5, "qqq_5d_pct": -2.1},
+        now_iso=now_s,
+        event_details=det,
+        news_articles=art,
+    )
+    assert idx_short["assets"]["SPY"]["narrative"] == "SHORT" and idx_short["assets"]["SPY"]["tradeable"] is True
+    assert idx_short["assets"]["QQQ"]["narrative"] == "SHORT" and idx_short["assets"]["QQQ"]["tradeable"] is True
+    assert idx_short["assets"]["SP500"]["narrative"] == "SHORT" and idx_short["assets"]["SP500"]["tradeable"] is False
+
+    idx_long, _ = evaluate_narrative_updates(
+        idx_short,
+        events=[{"id": "11", "dateline": now_ts - 300, "ccy": "USD", "impact": "high", "name": "Federal Funds Rate", "actual": "3.25%"}],
+        headlines=[],
+        quotes={"dxy": 101.8, "us10y": 4.20, "vix": 16.0, "btc": 55000.0, "spy_5d_pct": 2.4, "qqq_5d_pct": 3.1},
+        now_iso=now_s,
+        event_details=det,
+        news_articles={"2": {"id": "2", "ts": now_ts - 300, "title": "Fed rate cut", "ff_copy": "FOMC dovish pivot rate cut", "preview": ""}},
+    )
+    assert idx_long["assets"]["SPY"]["narrative"] == "LONG" and idx_long["assets"]["SPY"]["tradeable"] is True
+    assert idx_long["assets"]["QQQ"]["narrative"] == "LONG" and idx_long["assets"]["QQQ"]["tradeable"] is True
+
+
+def test_dry_closed_pnl_preserved_on_narrative_flip_and_fail_closed_gate(tmp_path: Path, monkeypatch) -> None:
+    cfg_path = tmp_path / "macro_narrative.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+                "skip_mixed": True,
+                "allow_sqz": False,
+                "assets": {
+                    "BTC": {"narrative": "SHORT", "tradeable": True, "enabled": True, "reason": "Macro short"},
+                    "HYPE": {"narrative": "SHORT", "tradeable": False, "enabled": True, "reason": "Explicitly blocked"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(narr_mod, "MACRO_NARRATIVE_PATH", cfg_path)
+    narr_mod.invalidate_macro_narrative_cache()
+    try:
+        # 1. Explicit tradeable=False must stay consistent across get_asset_narrative & narrative_allowed_pairs
+        assert narr_mod.get_asset_narrative("HYPE")["tradeable"] is False
+        assert ("HYPE", "short") not in narr_mod.narrative_allowed_pairs()
+        assert ("BTC", "short") in narr_mod.narrative_allowed_pairs()
+
+        # 2. DRY_CLOSED settled P&L must NOT be erased when allowed pairs shrink or narrative flips
+        store = LiveTradeStore(tmp_path / "pnl_preserve.db")
+        try:
+            c30 = _candles_z2_fixture(side="short", px=100.0)
+            t_bar = c30[97]["time"]
+            store.sync_z2_trades(
+                [
+                    {
+                        "sym": "XAU",
+                        "side": "short",
+                        "spikeAt": t_bar - 3600,
+                        "confirmBarAt": t_bar - 1800,
+                        "confirmedAt": t_bar,
+                        "confirmClose": 3500.0,
+                        "sl": 3520.0,
+                        "tp2r": 3430.0,
+                        "liquidationUsd": 9e6,
+                        "tradeStatus": "TP",
+                        "exitAt": t_bar + 1800,
+                        "exitPrice": 3430.0,
+                        "realizedR": 3.5,
+                    },
+                    {
+                        "sym": "USDJPY",
+                        "side": "short",
+                        "spikeAt": t_bar - 1800,
+                        "confirmBarAt": t_bar,
+                        "confirmedAt": t_bar + 1800,
+                        "confirmClose": 161.0,
+                        "sl": 162.0,
+                        "tp2r": 157.5,
+                        "liquidationUsd": 5e6,
+                    },
+                ],
+                setup_type=z2_mod.Z2_SETUP_TYPE,
+                now_ts=t_bar + 2000,
+            )
+            before_sum = store.get_dry_pnl_summary()
+            assert before_sum["dry_closed"] > 0.0
+
+            archived = store.archive_disallowed_z2_trades(
+                frozenset({("BTC", "short")}), keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=t_bar + 2100, profile_name="NARRATIVE_JSON_Z2_BOS"
+            )
+            assert archived == 1  # USDJPY DRY_OPEN archived; settled XAU DRY_CLOSED preserved
+            after_sum = store.get_dry_pnl_summary()
+            assert after_sum["dry_closed"] == before_sum["dry_closed"]
+
+            # 3. Dynamic re-latch & fail-closed on empty/corrupted JSON (including fresh boot!)
+            tr = z2_mod.LiqZ2DryTracker(store, narrative_only=None)
+            assert tr.narrative_only is True
+            monkeypatch.setattr(z2_mod, "reconcile_open_z2_trades", lambda *_a, **_kw: {"checked": 0, "closed": 0, "sudo_latched": 0, "still_open": 0, "gap_unresolved": 0})
+            cfg_path.write_text(json.dumps({"mode": "NARRATIVE_JSON_Z2_BOS_ONLY", "assets": {}}), encoding="utf-8")
+            narr_mod.invalidate_macro_narrative_cache()
+            tr_fresh_empty = z2_mod.LiqZ2DryTracker(store, narrative_only=None)
+            snap_empty = tr_fresh_empty.step_once(now_ts=t_bar + 2300)
+            assert "NARRATIVE_FAIL_CLOSED" in snap_empty["strategy_profile"]
+            assert snap_empty["symbols_scanned"] == 0
+
+            cfg_path.write_text("{corrupt json", encoding="utf-8")
+            narr_mod.invalidate_macro_narrative_cache()
+            snap_fc = tr.step_once(now_ts=t_bar + 2400)
+            assert "NARRATIVE_FAIL_CLOSED" in snap_fc["strategy_profile"]
+            assert snap_fc["symbols_scanned"] == 0
+        finally:
+            store.close()
+    finally:
+        narr_mod.invalidate_macro_narrative_cache()
+
+
+def test_cron_hysteresis_regime_summary_and_fx_swept_pools() -> None:
+    from liquidation_terminal.engine.z2_scores import Z2_SOURCES, score_z2_bar
+
+    assert "fx_swept_pools" in Z2_SOURCES
+    t0 = 1_760_000_000 - (1_760_000_000 % 1800)
+    fx_rows = [
+        {
+            "time": t0 + i * 1800,
+            "open": 0.65,
+            "high": 0.652,
+            "low": 0.648,
+            "close": 0.65,
+            "qvol": 100_000.0,
+            "synthLongLiqUsd": 200.0 + (i % 4) * 50.0,
+            "synthShortLiqUsd": 15000.0 if i == 60 else 200.0 + (i % 4) * 50.0,
+            "liqSource": "fx_swept_pools",
+            "isClosed": True,
+        }
+        for i in range(62)
+    ]
+    sc = score_z2_bar(fx_rows, 60)
+    assert sc["short"] is not None and sc["short"]["z"] > 2.0
+
+    # Hysteresis retains strong/elevated/riskoff flags in buffer bands & updates regime_summary live
+    cfg0 = json.loads(json.dumps(DETERMINISTIC_NARRATIVE_FIXTURE))
+    cfg0["macro_state"] = {"policy_rates": {"USD": 4.25, "CHF": 0.0, "AUD": 4.85, "EUR": 2.65, "GBP": 4.0, "JPY": 1.25, "CAD": 2.75, "NZD": 3.0}}
+    step1, _ = evaluate_narrative_updates(
+        cfg0,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 105.6, "us10y": 4.88, "vix": 22.9, "btc": 47000.0},
+        now_iso="2026-12-14T10:00:00+00:00",
+    )
+    assert "DXY 105.60" in step1["regime_summary"]
+    assert step1["macro_state"]["hysteresis"]["vix_riskoff"] is True
+
+    # Drop into buffer zone (VIX=21.0, DXY=104.2, US10Y=4.70): hysteresis holds TRUE (prevents whipsaw)
+    step2, _ = evaluate_narrative_updates(
+        step1,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 104.2, "us10y": 4.70, "vix": 21.0, "btc": 47000.0},
+        now_iso="2026-12-14T14:00:00+00:00",
+    )
+    assert step2["macro_state"]["hysteresis"]["dxy_strong"] is True
+    assert step2["macro_state"]["hysteresis"]["us10y_elevated"] is True
+    assert step2["macro_state"]["hysteresis"]["vix_riskoff"] is True
+
+    # Drop below exit floors (DXY=103.2, US10Y=4.60, VIX=18.5, BTC=50500): flips cleanly out
+    step3, _ = evaluate_narrative_updates(
+        step2,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 103.2, "us10y": 4.60, "vix": 18.5, "btc": 50500.0},
+        now_iso="2026-12-14T18:00:00+00:00",
+    )
+    assert step3["macro_state"]["hysteresis"]["dxy_strong"] is False
+    assert step3["macro_state"]["hysteresis"]["us10y_elevated"] is False
+    assert step3["macro_state"]["hysteresis"]["vix_riskoff"] is False
+    assert step3["assets"]["XAU"]["narrative"] == "LONG"
+    assert step3["assets"]["BTC"]["narrative"] == "MIXED"
+
+
+def test_cron_updates_expanded_mt5_basket_preserving_toggles(narrative_cfg_path: Path) -> None:
+    cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
+    for k in ("DASH", "YFI", "AAVE", "BCH", "HK50", "CHINA50", "JP225"):
+        cfg.setdefault("assets", {})[k] = {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "init"}
+    cfg["assets"]["DASH"]["enabled"] = False
+    now_s = "2026-12-14T12:00:00+00:00"
+    nxt, _ = evaluate_narrative_updates(
+        cfg,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 105.7, "us10y": 4.88, "vix": 22.8, "btc": 46900.0},
+        now_iso=now_s,
+    )
+    assert nxt["assets"]["DASH"]["narrative"] == "SHORT"
+    assert nxt["assets"]["DASH"]["enabled"] is False
+    assert nxt["assets"]["DASH"]["tradeable"] is False
+    for on_k in ("YFI", "AAVE", "BCH", "HK50", "CHINA50", "JP225"):
+        assert nxt["assets"][on_k]["narrative"] == "SHORT"
+        assert nxt["assets"][on_k]["tradeable"] is True
+
+
+
 

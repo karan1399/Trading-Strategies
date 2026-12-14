@@ -12,7 +12,7 @@ Z2_SCORE_VERSION = "posmed288-source-v4"
 Z2_POSMED_WINDOW = 288
 Z2_WIN90_WINDOW = 96
 Z2_WIN90_QUANTILE = 0.90
-Z2_SOURCES = frozenset(("legend", "synth_mv", "synth_of", "synth_of_runtime", "synth_wt"))
+Z2_SOURCES = frozenset(("legend", "synth_mv", "synth_of", "synth_of_runtime", "synth_wt", "fx_swept_pools"))
 Z2_VALUE_FIELDS = {"long": "synthLongLiqUsd", "short": "synthShortLiqUsd"}
 
 

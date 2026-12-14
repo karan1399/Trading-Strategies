@@ -1467,13 +1467,13 @@ class LiveTradeStore:
         profile_name: str | None = None,
         allow_sqz: bool = True,
     ) -> int:
-        """Archive DRY trades outside active allowed (sym, side) pairs (and SQZ rows when allow_sqz=False)."""
+        """Archive active (DRY_OPEN / DRY_CAPPED) trades outside allowed pairs while preserving settled DRY_CLOSED P&L."""
         now_i = int(time.time() if now_ts is None else now_ts)
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT id, sym, side, trade_key, liq_usd FROM trades
-                WHERE mode = 'DRY' AND setup_type = ? AND status IN ('DRY_OPEN', 'DRY_CLOSED', 'DRY_CAPPED')
+                WHERE mode = 'DRY' AND setup_type = ? AND status IN ('DRY_OPEN', 'DRY_CAPPED')
                 """,
                 (keep_setup,),
             ).fetchall()
@@ -1496,7 +1496,8 @@ class LiveTradeStore:
                 drop_ids,
             )
             moved = int(cur.rowcount or 0)
-            self.set_kv("dry_profile", str(profile_name or "Z2_CURATED_ALLOWLIST_36"))
+            eff_profile = str(profile_name or "Z2_CURATED_ALLOWLIST_36")
+            self.set_kv("dry_profile", eff_profile)
             self._conn.commit()
         if moved > 0:
             self.append_log(
@@ -1504,8 +1505,8 @@ class LiveTradeStore:
                 mode="DRY",
                 event_type="ALLOWLIST_FILTER",
                 setup_type=keep_setup,
-                message=f"Archived {moved} non-allowlisted DRY trade(s); book filtered to curated {len(allowed_pairs)}-pair allowlist",
-                payload={"archived": moved, "allowlist_size": len(allowed_pairs)},
+                message=f"Archived {moved} active disallowed DRY trade(s); filter={eff_profile} ({len(allowed_pairs)} pair(s))",
+                payload={"archived": moved, "allowlist_size": len(allowed_pairs), "profile": eff_profile},
                 ts=now_i,
             )
         return moved

@@ -417,9 +417,18 @@ export const App: React.FC = () => {
       const cur = useTerminalStore.getState();
       if (!cur.syncing && cur.replayBarIdx < 0) loadChart(false, true);
     }, 20000);
+    let lastEnginePollMs = 0;
     const engineTimer = window.setInterval(() => {
-      if (!isHidden()) void loadLiveEngine();
-    }, 12000);
+      if (isHidden()) return;
+      const cur = useTerminalStore.getState();
+      const leObj = cur.liveEngine;
+      const fastLive = Boolean(leObj?.execution_enabled) || (Array.isArray(leObj?.open_positions) && leObj.open_positions.length > 0);
+      const minGap = fastLive ? 4000 : 12000;
+      const nowMs = Date.now();
+      if (nowMs - lastEnginePollMs < minGap) return;
+      lastEnginePollMs = nowMs;
+      void loadLiveEngine();
+    }, 2000);
     let lastDryTickPollMs = 0;
     const dryTickTimer = window.setInterval(() => {
       if (isHidden()) return;

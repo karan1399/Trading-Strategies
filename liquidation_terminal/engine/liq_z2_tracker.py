@@ -83,26 +83,46 @@ Z2_CLUSTER_MAX_TRADES = 3
 Z2_CLUSTER_CAP_USD = 6.0
 Z2_RISK_USD = Z2_CLUSTER_CAP_USD
 
-ALL_Z2_SYMBOLS: tuple[str, ...] = (
-    # Crypto (41, including PAXG)
+Z2_CRYPTO_SYMBOLS: tuple[str, ...] = (
+    # Crypto (49: 41 core + 8 Binance/MT5 warehouse cryptos)
     "BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA", "AVAX", "LINK", "LTC",
     "DOT", "UNI", "AAVE", "BCH", "NEAR", "XLM", "XMR", "INJ", "SUI", "HYPE",
     "1000PEPE", "1000SHIB", "1000BONK", "WIF", "ZEC", "TAO", "TRX", "APT", "ARB", "OP",
     "TIA", "SEI", "HBAR", "WLD", "ENA", "PENDLE", "RENDER", "ONDO", "TRUMP", "FARTCOIN",
     "PAXG",
-    # Forex (15)
+    "ATOM", "DASH", "FIL", "GRT", "NEO", "VET", "YFI", "ZRX",
+)
+Z2_FX_SYMBOLS: tuple[str, ...] = (
+    # Forex (16)
     "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
     "EURGBP", "EURJPY", "GBPJPY", "AUDJPY", "EURCHF", "CADJPY", "NZDJPY", "EURAUD",
-    # Commodities (8)
+    "USDCNH",
+)
+Z2_COMMODITY_SYMBOLS: tuple[str, ...] = (
+    # Commodities (10)
     "XAU", "XAG", "XPT", "XPD", "CL", "BZ", "NATGAS", "COPPER",
-    # Indices & ETFs (13)
+    "GAUUSD", "UKBRENT",
+)
+Z2_INDEX_SYMBOLS: tuple[str, ...] = (
+    # Indices & ETFs (24)
     "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT",
     "EWY", "EWJ", "KORU",
+    "SP500", "JP225", "HK50", "US2000", "UK100", "AU200", "FR40",
+    "STOXX50", "SWISS20", "NETH25", "CHINA50",
+)
+Z2_EQUITY_SYMBOLS: tuple[str, ...] = (
     # Equities & Pre-IPO (35)
     "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "INTC", "MU", "SNDK", "ARM", "ASML", "ORCL", "PLTR", "NFLX", "CRWD", "SMCI",
     "DELL", "MSTR", "COIN", "HOOD", "CRCL", "JPM", "GS", "XOM", "LLY", "BABA",
     "CRWV", "NBIS", "SPCX", "OPENAI", "ANT",
+)
+ALL_Z2_SYMBOLS: tuple[str, ...] = (
+    *Z2_CRYPTO_SYMBOLS,
+    *Z2_FX_SYMBOLS,
+    *Z2_COMMODITY_SYMBOLS,
+    *Z2_INDEX_SYMBOLS,
+    *Z2_EQUITY_SYMBOLS,
 )
 DEFAULT_Z2_CRYPTO_SYMS: tuple[str, ...] = ALL_Z2_SYMBOLS
 
@@ -156,7 +176,7 @@ Z2_ALLOWLIST_PAIRS: frozenset[tuple[str, str]] = frozenset(
     (sym, side) for sym, sides in Z2_CURATED_ALLOWLIST.items() for side in sides
 )
 
-_SPIKE_SOURCES = {"legend", "synth_mv", "synth_of", "synth_of_runtime", "synth_wt"}
+_SPIKE_SOURCES = {"legend", "synth_mv", "synth_of", "synth_of_runtime", "synth_wt", "fx_swept_pools"}
 
 
 def _clean_z2_symbol(sym: str) -> str:
@@ -323,6 +343,7 @@ def evaluate_bar_bracket_progression(
     sudo_tp_r: float = Z2_SUDO_TP_R,
     now_ts: int | None = None,
     require_contiguous: bool = False,
+    max_gap_sec: int = 0,
 ) -> dict[str, Any]:
     """Chronologically advance an active Z>2 trade across 30m OHLC bars with downtime catch-up."""
     now_i = int(time.time() if now_ts is None else now_ts)
@@ -348,9 +369,10 @@ def evaluate_bar_bracket_progression(
         if is_closed_bar and bar_close_ts <= last_eval_cts:
             continue
         if require_contiguous:
-            if bar_ts < next_open_ts:
+            gap_sec = bar_ts - next_open_ts
+            if gap_sec < 0:
                 continue
-            if bar_ts != next_open_ts:
+            if gap_sec > max(0, int(max_gap_sec)):
                 gap_unresolved = True
                 break
             if not is_closed_bar or c.get("isClosed") is False:
@@ -531,6 +553,7 @@ def reconcile_open_z2_trades(
                     sudo_tp_r=float(row.get("sudo_tp_r") or Z2_SUDO_TP_R),
                     now_ts=now_i,
                     require_contiguous=True,
+                    max_gap_sec=72 * 3600,
                 )
                 if res["resolved"]:
                     real_r = float(res["realized_r"])
@@ -805,10 +828,12 @@ def scan_candles_z2_state(
             watches.clear()
             sqz_watches.clear()
             last_sqz_bar.clear()
-            open_indices.clear()
-            vw_day = -1
-            vw_spv = 0.0
-            vw_sv = 0.0
+            gap_sec = b_time - last_closed_at
+            if gap_sec < 0 or gap_sec > 72 * 3600:
+                open_indices.clear()
+                vw_day = -1
+                vw_spv = 0.0
+                vw_sv = 0.0
         last_closed_at = confirm_at
         vw_day, vw_spv, vw_sv, b_day_vwap = _advance_utc_day_vwap(vw_day, vw_spv, vw_sv, bar)
 
@@ -1309,18 +1334,24 @@ class LiqZ2DryTracker:
         store: LiveTradeStore,
         symbols: list[str] | tuple[str, ...] | None = None,
         risk_usd: float = Z2_CLUSTER_CAP_USD,
-        narrative_only: bool = False,
+        narrative_only: bool | None = False,
         *,
         enable_live_execution: bool = False,
         mt5_mod: Any = None,
-        per_trade_risk_usd: float = 25.0,
-        max_book_risk_usd: float = 75.0,
+        min_trade_risk_usd: float = 10.0,
+        per_trade_risk_usd: float = 15.0,
+        max_book_risk_usd: float = 60.0,
+        max_open_positions: int = 4,
     ) -> None:
         self.store = store
-        self.narrative_only = bool(narrative_only)
+        self._narrative_only_pref: bool | None = None if narrative_only is None else bool(narrative_only)
+        narr_active_now = is_narrative_json_mode()
+        self.narrative_only = bool(narr_active_now if self._narrative_only_pref is None else self._narrative_only_pref)
+        self._narrative_was_active = bool(self.narrative_only and narr_active_now)
+        self._last_fail_closed_warn_ts: int = 0
         default_syms = (
             narrative_all_symbols()
-            if (self.narrative_only and is_narrative_json_mode())
+            if (self.narrative_only and narr_active_now)
             else (Z2_ALLOWLIST_SYMBOLS if Z2_ALLOWLIST_ENABLED else ALL_Z2_SYMBOLS)
         )
         self.symbols = list(symbols or default_syms)
@@ -1329,6 +1360,7 @@ class LiqZ2DryTracker:
         self._watches_by_sym: dict[str, list[dict[str, Any]]] = {}
         self._closed_bars_by_sym: dict[str, dict[str, Any]] = {}
         self._retry_syms: set[str] = set()
+        self._recent_signals_by_key: dict[str, dict[str, Any]] = {}
         self.live_executor: Any = None
         if enable_live_execution or mt5_mod is not None:
             from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor
@@ -1336,29 +1368,55 @@ class LiqZ2DryTracker:
             self.live_executor = Z2LiveExecutor(
                 store=store,
                 mt5_mod=mt5_mod,
+                min_trade_risk_usd=float(min_trade_risk_usd),
                 per_trade_risk_usd=float(per_trade_risk_usd),
                 max_book_risk_usd=float(max_book_risk_usd),
+                max_open_positions=int(max_open_positions),
             )
 
-    def _active_narrative_gate(self) -> tuple[dict[str, Any] | None, frozenset[tuple[str, str]] | None, list[str]]:
-        if not self.narrative_only:
-            return (None, Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None, list(self.symbols))
+    def _active_narrative_gate(self) -> tuple[dict[str, Any] | None, frozenset[tuple[str, str]] | None, list[str], bool]:
+        if self._narrative_only_pref is False:
+            self.narrative_only = False
+            return (None, Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None, list(self.symbols), False)
         cfg = load_macro_narrative()
-        if not is_narrative_json_mode(cfg):
-            return (None, Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None, list(self.symbols))
-        allowed_pairs = narrative_allowed_pairs(cfg)
-        all_narr_syms = list(narrative_all_symbols(cfg))
-        for sk in list(self._watches_by_sym.keys()):
-            ni = get_asset_narrative(sk, cfg)
-            if not ni.get("enabled", True) or ni["narrative"] not in ("SHORT", "LONG"):
-                self._watches_by_sym.pop(sk, None)
-        tradeable_syms = [s for s in all_narr_syms if get_asset_narrative(s, cfg)["tradeable"]]
-        return (cfg, allowed_pairs, tradeable_syms)
+        if is_narrative_json_mode(cfg):
+            self.narrative_only = True
+            self._narrative_was_active = True
+            allowed_pairs = narrative_allowed_pairs(cfg)
+            all_narr_syms = list(narrative_all_symbols(cfg))
+            self.symbols = all_narr_syms
+            for sk in list(self._watches_by_sym.keys()):
+                ni = get_asset_narrative(sk, cfg)
+                if not ni.get("enabled", True) or not ni.get("tradeable", False) or ni["narrative"] not in ("SHORT", "LONG"):
+                    self._watches_by_sym.pop(sk, None)
+            tradeable_syms = [s for s in all_narr_syms if get_asset_narrative(s, cfg)["tradeable"]]
+            return (cfg, allowed_pairs, tradeable_syms, False)
+        # Fail-closed when narrative mode is required, was active, OR a broken/empty narrative file sits on disk.
+        file_broken_or_empty = bool(
+            cfg.get("file_present")
+            and (not cfg.get("ok") or cfg.get("mode") == "NARRATIVE_JSON_Z2_BOS_ONLY")
+        )
+        if self._narrative_only_pref is True or self._narrative_was_active or file_broken_or_empty:
+            self.narrative_only = True
+            self._watches_by_sym.clear()
+            now_err = int(time.time())
+            if now_err - self._last_fail_closed_warn_ts >= 60:
+                self._last_fail_closed_warn_ts = now_err
+                print(
+                    f"[LiqZ2DryTracker] FAIL-CLOSED: macro_narrative.json invalid/unavailable ({cfg.get('error') or 'missing/not NARRATIVE_JSON_Z2_BOS_ONLY'}); halting new scans",
+                    flush=True,
+                )
+            return (cfg, None, [], True)
+        self.narrative_only = False
+        return (None, Z2_ALLOWLIST_PAIRS if Z2_ALLOWLIST_ENABLED else None, list(self.symbols), False)
 
     def catch_up_only(self, now_ts: int | None = None) -> dict[str, Any]:
         self.store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE, now_ts=now_ts)
-        narr_cfg, allowed_pairs, _ = self._active_narrative_gate()
-        if allowed_pairs is not None:
+        narr_cfg, allowed_pairs, _, fail_closed = self._active_narrative_gate()
+        if fail_closed:
+            if hasattr(self.store, "set_kv") and self.store.get_kv("dry_profile") != "NARRATIVE_FAIL_CLOSED":
+                self.store.set_kv("dry_profile", "NARRATIVE_FAIL_CLOSED")
+        elif allowed_pairs is not None:
             prof = "NARRATIVE_JSON_Z2_BOS" if narr_cfg else None
             sqz_ok = bool(narr_cfg.get("allow_sqz", False)) if narr_cfg else True
             self.store.archive_disallowed_z2_trades(allowed_pairs, keep_setup=Z2_SETUP_TYPE, now_ts=now_ts, profile_name=prof, allow_sqz=sqz_ok)
@@ -1370,8 +1428,11 @@ class LiqZ2DryTracker:
         t0 = time.perf_counter()
         now_i = int(time.time() if now_ts is None else now_ts)
         self.store.archive_legacy_non_z2_dry_trades(keep_setup=Z2_SETUP_TYPE, now_ts=now_i)
-        narr_cfg, allowed_pairs, active_syms = self._active_narrative_gate()
-        if allowed_pairs is not None:
+        narr_cfg, allowed_pairs, active_syms, fail_closed = self._active_narrative_gate()
+        if fail_closed:
+            if hasattr(self.store, "set_kv") and self.store.get_kv("dry_profile") != "NARRATIVE_FAIL_CLOSED":
+                self.store.set_kv("dry_profile", "NARRATIVE_FAIL_CLOSED")
+        elif allowed_pairs is not None:
             prof = "NARRATIVE_JSON_Z2_BOS" if narr_cfg else None
             sqz_ok = bool(narr_cfg.get("allow_sqz", False)) if narr_cfg else True
             self.store.archive_disallowed_z2_trades(allowed_pairs, keep_setup=Z2_SETUP_TYPE, now_ts=now_i, profile_name=prof, allow_sqz=sqz_ok)
@@ -1387,7 +1448,7 @@ class LiqZ2DryTracker:
         is_full_scan = force_scan or cur_bar != self._last_scan_bar
         if is_full_scan:
             scan_targets = list(active_syms)
-        elif self._retry_syms and 0 <= (now_i - expected_close) <= 300:
+        elif self._retry_syms and 0 <= (now_i - expected_close) <= 840:
             active_set = set(active_syms)
             scan_targets = sorted(s for s in self._retry_syms if s in active_set)
 
@@ -1428,12 +1489,32 @@ class LiqZ2DryTracker:
                     allowed_pairs=allowed_pairs,
                     now_ts=now_i,
                 )
+                for s_item in all_sigs:
+                    if str(s_item.get("tradeStatus") or "RUNNING").upper() != "RUNNING":
+                        continue
+                    sk_u = str(s_item.get("sym") or "").upper().strip()
+                    sd_u = str(s_item.get("side") or "").lower().strip()
+                    cb_u = int(s_item.get("confirmBarAt") or 0)
+                    tag_u = str(s_item.get("setupTag") or "Z2").upper().strip()
+                    if sk_u and cb_u > 0 and sd_u in ("long", "short"):
+                        self._recent_signals_by_key[f"{sk_u}:{tag_u}:{sd_u}:{cb_u}"] = dict(s_item)
             self._last_scan_bar = cur_bar
 
+        # Keep fresh (<= 15m) RUNNING signals cached across intermediate poll ticks so mid-bar
+        # LIVE toggles or temporary spread spikes recovering within 900s still punch automatically.
+        for r_key in list(self._recent_signals_by_key.keys()):
+            r_sig = self._recent_signals_by_key[r_key]
+            conf_at = int(r_sig.get("confirmedAt") or (int(r_sig.get("confirmBarAt") or 0) + Z2_SPIKE_BAR_SEC))
+            sk_r = str(r_sig.get("sym") or "").upper().strip()
+            sd_r = str(r_sig.get("side") or "").lower().strip()
+            if fail_closed or (now_i - conf_at) > 1020 or (allowed_pairs is not None and (sk_r, sd_r) not in allowed_pairs):
+                self._recent_signals_by_key.pop(r_key, None)
+
+        live_sigs_in = list(self._recent_signals_by_key.values())
         live_out: dict[str, Any] = {}
         if self.live_executor is not None:
             live_out = self.live_executor.step(
-                signals=all_sigs,
+                signals=live_sigs_in,
                 closed_bars_by_sym=self._closed_bars_by_sym,
                 now_ts=now_i,
             )
@@ -1444,11 +1525,15 @@ class LiqZ2DryTracker:
         )
         pnl_sum = self.store.get_dry_pnl_summary()
         strat_prof = (
-            f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R)"
-            if narr_cfg is not None
+            "NARRATIVE_FAIL_CLOSED (macro_narrative.json corrupt/unavailable — new signals halted)"
+            if fail_closed
             else (
-                f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E233 · PM288 Day-VWAP · "
-                f"Z2 {Z2_SL_ATR_MULT:.2f}A + SQZ {SQZ_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R)"
+                f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R · $10-$15 Risk · Max 4 Pos · Spread Gate)"
+                if narr_cfg is not None
+                else (
+                    f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E233 · PM288 Day-VWAP · "
+                    f"Z2 {Z2_SL_ATR_MULT:.2f}A + SQZ {SQZ_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R)"
+                )
             )
         )
         snap = {
@@ -1469,7 +1554,12 @@ class LiqZ2DryTracker:
                 "equity_usd": float(live_out.get("equity_usd") or 0.0),
                 "sizing_equity_usd": float(live_out.get("equity_usd") or 0.0) or self.store.get_paper_equity_usd(10000.0),
                 "book_risk_usd": float(live_out.get("book_risk_usd") or 0.0),
-                "max_book_risk_usd": float(live_out.get("max_book_risk_usd") or 75.0),
+                "max_book_risk_usd": float(live_out.get("max_book_risk_usd") or 60.0),
+                "min_trade_risk_usd": float(live_out.get("min_trade_risk_usd") or 10.0),
+                "per_trade_risk_usd": float(live_out.get("per_trade_risk_usd") or 15.0),
+                "max_open_positions": int(live_out.get("max_open_positions") or 4),
+                "spread_gate": live_out.get("spread_gate") or {"enabled": True, "max_sl_ratio": 0.20},
+                "sl_monitor": live_out.get("sl_monitor") or {},
                 "open_positions": live_out.get("open_positions") or [],
                 "pending_orders": live_out.get("pending_orders") or [],
                 "trail_edits": live_out.get("trail_edits") or [],

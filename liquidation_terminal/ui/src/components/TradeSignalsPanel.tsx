@@ -56,7 +56,7 @@ const CLASS_BADGE: Record<AssetClassId, string> = {
 };
 const CLASS_CYCLE: readonly ("all" | AssetClassId)[] = ["all", "crypto", "forex", "commodity", "index", "equity"];
 const CLASS_LABELS: Record<"all" | AssetClassId, string> = {
-  all: "All 112",
+  all: "All 134",
   crypto: "Crypto",
   forex: "FX",
   commodity: "Cmdty",
@@ -675,7 +675,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
   const coverageTitle = coverage.total > 0
     ? `Ready: ${coverage.ready} · Queued: ${coverage.pending} · Delayed: ${coverage.delayed} · Unavailable: ${coverage.unavailable}`
-    : "Scanning 30m Liq Z>2 setups across all 112 assets";
+    : "Scanning 30m Liq Z>2 setups across all 134 assets";
 
   const renderConfirmedCard = (signal: TradeSpikeSignal) => {
     const isShort = signal.side === "short";
@@ -912,7 +912,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               onClick={() => setAllowlistOnly((v) => !v)}
               title={`Optional filter: Curated Allowlist (${Z2_ALLOWLIST_SYMS.length} pairs: 21 Crypto Short, 5 Metals Short, 6 Eq/Idx Short, 4 Dual-Panel Longs)`}
             >
-              {allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 112"}
+              {allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 134"}
             </button>
             <button
               type="button"
@@ -926,7 +926,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               type="button"
               className={`sig-mini-pill ${classFilter !== "all" ? "is-on" : ""}`}
               onClick={() => setClassFilter((cur) => CLASS_CYCLE[(CLASS_CYCLE.indexOf(cur) + 1) % CLASS_CYCLE.length])}
-              title="Cycle asset class filter (All 112 · Crypto · FX · Cmdty · Index · Equity)"
+              title="Cycle asset class filter (All 134 · Crypto · FX · Cmdty · Index · Equity)"
             >
               {CLASS_LABELS[classFilter]}
             </button>
@@ -1043,7 +1043,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                   const offN = vals.filter((a) => a.enabled === false).length;
                   return `JSON Z2+BOS · ${activeN} Active (${mixedN} MIXED${offN > 0 ? ` · ${offN} OFF` : ""}) · ${sideFilter === "both" ? "L+S" : sideFilter}`;
                 })()
-              : `${edgeFilter === "all" ? "Z2+SQZ" : edgeFilter} · ${allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 112"} · ${sideFilter === "both" ? "L+S" : sideFilter === "short" ? "Short" : "Long"}`}
+              : `${edgeFilter === "all" ? "Z2+SQZ" : edgeFilter} · ${allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 134"} · ${sideFilter === "both" ? "L+S" : sideFilter === "short" ? "Short" : "Long"}`}
           </span>
           <span className="shrink-0 flex items-center gap-1.5">
             <b className="text-[#00e5a8]" title={`FULL TP HIT (+${TP_R_MULTIPLE.toFixed(1)}R)`}>F:{aggStats.fullTp}</b>
@@ -1117,7 +1117,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             </span>
           ) : (
             <span className="text-[#64789c] truncate">
-              {allowlistOnly ? `Curated ${Z2_ALLOWLIST_SYMS.length} Allowlist · 4H E233` : "All 112 Assets · 4H E233 L+S Active"}
+              {allowlistOnly ? `Curated ${Z2_ALLOWLIST_SYMS.length} Allowlist · 4H E233` : "All 134 Assets · 4H E233 L+S Active"}
             </span>
           )}
           <div className="shrink-0 flex items-center gap-1">

@@ -395,7 +395,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   sensitivity: layoutDefault("med", "sensitivity"),
   heatPalette: layoutDefault("deepcharts", "heatPalette"),
   chartTheme: layoutDefault(
-    (["obsidian", "legend", "emerald"].includes(lsGet("chartTheme", "obsidian")) ? lsGet("chartTheme", "obsidian") : "obsidian") as TerminalState["chartTheme"],
+    (["obsidian", "legend", "emerald"].includes(lsGet("chartTheme", "legend")) ? lsGet("chartTheme", "legend") : "legend") as TerminalState["chartTheme"],
     "chartTheme",
   ),
   chartLabels: layoutDefault("compact", "chartLabels"),

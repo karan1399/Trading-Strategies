@@ -526,3 +526,63 @@ def test_spike_feed_fallback_payload_is_not_poisoned_in_ttl_cache(monkeypatch, t
         srv.shutdown()
         srv.server_close()
 
+
+def test_cfd_symbols_return_clean_200_unsupported_and_exact_mt5_scale_marks(monkeypatch):
+    """CFD symbols (e.g. GAUUSD, CHINA50) must return supported=False HTTP 200 and never pull FXI $31 marks."""
+    import http.client
+    import json
+    import threading
+    from liquidation_terminal.server import inhouse_fx_engine as fx, inhouse_liq_server as server
+
+    monkeypatch.setattr(server, "CACHE", server.TTLCache())
+    monkeypatch.setattr(
+        engine,
+        "_fetch_mt5_non_binance_quote",
+        lambda sym: (
+            {"mt5Symbol": "GAUUSD.pi", "bid": 119.35, "ask": 119.45, "mid": 119.40, "spreadBps": 8.38}
+            if sym == "GAUUSD"
+            else {"mt5Symbol": "CHINA50.p", "bid": 12612.0, "ask": 12620.0, "mid": 12616.0, "spreadBps": 6.34}
+        ),
+    )
+
+    dom = engine.fetch_live_dom_snapshot("GAUUSD")
+    assert dom["ok"] is True and dom["supported"] is False and dom["available"] is False and dom["degraded"] is False
+    assert "sourceHealth" not in dom
+    assert dom["midPrice"] == pytest.approx(119.40)
+
+    c50_stats = engine.fetch_binance_live_stats("CHINA50")
+    assert c50_stats["lastPrice"] == pytest.approx(12616.0)
+    assert engine._INDEX_YAHOO_TICKERS.get("CHINA50") is None
+
+    # Even if MT5 quote fails, CHINA50 must NEVER fall back to $31 FXI ETF scale
+    yahoo_calls = []
+    monkeypatch.setattr(engine, "_fetch_mt5_non_binance_quote", lambda _sym: None)
+    monkeypatch.setattr(engine, "_fetch_mt5_non_binance_klines", lambda *a, **kw: [])
+    monkeypatch.setattr(engine, "is_outbound_exchange_reachable", lambda: True)
+    monkeypatch.setattr(fx, "fetch_yahoo_series", lambda sym, **kw: yahoo_calls.append(sym) or [{"c": 31.46}])
+    c50_no_fxi = engine.fetch_binance_live_stats("CHINA50")
+    assert "FXI" not in yahoo_calls
+    assert c50_no_fxi["lastPrice"] is None
+
+    monkeypatch.setattr(
+        engine,
+        "_fetch_mt5_non_binance_quote",
+        lambda _sym: {"mt5Symbol": "GAUUSD.pi", "bid": 119.35, "ask": 119.45, "mid": 119.40, "spreadBps": 8.38},
+    )
+    srv = server.ReusableThreadingHTTPServer(("127.0.0.1", 0), server.LiqHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+        for path in ("/api/liq/dom?sym=GAUUSD&levels=20", "/api/liq/icebergs?sym=GAUUSD", "/api/liq/deep-trades?sym=GAUUSD"):
+            conn.request("GET", path, headers={"Host": "127.0.0.1"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200, f"{path} returned {resp.status}: {body}"
+            assert body["ok"] is True and body["supported"] is False
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

@@ -55,7 +55,12 @@ if str(ROOT) not in sys.path:
 # --------------------------------------------------------------------------- #
 from liquidation_terminal.engine.liq_z2_tracker import (  # noqa: E402
     ALL_Z2_SYMBOLS,
+    Z2_COMMODITY_SYMBOLS,
     Z2_CONFIRMATION_BARS,
+    Z2_CRYPTO_SYMBOLS,
+    Z2_EQUITY_SYMBOLS,
+    Z2_FX_SYMBOLS,
+    Z2_INDEX_SYMBOLS,
     Z2_PRIMARY_WIN,
     Z2_SETUP_TYPE,
     Z2_SL_ATR_MULT,
@@ -65,11 +70,11 @@ from liquidation_terminal.engine.liq_z2_tracker import (  # noqa: E402
     _SPIKE_SOURCES,
 )
 
-_CRYPTO = set(ALL_Z2_SYMBOLS[:41])
-_FX = set(ALL_Z2_SYMBOLS[41:56])
-_CMD = set(ALL_Z2_SYMBOLS[56:64])
-_IDX = set(ALL_Z2_SYMBOLS[64:77])
-_EQ = set(ALL_Z2_SYMBOLS[77:])
+_CRYPTO = set(Z2_CRYPTO_SYMBOLS)
+_FX = set(Z2_FX_SYMBOLS)
+_CMD = set(Z2_COMMODITY_SYMBOLS)
+_IDX = set(Z2_INDEX_SYMBOLS)
+_EQ = set(Z2_EQUITY_SYMBOLS)
 
 
 def asset_class(sym: str) -> str:

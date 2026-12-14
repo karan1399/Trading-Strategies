@@ -1139,7 +1139,12 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
               <span className="px-2 py-0.5 rounded-md bg-[#0f172a] border border-sky-400/[0.14]">
                 {le.equity_verified ? (
-                  <>MT5 Eq: <strong className="text-[#00e5a8]">{fmtUsd(Number(le.equity_usd || 0))}</strong></>
+                  <>
+                    MT5 Eq: <strong className="text-[#00e5a8]">{fmtUsd(Number(le.equity_usd || 0))}</strong>
+                    <span className="text-[#9db0d1] ml-1">
+                      · Pos {Number((le.open_positions || []).length)}/{Number(le.max_open_positions || 4)} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 10)}–${Number(le.per_trade_risk_usd ?? 15)} · Spread Gate ON
+                    </span>
+                  </>
                 ) : (
                   <>Paper Risk: <strong className="text-amber-300">{fmtUsd(Number(le.dry_book_risk_usd || 0))}</strong> / {fmtUsd(Number(le.max_book_risk_usd || 300))}</>
                 )}
@@ -1165,7 +1170,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
             <div className="flex items-center gap-1 flex-wrap">
               <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-[10px] font-mono font-bold text-sky-200">
-                Strategy: {le.strategy_profile || "30M_DUAL_Z2_SQZ (All 112 Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)"}
+                Strategy: {le.strategy_profile || "30M_DUAL_Z2_SQZ (All 134 Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)"}
               </span>
               {(["ALL", "LIVE", "DRY"] as const).map((m) => (
                 <button
@@ -1378,14 +1383,74 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                           </div>
                         );
                       })}
-                      {(le.open_positions || []).map((p: any, i: number) => (
-                        <div key={`mt5-${i}`} className="flex items-center justify-between px-2 py-1 rounded bg-[#0f172a]/80 border border-emerald-400/20">
-                          <span><strong className="text-[#00e5a8]">MT5</strong> <strong>{p.symbol}</strong> {p.side} {p.volume} @{fmtPx(Number(p.entry || 0))}</span>
-                          <span className={Number(p.profit || 0) >= 0 ? "text-[#00e5a8] font-bold" : "text-[#ff3b6b] font-bold"}>
-                            {fmtUsd(Number(p.profit || 0))}
-                          </span>
-                        </div>
-                      ))}
+                      {(le.open_positions || []).map((p: any, i: number) => {
+                        const logicalSl = Number(p.logical_sl || 0);
+                        const srvSl = Number(p.sl || p.server_sl || 0);
+                        const liveBid = Number(p.live_bid || 0);
+                        const isShortPos = String(p.side || "").toLowerCase() === "short";
+                        const slMode = String(p.sl_mode || (logicalSl > 0 ? "BID_LOGICAL" : srvSl > 0 ? "MT5_SERVER" : "NAKED"));
+                        const bidGap = logicalSl > 0 && liveBid > 0
+                          ? (isShortPos ? logicalSl - liveBid : liveBid - logicalSl)
+                          : null;
+                        return (
+                          <div
+                            key={`mt5-${p.ticket ?? i}`}
+                            onClick={() => p.sym && jumpSymTf(String(p.sym), "30M")}
+                            className="flex flex-col gap-0.5 px-2 py-1.5 rounded bg-[#0f172a]/90 hover:bg-sky-500/15 cursor-pointer border border-emerald-400/25"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="px-1 py-0.2 rounded bg-emerald-500/20 text-[#00e5a8] text-[9px] font-bold">MT5</span>
+                                <span className={`px-1 py-0.2 rounded text-[9px] font-bold ${
+                                  slMode === "BID_LOGICAL"
+                                    ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/30"
+                                    : slMode === "NAKED"
+                                    ? "bg-rose-500/25 text-rose-200 border border-rose-400/40"
+                                    : "bg-white/[0.06] text-[#9db0d1]"
+                                }`}>
+                                  {slMode === "BID_LOGICAL" ? "BID-SL 0.5s" : slMode === "NAKED" ? "NO SL !" : "MT5 SL"}
+                                </span>
+                                <strong className="text-[#eef4ff]">{p.symbol}</strong>
+                                <span className={isShortPos ? "text-[#ff8aa6] font-bold" : "text-[#00e5a8] font-bold"}>
+                                  {String(p.side || "").toUpperCase()}
+                                </span>
+                                <span className="text-[#9db0d1]">{p.volume} @{fmtPx(Number(p.entry || 0))}</span>
+                                {liveBid > 0 && <span className="text-sky-300">Bid {fmtPx(liveBid)}</span>}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {Number(p.risk_usd || 0) > 0 && (
+                                  <span className="text-[#9db0d1]">Risk {fmtUsd(Number(p.risk_usd))}</span>
+                                )}
+                                <strong className={Number(p.profit || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
+                                  {Number(p.profit || 0) >= 0 ? "+" : ""}{fmtUsd(Number(p.profit || 0))}
+                                </strong>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2.5 flex-wrap text-[9.5px] text-[#9db0d1]">
+                              {logicalSl > 0 ? (
+                                <>
+                                  <span className="text-[#ff8aa6]" title="Terminal closes trade at market the instant MT5 Bid touches this exact price">
+                                    <strong>Bid SL</strong> {fmtPx(logicalSl)}
+                                    {bidGap != null && ` (gap ${bidGap >= 0 ? "+" : ""}${fmtPx(bidGap)})`}
+                                  </span>
+                                  {srvSl > 0 && Math.abs(srvSl - logicalSl) > 1e-9 && (
+                                    <span className="text-amber-300/90" title="Spread-cushioned catastrophic stop parked on MT5 server">
+                                      Srv Shield {fmtPx(srvSl)}
+                                    </span>
+                                  )}
+                                </>
+                              ) : srvSl > 0 ? (
+                                <span className="text-[#ff8aa6]">MT5 SL {fmtPx(srvSl)}</span>
+                              ) : (
+                                <span className="text-rose-300 font-bold">No server SL (#{p.ticket} · magic={p.magic ?? 0})</span>
+                              )}
+                              {Number(p.tp || 0) > 0 && <span className="text-[#00e5a8]">TP {fmtPx(Number(p.tp))}</span>}
+                              {Number(p.spread_bps || 0) > 0 && <span>Sp {Number(p.spread_bps).toFixed(1)}bps</span>}
+                              {p.sl_phase && p.sl_phase !== "MANUAL" && <span className="text-cyan-300">{p.sl_phase}</span>}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1452,7 +1517,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                       Inspect Logs →
                     </button>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[9.5px]">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[9.5px]">
                     <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
                       <div className="text-[#64789c]">MT5 Probe</div>
                       <div className="font-bold text-amber-300 truncate" title={le.mt5_status?.reason || "MT5_OFFLINE"}>
@@ -1460,9 +1525,19 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                       </div>
                     </div>
                     <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
+                      <div className="text-[#64789c]">Bid-SL Monitor</div>
+                      <div
+                        className={`font-bold truncate ${le.sl_monitor?.active ? "text-cyan-300" : "text-[#9db0d1]"}`}
+                        title={`Continuous ${le.sl_monitor?.interval_ms ?? 500}ms Bid-touch loop · ${le.sl_monitor?.checks_total ?? 0} ticks checked · ${le.sl_monitor?.hits_closed ?? 0} SL closes`}
+                      >
+                        {le.sl_monitor?.active ? `${le.sl_monitor?.interval_ms ?? 500}ms · ${le.sl_monitor?.tracked_positions ?? 0} trk` : "STANDBY"}
+                        {(le.sl_monitor?.hits_closed ?? 0) > 0 ? ` (${le.sl_monitor.hits_closed} hit)` : ""}
+                      </div>
+                    </div>
+                    <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
                       <div className="text-[#64789c]">Circuit Breaker</div>
-                      <div className={`font-bold ${le.breaker_state?.tripped_reason ? "text-rose-300" : "text-[#00e5a8]"}`}>
-                        {le.breaker_state?.tripped_reason || "NOMINAL"}
+                      <div className={`font-bold ${le.breaker_state?.tripped_reason || le.breaker_state?.tripped ? "text-rose-300" : "text-[#00e5a8]"}`}>
+                        {le.breaker_state?.tripped_reason || le.breaker_state?.tripped || "NOMINAL"}
                       </div>
                     </div>
                     <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
@@ -1474,7 +1549,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                     <div className="px-2 py-1 rounded bg-[#0f172a] border border-white/[0.06]">
                       <div className="text-[#64789c]">ML Ensemble</div>
                       <div className="font-bold text-cyan-300 truncate">
-                        {le.model_info?.version || "liq_fp_v3"}
+                        {le.model_info?.version || "Z2_BOS_LIVE"}
                       </div>
                     </div>
                   </div>
@@ -1767,7 +1842,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                     className="px-1.5 py-0.5 rounded bg-[#0f172a] border border-sky-400/25 text-[10px] font-mono text-sky-200 focus:outline-none ml-1"
                   >
                     <option value="ALL">Event: ALL</option>
-                    {["SCAN", "DRY_SIGNAL", "DRY_STAGE", "DRY_FILL", "DRY_TRAIL", "CLOSE", "ML_FILTER", "BLOCK", "COOLDOWN", "DRIFT", "SWITCH", "BREAKER"].map((ev) => (
+                    {["SCAN", "ENTRY", "TRAIL", "LOGICAL_SL_CLOSE", "INTERLOCK", "DRY_SIGNAL", "DRY_STAGE", "DRY_FILL", "DRY_TRAIL", "CLOSE", "ML_FILTER", "BLOCK", "SPREAD_VETO", "MAX_POS", "RISK_VETO", "COOLDOWN", "DRIFT", "SWITCH", "BREAKER"].map((ev) => (
                       <option key={ev} value={ev}>{ev}</option>
                     ))}
                   </select>

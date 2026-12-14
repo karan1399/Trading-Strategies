@@ -451,8 +451,10 @@ def _okx_inst_id(bsym: str) -> str:
 
 
 _NON_BINANCE_PERP_BASES = {
-    "XPT", "PLATINUM", "XPD", "PALLADIUM", "CL", "USO", "WTI", "UKO", "BZ", "BRENT",
-    "NATGAS", "NG", "COPPER", "HG", "SPX500", "SP500", "NDX100", "XYZ100", "JP225", "HYPE",
+    "XPT", "PLATINUM", "XPD", "PALLADIUM", "CL", "USO", "USWTI", "WTI", "UKO", "BZ", "UKBRENT", "BRENT",
+    "NATGAS", "NG", "COPPER", "HG", "GAUUSD",
+    "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US2000", "JP225", "HK50", "UK100", "AU200",
+    "FR40", "GER40", "STOXX50", "SWISS20", "NETH25", "CHINA50", "HYPE",
     "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
     "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
@@ -461,7 +463,8 @@ _NON_BINANCE_PERP_BASES = {
 }
 
 _INDEX_CFD_ONLY_BASES = {
-    "SPX500", "SP500", "NDX100", "XYZ100", "JP225", "UKO",
+    "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US2000", "JP225", "HK50", "UK100", "AU200",
+    "FR40", "GER40", "STOXX50", "SWISS20", "NETH25", "CHINA50", "UKO", "UKBRENT", "GAUUSD", "USWTI",
     "SPCX", "OPENAI", "ANT", "JPM", "GS", "XOM",
 }
 _NO_OI_SYMS_LOCK = threading.Lock()
@@ -475,6 +478,16 @@ _YAHOO_FALLBACK_TICKERS = {
     "JPM", "GS", "XOM", "SNDK", "CRCL",
 }
 _YAHOO_ONLY_ETFS = {"SPY", "QQQ", "IWM", "GDX", "IBIT"}
+
+# Same-scale Yahoo Finance fallback tickers for CFD/index/commodity instruments.
+# Never include scale-mismatched ETFs such as FXI (~$31) for CHINA50 (~12,600).
+_INDEX_YAHOO_TICKERS = {
+    "SPX500": "^GSPC", "SP500": "^GSPC", "NDX100": "^NDX", "XYZ100": "^NDX",
+    "NAS100": "^NDX", "US2000": "^RUT", "JP225": "^N225", "HK50": "^HSI",
+    "UK100": "^FTSE", "AU200": "^AXJO", "FR40": "^FCHI", "GER40": "^GDAXI",
+    "STOXX50": "^STOXX50E", "UKO": "BZ=F", "BZ": "BZ=F",
+    "UKBRENT": "BZ=F", "CL": "CL=F", "USWTI": "CL=F",
+}
 
 
 def _fetch_okx_klines_fallback(
@@ -634,6 +647,105 @@ def _resample_kline_rows(rows: List[Dict[str, float]], bucket_s: int) -> List[Di
     return [buckets[k] for k in sorted(buckets.keys())]
 
 
+def _resolve_mt5_cfd_symbol(mt5: Any, base_u: str) -> Optional[str]:
+    """Resolve and select first available Blueberry MT5 symbol matching base_u."""
+    from liquidation_terminal.engine.z2_live_executor import _mt5_candidates
+
+    for cand in _mt5_candidates(base_u):
+        if mt5.symbol_info(cand) is not None:
+            mt5.symbol_select(cand, True)
+            return cand
+    return None
+
+
+def _fetch_mt5_non_binance_quote(base_u: str) -> Optional[Dict[str, Any]]:
+    """Fetch live L1 MT5 Bid/Ask/Mid & spread_bps for non-Binance CFD bases."""
+    try:
+        import MetaTrader5 as mt5  # type: ignore
+        from liquidation_terminal.server.inhouse_fx_engine import _MT5_CALL_LOCK
+    except Exception:
+        return None
+    with _MT5_CALL_LOCK:
+        try:
+            if not mt5.initialize():
+                return None
+            msym = _resolve_mt5_cfd_symbol(mt5, base_u)
+            if not msym:
+                return None
+            tk = mt5.symbol_info_tick(msym)
+            if tk is None:
+                return None
+            bid = float(getattr(tk, "bid", 0.0) or 0.0)
+            ask = float(getattr(tk, "ask", 0.0) or 0.0)
+            if bid <= 0.0:
+                return None
+            if ask <= 0.0:
+                ask = bid
+            mid = 0.5 * (bid + ask)
+            sp_bps = round(((ask - bid) / mid) * 10000.0, 3) if mid > 0 else 0.0
+            return {"mt5Symbol": msym, "bid": bid, "ask": ask, "mid": mid, "spreadBps": sp_bps}
+        except Exception:
+            return None
+
+
+def _fetch_mt5_non_binance_klines(
+    base_u: str,
+    interval: str,
+    limit: int,
+) -> List[Dict[str, float]]:
+    """Fetch live OHLCV bars from local Blueberry MT5 terminal for non-Binance CFD bases."""
+    try:
+        import MetaTrader5 as mt5  # type: ignore
+        from liquidation_terminal.server.inhouse_fx_engine import (
+            _MT5_CALL_LOCK,
+            _detect_mt5_server_offset_sec,
+            _mt5_tf_const,
+        )
+    except Exception:
+        return []
+    bar_min = TF_MINUTES.get(interval, 30)
+    bar_sec = bar_min * 60
+    with _MT5_CALL_LOCK:
+        try:
+            if not mt5.initialize():
+                return []
+            msym = _resolve_mt5_cfd_symbol(mt5, base_u)
+            if not msym:
+                return []
+            tf_const, _bm = _mt5_tf_const(mt5, interval)
+            cnt = max(48, min(3600, int(limit) + 12))
+            rates = mt5.copy_rates_from_pos(msym, tf_const, 0, cnt)
+            if rates is None or len(rates) == 0:
+                return []
+            tk = mt5.symbol_info_tick(msym)
+            raw_t = int(getattr(tk, "time", 0) or 0) if tk is not None else 0
+            offset_s = _detect_mt5_server_offset_sec(mt5, raw_t)
+            out: List[Dict[str, float]] = []
+            for r in rates:
+                o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+                if c <= 0.0:
+                    continue
+                vb = float(r["real_volume"]) if float(r["real_volume"]) > 0 else (float(r["tick_volume"]) if float(r["tick_volume"]) > 0 else 1.0)
+                qv = vb * c
+                rng = max(h - l, 1e-12)
+                tb_share = min(0.85, max(0.15, 0.5 + 0.35 * ((c - o) / rng)))
+                ts_u = int(r["time"]) - offset_s
+                ts_u -= ts_u % bar_sec
+                out.append({
+                    "ts": ts_u,
+                    "o": o,
+                    "h": h,
+                    "l": l,
+                    "c": c,
+                    "vol_base": vb,
+                    "qvol": qv,
+                    "taker_buy_qvol": qv * tb_share,
+                })
+            return out[-limit:] if len(out) > limit else out
+        except Exception:
+            return []
+
+
 def fetch_binance_klines(
     symbol: str,
     interval: str,
@@ -756,6 +868,10 @@ def fetch_binance_klines(
             out = get_bridge_klines(base_u, interval)
             if out:
                 kline_venue = "client_bridge"
+        if not out and _http_get_json.__module__ == __name__:
+            out = _fetch_mt5_non_binance_klines(base_u, interval, limit)
+            if out:
+                kline_venue = "mt5_cfd"
         if not out:
             raise RuntimeError(f"No live kline venue available for {symbol}")
         _set_last_kline_fetch_meta(kline_venue, fallback=False)
@@ -1030,6 +1146,8 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor
 
     bsym = _binance_symbol(symbol)
+    base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
+    is_cfd_only = base_u in _INDEX_CFD_ONLY_BASES or base_u in _YAHOO_ONLY_ETFS
     out: Dict[str, Any] = {
         "binanceSymbol": bsym,
         "lastPrice": None,
@@ -1042,6 +1160,21 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
         "nextFundingTimeMs": None,
     }
 
+    if base_u in _INDEX_CFD_ONLY_BASES:
+        mt5_q = _fetch_mt5_non_binance_quote(base_u)
+        if mt5_q and float(mt5_q.get("mid") or 0.0) > 0.0:
+            out["lastPrice"] = float(mt5_q["mid"])
+            out["markPrice"] = float(mt5_q["mid"])
+            out["bid"] = float(mt5_q["bid"])
+            out["ask"] = float(mt5_q["ask"])
+            out["spreadBps"] = float(mt5_q["spreadBps"])
+            out["mt5Symbol"] = mt5_q["mt5Symbol"]
+        else:
+            mt5_rows = _fetch_mt5_non_binance_klines(base_u, "15m", 4)
+            if mt5_rows and float(mt5_rows[-1].get("c") or 0.0) > 0.0:
+                out["lastPrice"] = float(mt5_rows[-1]["c"])
+                out["markPrice"] = out["lastPrice"]
+
     def _safe(url: str) -> Any:
         try:
             return _http_get_json(url, ttl_s=0.8, timeout=2.5)
@@ -1052,7 +1185,7 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
         except Exception:
             return None
 
-    if not _is_fapi_geo_blocked():
+    if out["lastPrice"] is None and not is_cfd_only and not _is_fapi_geo_blocked():
         urls = {
             "t24": f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={bsym}",
             "oi": f"https://fapi.binance.com/fapi/v1/openInterest?symbol={bsym}",
@@ -1078,7 +1211,7 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
             out["fundingRatePct"] = round(float(prem.get("lastFundingRate", 0.0) or 0.0) * 100.0, 4)
             out["nextFundingTimeMs"] = int(prem.get("nextFundingTime", 0) or 0) or None
 
-    if out["lastPrice"] is None:
+    if out["lastPrice"] is None and not is_cfd_only:
         vsym = _binance_vision_symbol(bsym)
         inst_id = _okx_inst_id(bsym)
         fb_urls = {
@@ -1109,24 +1242,24 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
             out["nextFundingTimeMs"] = int(f0.get("fundingTime", 0) or 0) or None
 
     if out["lastPrice"] is None and _http_get_json.__module__ == __name__ and is_outbound_exchange_reachable():
-        base_u = bsym[:-4] if bsym.endswith("USDT") else bsym
         if base_u in _NON_BINANCE_PERP_BASES:
             try:
                 from liquidation_terminal.server.inhouse_fx_engine import fetch_hl_fx_context, fetch_yahoo_series
                 from liquidation_terminal.server.inhouse_whale_tracker import resolve_hl_coin
 
-                hl_coin, dex = resolve_hl_coin(base_u)
-                if dex == "xyz" and hl_coin:
-                    ctx = fetch_hl_fx_context(hl_coin)
-                    if ctx and float(ctx.get("markPx") or 0.0) > 0:
-                        out["lastPrice"] = float(ctx["markPx"])
-                        out["markPrice"] = float(ctx["markPx"])
-                        out["vol24hUsd"] = round(float(ctx.get("dayNtlVlm") or 0.0), 2) or None
-                        out["liveOiCoin"] = float(ctx.get("oiCoin") or 0.0) or None
-                        out["liveOiUsd"] = round(float(ctx.get("oiUsd") or 0.0), 2) or None
-                        out["fundingRatePct"] = round(float(ctx.get("fundingPct1h") or 0.0), 4)
+                if not is_cfd_only:
+                    hl_coin, dex = resolve_hl_coin(base_u)
+                    if dex == "xyz" and hl_coin:
+                        ctx = fetch_hl_fx_context(hl_coin)
+                        if ctx and float(ctx.get("markPx") or 0.0) > 0:
+                            out["lastPrice"] = float(ctx["markPx"])
+                            out["markPrice"] = float(ctx["markPx"])
+                            out["vol24hUsd"] = round(float(ctx.get("dayNtlVlm") or 0.0), 2) or None
+                            out["liveOiCoin"] = float(ctx.get("oiCoin") or 0.0) or None
+                            out["liveOiUsd"] = round(float(ctx.get("oiUsd") or 0.0), 2) or None
+                            out["fundingRatePct"] = round(float(ctx.get("fundingPct1h") or 0.0), 4)
                 if out["lastPrice"] is None:
-                    yh_sym = {"SPX500": "^GSPC", "SP500": "^GSPC", "NDX100": "^NDX", "XYZ100": "^NDX", "JP225": "^N225", "UKO": "BZ=F"}.get(base_u)
+                    yh_sym = base_u if base_u in _YAHOO_ONLY_ETFS else _INDEX_YAHOO_TICKERS.get(base_u)
                     if yh_sym:
                         yr = fetch_yahoo_series(yh_sym, interval="15m", rng="5d")
                         if yr and float(yr[-1].get("c") or 0.0) > 0:
@@ -2914,6 +3047,60 @@ def detect_iceberg_episodes(
     return out
 
 
+def _fetch_cfd_venue_stub_market_data(sym_u: str) -> Dict[str, Any]:
+    """Return clean unsupported-CLOB stub with live MT5/Yahoo BBO for CFD & ETF bases (no 502)."""
+    best_bid = 0.0
+    best_ask = 0.0
+    mid_px = 0.0
+    spread_bps = 0.0
+    used_mt5 = False
+    if sym_u in _INDEX_CFD_ONLY_BASES:
+        mt5_q = _fetch_mt5_non_binance_quote(sym_u)
+        if mt5_q and float(mt5_q.get("mid") or 0.0) > 0.0:
+            best_bid = float(mt5_q["bid"])
+            best_ask = float(mt5_q["ask"])
+            mid_px = float(mt5_q["mid"])
+            spread_bps = float(mt5_q.get("spreadBps") or 0.0)
+            used_mt5 = True
+        else:
+            mt5_rows = _fetch_mt5_non_binance_klines(sym_u, "15m", 2)
+            if mt5_rows and float(mt5_rows[-1].get("c") or 0.0) > 0.0:
+                mid_px = float(mt5_rows[-1]["c"])
+                used_mt5 = True
+    if mid_px <= 0.0 and _http_get_json.__module__ == __name__ and is_outbound_exchange_reachable():
+        try:
+            from liquidation_terminal.server.inhouse_fx_engine import fetch_yahoo_series
+
+            yh_sym = sym_u if sym_u in _YAHOO_ONLY_ETFS else _INDEX_YAHOO_TICKERS.get(sym_u)
+            if yh_sym:
+                yr = fetch_yahoo_series(yh_sym, interval="15m", rng="5d")
+                if yr and float(yr[-1].get("c") or 0.0) > 0.0:
+                    mid_px = float(yr[-1]["c"])
+        except Exception:
+            pass
+    bin_step = _nice_iceberg_step(mid_px)
+    return {
+        "available": False,
+        "supported": False,
+        "degraded": False,
+        "reason": f"{sym_u} is an MT5 CFD/ETF without centralized crypto CLOB depth/trade venues",
+        "midPrice": mid_px,
+        "bestBid": best_bid,
+        "bestAsk": best_ask,
+        "spreadBps": spread_bps,
+        "binStep": bin_step,
+        "venueTrades": {"binance": [], "okx": [], "bybit": [], "gate": []},
+        "rawBooks": {
+            "binance": {"buy": [], "sell": []},
+            "okx": {"buy": [], "sell": []},
+            "bybit": {"buy": [], "sell": []},
+            "gate": {"buy": [], "sell": []},
+        },
+        "depthMaps": {"binance": {}, "okx": {}, "bybit": {}, "gate": {}},
+        "sources": ["mt5" if used_mt5 else "yahoo"],
+    }
+
+
 def _fetch_multi_venue_market_data(
     sym_u: str,
     need_trades: bool = True,
@@ -2925,6 +3112,8 @@ def _fetch_multi_venue_market_data(
 
     if is_fx_symbol(sym_u):
         return fetch_fx_venue_market_data(sym_u, need_trades=need_trades, need_depth=need_depth)
+    if sym_u in _INDEX_CFD_ONLY_BASES or sym_u in _YAHOO_ONLY_ETFS:
+        return _fetch_cfd_venue_stub_market_data(sym_u)
 
     if sym_u == "UKO":
         sym_u = "BZ"

@@ -38,7 +38,7 @@ from liquidation_terminal.engine.synth_liq_orderflow import (  # noqa: E402
 )
 
 FAPI_BASE = "https://fapi.binance.com"
-DEFAULT_CRYPTO_SYMS: tuple[str, ...] = z2_mod.ALL_Z2_SYMBOLS[:41]
+DEFAULT_CRYPTO_SYMS: tuple[str, ...] = z2_mod.Z2_CRYPTO_SYMBOLS
 def _binance_get(path: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> Any:
     from liquidation_terminal.server.inhouse_liq_engine import _http_get_json
 

@@ -66,6 +66,7 @@ from liquidation_terminal.engine.liq_fp_live_engine import (  # noqa: E402
     run_dry_replay_to_store,
 )
 from liquidation_terminal.engine.liq_z2_tracker import (  # noqa: E402
+    ALL_Z2_SYMBOLS,
     Z2_ALLOWLIST_ENABLED,
     Z2_ALLOWLIST_PAIRS,
     Z2_SETUP_TYPE,
@@ -427,7 +428,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
             "strategy_profile",
             f"Z2_BOS_NARRATIVE (JSON Only · MIXED Blocked · PM288 Day-VWAP · Z2 2.25A / 3.5R)"
             if narr_active
-            else f"{Z2_SETUP_TYPE} (All 112 Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)",
+            else f"{Z2_SETUP_TYPE} (All {len(ALL_Z2_SYMBOLS)} Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)",
         ),
         "narrative_config": narr_cfg if narr_active else None,
         "mt5_status": mt5_st,
@@ -439,6 +440,11 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "equity_verified": equity_verified,
         "book_risk_usd": state.get("book_risk_usd", 0.0),
         "dry_book_risk_usd": db_snap.get("dry_book_risk_usd", 0.0),
+        "min_trade_risk_usd": float(state.get("min_trade_risk_usd") or 10.0),
+        "per_trade_risk_usd": float(state.get("per_trade_risk_usd") or 15.0),
+        "max_open_positions": int(state.get("max_open_positions") or 4),
+        "spread_gate": state.get("spread_gate") or {"enabled": True, "max_sl_ratio": 0.20},
+        "sl_monitor": state.get("sl_monitor") or {},
         "max_book_risk_usd": (
             round(float(state["max_book_risk_usd"]), 2)
             if (equity_verified and state.get("max_book_risk_usd"))
@@ -454,6 +460,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "recent_actions": state.get("recent_actions", []),
         "trail_edits": state.get("trail_edits", []),
         "open_positions": state.get("open_positions", []),
+        "mt5_open_floating_usd": round(sum(float(p.get("pnl") or p.get("profit") or 0.0) for p in (state.get("open_positions") or [])), 2),
         "pending_orders": state.get("pending_orders", []),
         "trades": state.get("trades", []),
         "db_trades": db_snap.get("db_trades", []),

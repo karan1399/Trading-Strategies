@@ -65,19 +65,19 @@ const THEME_PALETTES: Record<ChartThemeKey, ThemePalette> = {
     footBg: "rgba(11, 14, 20, 0.96)",
   },
   legend: {
-    bg: "#0e0e10",
-    subBg: "#0b0b0d",
+    bg: "#000000",
+    subBg: "#000000",
     border: "rgba(255, 255, 255, 0.14)",
     grid: "rgba(255, 255, 255, 0.022)",
     text: "#a1a1aa",
     crosshair: "#71717c",
     crosshairBg: "#1c1c21",
-    up: "#00ff06",
-    down: "#5d5fe0",
-    upRgb: "0, 255, 6",
-    downRgb: "93, 95, 224",
+    up: "#7cfc00",
+    down: "#0000ff",
+    upRgb: "124, 252, 0",
+    downRgb: "0, 0, 255",
     poc: "#ffffff",
-    footBg: "rgba(14, 14, 16, 0.96)",
+    footBg: "rgba(0, 0, 0, 0.96)",
   },
   emerald: {
     bg: "#10141c",
@@ -916,7 +916,7 @@ export function mountLegendCharts(
                           ctx.font = `${isBuyImb ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
                           ctx.textAlign = "left";
                           ctx.fillStyle = ask === 0 ? (isTopBot ? "#fbbf24" : "rgba(255,255,255,0.28)") : isBuyImb ? "#0b0d12" : "rgba(255,255,255,0.78)";
-                          if (isBuyImb && th.up === "#00ff06") ctx.fillStyle = "#0b0b0d";
+                          if (isBuyImb && (th.up === "#7cfc00" || th.up === "#00ff06")) ctx.fillStyle = "#000000";
                           else if (isBuyImb) ctx.fillStyle = "#ffffff";
                           ctx.fillText(ask === 0 ? (isTopBot ? "0" : "·") : fmtFpCell(ask, tight), rightX + 2, midRowY, maxCellW);
                         }
@@ -2261,16 +2261,37 @@ export function mountLegendCharts(
 
     if (le?.ok) {
       const symKey = `${s.sym}USDT`;
-      const mt5Sym = le.universe?.[symKey]?.mt5 || le.core_universe?.[symKey]?.mt5 || "";
+      const univEntry = le.universe?.[symKey];
+      const coreEntry = le.core_universe?.[symKey];
+      const mt5AliasSet = new Set<string>(
+        [univEntry?.mt5, ...(Array.isArray(univEntry?.mt5_candidates) ? univEntry.mt5_candidates : []), coreEntry?.mt5]
+          .filter((x): x is string => Boolean(x)),
+      );
+      const matchesChartSym = (item: any): boolean => {
+        const canon = String(item?.sym || "").toUpperCase();
+        if (canon && canon === String(s.sym || "").toUpperCase()) return true;
+        return mt5AliasSet.has(String(item?.symbol || ""));
+      };
       for (const p of le.open_positions || []) {
-        if (p.symbol !== mt5Sym) continue;
-        addLine(Number(p.entry), "#22d3ee", 0, `LIVE ${p.side.toUpperCase()} ${p.volume}`);
-        if (p.sl) addLine(Number(p.sl), "#ff3b6b", 2, "TRAIL SL");
-        if (p.tp) addLine(Number(p.tp), "#00e5a8", 2, "LIVE TP");
+        if (!matchesChartSym(p)) continue;
+        const scale = Number(p.proxy_scale || 1) > 0 ? Number(p.proxy_scale || 1) : 1;
+        addLine(Number(p.entry) / scale, "#22d3ee", 0, `LIVE ${String(p.side || "").toUpperCase()} ${p.volume}`);
+        const logicalSl = Number(p.logical_sl || 0);
+        const srvSl = Number(p.sl || 0);
+        if (logicalSl > 0) {
+          const isTrailed = Boolean(p.sl_phase && p.sl_phase !== "INITIAL" && p.sl_phase !== "INIT" && p.sl_phase !== "MANUAL");
+          addLine(logicalSl / scale, "#ff3b6b", 2, isTrailed ? "BID TRAIL (CLOSE)" : "BID SL (CLOSE)");
+          if (srvSl > 0 && Math.abs(srvSl - logicalSl) > 1e-9) {
+            addLine(srvSl / scale, "#fb7185", 3, "SRV SHIELD");
+          }
+        } else if (srvSl > 0) {
+          addLine(srvSl / scale, "#ff3b6b", 2, "MT5 SL");
+        }
+        if (p.tp) addLine(Number(p.tp) / scale, "#00e5a8", 2, "LIVE TP");
       }
       for (const o of le.pending_orders || []) {
-        if (o.symbol !== mt5Sym) continue;
-        addLine(Number(o.entry), "#38bdf8", 1, `LIM ${o.side.toUpperCase()} ${o.volume}`);
+        if (!matchesChartSym(o)) continue;
+        addLine(Number(o.entry), "#38bdf8", 1, `LIM ${String(o.side || "").toUpperCase()} ${o.volume}`);
         if (o.sl) addLine(Number(o.sl), "#fb7185", 2, "LIM SL");
         if (o.tp) addLine(Number(o.tp), "#00e5a8", 2, "LIM TP");
       }

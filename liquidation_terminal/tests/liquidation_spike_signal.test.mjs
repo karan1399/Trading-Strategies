@@ -212,6 +212,30 @@ test("rejects breaks with wrong 4H EMA233 trend, after watch expiry, or across a
   gap.candles[98].close = 98.75;
   gap.candles.splice(97, 1);
   assert.equal(scan(gap).signals.length, 0);
+
+  // Scheduled weekend/session gap (48h <= 72h) preserves already-open RUNNING trades through Monday TP
+  const fxGap = fixture("short");
+  fxGap.candles[97].close = 98.75;
+  const openBarTs = fxGap.candles[97].time;
+  const tpTarget = 98.75 - 3.5 * (2.25 * 2.0);
+  for (let i = 98; i < fxGap.candles.length; i++) fxGap.candles[i].time += 48 * 3600;
+  fxGap.candles[98].open = 98.0;
+  fxGap.candles[98].high = 98.4;
+  fxGap.candles[98].low = tpTarget - 0.5;
+  fxGap.candles[98].close = tpTarget;
+  const fxScan = scanLiquidationSpikeSignals(
+    "AUDUSD",
+    fxGap.candles,
+    fxGap.trend,
+    fxGap.candles.at(-1).time + SPIKE_BAR_SECONDS,
+    undefined,
+    false,
+    { narrativeBias: "SHORT", allowSqz: false },
+  );
+  assert.equal(fxScan.signals.length, 1);
+  assert.equal(fxScan.signals[0].confirmBarAt, openBarTs);
+  assert.equal(fxScan.signals[0].tradeStatus, "TP");
+  assert.equal(fxScan.signals[0].realizedR, 3.5);
 });
 
 test("ID 04 source isolation prevents cross-source seam contamination and rejects unknown sources or thin EMA history", () => {
@@ -598,12 +622,15 @@ test("mergeTradeSpikeSignals reconciles prior RUNNING trade across missed bars v
 
 // ---- Option B (F3) Parity & Regression Gates ----
 
-test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals support all 112 catalog assets (Crypto, PAXG, FX, Commodities, Indices, Equities)", () => {
-  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.length, 112);
+test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals support all 134 catalog assets (Crypto, PAXG, FX, Commodities, Indices, Equities)", () => {
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.length, 134);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("PAXG"), true);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("USDJPY"), true);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("XAU"), true);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("NVDA"), true);
+  for (const expSym of ["DASH", "YFI", "AAVE", "USDCNH", "GAUUSD", "UKBRENT", "SP500", "HK50", "JP225", "CHINA50"]) {
+    assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes(expSym), true, `missing expanded catalog asset ${expSym}`);
+  }
   for (const okSym of ["BTC", "ETH", "BTCUSDT", "1000PEPE", "PAXG", "XAU", "XAG", "SPY", "QQQ", "NVDA", "MSTR", "COIN", "SPX500", "EURUSD", "EUR", "USDJPY", "CL", "TEST"]) {
     assert.equal(isZ2EligibleCryptoSym(okSym), true, `expected ${okSym} to be eligible`);
   }

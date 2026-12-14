@@ -15,14 +15,13 @@ VALID_NARRATIVES = frozenset(("SHORT", "LONG", "MIXED"))
 
 _CACHE_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
-_CACHE_STATE: dict[str, Any] = {"path": None, "mtime_ns": -1, "data": None}
+_CACHE_STATE: dict[str, Any] = {"key": None, "data": None}
 
 
 def invalidate_macro_narrative_cache() -> None:
     """Clear the cached macro_narrative.json snapshot so the next read loads from disk."""
     with _CACHE_LOCK:
-        _CACHE_STATE["path"] = None
-        _CACHE_STATE["mtime_ns"] = -1
+        _CACHE_STATE["key"] = None
         _CACHE_STATE["data"] = None
 
 
@@ -38,55 +37,72 @@ def clean_narrative_symbol(sym: str) -> str:
 
 
 def load_macro_narrative(path: Path | None = None) -> dict[str, Any]:
-    """Load `data/macro_narrative.json` with mtime-ns invalidation so cron edits apply immediately."""
+    """Load `data/macro_narrative.json` with `(mtime_ns, size, ino)` invalidation & race-safe read."""
     target = Path(path) if path is not None else MACRO_NARRATIVE_PATH
     try:
         st = target.stat()
-        mtime_ns = int(st.st_mtime_ns)
+        cache_key = (str(target), int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
     except OSError:
-        return {"ok": False, "mode": "LEGACY_EMA", "skip_mixed": True, "allow_sqz": True, "assets": {}}
+        return {"ok": False, "file_present": False, "mode": "LEGACY_EMA", "skip_mixed": True, "allow_sqz": True, "assets": {}}
 
     with _CACHE_LOCK:
-        if _CACHE_STATE["path"] == str(target) and _CACHE_STATE["mtime_ns"] == mtime_ns and isinstance(_CACHE_STATE["data"], dict):
+        if _CACHE_STATE["key"] == cache_key and isinstance(_CACHE_STATE["data"], dict):
             return _CACHE_STATE["data"]
 
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("macro_narrative.json must be a JSON object")
-        assets_in = raw.get("assets") or {}
-        assets_norm: dict[str, dict[str, Any]] = {}
-        if isinstance(assets_in, dict):
-            for k, v in assets_in.items():
-                sk = clean_narrative_symbol(k)
-                if not sk or not isinstance(v, Mapping):
-                    continue
-                nav = str(v.get("narrative") or "MIXED").strip().upper()
-                if nav not in VALID_NARRATIVES:
-                    nav = "MIXED"
-                enabled = bool(v.get("enabled", True))
-                assets_norm[sk] = {
-                    **dict(v),
-                    "narrative": nav,
-                    "enabled": enabled,
-                    "tradeable": bool(enabled and nav in ("SHORT", "LONG") and v.get("tradeable", True)),
-                    "reason": str(v.get("reason") or ""),
-                }
+    last_exc: Exception | None = None
+    for _attempt in range(2):
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            st_after = target.stat()
+            cache_key = (str(target), int(st_after.st_mtime_ns), int(st_after.st_size), int(getattr(st_after, "st_ino", 0)))
+            raw = json.loads(raw_text)
+            if not isinstance(raw, dict):
+                raise ValueError("macro_narrative.json must be a JSON object")
+            assets_in = raw.get("assets") or {}
+            assets_norm: dict[str, dict[str, Any]] = {}
+            if isinstance(assets_in, dict):
+                for k, v in assets_in.items():
+                    sk = clean_narrative_symbol(k)
+                    if not sk or not isinstance(v, Mapping):
+                        continue
+                    nav = str(v.get("narrative") or "MIXED").strip().upper()
+                    if nav not in VALID_NARRATIVES:
+                        nav = "MIXED"
+                    enabled = bool(v.get("enabled", True))
+                    assets_norm[sk] = {
+                        **dict(v),
+                        "narrative": nav,
+                        "enabled": enabled,
+                        "tradeable": bool(enabled and nav in ("SHORT", "LONG") and v.get("tradeable", True)),
+                        "reason": str(v.get("reason") or ""),
+                    }
+            out = {
+                **raw,
+                "ok": True,
+                "file_present": True,
+                "mode": str(raw.get("mode") or "NARRATIVE_JSON_Z2_BOS_ONLY"),
+                "skip_mixed": bool(raw.get("skip_mixed", True)),
+                "allow_sqz": bool(raw.get("allow_sqz", False)),
+                "disabled_assets": sorted(k for k, v in assets_norm.items() if not v.get("enabled", True)),
+                "assets": assets_norm,
+            }
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+    if last_exc is not None:
         out = {
-            **raw,
-            "ok": True,
-            "mode": str(raw.get("mode") or "NARRATIVE_JSON_Z2_BOS_ONLY"),
-            "skip_mixed": bool(raw.get("skip_mixed", True)),
-            "allow_sqz": bool(raw.get("allow_sqz", False)),
-            "disabled_assets": sorted(k for k, v in assets_norm.items() if not v.get("enabled", True)),
-            "assets": assets_norm,
+            "ok": False,
+            "file_present": True,
+            "error": str(last_exc),
+            "mode": "NARRATIVE_FAIL_CLOSED",
+            "skip_mixed": True,
+            "allow_sqz": False,
+            "assets": {},
         }
-    except Exception as exc:
-        out = {"ok": False, "error": str(exc), "mode": "LEGACY_EMA", "skip_mixed": True, "allow_sqz": True, "assets": {}}
 
     with _CACHE_LOCK:
-        _CACHE_STATE["path"] = str(target)
-        _CACHE_STATE["mtime_ns"] = mtime_ns
+        _CACHE_STATE["key"] = cache_key
         _CACHE_STATE["data"] = out
     return out
 
@@ -118,7 +134,9 @@ def get_asset_narrative(sym: str, cfg: Mapping[str, Any] | None = None, path: Pa
     nav = str(entry.get("narrative") or "MIXED").strip().upper()
     if nav not in VALID_NARRATIVES:
         nav = "MIXED"
-    if not enabled:
+    entry_tradeable = entry.get("tradeable")
+    explicit_block = entry_tradeable is False
+    if not enabled or explicit_block:
         sides: tuple[str, ...] = ()
         tradeable = False
     elif nav == "SHORT":
@@ -157,7 +175,7 @@ def narrative_allowed_pairs(cfg: Mapping[str, Any] | None = None, path: Path | N
     for sym, entry in assets.items():
         if not isinstance(entry, Mapping):
             continue
-        if not bool(entry.get("enabled", True)):
+        if not bool(entry.get("enabled", True)) or entry.get("tradeable") is False:
             continue
         nav = str(entry.get("narrative") or "MIXED").strip().upper()
         if nav == "SHORT":

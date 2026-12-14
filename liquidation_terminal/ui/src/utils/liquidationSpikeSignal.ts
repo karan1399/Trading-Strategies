@@ -158,7 +158,7 @@ export const POLARITY_LABEL: Record<SpikePolarity, string> = {
   neg: "NEG",
   pos: "POS",
 };
-export type LiquidationSource = "legend" | "synth_mv" | "synth_of" | "synth_of_runtime" | "synth_wt";
+export type LiquidationSource = "legend" | "synth_mv" | "synth_of" | "synth_of_runtime" | "synth_wt" | "fx_swept_pools";
 export type ConvictionTier = "A" | "B" | "C";
 
 export const SPIKE_SOURCES: Record<LiquidationSource, string> = {
@@ -167,6 +167,7 @@ export const SPIKE_SOURCES: Record<LiquidationSource, string> = {
   synth_of: "Order-flow estimate",
   synth_of_runtime: "Runtime order-flow estimate",
   synth_wt: "Model estimate",
+  fx_swept_pools: "FX swept liquidity pools",
 };
 
 export type SetupTag = "Z2" | "SQZ";
@@ -715,10 +716,13 @@ export function scanLiquidationSpikeSignals(
       delete sqzWatches.long;
       delete lastSqzBar.short;
       delete lastSqzBar.long;
-      openTradeIndices = [];
-      vwDay = -1;
-      vwSpv = 0;
-      vwSv = 0;
+      const gapSec = bar.time - lastClosedAt;
+      if (gapSec < 0 || gapSec > 72 * 3600) {
+        openTradeIndices = [];
+        vwDay = -1;
+        vwSpv = 0;
+        vwSv = 0;
+      }
     }
     lastClosedAt = confirmAt;
     const vwState = advanceUtcDayVwap(vwDay, vwSpv, vwSv, bar);
