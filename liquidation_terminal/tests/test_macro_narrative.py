@@ -796,5 +796,90 @@ def test_cron_updates_expanded_mt5_basket_preserving_toggles(narrative_cfg_path:
         assert nxt["assets"][on_k]["tradeable"] is True
 
 
+def test_run_once_preserves_stale_last_check_and_marks_empty_quotes_stale(tmp_path: Path, monkeypatch) -> None:
+    import scripts.ff_news_narrative_cron as cron_mod
+
+    old_ts = "2026-12-10T00:00:00+00:00"
+    cfg_path = tmp_path / "macro_narrative.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+                "last_check_utc": old_ts,
+                "macro_state": {
+                    "dxy": 105.0,
+                    "quotes_freshness": {"received_count": 8, "stale": False, "updated_at_utc": old_ts},
+                },
+                "assets": {
+                    "BTC": {"narrative": "SHORT", "tradeable": True, "enabled": True, "conviction_score": -14.2},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cron_mod, "LOG_PATH", tmp_path / "ff_cron.log")
+    monkeypatch.setattr(
+        cron_mod,
+        "fetch_ff_live_via_cdp",
+        lambda *args, **kwargs: {
+            "ok": False,
+            "reason": "cdp_timeout",
+            "events": [],
+            "upcoming_events": [],
+            "headlines": [],
+            "news_items": [],
+            "event_details": {},
+            "news_articles": {},
+            "calendar_days": 0,
+        },
+    )
+    monkeypatch.setattr(cron_mod, "fetch_macro_quotes", lambda: {})
+
+    out = cron_mod.run_once(json_path=cfg_path)
+    assert out["ok"] is True
+    assert out["ff_ok"] is False
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    # Must NEVER reset last_check_utc on failure so 26h staleness gate still triggers
+    assert saved["last_check_utc"] == old_ts
+    assert saved["macro_state"]["last_failed_check_utc"] != old_ts
+    qf = saved["macro_state"]["quotes_freshness"]
+    assert qf["received_count"] == 0
+    assert qf["stale"] is True
+
+
+def test_evaluate_fails_closed_to_mixed_without_hardcoded_bearish_defaults() -> None:
+    from scripts.ff_news_narrative_cron import evaluate_narrative_updates
+
+    old_ts = "2026-12-10T00:00:00+00:00"
+    cfg = {
+        "version": 1,
+        "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+        "last_check_utc": old_ts,
+        "macro_state": {"policy_rates": {"USD": 4.25, "CHF": 0.0}},
+        "assets": {
+            "BTC": {"narrative": "SHORT", "enabled": True, "tradeable": True, "conviction_score": -14.0},
+            "XAU": {"narrative": "SHORT", "enabled": True, "tradeable": True, "conviction_score": -9.0},
+        },
+    }
+    nxt, changes = evaluate_narrative_updates(
+        cfg,
+        events=[],
+        headlines=[],
+        quotes={},
+        now_iso="2026-12-14T23:30:00+00:00",
+    )
+    assert nxt["last_check_utc"] == old_ts
+    assert nxt["assets"]["BTC"]["narrative"] == "MIXED"
+    assert nxt["assets"]["BTC"]["tradeable"] is False
+    assert nxt["assets"]["XAU"]["narrative"] == "MIXED"
+    assert nxt["assets"]["XAU"]["tradeable"] is False
+    assert {c["sym"] for c in changes} == {"BTC", "XAU"}
+    qf = nxt["macro_state"]["quotes_freshness"]
+    assert qf["stale"] is True
+    assert qf["core_unavailable"] == ["dxy", "us10y", "vix", "btc"]
+
+
+
 
 

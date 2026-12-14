@@ -1477,6 +1477,32 @@ def _score_crypto_with_etf(
     return "MIXED", f"MIXED — Transitional crypto macro/ETF balance (net {net:+.1f}; {etf_frag or 'pending ETF clarity'}).", net, ev
 
 
+_EXPECTED_QUOTE_KEYS = ("dxy", "us10y", "vix", "btc", "gld_5d_pct", "slv_5d_pct", "spy_5d_pct", "qqq_5d_pct")
+_REQUIRED_CORE_QUOTES = ("dxy", "us10y", "vix", "btc")
+
+
+def _record_quotes_freshness(
+    macro_st: dict[str, Any],
+    quotes: Mapping[str, Any] | None,
+    now_s: str,
+) -> list[str]:
+    """Always stamp macro_st['quotes_freshness'] even when quotes fetch fails (empty dict)."""
+    q_map = quotes if isinstance(quotes, Mapping) else {}
+    missing_q = [k for k in _EXPECTED_QUOTE_KEYS if k not in q_map]
+    core_missing = [
+        k for k in _REQUIRED_CORE_QUOTES
+        if macro_st.get(k) is None or float(macro_st.get(k) or 0) <= 0
+    ]
+    macro_st["quotes_freshness"] = {
+        "received_count": len(q_map),
+        "missing_core": missing_q,
+        "core_unavailable": core_missing,
+        "stale": (len(q_map) == 0) or (len(missing_q) > 0 and all(k not in q_map for k in ("dxy", "us10y", "vix"))),
+        "updated_at_utc": now_s,
+    }
+    return core_missing
+
+
 def evaluate_narrative_updates(
     cfg: Mapping[str, Any],
     *,
@@ -1584,31 +1610,27 @@ def evaluate_narrative_updates(
         etf_market = cached_etf
         etf_cb_prem = cached_etf.get("coinbase_premium") or {}
 
-    dxy = float(macro_st.get("dxy") or 105.0)
-    us10y = float(macro_st.get("us10y") or 4.9)
-    btc = float(macro_st.get("btc") or 46500.0)
-    vix = float(macro_st.get("vix") or 22.0)
+    core_missing = _record_quotes_freshness(macro_st, quotes, now_s)
+    if not core_missing:
+        dxy = float(macro_st["dxy"])
+        us10y = float(macro_st["us10y"])
+        btc = float(macro_st["btc"])
+        vix = float(macro_st["vix"])
 
-    # Asymmetric hysteresis bands to prevent border-line whipsaws around macro thresholds.
-    prev_hyst = macro_st.get("hysteresis") if isinstance(macro_st.get("hysteresis"), Mapping) else {}
-    dxy_strong = True if dxy >= 104.5 else (False if dxy < 104.0 else bool(prev_hyst.get("dxy_strong", dxy >= 104.25)))
-    us10y_elevated = True if us10y >= 4.75 else (False if us10y < 4.65 else bool(prev_hyst.get("us10y_elevated", us10y >= 4.70)))
-    vix_riskoff = True if vix >= 22.0 else (False if vix <= 20.0 else bool(prev_hyst.get("vix_riskoff", vix >= 21.0)))
-    macro_st["hysteresis"] = {
-        "dxy_strong": dxy_strong,
-        "us10y_elevated": us10y_elevated,
-        "vix_riskoff": vix_riskoff,
-        "updated_at_utc": now_s,
-    }
-    expected_q_keys = ("dxy", "us10y", "vix", "btc", "gld_5d_pct", "slv_5d_pct", "spy_5d_pct", "qqq_5d_pct")
-    if quotes:
-        missing_q = [k for k in expected_q_keys if k not in quotes]
-        macro_st["quotes_freshness"] = {
-            "received_count": len(quotes),
-            "missing_core": missing_q,
-            "stale": len(missing_q) > 0 and all(k not in quotes for k in ("dxy", "us10y", "vix")),
+        # Asymmetric hysteresis bands to prevent border-line whipsaws around macro thresholds.
+        prev_hyst = macro_st.get("hysteresis") if isinstance(macro_st.get("hysteresis"), Mapping) else {}
+        dxy_strong = True if dxy >= 104.5 else (False if dxy < 104.0 else bool(prev_hyst.get("dxy_strong", dxy >= 104.25)))
+        us10y_elevated = True if us10y >= 4.75 else (False if us10y < 4.65 else bool(prev_hyst.get("us10y_elevated", us10y >= 4.70)))
+        vix_riskoff = True if vix >= 22.0 else (False if vix <= 20.0 else bool(prev_hyst.get("vix_riskoff", vix >= 21.0)))
+        macro_st["hysteresis"] = {
+            "dxy_strong": dxy_strong,
+            "us10y_elevated": us10y_elevated,
+            "vix_riskoff": vix_riskoff,
             "updated_at_utc": now_s,
         }
+    else:
+        dxy = us10y = btc = vix = 0.0
+        dxy_strong = us10y_elevated = vix_riskoff = False
 
     clean_headlines = [_clean_text(h) for h in headlines if _clean_text(h)]
     joined_hl = " | ".join(clean_headlines).lower()
@@ -1777,6 +1799,21 @@ def evaluate_narrative_updates(
         if extra:
             items.append(extra)
         return " / ".join(items[:3]) if items else None
+
+    if core_missing:
+        missing_lbl = ", ".join(core_missing)
+        fail_reason = f"MIXED — Fail-closed: missing core macro quotes ({missing_lbl})."
+        for sym in list(assets.keys()):
+            _set_nav(sym, "MIXED", fail_reason, score=0.0)
+        nxt["regime_summary"] = f"FAIL-CLOSED — missing core macro quotes ({missing_lbl})"
+        if clean_headlines:
+            nxt["latest_ff_headlines"] = clean_headlines[:25]
+        macro_st["processed_ff_ids"] = sorted(processed)[-1500:]
+        macro_st["last_failed_check_utc"] = now_s
+        if changes:
+            nxt["updated_at_utc"] = now_s
+            macro_st["last_changes"] = (changes + list(macro_st.get("last_changes") or []))[:30]
+        return nxt, changes
 
     gld_5d = macro_st.get("gld_5d_pct")
     slv_5d = macro_st.get("slv_5d_pct")
@@ -2153,6 +2190,7 @@ def run_once(
         etf_res = {"ok": False, "reason": "skipped_ff_failed", "assets": {}, "market": {}, "coinbase_premium": {}}
 
     quotes = fetch_macro_quotes()
+    attempt_ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     if ff_res.get("ok"):
         nxt_cfg, changes = evaluate_narrative_updates(
             cfg,
@@ -2165,10 +2203,11 @@ def run_once(
             etf_data=etf_res,
         )
     else:
-        # Fail-closed guard: preserve existing asset narratives & scores when FF calendar pull fails
+        # Fail-closed guard: preserve existing narratives, scores & last_check_utc so
+        # consecutive FF pull failures cannot mask staleness past NARRATIVE_STALE_TTL_SEC.
         nxt_cfg = copy.deepcopy(cfg)
-        nxt_cfg["last_check_utc"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         macro_st = nxt_cfg.setdefault("macro_state", {})
+        macro_st["last_failed_check_utc"] = attempt_ts
         for qk in (
             "dxy", "us10y", "vix", "btc", "xau", "xag", "wti",
             "gld", "gld_1d_pct", "gld_5d_pct", "slv", "slv_1d_pct", "slv_5d_pct",
@@ -2176,15 +2215,17 @@ def run_once(
         ):
             if qk in quotes and quotes[qk] is not None and (qk.endswith("_pct") or float(quotes[qk]) > 0):
                 macro_st[qk] = quotes[qk]
+        _record_quotes_freshness(macro_st, quotes, attempt_ts)
         changes = []
 
+    poll_ts = str(nxt_cfg.get("last_check_utc") or attempt_ts) if ff_res.get("ok") else attempt_ts
     nxt_cfg.setdefault("macro_state", {})["last_etf_poll"] = {
         "ok": bool(etf_res.get("ok")),
         "reason": etf_res.get("reason", "ok"),
         "assets_count": len(etf_res.get("assets") or {}),
         "daily_net_inflow_usd": (etf_res.get("market") or {}).get("daily_net_inflow_usd"),
         "last_week_usd": (etf_res.get("market") or {}).get("last_week_usd"),
-        "ts": nxt_cfg["last_check_utc"],
+        "ts": poll_ts,
     }
     news_items = ff_res.get("news_items") or []
     news_span = None
@@ -2205,7 +2246,7 @@ def run_once(
         "details_cached": len(ff_res.get("event_details") or {}),
         "articles_cached": len(ff_res.get("news_articles") or {}),
         "news_span": news_span,
-        "ts": nxt_cfg["last_check_utc"],
+        "ts": poll_ts,
     }
 
     if not dry_run:
@@ -2216,7 +2257,7 @@ def run_once(
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(
-                f"{nxt_cfg['last_check_utc']} ok={ff_res.get('ok')} reason={ff_res.get('reason','ok')} "
+                f"{poll_ts} ok={ff_res.get('ok')} reason={ff_res.get('reason','ok')} "
                 f"events={len(ff_res.get('events') or [])} details={len(ff_res.get('event_details') or {})} "
                 f"articles={len(ff_res.get('news_articles') or {})} quotes={quotes} changes={changes}\n"
             )
