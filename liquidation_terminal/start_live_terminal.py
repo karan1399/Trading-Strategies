@@ -365,7 +365,10 @@ def main() -> int:
         if not args.ui_only:
             tracker = LiqZ2DryTracker(
                 store=store,
-                narrative_only=None,
+                # Production launcher pins the Z2_BOS_NARRATIVE gate: a missing or corrupt
+                # macro_narrative.json must fail CLOSED (no new signals), never silently
+                # fall back to the unrestricted 134-asset both-sides legacy profile.
+                narrative_only=True,
                 risk_usd=15.0,
                 enable_live_execution=True,
                 min_trade_risk_usd=10.0,
