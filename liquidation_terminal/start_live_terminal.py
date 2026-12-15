@@ -386,8 +386,8 @@ def main() -> int:
                 narrative_only=True,
                 risk_usd=15.0,
                 enable_live_execution=True,
-                min_trade_risk_usd=10.0,
-                per_trade_risk_usd=15.0,
+                min_trade_risk_usd=25.0,
+                per_trade_risk_usd=30.0,
                 max_book_risk_usd=0.0,
                 max_open_positions=0,
             )

@@ -24,10 +24,10 @@ log = logging.getLogger(__name__)
 
 ENGINE_MAGIC = 42010
 Z2_LIVE_COMMENT = "z2_bos_30m"
-Z2_LIVE_PER_TRADE_MIN_RISK_USD = 10.0
-Z2_LIVE_PER_TRADE_RISK_USD = 15.0
+Z2_LIVE_PER_TRADE_MIN_RISK_USD = 25.0
+Z2_LIVE_PER_TRADE_RISK_USD = 30.0
 Z2_LIVE_MAX_OPEN_POSITIONS = 4
-Z2_LIVE_MAX_BOOK_RISK_USD = 60.0
+Z2_LIVE_MAX_BOOK_RISK_USD = 120.0
 Z2_LIVE_SIGNAL_MAX_AGE_SEC = 900
 Z2_LIVE_DD_LIMIT_PCT = 3.5
 Z2_LIVE_FX_SPREAD_CEILING_BPS = 5.0
@@ -296,7 +296,7 @@ def _canonical_sym_from_mt5(msym: str) -> str:
 
 
 class Z2LiveExecutor:
-    """Manages MT5 #5132026 telemetry, $10-$15/trade auto-punching, spread gate, optional/uncapped position limits, and monotonic trailing SL."""
+    """Manages MT5 #5132026 telemetry, $25-$30/trade auto-punching, spread gate, optional/uncapped position limits, and monotonic trailing SL."""
 
     def __init__(
         self,
@@ -1282,9 +1282,13 @@ class Z2LiveExecutor:
                     continue
                 target_usd = self._target_risk_usd(sig, headroom)
                 trade_cap_usd = round(min(self.per_trade_risk_usd, headroom), 2)
+                min_target_usd = round(min(self.min_trade_risk_usd, trade_cap_usd), 2)
                 lots, risk_usd = size_order(
                     mt5, info, live_entry, logical_sl, is_buy,
                     target_usd=target_usd, cap_usd=trade_cap_usd,
+                    stress=1.0,
+                    min_target_usd=min_target_usd,
+                    hard_cap_usd=self.per_trade_risk_usd,
                 )
             except ValueError as exc:
                 self._log_throttled(f"VETO:{msym}:{cb}", sym, f"LIVE_VETO {msym} {side}: {exc}", {"msym": msym, "err": str(exc)}, now_ts)
@@ -1296,11 +1300,14 @@ class Z2LiveExecutor:
                 req_margin = float(mt5.order_calc_margin(otype, msym, float(lots), float(live_entry)) or 0.0)
                 max_usable = max(0.0, avail_margin * 0.90)
                 if req_margin > 0.0 and req_margin > max_usable:
+                    from decimal import Decimal, ROUND_FLOOR
                     vmin = float(info.volume_min)
-                    vstep = float(info.volume_step)
                     unit_m = req_margin / max(float(lots), 1e-9)
-                    max_lots = math.floor((max_usable / max(unit_m, 1e-9)) / max(vstep, 1e-9)) * vstep
-                    max_lots = round(max_lots, 6)
+                    d_min = Decimal(str(info.volume_min))
+                    d_step = Decimal(str(info.volume_step))
+                    d_raw = Decimal(str(max_usable)) / Decimal(str(max(unit_m, 1e-9)))
+                    steps_n = int(((d_raw - d_min) / d_step).to_integral_value(rounding=ROUND_FLOOR)) if d_raw >= d_min else -1
+                    max_lots = float(d_min + d_step * steps_n) if steps_n >= 0 else 0.0
                     if max_lots < vmin:
                         self._log_throttled(
                             f"MARG:{msym}:{cb}", sym,
@@ -1312,7 +1319,9 @@ class Z2LiveExecutor:
                         continue
                     lots, risk_usd = size_order(
                         mt5, info, live_entry, logical_sl, is_buy,
-                        target_usd=target_usd, cap_usd=headroom, lots=max_lots,
+                        target_usd=target_usd, cap_usd=trade_cap_usd, lots=max_lots,
+                        stress=1.0,
+                        hard_cap_usd=self.per_trade_risk_usd,
                     )
                     req_margin = float(mt5.order_calc_margin(otype, msym, float(lots), float(live_entry)) or 0.0)
             else:

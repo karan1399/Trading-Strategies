@@ -170,8 +170,8 @@ def test_a03_punch_priority_z_first_and_sqz_last(tmp_path: Path) -> None:
         out = ex.step(signals=sigs, closed_bars_by_sym={}, now_ts=now_i + 60)
         placed = [a for a in out["recent_actions"] if a["status"] == "PLACED"]
         assert len(placed) == 1 and placed[0]["sym"] == "BTC"
-        # 1.20x stress sizing (A02): $15 target / $600 stressed-per-lot -> 0.02 lots = $12.00.
-        assert placed[0]["lots"] == 0.02 and placed[0]["risk_usd"] == 12.0
+        # 1.00x broker SL sizing: $30 target / $500 per-lot -> 0.06 lots = $30.00.
+        assert placed[0]["lots"] == 0.06 and placed[0]["risk_usd"] == 30.0
         assert len([r for r in mt5_f.sent if r["action"] == mt5_f.TRADE_ACTION_DEAL]) == 1
         assert mt5_f.positions[0].symbol == "BTCUSD.pi"
         assert len([a for a in out["recent_actions"] if "MAX_OPEN_POSITIONS_REACHED(1/1)" in str(a["status"])]) == 2  # ETH Z2 + BTC SQZ blocked

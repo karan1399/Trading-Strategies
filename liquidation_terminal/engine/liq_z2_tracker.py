@@ -1340,9 +1340,9 @@ class LiqZ2DryTracker:
         *,
         enable_live_execution: bool = False,
         mt5_mod: Any = None,
-        min_trade_risk_usd: float = 10.0,
-        per_trade_risk_usd: float = 15.0,
-        max_book_risk_usd: float | None = 60.0,
+        min_trade_risk_usd: float = 25.0,
+        per_trade_risk_usd: float = 30.0,
+        max_book_risk_usd: float | None = 120.0,
         max_open_positions: int | None = 4,
     ) -> None:
         self.store = store
@@ -1551,11 +1551,13 @@ class LiqZ2DryTracker:
             if live_out and int(live_out.get("max_open_positions") or 0) > 0
             else ("No Cap" if live_out else "Max 4 Pos")
         )
+        min_r_lbl = float(live_out.get("min_trade_risk_usd") or getattr(self.live_executor, "min_trade_risk_usd", 25.0))
+        max_r_lbl = float(live_out.get("per_trade_risk_usd") or getattr(self.live_executor, "per_trade_risk_usd", 30.0))
         strat_prof = (
             "NARRATIVE_FAIL_CLOSED (macro_narrative.json corrupt/unavailable — new signals halted)"
             if fail_closed
             else (
-                f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R · $10-$15 Risk · {cap_lbl} · Spread Gate)"
+                f"Z2_BOS_NARRATIVE ({len(active_syms)} Tradeable · MIXED Blocked · PM288 Day-VWAP · Z2 {Z2_SL_ATR_MULT:.2f}A / {Z2_TP_R:.1f}R · ${min_r_lbl:g}-${max_r_lbl:g} Risk · {cap_lbl} · Spread Gate)"
                 if narr_cfg is not None
                 else (
                     f"{Z2_SETUP_TYPE} (All {len(self.symbols)} Assets L+S · 4H E233 · PM288 Day-VWAP · "
@@ -1581,9 +1583,9 @@ class LiqZ2DryTracker:
                 "equity_usd": float(live_out.get("equity_usd") or 0.0),
                 "sizing_equity_usd": float(live_out.get("equity_usd") or 0.0) or self.store.get_paper_equity_usd(10000.0),
                 "book_risk_usd": float(live_out.get("book_risk_usd") or 0.0),
-                "max_book_risk_usd": float(live_out["max_book_risk_usd"]) if live_out.get("max_book_risk_usd") is not None else 60.0,
-                "min_trade_risk_usd": float(live_out.get("min_trade_risk_usd") or 10.0),
-                "per_trade_risk_usd": float(live_out.get("per_trade_risk_usd") or 15.0),
+                "max_book_risk_usd": float(live_out["max_book_risk_usd"]) if live_out.get("max_book_risk_usd") is not None else 120.0,
+                "min_trade_risk_usd": float(live_out.get("min_trade_risk_usd") or 25.0),
+                "per_trade_risk_usd": float(live_out.get("per_trade_risk_usd") or 30.0),
                 "max_open_positions": int(live_out["max_open_positions"]) if live_out.get("max_open_positions") is not None else 4,
                 "spread_gate": live_out.get("spread_gate") or {"enabled": True, "max_sl_ratio": 0.20},
                 "sl_monitor": live_out.get("sl_monitor") or {},
