@@ -460,7 +460,14 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "recent_actions": state.get("recent_actions", []),
         "trail_edits": state.get("trail_edits", []),
         "open_positions": state.get("open_positions", []),
-        "mt5_open_floating_usd": round(sum(float(p.get("pnl") or p.get("profit") or 0.0) for p in (state.get("open_positions") or [])), 2),
+        "mt5_open_floating_usd": round(
+            float(
+                (mt5_st.get("floating_profit") if mt5_st.get("floating_profit") is not None else (db_snap.get("pnl_summary") or {}).get("mt5_floating_pnl_usd"))
+                or sum(float(p.get("pnl") or p.get("profit") or 0.0) for p in (state.get("open_positions") or []))
+            ),
+            2,
+        ),
+        "mt5_closed_pnl_usd": round(float((db_snap.get("pnl_summary") or {}).get("mt5_closed_pnl_usd") or mt5_st.get("closed_pnl") or 0.0), 2),
         "pending_orders": state.get("pending_orders", []),
         "trades": state.get("trades", []),
         "db_trades": db_snap.get("db_trades", []),
@@ -865,12 +872,16 @@ class LiqHandler(BaseHTTPRequestHandler):
                 marks = _resolve_dry_marks(store)
                 tick_trades = store.mark_dry_ticks(marks, evaluate_z2=not self.server.z2_backend_authoritative)
                 z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(store, "get_z2_state_snapshot") else {}
+                latest_kv = store.get_kv("latest_snapshot", {}) or {} if hasattr(store, "get_kv") else {}
                 self._send_json(200, {
                     "ok": True,
                     "ts": int(time.time()),
                     "marks": {k: round(v, 8) for k, v in marks.items()},
                     "trades": tick_trades,
                     "summary": store.get_dry_pnl_summary(),
+                    "open_positions": list(latest_kv.get("open_positions") or []),
+                    "pending_orders": list(latest_kv.get("pending_orders") or []),
+                    "mt5_status": dict(latest_kv.get("mt5_status") or {}),
                     "z2_trades": z2_snap.get("z2_trades", []),
                     "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
                     "ledger_revision": int(z2_snap.get("ledger_revision") or 0),

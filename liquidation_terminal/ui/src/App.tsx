@@ -435,7 +435,8 @@ export const App: React.FC = () => {
       const cur = useTerminalStore.getState();
       const pnl = cur.liveEngine?.pnl_summary;
       const hasOpenDry = Number(pnl?.dry_open || 0) + Number(pnl?.dry_pending || 0) > 0 || (cur.dryPnlTick?.trades?.length || 0) > 0;
-      const minGap = (!cur.dryPnlTick || hasOpenDry) ? 2000 : 15000;
+      const hasLiveMt5 = (cur.liveEngine?.open_positions?.length || 0) > 0 || Boolean(cur.liveEngine?.mt5_status?.account_match);
+      const minGap = (!cur.dryPnlTick || hasOpenDry || hasLiveMt5) ? 2000 : 15000;
       const nowMs = Date.now();
       if (nowMs - lastDryTickPollMs < minGap) return;
       lastDryTickPollMs = nowMs;

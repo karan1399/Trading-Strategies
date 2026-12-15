@@ -80,22 +80,38 @@ export function WorkspaceHeader() {
   const mt5 = liveEngine?.mt5_status;
   const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
   const pnl = liveEngine?.pnl_summary;
-  const liveTradesCount = Number(pnl?.live_trades ?? 0);
-  const openPosList = Array.isArray(liveEngine?.open_positions) ? liveEngine.open_positions : [];
-  const mt5FloatVal = openPosList.reduce((acc: number, p: any) => acc + Number(p?.pnl ?? p?.profit ?? 0), 0);
-  const hasEngineLive = liveTradesCount > 0;
-  const headerLiveVal = hasEngineLive
-    ? Number(pnl?.live_total_pnl_usd ?? 0)
-    : (openPosList.length > 0 ? mt5FloatVal : Number(pnl?.live_total_pnl_usd ?? 0));
+  const dryFresh = Boolean(dryPnlTick?.summary && now - Number(dryPnlTick?.ts || 0) < 5_000);
+  const drySum = dryFresh ? dryPnlTick!.summary : pnl;
+  const pnlRef = drySum || pnl;
+  const openPosList = Array.isArray(dryPnlTick?.open_positions) && dryFresh
+    ? dryPnlTick!.open_positions!
+    : (Array.isArray(liveEngine?.open_positions) ? liveEngine.open_positions : []);
+  const mt5FloatFallback = openPosList.reduce((acc: number, p: any) => acc + Number(p?.pnl ?? p?.profit ?? 0), 0);
+  const mt5OpenCount = Number(pnlRef?.mt5_open_count ?? mt5?.open_count ?? openPosList.length);
+  const mt5Connected = Boolean(pnlRef?.mt5_connected || (mt5?.connected && mt5?.account_match) || openPosList.length > 0);
+  const mt5FloatVal = mt5Connected && pnlRef?.mt5_floating_pnl_usd != null
+    ? Number(pnlRef.mt5_floating_pnl_usd)
+    : (mt5?.floating_profit != null ? Number(mt5.floating_profit) : mt5FloatFallback);
+  const mt5ClosedVal = Number(pnlRef?.mt5_closed_pnl_usd ?? mt5?.closed_pnl ?? pnl?.live_closed_pnl_usd ?? 0);
+  const mt5EqVal = Number(pnlRef?.mt5_equity_usd ?? mt5?.equity ?? liveEngine?.equity_usd ?? 0);
+  const mt5BalVal = Number(pnlRef?.mt5_balance_usd ?? mt5?.balance ?? 0);
+  const engFltVal = Number(pnlRef?.mt5_engine_floating_pnl_usd ?? pnl?.live_floating_pnl_usd ?? 0);
+  const manFltVal = Number(pnlRef?.mt5_manual_floating_pnl_usd ?? (mt5FloatVal - engFltVal));
+  const headerLiveLabel = mt5Connected
+    ? (mt5OpenCount > 0 ? "MT5 Float" : "MT5 Closed")
+    : "Live P&L";
+  const headerLiveVal = mt5Connected
+    ? (mt5OpenCount > 0 ? mt5FloatVal : mt5ClosedVal)
+    : Number(pnl?.live_total_pnl_usd ?? 0);
+  const headerLiveDot = mt5Connected && mt5OpenCount > 0;
+  const fmtS = (v: number) => `${v < 0 ? "-$" : "+$"}${Math.abs(v).toFixed(2)}`;
   const headerLiveTitle = pnl
-    ? (hasEngineLive
-      ? `Engine LIVE P&L · Closed $${Number(pnl.live_closed_pnl_usd ?? 0).toFixed(2)} · Floating $${Number(pnl.live_floating_pnl_usd ?? 0).toFixed(2)} · MT5 Book Float $${mt5FloatVal.toFixed(2)} (${openPosList.length} open)`
-      : `MT5 Live Open Float $${mt5FloatVal.toFixed(2)} across ${openPosList.length} position(s) (includes manual magic=0) · Engine LIVE trades: 0`)
+    ? (mt5Connected
+      ? `Blueberry MT5 #${mt5?.login ?? 5132026} · Open Float ${fmtS(mt5FloatVal)} (${mt5OpenCount} running: Auto ${fmtS(engFltVal)} · Manual ${fmtS(manFltVal)}) · Closed Realized ${fmtS(mt5ClosedVal)} · Account Net ${fmtS(mt5ClosedVal + mt5FloatVal)}\nBalance $${mt5BalVal.toFixed(2)} · Equity $${mt5EqVal.toFixed(2)}`
+      : `Engine LIVE P&L · Closed $${Number(pnl.live_closed_pnl_usd ?? 0).toFixed(2)} · Floating $${Number(pnl.live_floating_pnl_usd ?? 0).toFixed(2)}`)
     : "Live P&L waiting for engine payload";
   // Dry PnL rides the 1s dry-tick heartbeat so the number is always moving;
   // falls back to the 12s engine payload when the heartbeat is stale.
-  const dryFresh = Boolean(dryPnlTick?.summary && now - Number(dryPnlTick?.ts || 0) < 5_000);
-  const drySum = dryFresh ? dryPnlTick!.summary : pnl;
   const dryVal = Number(drySum?.dry_total_pnl_usd ?? 0);
   const dryAgeS = dryPnlTick?.ts ? Math.max(0, Math.round((now - Number(dryPnlTick.ts)) / 1000)) : null;
   const dryTitle = drySum
@@ -137,8 +153,9 @@ export function WorkspaceHeader() {
           <i aria-hidden="true" />{wsStatus}
         </span>
         <button id="topPnlBadge" className="shell-button pnl-button" onClick={() => useTerminalStore.getState().setDrawer(true, "live")}>
-          <span>{hasEngineLive || openPosList.length === 0 ? "Live P&L" : "MT5 Float"}</span>
+          <span>{headerLiveLabel}</span>
           <strong className={pnl ? (headerLiveVal < 0 ? "tone-down" : "tone-up") : ""} title={headerLiveTitle}>
+            {headerLiveDot && <i className="pnl-live-dot" aria-hidden="true" />}
             {pnl ? `$${headerLiveVal.toFixed(2)}`.replace("$-", "-$") : "—"}
           </strong>
           <span>{dryFresh ? "Dry · LIVE" : "Dry"}</span>

@@ -1113,16 +1113,34 @@ export async function loadDryTick() {
     if (j?.ok) {
       const incRev = typeof j?.ledger_revision === "number" && Number.isFinite(j.ledger_revision) ? j.ledger_revision : undefined;
       if (incRev !== undefined && incRev < lastAppliedLedgerRevision) return;
-      useTerminalStore.setState({
-        dryPnlTick: {
-          ts: Date.now(),
-          marks: j.marks && typeof j.marks === "object" ? j.marks : {},
-          trades: Array.isArray(j.trades) ? j.trades : [],
-          summary: j.summary || null,
-          z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
-          z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
-        },
-      });
+      const curLe = useTerminalStore.getState().liveEngine;
+      const nextTick = {
+        ts: Date.now(),
+        marks: j.marks && typeof j.marks === "object" ? j.marks : {},
+        trades: Array.isArray(j.trades) ? j.trades : [],
+        summary: j.summary || null,
+        open_positions: Array.isArray(j.open_positions) ? j.open_positions : undefined,
+        pending_orders: Array.isArray(j.pending_orders) ? j.pending_orders : undefined,
+        mt5_status: j.mt5_status && typeof j.mt5_status === "object" ? j.mt5_status : undefined,
+        z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
+        z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
+      };
+      const patchState: Record<string, any> = { dryPnlTick: nextTick };
+      if (curLe && (j.summary || Array.isArray(j.open_positions))) {
+        const nextPos = Array.isArray(j.open_positions) ? j.open_positions : curLe.open_positions;
+        const nextSt = j.mt5_status && j.mt5_status.login ? j.mt5_status : curLe.mt5_status;
+        const nextSum = j.summary ? { ...(curLe.pnl_summary || {}), ...j.summary } : curLe.pnl_summary;
+        patchState.liveEngine = {
+          ...curLe,
+          open_positions: nextPos,
+          pending_orders: Array.isArray(j.pending_orders) ? j.pending_orders : curLe.pending_orders,
+          mt5_status: nextSt,
+          equity_usd: nextSt?.equity ?? curLe.equity_usd,
+          pnl_summary: nextSum,
+          mt5_open_floating_usd: j.summary?.mt5_floating_pnl_usd ?? curLe.mt5_open_floating_usd,
+        };
+      }
+      useTerminalStore.setState(patchState);
       if (Array.isArray(j.z2_trades)) reconcileLocalSignalsWithBackendZ2(j.z2_trades, incRev);
     }
   } catch {} finally {

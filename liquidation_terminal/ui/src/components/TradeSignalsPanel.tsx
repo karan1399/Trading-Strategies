@@ -164,7 +164,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   onInspectBosSignal?: (sig: FpSignal) => void;
 }) {
   const {
-    sym, signals, watches, regimeMap, macroNarrativeConfig, coverage, sound, setSound, replay, dryPnlTick, livePrice, laddersData,
+    sym, signals, watches, regimeMap, macroNarrativeConfig, coverage, sound, setSound, replay, dryPnlTick, liveEngine, livePrice, laddersData,
   } = useTerminalStore(useShallow((s) => ({
     sym: s.sym,
     signals: s.tradeSpikeSignals,
@@ -176,6 +176,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     setSound: s.setTradeSpikeSound,
     replay: s.replayBarIdx >= 0,
     dryPnlTick: s.dryPnlTick,
+    liveEngine: s.liveEngine,
     livePrice: s.livePrice,
     laddersData: s.laddersData,
   })));
@@ -239,6 +240,38 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
   const dryTrades = dryPnlTick?.trades || [];
   const z2Trades = dryPnlTick?.z2_trades || [];
+  const mt5OpenPositions: any[] = Array.isArray(dryPnlTick?.open_positions)
+    ? dryPnlTick!.open_positions!
+    : (Array.isArray(liveEngine?.open_positions) ? liveEngine.open_positions : []);
+  const mt5LiveDbTrades: any[] = Array.isArray(liveEngine?.db_trades)
+    ? liveEngine.db_trades.filter((tr: any) => tr.mode === "LIVE")
+    : [];
+  const mt5FloatTotal = Number(
+    dryPnlTick?.summary?.mt5_floating_pnl_usd
+    ?? liveEngine?.pnl_summary?.mt5_floating_pnl_usd
+    ?? mt5OpenPositions.reduce((acc, p) => acc + Number(p?.pnl ?? p?.profit ?? 0), 0),
+  );
+  const matchLiveMt5ForSignal = (signal: TradeSpikeSignal): { pos: any | null; db: any | null } => {
+    const sSym = normCardSym(signal.sym);
+    const sSide = String(signal.side || "").toLowerCase();
+    const cb = Number(signal.confirmBarAt || 0);
+    const dbExact = cb > 0
+      ? mt5LiveDbTrades.find(
+          (tr) =>
+            normCardSym(String(tr.sym || "")) === sSym &&
+            String(tr.side || "").toLowerCase() === sSide &&
+            Number(tr.confirm_bar_at || 0) === cb,
+        ) || null
+      : null;
+    if (dbExact) {
+      const tk = Number(dbExact.position_id || dbExact.ticket || 0);
+      const posExact = mt5OpenPositions.find(
+        (p) => Number(p.ticket || 0) === tk || Number(p.identifier || 0) === tk,
+      ) || null;
+      return { pos: posExact, db: dbExact };
+    }
+    return { pos: null, db: null };
+  };
   const liveMarks: Record<string, number> = {};
   if (dryPnlTick?.marks) {
     for (const k of Object.keys(dryPnlTick.marks)) {
@@ -689,6 +722,17 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     const isCapped = Boolean(meta?.clusterCapped);
     const frBps = meta?.frBps ?? signal.frBps ?? null;
     const pnlNow = cardPnl(signal.sym, signal.side, Number(signal.confirmClose || 0), Number(signal.sl || 0), riskUsd, isCapped, signal.setupTag);
+    const mt5Match = matchLiveMt5ForSignal(signal);
+    const mt5Pos = mt5Match.pos;
+    const mt5Db = mt5Match.db;
+    const mt5LiveUsd = mt5Pos
+      ? Number(mt5Pos.pnl ?? mt5Pos.profit ?? 0)
+      : (mt5Db && mt5Db.status === "CLOSED" ? Number(mt5Db.realized_pnl_usd ?? 0) : null);
+    const mt5Risk = Number(mt5Pos?.risk_usd ?? mt5Db?.risk_usd ?? 0);
+    const mt5Lots = Number(mt5Pos?.volume ?? mt5Db?.lots ?? 0);
+    const mt5LiveR = mt5LiveUsd != null && mt5Risk > 0
+      ? mt5LiveUsd / mt5Risk
+      : (mt5Db?.realized_r != null && mt5Db?.status === "CLOSED" ? Number(mt5Db.realized_r) : null);
     const peakR = Math.max(Number(signal.maxR ?? 0), Number(pnlNow.maxR ?? 0));
     const isSudoReached = Boolean(
       signal.sudoTpHit ||
@@ -740,6 +784,18 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           <span className={`trade-tier ${statusCls}`} title={`Status: ${statusLabel}`}>
             {statusLabel}
           </span>
+          {(mt5Pos || mt5Db) && mt5LiveUsd != null && (
+            <span
+              className={`px-1 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
+                mt5Pos
+                  ? (mt5LiveUsd >= 0 ? "bg-emerald-500/20 text-[#00e5a8] border-emerald-400/45" : "bg-rose-500/20 text-[#ff8aa6] border-rose-400/45")
+                  : "bg-sky-500/15 text-sky-200 border-sky-400/35"
+              }`}
+              title={`Connected Blueberry MT5 ${mt5Pos ? "LIVE OPEN" : "LIVE CLOSED"} · ${mt5Lots} lots · Risk $${mt5Risk.toFixed(2)} · SL ${fmtPx(Number(mt5Pos?.logical_sl || mt5Pos?.sl || mt5Db?.sl_price || 0))} · TP ${fmtPx(Number(mt5Pos?.tp || mt5Db?.tp_price || 0))}`}
+            >
+              MT5 {mt5Lots > 0 ? `${mt5Lots}L ` : ""}{fmtSignedUsdVal(mt5LiveUsd)}{mt5LiveR != null ? ` (${mt5LiveR >= 0 ? "+" : ""}${mt5LiveR.toFixed(2)}R)` : ""}
+            </span>
+          )}
           {isRunning && isSudoReached && (
             <span
               className="px-1 py-0.5 rounded text-[9px] font-bold bg-amber-400/20 text-amber-200 border border-amber-400/40"
@@ -1423,6 +1479,56 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               })}
             </div>
           </div>
+        )}
+
+        {showConfirmedSection && mt5OpenPositions.length > 0 && (
+          <>
+            <div className="trade-sec-divider is-confirm">
+              <span>MT5 Live Positions ({mt5OpenPositions.length})</span>
+              <small className={mt5FloatTotal >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}>
+                {fmtSignedUsdVal(mt5FloatTotal)} float
+              </small>
+            </div>
+            <div className="px-2 py-1 space-y-1">
+              {mt5OpenPositions.map((p: any, idx: number) => {
+                const isShortM = String(p.side || "").toLowerCase() === "short";
+                const pNet = Number(p.pnl ?? p.profit ?? 0);
+                const pRisk = Number(p.risk_usd || 0);
+                const pR = pRisk > 0 ? Number(p.r_now ?? (pNet / pRisk)) : 0;
+                const isAutoM = Number(p.magic || 0) === 42010;
+                const targetSym = String(p.sym || p.symbol || "").replace(/\.(pi|p)$/i, "");
+                return (
+                  <button
+                    key={`side-mt5-${p.ticket ?? idx}`}
+                    type="button"
+                    onClick={() => {
+                      const st = useTerminalStore.getState();
+                      if (targetSym) st.setSym(targetSym);
+                      st.setTf("30m");
+                    }}
+                    className="w-full text-left px-2 py-1 rounded-md bg-[#09111f] hover:bg-sky-500/15 border border-emerald-400/25 flex items-center justify-between gap-1.5 text-[10px] font-mono cursor-pointer transition"
+                    title={`MT5 #${p.ticket} · Entry ${fmtPx(Number(p.entry || 0))} · Bid-SL ${fmtPx(Number(p.logical_sl || p.sl || 0))} · TP ${fmtPx(Number(p.tp || 0))} · Risk $${pRisk.toFixed(2)}`}
+                  >
+                    <div className="flex items-center gap-1 min-w-0 truncate">
+                      <span className={`px-1 rounded text-[8.5px] font-bold ${isAutoM ? "bg-emerald-500/20 text-[#00e5a8]" : "bg-sky-500/20 text-sky-200"}`}>
+                        {isAutoM ? "AUTO" : "MAN"}
+                      </span>
+                      <span className={`font-bold ${isShortM ? "text-[#ff8aa6]" : "text-[#00e5a8]"}`}>
+                        {isShortM ? "S" : "L"}
+                      </span>
+                      <strong className="text-[#eef4ff]">{p.symbol}</strong>
+                      <span className="text-[#9db0d1] truncate">
+                        {p.volume}L @{fmtPx(Number(p.entry || 0))} · SL {fmtPx(Number(p.logical_sl || p.sl || 0))}
+                      </span>
+                    </div>
+                    <strong className={`shrink-0 ${pNet >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}`}>
+                      {fmtSignedUsdVal(pNet)}{pRisk > 0 ? ` (${pR >= 0 ? "+" : ""}${pR.toFixed(2)}R)` : ""}
+                    </strong>
+                  </button>
+                );
+              })}
+            </div>
+          </>
         )}
 
         {showConfirmedSection && runningConfirmed.length > 0 && (

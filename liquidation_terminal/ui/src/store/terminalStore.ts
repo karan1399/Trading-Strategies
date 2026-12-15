@@ -211,7 +211,17 @@ export interface TerminalState {
   conf: any;
   sigData: any;
   liveEngine: any;
-  dryPnlTick: { ts: number; marks: Record<string, number>; trades: any[]; summary: any; z2_trades?: any[]; z2_asset_stats?: any[] } | null;
+  dryPnlTick: {
+    ts: number;
+    marks: Record<string, number>;
+    trades: any[];
+    summary: any;
+    open_positions?: any[];
+    pending_orders?: any[];
+    mt5_status?: any;
+    z2_trades?: any[];
+    z2_asset_stats?: any[];
+  } | null;
   engineLastReceivedAt: number;
   engineError: string | null;
   fpData: {

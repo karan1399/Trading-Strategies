@@ -159,7 +159,7 @@ def run_logical_sl_watcher(
     tracker: LiqZ2DryTracker,
     stop_ev: threading.Event,
     interval_sec: float = 0.5,
-    book_refresh_sec: float = 3.0,
+    book_refresh_sec: float = 2.0,
 ) -> None:
     """Dedicated sub-second continuous Bid-touch SL monitor + 3s live MT5 PnL refresh loop."""
     poll_s = max(0.25, float(interval_sec))

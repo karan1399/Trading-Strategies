@@ -1142,7 +1142,8 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                   <>
                     MT5 Eq: <strong className="text-[#00e5a8]">{fmtUsd(Number(le.equity_usd || 0))}</strong>
                     <span className="text-[#9db0d1] ml-1">
-                      · Pos {Number((le.open_positions || []).length)}{Number(le.max_open_positions ?? 4) > 0 ? `/${Number(le.max_open_positions ?? 4)}` : " (No Cap)"} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 25)}–${Number(le.per_trade_risk_usd ?? 30)} · Spread Gate ON
+                      · Bal {fmtUsd(Number(pnl.mt5_balance_usd ?? le.mt5_status?.balance ?? 0))}
+                      {" "}· Pos {Number((le.open_positions || []).length)}{Number(le.max_open_positions ?? 4) > 0 ? `/${Number(le.max_open_positions ?? 4)}` : " (No Cap)"} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 25)}–${Number(le.per_trade_risk_usd ?? 30)} · Spread Gate ON
                     </span>
                   </>
                 ) : (
@@ -1160,11 +1161,15 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                 </span>
               </span>
 
-              <span className="px-2 py-0.5 rounded-md bg-[#0f172a] border border-sky-400/[0.14]">
-                Live PnL:{" "}
-                <strong className={Number(pnl.live_total_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-                  {Number(pnl.live_total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.live_total_pnl_usd || 0))}
+              <span className="px-2 py-0.5 rounded-md bg-[#0f172a] border border-sky-400/[0.14]" title={`MT5 Account Realized Closed: ${Number(pnl.mt5_closed_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(Number(pnl.mt5_closed_pnl_usd || 0))} · Auto Engine Book: ${Number(pnl.live_total_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(Number(pnl.live_total_pnl_usd || 0))}`}>
+                MT5 Float:{" "}
+                <strong className={Number(pnl.mt5_floating_pnl_usd ?? le.mt5_open_floating_usd ?? 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
+                  {Number(pnl.mt5_floating_pnl_usd ?? le.mt5_open_floating_usd ?? 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.mt5_floating_pnl_usd ?? le.mt5_open_floating_usd ?? 0))}
                 </strong>
+                <span className="text-[#9db0d1] ml-1">
+                  · Closed <strong className={Number(pnl.mt5_closed_pnl_usd || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>{Number(pnl.mt5_closed_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.mt5_closed_pnl_usd || 0))}</strong>
+                  {" "}· Auto <strong className={Number(pnl.live_total_pnl_usd || 0) >= 0 ? "text-cyan-300" : "text-[#ff8aa6]"}>{Number(pnl.live_total_pnl_usd || 0) >= 0 ? "+" : ""}{fmtUsd(Number(pnl.live_total_pnl_usd || 0))}</strong>
+                </span>
               </span>
             </div>
 
@@ -1387,6 +1392,10 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                         const logicalSl = Number(p.logical_sl || 0);
                         const srvSl = Number(p.sl || p.server_sl || 0);
                         const liveBid = Number(p.live_bid || 0);
+                        const netPnl = Number(p.pnl ?? p.profit ?? 0);
+                        const swapVal = Number(p.swap || 0);
+                        const rNowVal = Number(p.risk_usd || 0) > 0 ? Number(p.r_now ?? (netPnl / Number(p.risk_usd))) : 0;
+                        const isAuto = Number(p.magic || 0) === 42010;
                         const isShortPos = String(p.side || "").toLowerCase() === "short";
                         const slMode = String(p.sl_mode || (logicalSl > 0 ? "BID_LOGICAL" : srvSl > 0 ? "MT5_SERVER" : "NAKED"));
                         const bidGap = logicalSl > 0 && liveBid > 0
@@ -1400,7 +1409,9 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="px-1 py-0.2 rounded bg-emerald-500/20 text-[#00e5a8] text-[9px] font-bold">MT5</span>
+                                <span className={`px-1 py-0.2 rounded text-[9px] font-bold ${isAuto ? "bg-emerald-500/25 text-[#00e5a8] border border-emerald-400/35" : "bg-sky-500/20 text-sky-200 border border-sky-400/30"}`}>
+                                  {isAuto ? "MT5 AUTO" : "MT5 MANUAL"}
+                                </span>
                                 <span className={`px-1 py-0.2 rounded text-[9px] font-bold ${
                                   slMode === "BID_LOGICAL"
                                     ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/30"
@@ -1421,8 +1432,9 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                                 {Number(p.risk_usd || 0) > 0 && (
                                   <span className="text-[#9db0d1]">Risk {fmtUsd(Number(p.risk_usd))}</span>
                                 )}
-                                <strong className={Number(p.profit || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
-                                  {Number(p.profit || 0) >= 0 ? "+" : ""}{fmtUsd(Number(p.profit || 0))}
+                                <strong className={netPnl >= 0 ? "text-[#00e5a8]" : "text-[#ff3b6b]"}>
+                                  {netPnl >= 0 ? "+" : ""}{fmtUsd(netPnl)}
+                                  {Number(p.risk_usd || 0) > 0 ? ` (${rNowVal >= 0 ? "+" : ""}${rNowVal.toFixed(2)}R)` : ""}
                                 </strong>
                               </div>
                             </div>
@@ -1446,6 +1458,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                               )}
                               {Number(p.tp || 0) > 0 && <span className="text-[#00e5a8]">TP {fmtPx(Number(p.tp))}</span>}
                               {Number(p.spread_bps || 0) > 0 && <span>Sp {Number(p.spread_bps).toFixed(1)}bps</span>}
+                              {Math.abs(swapVal) > 1e-4 && <span>Swap {swapVal >= 0 ? "+" : ""}{fmtUsd(swapVal)}</span>}
                               {p.sl_phase && p.sl_phase !== "MANUAL" && <span className="text-cyan-300">{p.sl_phase}</span>}
                             </div>
                           </div>

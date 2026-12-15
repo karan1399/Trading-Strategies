@@ -420,10 +420,12 @@ class Z2LiveExecutor:
                 )
                 raw_eq = float(getattr(ai, "equity", 0.0) or 0.0)
                 raw_bal = float(getattr(ai, "balance", 0.0) or 0.0)
+                raw_profit = float(getattr(ai, "profit", 0.0) or 0.0)
                 margin_free = float(getattr(ai, "margin_free", 0.0) or 0.0)
                 margin_lvl = float(getattr(ai, "margin_level", 0.0) or 0.0)
                 eq = round(raw_eq, 2) if math.isfinite(raw_eq) and raw_eq > 0 else 0.0
                 bal = round(raw_bal, 2) if math.isfinite(raw_bal) and raw_bal > 0 else 0.0
+                acc_flt = round(raw_profit, 2) if math.isfinite(raw_profit) else 0.0
                 mf = round(margin_free, 2) if math.isfinite(margin_free) else 0.0
                 status.update({
                     "connected": True,
@@ -476,6 +478,11 @@ class Z2LiveExecutor:
                         else ("MT5_SERVER" if sl > 0.0 else "NAKED")
                     )
                     opened_msc = int(getattr(p, "time_msc", 0) or 0) or (int(getattr(p, "time", 0) or 0) * 1000)
+                    profit_v = float(getattr(p, "profit", 0.0) or 0.0)
+                    swap_v = float(getattr(p, "swap", 0.0) or 0.0)
+                    comm_v = float(getattr(p, "commission", 0.0) or 0.0)
+                    net_pos_pnl = round(profit_v + swap_v + comm_v, 2)
+                    r_now_v = round(net_pos_pnl / loss, 3) if loss > 0.0 else 0.0
                     pos_out.append({
                         "ticket": tk_p,
                         "identifier": int(getattr(p, "identifier", 0) or 0),
@@ -492,14 +499,17 @@ class Z2LiveExecutor:
                         "sl_mode": sl_mode,
                         "sl_phase": str(tr_meta.get("phase") or ("INITIAL" if magic_v == ENGINE_MAGIC else "MANUAL")),
                         "max_r": float(tr_meta.get("max_r") or 0.0),
+                        "r_now": r_now_v,
                         "live_bid": live_bid,
                         "live_ask": live_ask,
                         "spread": round(sp_v, 6),
                         "spread_bps": sp_bps_v,
                         "opened_msc": opened_msc,
                         "risk_usd": round(loss, 2),
-                        "pnl": round(float(getattr(p, "profit", 0.0) or 0.0), 2),
-                        "profit": round(float(getattr(p, "profit", 0.0) or 0.0), 2),
+                        "swap": round(swap_v, 2),
+                        "commission": round(comm_v, 2),
+                        "pnl": net_pos_pnl,
+                        "profit": round(profit_v, 2),
                         "magic": magic_v,
                         "comment": str(getattr(p, "comment", "") or ""),
                     })
@@ -529,9 +539,40 @@ class Z2LiveExecutor:
 
                 deals: list[Any] = []
                 if hasattr(mt5, "history_deals_get"):
-                    dt_from = datetime.fromtimestamp(max(0, now_ts - 30 * 86400), tz=timezone.utc)
-                    dt_to = datetime.fromtimestamp(now_ts + 3600, tz=timezone.utc)
+                    # Look 90d back and +24h ahead so EET (UTC+2/+3) broker timestamps are never truncated.
+                    dt_from = datetime.fromtimestamp(max(0, now_ts - 90 * 86400), tz=timezone.utc)
+                    dt_to = datetime.fromtimestamp(now_ts + 86400, tz=timezone.utc)
                     deals = list(mt5.history_deals_get(dt_from, dt_to) or [])
+                pos_sum_flt = round(sum(float(x.get("pnl") or 0.0) for x in pos_out), 2)
+                mt5_open_flt = acc_flt if (pos_out or abs(acc_flt) > 1e-9) else pos_sum_flt
+                if pos_out and abs(acc_flt) <= 1e-9 and abs(pos_sum_flt) > 1e-9:
+                    mt5_open_flt = pos_sum_flt
+                def _is_closed_trade_deal(d_obj: Any) -> bool:
+                    e_val = getattr(d_obj, "entry", None)
+                    t_val = getattr(d_obj, "type", None)
+                    return (
+                        e_val is not None
+                        and t_val is not None
+                        and int(e_val) == 1
+                        and int(t_val) in (0, 1)
+                    )
+
+                mt5_closed_net = round(
+                    sum(
+                        float(getattr(d, "profit", 0.0) or 0.0)
+                        + float(getattr(d, "commission", 0.0) or 0.0)
+                        + float(getattr(d, "swap", 0.0) or 0.0)
+                        for d in deals
+                        if _is_closed_trade_deal(d)
+                    ),
+                    2,
+                )
+                status.update({
+                    "floating_profit": mt5_open_flt,
+                    "closed_pnl": mt5_closed_net,
+                    "total_net_pnl": round(mt5_closed_net + mt5_open_flt, 2),
+                    "open_count": len(pos_out),
+                })
                 return status, eq, round(tot_risk, 2), mf, round(margin_lvl, 2), pos_out, ord_out, deals
             except Exception as exc:
                 status["reason"] = f"MT5_OFFLINE:{exc}"
@@ -1048,6 +1089,13 @@ class Z2LiveExecutor:
             tightens = (new_sl < cur_sl - 0.5 * point) if is_short else (new_sl > cur_sl + 0.5 * point)
 
             if not (tightens and valid_side):
+                if logical_tightened:
+                    with self.store._lock:
+                        self.store._conn.execute(
+                            "UPDATE trades SET trail_sl=?, trail_phase=?, max_r=?, best_px=? WHERE mode='LIVE' AND (ticket=? OR position_id=?)",
+                            (new_logical_sl, phase, round(max_r, 4), round(new_best, digits), tk, tk),
+                        )
+                        self.store._conn.commit()
                 continue
 
             res = mt5.order_send({

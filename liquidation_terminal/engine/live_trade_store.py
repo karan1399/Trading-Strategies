@@ -638,6 +638,9 @@ class LiveTradeStore:
 
     def get_dry_pnl_summary(self) -> dict[str, Any]:
         """Light dry-PnL summary (no logs/trades payloads) for high-frequency UI polling."""
+        row = None
+        snap = None
+        mt5_book = None
         with self._lock:
             row = self._conn.execute(
                 """
@@ -645,15 +648,24 @@ class LiveTradeStore:
                     COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS dry_closed,
                     COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS dry_flt,
                     COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN est_cost_usd ELSE 0.0 END), 0.0) AS dry_costs,
+                    COALESCE(SUM(CASE WHEN mode='LIVE' AND status='CLOSED' THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS live_closed,
+                    COALESCE(SUM(CASE WHEN mode='LIVE' AND status='OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS live_flt,
                     SUM(CASE WHEN mode='DRY' AND status='DRY_OPEN' THEN 1 ELSE 0 END) AS dry_open,
                     SUM(CASE WHEN mode='DRY' AND status='DRY_PENDING' THEN 1 ELSE 0 END) AS dry_pending,
                     SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN 1 ELSE 0 END) AS dry_closed_n
                 FROM trades
                 """
             ).fetchone()
+            snap = self.get_kv("latest_snapshot", {}) or {}
+            mt5_book = self.get_kv("mt5_live_book", {}) or {}
         closed = round(float(row["dry_closed"] or 0.0), 2)
         flt = round(float(row["dry_flt"] or 0.0), 2)
         costs = round(float(row["dry_costs"] or 0.0), 2)
+        mt5_st = (snap.get("mt5_status") if isinstance(snap, dict) else None) or {}
+        mt5_conn = bool(mt5_book.get("connected") if mt5_book else (mt5_st.get("connected") and mt5_st.get("account_match")))
+        mt5_flt = round(float(mt5_book.get("floating_pnl_usd") if mt5_book and "floating_pnl_usd" in mt5_book else (mt5_st.get("floating_profit") or 0.0)), 2)
+        mt5_cls = round(float(mt5_book.get("closed_pnl_usd") if mt5_book and "closed_pnl_usd" in mt5_book else (mt5_st.get("closed_pnl") or row["live_closed"] or 0.0)), 2)
+        mt5_cnt = int(mt5_book.get("open_count") if mt5_book and "open_count" in mt5_book else len((snap.get("open_positions") if isinstance(snap, dict) else None) or []))
         return {
             "dry_closed_pnl_usd": closed,
             "dry_floating_pnl_usd": flt,
@@ -663,6 +675,19 @@ class LiveTradeStore:
             "dry_open": int(row["dry_open"] or 0),
             "dry_pending": int(row["dry_pending"] or 0),
             "dry_closed": int(row["dry_closed_n"] or 0),
+            "live_closed_pnl_usd": round(float(row["live_closed"] or 0.0), 2),
+            "live_floating_pnl_usd": round(float(row["live_flt"] or 0.0), 2),
+            "live_total_pnl_usd": round(float(row["live_closed"] or 0.0) + float(row["live_flt"] or 0.0), 2),
+            "mt5_connected": mt5_conn,
+            "mt5_open_count": mt5_cnt,
+            "mt5_floating_pnl_usd": mt5_flt,
+            "mt5_closed_pnl_usd": mt5_cls,
+            "mt5_total_pnl_usd": round(mt5_cls + mt5_flt, 2),
+            "mt5_equity_usd": round(float(mt5_book.get("equity_usd") if mt5_book and "equity_usd" in mt5_book else (mt5_st.get("equity") or 0.0)), 2),
+            "mt5_balance_usd": round(float(mt5_book.get("balance_usd") if mt5_book and "balance_usd" in mt5_book else (mt5_st.get("balance") or 0.0)), 2),
+            "mt5_margin_free_usd": round(float(mt5_book.get("margin_free_usd") if mt5_book and "margin_free_usd" in mt5_book else (mt5_st.get("margin_free") or 0.0)), 2),
+            "mt5_engine_floating_pnl_usd": round(float(mt5_book.get("engine_floating_pnl_usd") or row["live_flt"] or 0.0), 2),
+            "mt5_manual_floating_pnl_usd": round(float(mt5_book.get("manual_floating_pnl_usd") or 0.0), 2),
             "ts": int(time.time()),
         }
 
@@ -1122,6 +1147,73 @@ class LiveTradeStore:
                 payload=ev,
                 ts=ev.get("ts"),
             )
+        if mt5_verified:
+            pos_list = list(mt5_positions or [])
+            mt5_flt_all = round(
+                sum(
+                    float(p.get("pnl") if p.get("pnl") is not None else (float(p.get("profit") or 0.0) + float(p.get("swap") or 0.0) + float(p.get("commission") or 0.0)))
+                    for p in pos_list
+                ),
+                2,
+            )
+            eng_flt = round(
+                sum(
+                    float(p.get("pnl") if p.get("pnl") is not None else float(p.get("profit") or 0.0))
+                    for p in pos_list
+                    if int(p.get("magic") or 0) == 42010
+                ),
+                2,
+            )
+            man_flt = round(mt5_flt_all - eng_flt, 2)
+            def _is_closed_trade_deal(d_obj: Any) -> bool:
+                if isinstance(d_obj, dict):
+                    e_val = d_obj.get("entry")
+                    t_val = d_obj.get("type")
+                else:
+                    e_val = getattr(d_obj, "entry", None)
+                    t_val = getattr(d_obj, "type", None)
+                return (
+                    e_val is not None
+                    and t_val is not None
+                    and int(e_val) == 1
+                    and int(t_val) in (0, 1)
+                )
+
+            deals_closed_net = round(
+                sum(
+                    float((d.get("profit") if isinstance(d, dict) else getattr(d, "profit", 0.0)) or 0.0)
+                    + float((d.get("commission") if isinstance(d, dict) else getattr(d, "commission", 0.0)) or 0.0)
+                    + float((d.get("swap") if isinstance(d, dict) else getattr(d, "swap", 0.0)) or 0.0)
+                    for d in (mt5_deals or [])
+                    if _is_closed_trade_deal(d)
+                ),
+                2,
+            )
+            with self._lock:
+                prev_book = self.get_kv("mt5_live_book", {}) or {}
+                snap_cur = self.get_kv("latest_snapshot", {}) or {}
+                mt5_st_cur = (snap_cur.get("mt5_status") if isinstance(snap_cur, dict) else None) or {}
+                eq_v = float(mt5_st_cur.get("equity") or prev_book.get("equity_usd") or 0.0)
+                bal_v = float(mt5_st_cur.get("balance") or prev_book.get("balance_usd") or 0.0)
+                mf_v = float(mt5_st_cur.get("margin_free") or prev_book.get("margin_free_usd") or 0.0)
+                acc_flt_v = mt5_st_cur.get("floating_profit")
+                eff_flt_v = mt5_flt_all if pos_list else (round(float(acc_flt_v), 2) if acc_flt_v is not None else 0.0)
+                eff_cls_v = deals_closed_net if mt5_deals else float(mt5_st_cur.get("closed_pnl") or prev_book.get("closed_pnl_usd") or 0.0)
+                self.set_kv(
+                    "mt5_live_book",
+                    {
+                        "connected": bool(mt5_st_cur.get("account_match", True)),
+                        "open_count": len(pos_list),
+                        "floating_pnl_usd": eff_flt_v,
+                        "closed_pnl_usd": round(eff_cls_v, 2),
+                        "engine_floating_pnl_usd": eng_flt,
+                        "manual_floating_pnl_usd": man_flt,
+                        "equity_usd": round(eq_v, 2),
+                        "balance_usd": round(bal_v, 2),
+                        "margin_free_usd": round(mf_v, 2),
+                        "updated_ts": now_i,
+                    },
+                )
         return closed_events
 
     def get_trades(self, limit: int = 120, mode: str | None = None) -> list[dict[str, Any]]:
@@ -1242,6 +1334,30 @@ class LiveTradeStore:
         ol = ll + dl
         dry_tot = round(sum(dry_closed_pnls) + dry_flt, 2)
 
+        with self._lock:
+            mt5_book = self.get_kv("mt5_live_book", {}) or {}
+            snap_cur = latest_snap if isinstance(latest_snap, dict) else {}
+            mt5_st_cur = (snap_cur.get("mt5_status") if isinstance(snap_cur, dict) else None) or {}
+            open_pos_snap = (snap_cur.get("open_positions") if isinstance(snap_cur, dict) else None) or []
+        mt5_conn = bool(mt5_book.get("connected") if mt5_book else (mt5_st_cur.get("connected") and mt5_st_cur.get("account_match")))
+        mt5_flt_val = round(
+            float(
+                mt5_book.get("floating_pnl_usd")
+                if mt5_book and "floating_pnl_usd" in mt5_book
+                else (mt5_st_cur.get("floating_profit") if mt5_st_cur.get("floating_profit") is not None else sum(float(p.get("pnl") or p.get("profit") or 0.0) for p in open_pos_snap))
+            ),
+            2,
+        )
+        mt5_cls_val = round(
+            float(
+                mt5_book.get("closed_pnl_usd")
+                if mt5_book and "closed_pnl_usd" in mt5_book
+                else (mt5_st_cur.get("closed_pnl") if mt5_st_cur.get("closed_pnl") is not None else sum(live_closed_pnls))
+            ),
+            2,
+        )
+        mt5_open_cnt = int(mt5_book.get("open_count") if mt5_book and "open_count" in mt5_book else len(open_pos_snap))
+
         pnl_summary = {
             "live_closed_pnl_usd": round(sum(live_closed_pnls), 2),
             "live_floating_pnl_usd": round(live_flt, 2),
@@ -1253,6 +1369,16 @@ class LiveTradeStore:
             "live_losses": ll,
             "live_wr_pct": round(lw / len(live_closed_pnls) * 100.0, 1) if live_closed_pnls else 0.0,
             "live_pf": _safe_pf(live_closed_pnls),
+            "mt5_connected": mt5_conn,
+            "mt5_open_count": mt5_open_cnt,
+            "mt5_floating_pnl_usd": mt5_flt_val,
+            "mt5_closed_pnl_usd": mt5_cls_val,
+            "mt5_total_pnl_usd": round(mt5_cls_val + mt5_flt_val, 2),
+            "mt5_equity_usd": round(float(mt5_book.get("equity_usd") if mt5_book and "equity_usd" in mt5_book else (mt5_st_cur.get("equity") or 0.0)), 2),
+            "mt5_balance_usd": round(float(mt5_book.get("balance_usd") if mt5_book and "balance_usd" in mt5_book else (mt5_st_cur.get("balance") or 0.0)), 2),
+            "mt5_margin_free_usd": round(float(mt5_book.get("margin_free_usd") if mt5_book and "margin_free_usd" in mt5_book else (mt5_st_cur.get("margin_free") or 0.0)), 2),
+            "mt5_engine_floating_pnl_usd": round(float(mt5_book.get("engine_floating_pnl_usd") if mt5_book and "engine_floating_pnl_usd" in mt5_book else live_flt), 2),
+            "mt5_manual_floating_pnl_usd": round(float(mt5_book.get("manual_floating_pnl_usd") if mt5_book and "manual_floating_pnl_usd" in mt5_book else max(0.0, mt5_flt_val - live_flt) if mt5_flt_val >= live_flt else (mt5_flt_val - live_flt)), 2),
             "dry_closed_pnl_usd": round(sum(dry_closed_pnls), 2),
             "dry_floating_pnl_usd": round(dry_flt, 2),
             "dry_total_pnl_usd": dry_tot,

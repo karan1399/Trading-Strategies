@@ -3156,6 +3156,106 @@ def test_audit_z2_005_006_007_008_011_012_014_p1_p2_regressions(tmp_path: Path) 
         st_lk.close()
 
 
+def test_mt5_live_book_full_pnl_reconciliation_and_eet_deals_window(tmp_path: Path) -> None:
+    """Running MT5 float includes engine + manual positions + swaps, closed MT5 deals clear EET +86400s, and SQLite live metrics stay exact."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+    from liquidation_terminal.engine.z2_live_executor import ENGINE_MAGIC, Z2LiveExecutor
+
+    now_i = 1_797_340_000
+    eet_deal_ts = now_i + 7200  # 2h ahead in EET UTC+2 (would be dropped by old +3600 cutoff)
+
+    class FakeFullBookMT5:
+        TRADE_ACTION_DEAL = 1
+        TRADE_ACTION_SLTP = 6
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        ORDER_TIME_GTC = 0
+        ORDER_FILLING_IOC = 1
+        TRADE_RETCODE_DONE = 10009
+        TRADE_RETCODE_PLACED = 10008
+
+        def initialize(self, **kw): return True
+        def last_error(self): return (1, "OK")
+        def terminal_info(self): return SimpleNamespace(trade_allowed=True)
+        def account_info(self):
+            return SimpleNamespace(
+                login=5132026, currency="USD", balance=2621.70, equity=2656.94,
+                profit=35.24, margin_free=877.63, margin_level=149.32,
+                server="BlueberryMarketsSVG-Live", company="Blueberry",
+            )
+        def symbol_info(self, sym):
+            return SimpleNamespace(name=sym, visible=True, trade_mode=4, volume_min=0.01, volume_max=100.0, volume_step=0.01, digits=2, point=0.01, trade_stops_level=0, filling_mode=3, trade_contract_size=1.0)
+        def symbol_info_tick(self, sym):
+            if sym == "JP225.p":
+                return SimpleNamespace(bid=58017.0, ask=58023.0, time=now_i + 7200, time_msc=(now_i + 7200) * 1000)
+            return SimpleNamespace(bid=351.08, ask=351.29, time=now_i + 7200, time_msc=(now_i + 7200) * 1000)
+        def order_calc_profit(self, otype, sym, vol, op, cl):
+            diff = (cl - op) if otype == 0 else (op - cl)
+            return round(diff * vol * (0.062 if "JP225" in sym else 1.0), 4)
+        def positions_get(self, **kw):
+            return [
+                SimpleNamespace(ticket=21110385, identifier=21110385, symbol="JP225.p", type=1, volume=1.0, price_open=58493.5, sl=58949.32, tp=57093.45, profit=29.06, swap=-0.15, commission=0.0, magic=0, comment="", time=now_i - 60000),
+                SimpleNamespace(ticket=21129094, identifier=21129094, symbol="XMRUSD.p", type=1, volume=0.03, price_open=353.47, sl=366.92, tp=307.0, profit=6.54, swap=0.0, commission=0.0, magic=0, comment="", time=now_i - 8000),
+                SimpleNamespace(ticket=21131852, identifier=21131852, symbol="XMRUSD.p", type=1, volume=0.02, price_open=352.98, sl=364.94, tp=315.07, profit=-0.21, swap=0.0, commission=0.0, magic=ENGINE_MAGIC, comment="z2_bos_30m", time=now_i - 500),
+            ]
+        def orders_get(self, **kw): return []
+        def history_deals_get(self, d0, d1, **kw):
+            # Deposit + Closed out deals including an EET-stamped deal within +24h future window
+            all_d = [
+                SimpleNamespace(ticket=1, order=0, position_id=0, entry=0, type=2, price=0.0, profit=2500.0, commission=0.0, swap=0.0, time=now_i - 200000, magic=0, symbol=""),
+                SimpleNamespace(ticket=2, order=101, position_id=101, entry=1, type=0, price=45600.0, profit=100.0, commission=0.0, swap=-0.50, time=now_i - 50000, magic=0, symbol="BTCUSD.pi"),
+                SimpleNamespace(ticket=3, order=102, position_id=102, entry=1, type=0, price=55.0, profit=22.20, commission=0.0, swap=0.0, time=eet_deal_ts, magic=ENGINE_MAGIC, symbol="SOLUSD.p"),
+            ]
+            t0 = int(d0.timestamp()) if hasattr(d0, "timestamp") else int(d0)
+            t1 = int(d1.timestamp()) if hasattr(d1, "timestamp") else int(d1)
+            return [d for d in all_d if t0 <= d.time <= t1]
+
+    store = LiveTradeStore(tmp_path / "full_mt5_book.db")
+    try:
+        store.set_kv(
+            "pos_trail",
+            {
+                "21110385": {"logical_sl": 58907.88, "server_sl": 58949.32, "trailing": False, "sym": "JP225", "symbol": "JP225.p"},
+                "21129094": {"logical_sl": 365.70, "server_sl": 366.92, "trailing": False, "sym": "XMR", "symbol": "XMRUSD.p"},
+                "21131852": {"logical_sl": 363.86, "server_sl": 364.94, "trailing": True, "phase": "INITIAL", "sym": "XMR", "symbol": "XMRUSD.p"},
+            },
+        )
+        store.record_trade_entry(
+            trade_key="LIVE:XMR:30M:30M_DUAL_Z2_SQZ:Z2:short:1797330600",
+            mode="LIVE", sym="XMR", mt5_symbol="XMRUSD.p", tf="30M",
+            setup_type="30M_DUAL_Z2_SQZ", side="short", lots=0.02,
+            entry_price=352.98, sl_price=363.86, tp_price=315.07,
+            risk_usd=21.76, expected_r=3.5, opened_ts=now_i - 500,
+            ticket=21131852, position_id=21131852, order_type="MARKET",
+        )
+        ex = Z2LiveExecutor(store, mt5_mod=FakeFullBookMT5(), max_open_positions=0, max_book_risk_usd=0.0)
+        out = ex.step(signals=[], closed_bars_by_sym={}, now_ts=now_i)
+        store.update_kv_dict("latest_snapshot", out)
+
+        mt5_st = out["mt5_status"]
+        assert abs(mt5_st["floating_profit"] - 35.24) < 1e-6
+        assert abs(mt5_st["closed_pnl"] - 121.70) < 1e-6  # EET +7200s deal INCLUDED!
+        assert mt5_st["open_count"] == 3
+
+        dry_sum = store.get_dry_pnl_summary()
+        dash_sum = store.get_dashboard_snapshot()["pnl_summary"]
+        for s in (dry_sum, dash_sum):
+            assert s["mt5_connected"] is True
+            assert s["mt5_open_count"] == 3
+            assert abs(s["mt5_floating_pnl_usd"] - 35.24) < 1e-6
+            assert abs(s["mt5_closed_pnl_usd"] - 121.70) < 1e-6
+            assert abs(s["mt5_total_pnl_usd"] - 156.94) < 1e-6
+            assert abs(s["mt5_engine_floating_pnl_usd"] - (-0.21)) < 1e-6
+            assert abs(s["mt5_manual_floating_pnl_usd"] - 35.45) < 1e-6
+            # Legacy SQLite LIVE ledger fields keep exact engine accounting
+            assert abs(s["live_floating_pnl_usd"] - (-0.21)) < 1e-6
+    finally:
+        store.close()
+
+
+
 
 
 
