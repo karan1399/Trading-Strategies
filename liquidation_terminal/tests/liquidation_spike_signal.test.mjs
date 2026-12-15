@@ -18,12 +18,14 @@ import {
   Z2_SETUP_TYPE,
   Z2_SHORT_MIN_Z,
   advanceUtcDayVwap,
+  applyAuthoritativeZ2Snapshot,
   dayVwapConfirmOk,
   dayVwapSpikeOk,
   isZ2AllowlistedPair,
   isZ2AllowlistedSym,
   reconcileTradeAgainstCandles,
   scanLiquidationSpikeSignals,
+  snapPriorCandleTime,
 } from "../ui/src/utils/liquidationSpikeSignal.ts";
 import {
   LIQ_Z_MODES,
@@ -1046,4 +1048,59 @@ test("mergeTradeSpikeSignals deduplicates backend-hydrated and scanned IDs shari
   assert.equal(merged.log[0].id, sig.id);
   const reverseMerged = mergeTradeSpikeSignals([sig], [hydratedDup], 0, cutoff);
   assert.equal(reverseMerged.log.length, 1);
+});
+
+test("audit TS parity: all-closed tail causality (Z2-002), >72h holiday open survival (Z2-007), empty/revision-guarded DB sync (Z2-010/011), and nearest-prior snap (Z2-013)", () => {
+  // 1. Z2-002: All-closed final confirmation bar breaching TP/SL remains RUNNING until a subsequent bar
+  const closedTail = fixture("short");
+  const cEnd = closedTail.candles[98].time + SPIKE_BAR_SECONDS;
+  closedTail.candles[98].close = 98.75;
+  closedTail.candles[98].low = 60.0;
+  closedTail.candles[98].high = 140.0;
+  closedTail.candles[98].isClosed = true;
+  closedTail.candles.length = 99;
+  const closedRes = scan(closedTail, cEnd);
+  assert.equal(closedRes.signals.length, 1);
+  assert.equal(closedRes.signals[0].tradeStatus, "RUNNING");
+  assert.equal(closedRes.signals[0].exitAt, undefined);
+
+  // 2. Z2-007: >72h session holiday gap keeps open trade in openTradeIndices and settles on reopen bar
+  const hol = fixture("short");
+  hol.candles[98].close = 98.75;
+  hol.candles[99].time = hol.candles[98].time + 96 * 3600 + SPIKE_BAR_SECONDS;
+  hol.candles[99].low = 60.0;
+  hol.candles[99].high = 97.0;
+  hol.candles[99].close = 80.0;
+  hol.candles[99].isClosed = true;
+  hol.candles.length = 100;
+  const holRes = scan(hol);
+  assert.equal(holRes.signals.length, 1);
+  assert.equal(holRes.signals[0].tradeStatus, "TP");
+
+  // 3. Z2-010 & Z2-011: Authoritative backend snapshot clears local signals on z2_trades=[] and discards stale ledgerRevision
+  const ghost = closedRes.signals[0];
+  const staleRes = applyAuthoritativeZ2Snapshot([ghost], [], {
+    ledgerRevision: 4,
+    lastRevision: 5,
+    isEligibleSym: isZ2EligibleCryptoSym,
+  });
+  assert.equal(staleRes.accepted, false);
+  assert.equal(staleRes.nextSignals.length, 1);
+
+  const clearedRes = applyAuthoritativeZ2Snapshot([ghost], [], {
+    ledgerRevision: 6,
+    lastRevision: 5,
+    isEligibleSym: isZ2EligibleCryptoSym,
+  });
+  assert.equal(clearedRes.accepted, true);
+  assert.equal(clearedRes.dirty, true);
+  assert.equal(clearedRes.nextRevision, 6);
+  assert.equal(clearedRes.nextSignals.length, 0);
+
+  // 4. Z2-013: Nearest-prior candle snap never shifts forward onto a later candle
+  const barCandles = [{ time: 1000 }, { time: 2800 }, { time: 4600 }];
+  const tMap = new Map(barCandles.map((c, idx) => [c.time, idx]));
+  assert.equal(snapPriorCandleTime(barCandles, 2800, tMap), 2800);
+  assert.equal(snapPriorCandleTime(barCandles, 2900, tMap), 2800);
+  assert.equal(snapPriorCandleTime(barCandles, 900, tMap), null);
 });

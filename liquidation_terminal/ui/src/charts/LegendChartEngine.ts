@@ -20,6 +20,7 @@ import { computeSeparateLiqZScoresWithMode } from "../utils/liqZScore";
 import {
   isZ2AllowlistedPair,
   isZ2AllowlistedSym,
+  snapPriorCandleTime,
   tradeSpikeBracketMultipliers,
   Z2_ALLOWLIST_ENABLED,
   Z2_SETUP_TYPE,
@@ -1750,14 +1751,9 @@ export function mountLegendCharts(
                 }
 
                 if (projStartTs != null && projEntry != null) {
-                  // Snap to nearest <= candle time so off-grid 4H/1D sleeve timestamps still align cleanly
-                  let snappedTs = projStartTs;
-                  if (!tsToIdx.has(snappedTs)) {
-                    for (let k = d.candles.length - 1; k >= 0; k--) {
-                      if (d.candles[k].time <= projStartTs + chartBarSec) { snappedTs = d.candles[k].time; break; }
-                    }
-                  }
-                  const rawStartX = tsApi.timeToCoordinate(snappedTs);
+                  // Snap strictly to exact or nearest prior candle time (never forward onto a later bar)
+                  const snappedTs = snapPriorCandleTime(d.candles, projStartTs, tsToIdx);
+                  const rawStartX = snappedTs != null ? tsApi.timeToCoordinate(snappedTs) : null;
                   if (rawStartX != null && rawStartX < W - 8) {
                     const x0 = Math.max(8, Math.min(rawStartX, W - 124));
                     const x1 = Math.min(W - 6, Math.max(rawStartX + 88, x0 + Math.max(108, Math.min(220, W * 0.22))));
@@ -1915,10 +1911,12 @@ export function mountLegendCharts(
                   // 30m Dual Z2 + SQZ Long & Short signals on chart (no survivorship filter on historical confirmed signals)
                   if (isF3Sym && s.tf === "30m" && s.tradeSpikeSignals?.length) {
                     for (const spk of s.tradeSpikeSignals) {
-                      if (spk.sym !== s.sym || (spk.side !== "short" && spk.side !== "long") || spk.confirmedAt > cutoff || !tsToIdx.has(spk.confirmBarAt)) continue;
+                      if (spk.sym !== s.sym || (spk.side !== "short" && spk.side !== "long") || spk.confirmedAt > cutoff) continue;
+                      const calloutTs = snapPriorCandleTime(d.candles, spk.confirmBarAt, tsToIdx);
+                      if (calloutTs == null || !tsToIdx.has(calloutTs)) continue;
                       const isBuy = spk.side === "long";
                       const edgePrefix = spk.setupTag === "SQZ" ? "SQZ" : "Z2";
-                      const slotKey = `${spk.confirmBarAt}:${isBuy ? "B" : "S"}:${edgePrefix}`;
+                      const slotKey = `${calloutTs}:${isBuy ? "B" : "S"}:${edgePrefix}`;
                       if (seenSlot.has(slotKey)) continue;
                       seenSlot.add(slotKey);
                       const zStr = Number(spk.zScore || 0).toFixed(1);
@@ -1937,7 +1935,7 @@ export function mountLegendCharts(
                         ? (detailed ? `${metricTag} · ${outcomeTag}` : (spk.setupTag === "SQZ" ? `SQZ · ${outcomeTag}` : outcomeTag))
                         : (detailed ? metricTag : (spk.setupTag === "SQZ" ? "SQZ" : ""));
                       callouts.push({
-                        ts: spk.confirmBarAt,
+                        ts: calloutTs,
                         isBuy,
                         isPrimaryTrade: true,
                         tag,
@@ -2557,6 +2555,58 @@ export function mountLegendCharts(
       // forming bucket. Never feed that bucket into the previous query's chart.
       if (!state.data?.candles?.length || state.data.sym !== state.sym || state.data.tf !== state.tf) return;
       if (!Number.isFinite(c.time) || (lastRenderedBarTime !== null && c.time < lastRenderedBarTime)) return;
+      const dCandles = state.data.candles;
+      const existingIdx = tsToIdx.get(c.time);
+      let rolledOver = false;
+      if (existingIdx !== undefined && dCandles[existingIdx]) {
+        const tgt = dCandles[existingIdx];
+        tgt.open = c.open;
+        tgt.high = Math.max(Number(tgt.high ?? c.high), c.high);
+        tgt.low = Math.min(Number(tgt.low ?? c.low), c.low);
+        tgt.close = c.close;
+      } else {
+        const lastT = Number(dCandles[dCandles.length - 1]?.time ?? -1);
+        if (c.time > lastT) {
+          dCandles.push({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, vol: 0, bvol: 0, qvol: 0, delta: 0 } as any);
+          tsToIdx.set(c.time, dCandles.length - 1);
+          rolledOver = true;
+        }
+      }
+      if (rolledOver) {
+        atr14Arr = computeAtr14Array(dCandles);
+      } else if (atr14Arr.length === dCandles.length && dCandles.length >= 2) {
+        const idx = dCandles.length - 1;
+        const bar = dCandles[idx];
+        const pc = Number(dCandles[idx - 1]?.close || bar.open);
+        const tr = Math.max(Math.max(0, bar.high - bar.low), Math.abs(bar.high - pc), Math.abs(bar.low - pc));
+        atr14Arr[idx] = dCandles.length <= 14 ? (atr14Arr[idx - 1] * idx + tr) / (idx + 1) : (atr14Arr[idx - 1] * 13 + tr) / 14;
+      }
+      if (dCandles.length) {
+        const e89 = calcEmaSeries(dCandles, 89);
+        const e233 = calcEmaSeries(dCandles, 233);
+        const vw = calcSessionVwapBands(dCandles);
+        if (rolledOver) {
+          ema89Series.setData(e89);
+          ema233Series.setData(e233);
+          vwapSeries.setData(vw.vwap);
+          vwapUpperSeries.setData(vw.upper1);
+          vwapLowerSeries.setData(vw.lower1);
+          vwapUpper2Series.setData(vw.upper2);
+          vwapLower2Series.setData(vw.lower2);
+          useTerminalStore.setState({
+            lastEma89: e89.length ? e89[e89.length - 1].value : null,
+            lastEma233: e233.length ? e233[e233.length - 1].value : null,
+          });
+        } else {
+          if (e89.length) ema89Series.update(e89[e89.length - 1]);
+          if (e233.length) ema233Series.update(e233[e233.length - 1]);
+          if (vw.vwap.length) vwapSeries.update(vw.vwap[vw.vwap.length - 1]);
+          if (vw.upper1.length) vwapUpperSeries.update(vw.upper1[vw.upper1.length - 1]);
+          if (vw.lower1.length) vwapLowerSeries.update(vw.lower1[vw.lower1.length - 1]);
+          if (vw.upper2.length) vwapUpper2Series.update(vw.upper2[vw.upper2.length - 1]);
+          if (vw.lower2.length) vwapLower2Series.update(vw.lower2[vw.lower2.length - 1]);
+        }
+      }
       const lpCol = resolveLivePriceLineColor(state, c);
       if (lpCol !== lastPriceLineCol) {
         lastPriceLineCol = lpCol;
@@ -2564,6 +2614,10 @@ export function mountLegendCharts(
       }
       candleSeries.update(c);
       lastRenderedBarTime = c.time;
+      if (rolledOver) {
+        updateChartMarkers();
+        renderEnginePriceLines();
+      }
       if (state.chartType !== "candles") mainChart.applyOptions({});
     },
     onEngineOrPinChanged: () => { updateChartMarkers(); renderEnginePriceLines(); mainChart.applyOptions({}); },

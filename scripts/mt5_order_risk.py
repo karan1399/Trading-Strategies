@@ -77,7 +77,14 @@ def size_order(
         volume = Decimal(str(lots))
         if volume < minimum or volume > maximum or (volume - minimum) % step:
             raise ValueError("Lot size is outside the MT5 volume grid")
-        return checked(volume, cap)
+        vol_f, est_f = checked(volume, cap)
+        if min_target_usd is not None:
+            min_target = min(Decimal(str(min_target_usd)), cap)
+            if Decimal(str(est_f)) < min_target:
+                raise ValueError(
+                    f"Gate 11 veto: {volume} lots risks ${est_f:.2f} below ${min_target:.2f} floor"
+                )
+        return vol_f, est_f
 
     best = checked(minimum, cap)
     low, high = 1, int((maximum - minimum) // step)

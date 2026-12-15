@@ -345,7 +345,7 @@ def evaluate_bar_bracket_progression(
     sudo_tp_r: float = Z2_SUDO_TP_R,
     now_ts: int | None = None,
     require_contiguous: bool = False,
-    max_gap_sec: int = 0,
+    max_gap_sec: int = 14 * 86400,
 ) -> dict[str, Any]:
     """Chronologically advance an active Z>2 trade across 30m OHLC bars with downtime catch-up."""
     now_i = int(time.time() if now_ts is None else now_ts)
@@ -555,7 +555,7 @@ def reconcile_open_z2_trades(
                     sudo_tp_r=float(row.get("sudo_tp_r") or Z2_SUDO_TP_R),
                     now_ts=now_i,
                     require_contiguous=True,
-                    max_gap_sec=72 * 3600,
+                    max_gap_sec=30 * 86400,
                 )
                 if res["resolved"]:
                     real_r = float(res["realized_r"])
@@ -831,8 +831,9 @@ def scan_candles_z2_state(
             sqz_watches.clear()
             last_sqz_bar.clear()
             gap_sec = b_time - last_closed_at
-            if gap_sec < 0 or gap_sec > 72 * 3600:
+            if gap_sec < 0:
                 open_indices.clear()
+            if gap_sec < 0 or gap_sec > 72 * 3600:
                 vw_day = -1
                 vw_spv = 0.0
                 vw_sv = 0.0
@@ -1125,7 +1126,9 @@ def scan_candles_z2_state(
                 sqz_watches.pop(s_side, None)
 
     # Evaluate already-confirmed open trades against forming bar candles[-1] (never opening new entries intrabar)
-    if open_indices and candles:
+    # Match TypeScript: only advance on an actual forming bar (`tail_is_forming` & `end_idx < len(candles)` & `isClosed === False`),
+    # so closed-tail feeds never double-evaluate the confirmation candle as its own forming bar.
+    if tail_is_forming and open_indices and candles and end_idx < len(candles) and candles[-1].get("isClosed") is False:
         forming = candles[-1]
         f_ts = int(forming.get("time") or 0)
         if f_ts > 0 and f_ts <= cutoff:

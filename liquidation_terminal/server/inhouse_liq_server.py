@@ -469,6 +469,7 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "z2_trades": z2_snap.get("z2_trades", []),
         "z2_watches": z2_watches,
         "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
+        "ledger_revision": int(z2_snap.get("ledger_revision") or 0),
         "log_counts": db_snap.get("log_counts", {}),
         "trading_logs": db_snap.get("trading_logs", []),
         "replay_stats": state.get("replay_stats", {}),
@@ -872,6 +873,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "summary": store.get_dry_pnl_summary(),
                     "z2_trades": z2_snap.get("z2_trades", []),
                     "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
+                    "ledger_revision": int(z2_snap.get("ledger_revision") or 0),
                 })
             except Exception as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
@@ -1850,6 +1852,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "summary": store.get_dry_pnl_summary(),
                     "z2_trades": z2_snap.get("z2_trades", []),
                     "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
+                    "ledger_revision": int(z2_snap.get("ledger_revision") or 0),
                 })
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})

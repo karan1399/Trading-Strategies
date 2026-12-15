@@ -18,6 +18,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from liquidation_terminal.server.inhouse_fx_engine import _MT5_CALL_LOCK  # noqa: E402
 from mt5_order_risk import ACCOUNT_LOGIN, HARD_CAP_USD, size_order, validate_bracket  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -337,7 +338,7 @@ class Z2LiveExecutor:
         self._last_interlock_msg = ""
         self._warned_vetoes: dict[str, int] = {}
         self._closing_tickets: dict[int, int] = {}
-        self._exec_lock = threading.RLock()
+        self._exec_lock = _MT5_CALL_LOCK
         self._last_tick_msc: dict[int, int] = {}
         self._last_sl_monitor: dict[str, Any] = {
             "active": False,
@@ -400,47 +401,47 @@ class Z2LiveExecutor:
             "expected_login": ACCOUNT_LOGIN,
             "reason": "MT5_OFFLINE",
         }
-        try:
-            mt5 = self._ensure_mt5()
-            ai = mt5.account_info()
-            ti = mt5.terminal_info()
-            if ai is None:
-                status["reason"] = "MT5_NOT_LOGGED_IN"
-                return status, 0.0, 0.0, 0.0, 0.0, [], [], []
-            login = int(getattr(ai, "login", 0) or 0)
-            currency = str(getattr(ai, "currency", "") or "")
-            trade_allowed = bool(getattr(ti, "trade_allowed", False)) if ti is not None else False
-            acc_ok = (login == ACCOUNT_LOGIN) and (currency == "USD")
-            reason = (
-                "READY"
-                if (acc_ok and trade_allowed)
-                else ("ALGO_TRADING_OFF" if acc_ok else f"WRONG_ACCOUNT(#{login}!=#{ACCOUNT_LOGIN})")
-            )
-            raw_eq = float(getattr(ai, "equity", 0.0) or 0.0)
-            raw_bal = float(getattr(ai, "balance", 0.0) or 0.0)
-            margin_free = float(getattr(ai, "margin_free", 0.0) or 0.0)
-            margin_lvl = float(getattr(ai, "margin_level", 0.0) or 0.0)
-            eq = round(raw_eq, 2) if math.isfinite(raw_eq) and raw_eq > 0 else 0.0
-            bal = round(raw_bal, 2) if math.isfinite(raw_bal) and raw_bal > 0 else 0.0
-            mf = round(margin_free, 2) if math.isfinite(margin_free) else 0.0
-            status.update({
-                "connected": True,
-                "login": login,
-                "server": str(getattr(ai, "server", "") or ""),
-                "company": str(getattr(ai, "company", "") or ""),
-                "equity": eq if acc_ok else 0.0,
-                "balance": bal if acc_ok else 0.0,
-                "reported_equity": eq,
-                "margin_free": mf if acc_ok else 0.0,
-                "margin_level": round(margin_lvl, 2) if math.isfinite(margin_lvl) else 0.0,
-                "trade_allowed": trade_allowed,
-                "account_match": acc_ok,
-                "reason": reason,
-            })
-            if not acc_ok:
-                return status, 0.0, 0.0, 0.0, 0.0, [], [], []
+        with self._exec_lock:
+            try:
+                mt5 = self._ensure_mt5()
+                ai = mt5.account_info()
+                ti = mt5.terminal_info()
+                if ai is None:
+                    status["reason"] = "MT5_NOT_LOGGED_IN"
+                    return status, 0.0, 0.0, 0.0, 0.0, [], [], []
+                login = int(getattr(ai, "login", 0) or 0)
+                currency = str(getattr(ai, "currency", "") or "")
+                trade_allowed = bool(getattr(ti, "trade_allowed", False)) if ti is not None else False
+                acc_ok = (login == ACCOUNT_LOGIN) and (currency == "USD")
+                reason = (
+                    "READY"
+                    if (acc_ok and trade_allowed)
+                    else ("ALGO_TRADING_OFF" if acc_ok else f"WRONG_ACCOUNT(#{login}!=#{ACCOUNT_LOGIN})")
+                )
+                raw_eq = float(getattr(ai, "equity", 0.0) or 0.0)
+                raw_bal = float(getattr(ai, "balance", 0.0) or 0.0)
+                margin_free = float(getattr(ai, "margin_free", 0.0) or 0.0)
+                margin_lvl = float(getattr(ai, "margin_level", 0.0) or 0.0)
+                eq = round(raw_eq, 2) if math.isfinite(raw_eq) and raw_eq > 0 else 0.0
+                bal = round(raw_bal, 2) if math.isfinite(raw_bal) and raw_bal > 0 else 0.0
+                mf = round(margin_free, 2) if math.isfinite(margin_free) else 0.0
+                status.update({
+                    "connected": True,
+                    "login": login,
+                    "server": str(getattr(ai, "server", "") or ""),
+                    "company": str(getattr(ai, "company", "") or ""),
+                    "equity": eq if acc_ok else 0.0,
+                    "balance": bal if acc_ok else 0.0,
+                    "reported_equity": eq,
+                    "margin_free": mf if acc_ok else 0.0,
+                    "margin_level": round(margin_lvl, 2) if math.isfinite(margin_lvl) else 0.0,
+                    "trade_allowed": trade_allowed,
+                    "account_match": acc_ok,
+                    "reason": reason,
+                })
+                if not acc_ok:
+                    return status, 0.0, 0.0, 0.0, 0.0, [], [], []
 
-            with self._exec_lock:
                 pos_trail = dict(self.store.get_kv("pos_trail", {}) or {})
                 tot_risk = 0.0
                 pos_out: list[dict[str, Any]] = []
@@ -477,6 +478,7 @@ class Z2LiveExecutor:
                     opened_msc = int(getattr(p, "time_msc", 0) or 0) or (int(getattr(p, "time", 0) or 0) * 1000)
                     pos_out.append({
                         "ticket": tk_p,
+                        "identifier": int(getattr(p, "identifier", 0) or 0),
                         "symbol": str(p.symbol),
                         "sym": canon_sym,
                         "side": "short" if int(p.type) == 1 else "long",
@@ -502,38 +504,38 @@ class Z2LiveExecutor:
                         "comment": str(getattr(p, "comment", "") or ""),
                     })
 
-            ord_out: list[dict[str, Any]] = []
-            for o in (mt5.orders_get() or []):
-                sl = float(getattr(o, "sl", 0.0) or 0.0)
-                vol = float(getattr(o, "volume_current", 0.0) or getattr(o, "volume_initial", 0.0) or 0.0)
-                loss = 0.0
-                if sl > 0 and vol > 0:
-                    ot = mt5.ORDER_TYPE_SELL if int(o.type) in (1, 3, 5, 7) else mt5.ORDER_TYPE_BUY
-                    pnl = mt5.order_calc_profit(ot, o.symbol, vol, float(o.price_open), sl)
-                    loss = abs(min(0.0, float(pnl or 0.0)))
-                    tot_risk += loss
-                ord_out.append({
-                    "ticket": int(o.ticket),
-                    "symbol": str(o.symbol),
-                    "side": "short" if int(o.type) in (1, 3, 5, 7) else "long",
-                    "volume": vol,
-                    "entry": float(o.price_open),
-                    "sl": sl,
-                    "tp": float(getattr(o, "tp", 0.0) or 0.0),
-                    "risk_usd": round(loss, 2),
-                    "magic": int(getattr(o, "magic", 0) or 0),
-                    "comment": str(getattr(o, "comment", "") or ""),
-                })
+                ord_out: list[dict[str, Any]] = []
+                for o in (mt5.orders_get() or []):
+                    sl = float(getattr(o, "sl", 0.0) or 0.0)
+                    vol = float(getattr(o, "volume_current", 0.0) or getattr(o, "volume_initial", 0.0) or 0.0)
+                    loss = 0.0
+                    if sl > 0 and vol > 0:
+                        ot = mt5.ORDER_TYPE_SELL if int(o.type) in (1, 3, 5, 7) else mt5.ORDER_TYPE_BUY
+                        pnl = mt5.order_calc_profit(ot, o.symbol, vol, float(o.price_open), sl)
+                        loss = abs(min(0.0, float(pnl or 0.0)))
+                        tot_risk += loss
+                    ord_out.append({
+                        "ticket": int(o.ticket),
+                        "symbol": str(o.symbol),
+                        "side": "short" if int(o.type) in (1, 3, 5, 7) else "long",
+                        "volume": vol,
+                        "entry": float(o.price_open),
+                        "sl": sl,
+                        "tp": float(getattr(o, "tp", 0.0) or 0.0),
+                        "risk_usd": round(loss, 2),
+                        "magic": int(getattr(o, "magic", 0) or 0),
+                        "comment": str(getattr(o, "comment", "") or ""),
+                    })
 
-            deals: list[Any] = []
-            if hasattr(mt5, "history_deals_get"):
-                dt_from = datetime.fromtimestamp(max(0, now_ts - 30 * 86400), tz=timezone.utc)
-                dt_to = datetime.fromtimestamp(now_ts + 3600, tz=timezone.utc)
-                deals = list(mt5.history_deals_get(dt_from, dt_to) or [])
-            return status, eq, round(tot_risk, 2), mf, round(margin_lvl, 2), pos_out, ord_out, deals
-        except Exception as exc:
-            status["reason"] = f"MT5_OFFLINE:{exc}"
-            return status, 0.0, 0.0, 0.0, 0.0, [], [], []
+                deals: list[Any] = []
+                if hasattr(mt5, "history_deals_get"):
+                    dt_from = datetime.fromtimestamp(max(0, now_ts - 30 * 86400), tz=timezone.utc)
+                    dt_to = datetime.fromtimestamp(now_ts + 3600, tz=timezone.utc)
+                    deals = list(mt5.history_deals_get(dt_from, dt_to) or [])
+                return status, eq, round(tot_risk, 2), mf, round(margin_lvl, 2), pos_out, ord_out, deals
+            except Exception as exc:
+                status["reason"] = f"MT5_OFFLINE:{exc}"
+                return status, 0.0, 0.0, 0.0, 0.0, [], [], []
 
     def _log_throttled(self, key: str, sym: str, msg: str, payload: dict[str, Any], now_ts: int, *, event_type: str = "RISK_VETO") -> None:
         if self._warned_vetoes.get(key) == now_ts // 1800:
@@ -687,9 +689,7 @@ class Z2LiveExecutor:
         now_i = int(time.time() if now_ts is None else now_ts)
         with self._exec_lock:
             self._last_sl_monitor["last_check_ts"] = now_i
-            if not self.store.get_execution_enabled():
-                self._last_sl_monitor["active"] = False
-                return []
+            exec_enabled = bool(self.store.get_execution_enabled())
             try:
                 mt5_m = mt5 or self._ensure_mt5()
                 ai = mt5_m.account_info()
@@ -705,8 +705,6 @@ class Z2LiveExecutor:
                 self._last_sl_monitor["last_error"] = str(exc)
                 return []
 
-            self._last_sl_monitor["active"] = True
-            self._last_sl_monitor["last_error"] = None
             pos_trail = dict(self.store.get_kv("pos_trail", {}) or {})
             raw_positions = pos_out if pos_out is not None else [
                 {
@@ -721,6 +719,13 @@ class Z2LiveExecutor:
                 }
                 for p in (mt5_m.positions_get() or [])
             ]
+            # Keep protective Bid-SL exits active for open positions even when new-entry execution is toggled OFF.
+            if not exec_enabled and not raw_positions and not pos_trail:
+                self._last_sl_monitor["active"] = False
+                return []
+
+            self._last_sl_monitor["active"] = True
+            self._last_sl_monitor["last_error"] = None
 
             tracked_cnt = 0
             closed: list[dict[str, Any]] = []
@@ -1028,8 +1033,8 @@ class Z2LiveExecutor:
                 )
                 with self.store._lock:
                     self.store._conn.execute(
-                        "UPDATE trades SET trail_sl=?, trail_phase=?, max_r=?, best_px=? WHERE mode='LIVE' AND ticket=?",
-                        (new_logical_sl, phase, round(max_r, 4), round(new_best, digits), tk),
+                        "UPDATE trades SET trail_sl=?, trail_phase=?, max_r=?, best_px=? WHERE mode='LIVE' AND (ticket=? OR position_id=?)",
+                        (new_logical_sl, phase, round(max_r, 4), round(new_best, digits), tk, tk),
                     )
                     self.store._conn.commit()
                 continue
@@ -1056,6 +1061,7 @@ class Z2LiveExecutor:
             done_rcs = (int(getattr(mt5, "TRADE_RETCODE_DONE", 10009)), int(getattr(mt5, "TRADE_RETCODE_PLACED", 10008)))
             if rc in done_rcs:
                 pos_trail[str(tk)]["server_sl"] = new_sl
+                changed_trail = True
                 edit_obj = {
                     "ticket": tk,
                     "symbol": msym,
@@ -1074,8 +1080,8 @@ class Z2LiveExecutor:
                 )
                 with self.store._lock:
                     self.store._conn.execute(
-                        "UPDATE trades SET trail_sl=?, trail_phase=?, max_r=?, best_px=? WHERE mode='LIVE' AND ticket=?",
-                        (new_logical_sl, phase, round(max_r, 4), round(new_best, digits), tk),
+                        "UPDATE trades SET trail_sl=?, trail_phase=?, max_r=?, best_px=? WHERE mode='LIVE' AND (ticket=? OR position_id=?)",
+                        (new_logical_sl, phase, round(max_r, 4), round(new_best, digits), tk, tk),
                     )
                     self.store._conn.commit()
             else:
@@ -1105,6 +1111,7 @@ class Z2LiveExecutor:
             for p in pos_out
             if int(p.get("magic", 0) or 0) == ENGINE_MAGIC
         }
+        pre_pos_tks = {int(p.get("ticket") or 0) for p in pos_out if p.get("ticket")}
         live_open_count = len(pos_out)
 
         fresh = [
@@ -1122,7 +1129,11 @@ class Z2LiveExecutor:
             -float(s.get("liquidationUsd") or 0.0),
             str(s.get("sym") or ""),
         ))
-        punched_per_bar: dict[int, int] = {}
+        punched_per_bar: dict[int, int] = (
+            dict(self.store.get_punched_cluster_counts_live())
+            if hasattr(self.store, "get_punched_cluster_counts_live")
+            else {}
+        )
         broker_tz_off = _detect_broker_clock_offset_sec(
             mt5, now_ts, sample_syms=tuple(str(p.get("symbol") or "") for p in pos_out[:3]),
         ) if fresh else 0
@@ -1137,6 +1148,7 @@ class Z2LiveExecutor:
             is_buy = side == "long"
             cb = int(sig["confirmBarAt"])
             if punched_per_bar.get(cb, 0) >= 3:
+                actions.append({"sym": sym, "side": side, "status": "CLUSTER_CAP_3_REACHED"})
                 continue
             sig_tag = str(sig.get("setupTag") or "Z2").upper().strip()
             t_key = f"LIVE:{sym}:30M:30M_DUAL_Z2_SQZ:{sig_tag}:{side}:{cb}"
@@ -1226,7 +1238,7 @@ class Z2LiveExecutor:
                         continue
                     proxy_scale = ratio
                     sl_dist = sl_dist * proxy_scale
-                    drift_ref = live_entry
+                    drift_ref = 0.0
                     if hasattr(mt5, "copy_rates_from_pos"):
                         try:
                             m_rates = mt5.copy_rates_from_pos(msym, int(getattr(mt5, "TIMEFRAME_M30", 30)), 0, 8)
@@ -1234,14 +1246,28 @@ class Z2LiveExecutor:
                             m_rates = None
                         if m_rates is not None and len(m_rates) >= 2:
                             target_bar_ts = cb + broker_tz_off
+                            last_r_t = int(m_rates[-1]["time"])
+                            closed_rates = (
+                                list(m_rates)
+                                if last_r_t + 1800 <= now_ts + broker_tz_off
+                                else list(m_rates[:-1])
+                            )
                             m_match = next(
-                                (float(r["close"]) for r in m_rates if int(r["time"]) == target_bar_ts),
+                                (float(r["close"]) for r in closed_rates if int(r["time"]) == target_bar_ts),
                                 None,
                             )
                             if m_match and m_match > 0.0:
                                 drift_ref = m_match
-                            elif int(m_rates[-1]["time"]) > target_bar_ts:
-                                drift_ref = float(m_rates[-2]["close"] or live_entry)
+                    if drift_ref <= 0.0:
+                        self._log_throttled(
+                            f"DRIFT_UNK:{msym}:{cb}",
+                            sym,
+                            f"LIVE_SKIP_PROXY_DRIFT_UNKNOWN {msym} ratio={ratio:.4f}",
+                            {"msym": msym, "ratio": round(ratio, 4)},
+                            now_ts,
+                        )
+                        actions.append({"sym": sym, "side": side, "status": "PROXY_DRIFT_UNKNOWN"})
+                        continue
             if abs(live_entry - drift_ref) > 0.75 * sl_dist:
                 self._log_throttled(f"DRIFT:{msym}:{cb}", sym, f"LIVE_SKIP_DRIFT {msym} live={live_entry} close={drift_ref:.{digits}f}", {"msym": msym}, now_ts)
                 actions.append({"sym": sym, "side": side, "status": "ENTRY_DRIFT_VETO"})
@@ -1318,15 +1344,34 @@ class Z2LiveExecutor:
                         )
                         actions.append({"sym": sym, "side": side, "status": "INSUFFICIENT_FREE_MARGIN"})
                         continue
-                    lots, risk_usd = size_order(
-                        mt5, info, live_entry, logical_sl, is_buy,
-                        target_usd=target_usd, cap_usd=trade_cap_usd, lots=max_lots,
-                        stress=1.0,
-                        hard_cap_usd=self.per_trade_risk_usd,
-                    )
+                    try:
+                        lots, risk_usd = size_order(
+                            mt5, info, live_entry, logical_sl, is_buy,
+                            target_usd=target_usd, cap_usd=trade_cap_usd, lots=max_lots,
+                            stress=1.0,
+                            min_target_usd=min_target_usd,
+                            hard_cap_usd=self.per_trade_risk_usd,
+                        )
+                    except ValueError as exc:
+                        self._log_throttled(
+                            f"MARG:{msym}:{cb}", sym,
+                            f"LIVE_SKIP_MARGIN_MIN_RISK {msym}: {exc}",
+                            {"msym": msym, "margin_free": round(avail_margin, 2), "err": str(exc)},
+                            now_ts,
+                        )
+                        actions.append({"sym": sym, "side": side, "status": "MARGIN_BELOW_MIN_RISK"})
+                        continue
                     req_margin = float(mt5.order_calc_margin(otype, msym, float(lots), float(live_entry)) or 0.0)
             else:
                 req_margin = 0.0
+
+            # Final atomic check right before MT5 order_send under _exec_lock
+            if not self.store.get_execution_enabled():
+                actions.append({"sym": sym, "side": side, "status": "EXECUTION_DISABLED"})
+                break
+            if punched_per_bar.get(cb, 0) >= 3:
+                actions.append({"sym": sym, "side": side, "status": "CLUSTER_CAP_3_REACHED"})
+                continue
 
             # Scale entry slippage tolerance with the live spread: a fixed 35 points is
             # sub-tolerance on high-priced 2-digit symbols (BTCUSD.pi 1pt = $0.01).
@@ -1346,26 +1391,48 @@ class Z2LiveExecutor:
                 "type_filling": _pick_filling_mode(mt5, info),
             })
             rc = int(getattr(res, "retcode", -1) or -1) if res is not None else -1
-            done_rcs = (int(getattr(mt5, "TRADE_RETCODE_DONE", 10009)), int(getattr(mt5, "TRADE_RETCODE_PLACED", 10008)))
-            if rc not in done_rcs:
+            rc_done = int(getattr(mt5, "TRADE_RETCODE_DONE", 10009))
+            rc_placed = int(getattr(mt5, "TRADE_RETCODE_PLACED", 10008))
+            if rc not in (rc_done, rc_placed):
                 self._log_throttled(f"SEND:{msym}:{cb}", sym, f"MT5_SEND_ERR rc={rc} {msym}: {getattr(res, 'comment', '')}", {"rc": rc, "msym": msym}, now_ts)
                 actions.append({"sym": sym, "side": side, "status": f"MT5_SEND_ERR_{rc}"})
                 continue
 
-            tk_id = int(getattr(res, "order", 0) or getattr(res, "deal", 0) or 0)
-            if tk_id <= 0 and hasattr(mt5, "positions_get"):
-                for np in (mt5.positions_get() or []):
-                    # Match symbol + magic + SIDE: the engine may hold opposite-side legs
-                    # on the same MT5 symbol, and attributing the fill to the wrong
-                    # ticket would corrupt that leg's logical-SL tracking.
-                    if (
-                        str(getattr(np, "symbol", "")) == msym
-                        and int(getattr(np, "magic", 0) or 0) == ENGINE_MAGIC
-                        and int(getattr(np, "type", -1)) == int(otype)
-                    ):
-                        tk_id = int(getattr(np, "ticket", 0) or 0)
-                        break
+            ord_tk = int(getattr(res, "order", 0) or 0)
+            deal_tk = int(getattr(res, "deal", 0) or 0)
+            is_placed_pending = (rc == rc_placed)
+            pos_id = 0
+            if not is_placed_pending:
+                if deal_tk > 0 and hasattr(mt5, "history_deals_get"):
+                    try:
+                        dl_dt0 = datetime.fromtimestamp(max(0, now_ts - 600), tz=timezone.utc)
+                        dl_dt1 = datetime.fromtimestamp(now_ts + 86400, tz=timezone.utc)
+                        for hd in (mt5.history_deals_get(dl_dt0, dl_dt1) or []):
+                            h_tk = int(getattr(hd, "ticket", 0) or 0)
+                            if h_tk == deal_tk:
+                                h_pid = int(getattr(hd, "position_id", 0) or 0)
+                                if h_pid > 0:
+                                    pos_id = h_pid
+                                    break
+                    except Exception:
+                        pass
+                if pos_id <= 0 and hasattr(mt5, "positions_get"):
+                    for np in (mt5.positions_get() or []):
+                        np_tk = int(getattr(np, "ticket", 0) or 0)
+                        np_ident = int(getattr(np, "identifier", 0) or 0)
+                        if (ord_tk > 0 and (np_ident == ord_tk or np_tk == ord_tk)) or (
+                            np_tk > 0
+                            and np_tk not in pre_pos_tks
+                            and str(getattr(np, "symbol", "")) == msym
+                            and int(getattr(np, "magic", 0) or 0) == ENGINE_MAGIC
+                            and int(getattr(np, "type", -1)) == int(otype)
+                        ):
+                            pos_id = np_tk
+                            break
+                if pos_id <= 0:
+                    pos_id = ord_tk or deal_tk
 
+            tk_id = pos_id if not is_placed_pending else ord_tk
             fill_px = float(getattr(res, "price", 0.0) or 0.0) or live_entry
             self.store.record_trade_entry(
                 trade_key=t_key,
@@ -1382,18 +1449,21 @@ class Z2LiveExecutor:
                 risk_usd=float(risk_usd),
                 expected_r=tp_r,
                 opened_ts=now_ts,
-                ticket=tk_id,
-                order_type="MARKET",
+                ticket=ord_tk or tk_id,
+                position_id=None if is_placed_pending else pos_id,
+                order_type="LIMIT" if is_placed_pending else "MARKET",
                 trail_rule=f"Z2_RUNNER_{sig_tag}",
                 closed_atr=float(sig.get("atr") or (sl_dist / 2.25 / proxy_scale)) * proxy_scale,
                 opened_bar_cts=int(sig.get("confirmedAt") or (cb + 1800)),
+                confirm_bar_at=cb,
                 notes=f"z={sig.get('zScore')} liq=${float(sig.get('liquidationUsd') or 0):.0f}",
             )
-            if tk_id > 0:
+            if (not is_placed_pending) and pos_id > 0:
+                pre_pos_tks.add(pos_id)
                 entry_tick_msc = int(getattr(tick, "time_msc", 0) or 0) or (int(getattr(tick, "time", 0) or 0) * 1000)
                 if entry_tick_msc > 0:
-                    self._last_tick_msc[tk_id] = entry_tick_msc
-                pos_trail[str(tk_id)] = {
+                    self._last_tick_msc[pos_id] = entry_tick_msc
+                pos_trail[str(pos_id)] = {
                     "orig_sl": logical_sl,
                     "orig_logical_sl": logical_sl,
                     "logical_sl": logical_sl,
@@ -1419,14 +1489,15 @@ class Z2LiveExecutor:
             open_engine_legs.add((msym, side))
             live_open_count += 1
             punched_per_bar[cb] = punched_per_bar.get(cb, 0) + 1
+            act_status = "PENDING_PLACED" if is_placed_pending else "PLACED"
             self.store.append_log(
                 "TRADE", "LIVE", "ENTRY",
-                f"LIVE {sym} ({msym}) {side.upper()} {lots} lots @ {fill_px:.6g} bidSL={logical_sl:.6g} mt5SL={live_sl:.6g} TP={live_tp:.6g} risk=${risk_usd:.2f} tk={tk_id}",
+                f"LIVE {sym} ({msym}) {side.upper()} {lots} lots @ {fill_px:.6g} bidSL={logical_sl:.6g} mt5SL={live_sl:.6g} TP={live_tp:.6g} risk=${risk_usd:.2f} ord={ord_tk} pos={pos_id} st={act_status}",
                 sym=sym, tf="30M", setup_type="30M_DUAL_Z2_SQZ",
-                payload={"ticket": tk_id, "lots": float(lots), "entry": fill_px, "logical_sl": logical_sl, "sl": float(live_sl), "tp": live_tp, "risk_usd": float(risk_usd)},
+                payload={"ticket": tk_id, "order_ticket": ord_tk, "position_id": pos_id, "lots": float(lots), "entry": fill_px, "logical_sl": logical_sl, "sl": float(live_sl), "tp": live_tp, "risk_usd": float(risk_usd)},
                 ts=now_ts,
             )
-            actions.append({"sym": sym, "msym": msym, "side": side, "lots": float(lots), "ticket": tk_id, "logical_sl": logical_sl, "sl": float(live_sl), "risk_usd": float(risk_usd), "status": "PLACED"})
+            actions.append({"sym": sym, "msym": msym, "side": side, "lots": float(lots), "ticket": tk_id, "order_ticket": ord_tk, "position_id": pos_id, "logical_sl": logical_sl, "sl": float(live_sl), "risk_usd": float(risk_usd), "status": act_status})
 
         if trail_dirty:
             self.store.set_kv("pos_trail", pos_trail)
@@ -1463,13 +1534,14 @@ class Z2LiveExecutor:
                     now_ts=now_ts,
                 )
 
-            if exec_enabled and (not (acc_match and trade_allowed)):
+            has_open_tracked = bool(pos_out or self.store.get_kv("pos_trail", {}))
+            if (exec_enabled or has_open_tracked) and (not (acc_match and trade_allowed)):
                 self._last_sl_monitor["active"] = False
                 msg_lk = f"LIVE SAFE HALT: {mt5_status.get('reason')}"
                 if msg_lk != self._last_interlock_msg:
                     self._last_interlock_msg = msg_lk
                     self.store.append_log("WARN", "LIVE", "INTERLOCK", msg_lk, payload=mt5_status, ts=now_ts)
-            elif exec_enabled and acc_match and trade_allowed:
+            elif acc_match and trade_allowed and (exec_enabled or has_open_tracked):
                 self._last_interlock_msg = ""
                 mt5 = self._ensure_mt5()
                 if self._adopt_server_sls_to_logical(mt5, pos_out, now_ts):
@@ -1485,10 +1557,11 @@ class Z2LiveExecutor:
                         now_ts=now_ts,
                     )
                 trail_edits = self._manage_trailing_stops(mt5, closed_bars_by_sym, pos_out, now_ts)
-                if trail_edits or signals:
-                    _, _, book_risk, margin_free, _, pos_out, ord_out, deals = self.probe_and_snapshot_book(now_ts)
-                actions, book_risk = self._execute_fresh_signals(mt5, signals, pos_out, book_risk, margin_free, now_ts)
-                if actions:
+                if exec_enabled:
+                    if trail_edits or signals:
+                        _, _, book_risk, margin_free, _, pos_out, ord_out, deals = self.probe_and_snapshot_book(now_ts)
+                    actions, book_risk = self._execute_fresh_signals(mt5, signals, pos_out, book_risk, margin_free, now_ts)
+                if actions or trail_edits:
                     _, raw_eq, book_risk, margin_free, _, pos_out, ord_out, deals = self.probe_and_snapshot_book(now_ts)
                     self.store.update_open_marks(
                         mt5_positions=pos_out,

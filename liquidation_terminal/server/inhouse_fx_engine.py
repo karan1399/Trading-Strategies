@@ -34,7 +34,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -43,7 +43,7 @@ from liquidation_terminal.server.feed_health import summarize_feed_health
 
 _FX_LOCK = threading.Lock()
 _FX_CACHE: Dict[str, Tuple[float, Any]] = {}
-_MT5_CALL_LOCK = threading.Lock()
+_MT5_CALL_LOCK = threading.RLock()
 
 # Canonical FX Universe Spec
 FX_UNIVERSE: Dict[str, Dict[str, Any]] = {
@@ -272,6 +272,21 @@ FX_UNIVERSE: Dict[str, Dict[str, Any]] = {
         "pip": 0.0001,
         "decimals": 5,
     },
+    "USDCNH": {
+        "label": "US Dollar / Offshore Chinese Yuan",
+        "base": "USD",
+        "quote": "CNH",
+        "bis": ("US", "CN"),
+        "cme_fut": None,
+        "cme_inv": False,
+        "cftc_code": None,
+        "cftc_name": "OTC CNH (No CFTC)",
+        "hl_coin": None,
+        "hl_inv": False,
+        "kraken_pair": None,
+        "pip": 0.0001,
+        "decimals": 4,
+    },
 }
 
 FX_ALIASES: Dict[str, str] = {
@@ -454,6 +469,44 @@ def _resolve_mt5_pair_name(mt5: Any, pair: str) -> Optional[str]:
     return None
 
 
+def _last_sunday_0100_utc_ts(year: int, month: int) -> int:
+    """Return UNIX UTC epoch of last Sunday 01:00 UTC in `month` (EU DST boundary)."""
+    if month == 12:
+        nxt = datetime(year + 1, 1, 1, 1, 0, tzinfo=timezone.utc)
+    else:
+        nxt = datetime(year, month + 1, 1, 1, 0, tzinfo=timezone.utc)
+    last_day = nxt - timedelta(days=1)
+    # Python weekday(): Monday=0 .. Sunday=6
+    delta_sun = (last_day.weekday() + 1) % 7
+    sun = last_day - timedelta(days=delta_sun)
+    return int(sun.timestamp())
+
+
+def _eu_dst_offset_utc(utc_ts: int) -> int:
+    """Return EET (+7200) or EEST (+10800) offset for a UTC epoch timestamp."""
+    dt = datetime.fromtimestamp(int(utc_ts), tz=timezone.utc)
+    dst_start = _last_sunday_0100_utc_ts(dt.year, 3)
+    dst_end = _last_sunday_0100_utc_ts(dt.year, 10)
+    return 10800 if (dst_start <= utc_ts < dst_end) else 7200
+
+
+def _broker_bar_offset_sec(raw_ts: int, cur_offset_s: int, use_eu_dst: bool = False) -> int:
+    """Resolve DST-aware broker server offset (EET/EEST +2h/+3h) for a historical bar."""
+    if not use_eu_dst or cur_offset_s not in (7200, 10800):
+        return int(cur_offset_s)
+    # Disambiguate fall-back hour by checking standard vs summer offsets in chronological order
+    cand_summer = int(raw_ts) - 10800
+    if _eu_dst_offset_utc(cand_summer) == 10800:
+        return 10800
+    return 7200
+
+
+def _should_use_eu_dst(cur_offset_s: int, ref_raw_ts: int) -> bool:
+    if cur_offset_s not in (7200, 10800) or ref_raw_ts <= 0:
+        return False
+    return _eu_dst_offset_utc(int(ref_raw_ts) - int(cur_offset_s)) == int(cur_offset_s)
+
+
 def _mt5_tf_const(mt5: Any, tf_k: str) -> Tuple[int, int]:
     """Return (mt5_tf_enum, bar_minutes) mapping natively or resampling from M15/H1 if needed."""
     m = {
@@ -594,44 +647,87 @@ def fetch_mt5_fx_bars(pair: str, tf_k: str, bars_needed: int) -> Tuple[List[Dict
                 return [], snap
             offset_s = _detect_mt5_server_offset_sec(mt5, int(snap.get("rawTickTime") or snap.get("tickTime") or 0))
             tf_const, _bm = _mt5_tf_const(mt5, tf_k)
-            cnt = max(48, min(3600, int(bars_needed) + 12))
-            rates = mt5.copy_rates_from_pos(msym, tf_const, 0, cnt)
-            if rates is None or len(rates) == 0:
-                return [], snap
-            out: List[Dict[str, float]] = []
-            # Contract size USD approximation per tick-volume unit
+            bar_sec = _bm * 60
             csz = float(snap.get("contractSize") or 100000.0)
             is_usd_base = pair.startswith("USD")
-            for r in rates:
-                o = float(r["open"])
-                h = float(r["high"])
-                l = float(r["low"])
-                c = float(r["close"])
-                tv = float(r["tick_volume"]) if float(r["tick_volume"]) > 0 else 1.0
-                rv = float(r["real_volume"]) if float(r["real_volume"]) > 0 else 0.0
-                mid = (o + h + l + c) / 4.0
-                if mid <= 0:
-                    continue
-                rng = max(h - l, 1e-12)
-                # Honest close-location-value taker-buy fraction (0.15..0.85) from actual OHLCV range + body
-                clv = ((c - l) - (h - c)) / rng
-                body = (c - o) / rng
-                tb_frac = min(0.88, max(0.12, 0.5 + 0.25 * clv + 0.15 * body))
-                unit_usd = (csz * 0.001) if is_usd_base else (csz * 0.001 * mid)
-                vol_base = rv if rv > 0 else tv
-                qvol = tv * max(unit_usd, 1.0)
-                out.append({
-                    "ts": int(r["time"]) - offset_s,
-                    "o": o,
-                    "h": h,
-                    "l": l,
-                    "c": c,
-                    "vol_base": round(vol_base, 2),
-                    "qvol": round(qvol, 2),
-                    "taker_buy_qvol": round(qvol * tb_frac, 2),
-                    "tick_vol": tv,
-                    "sp_pts": float(r["spread"]),
-                })
+
+            def _parse_fx_rates(rates_in: Any, snap_sec: int | None = None) -> List[Dict[str, float]]:
+                ref_raw = int(rates_in[-1]["time"]) if rates_in is not None and len(rates_in) > 0 else 0
+                use_dst = _should_use_eu_dst(offset_s, ref_raw)
+                parsed: List[Dict[str, float]] = []
+                for r in rates_in:
+                    o = float(r["open"])
+                    h = float(r["high"])
+                    l = float(r["low"])
+                    c = float(r["close"])
+                    tv = float(r["tick_volume"]) if float(r["tick_volume"]) > 0 else 1.0
+                    rv = float(r["real_volume"]) if float(r["real_volume"]) > 0 else 0.0
+                    mid = (o + h + l + c) / 4.0
+                    if mid <= 0:
+                        continue
+                    rng = max(h - l, 1e-12)
+                    # Honest close-location-value taker-buy fraction (0.15..0.85) from actual OHLCV range + body
+                    clv = ((c - l) - (h - c)) / rng
+                    body = (c - o) / rng
+                    tb_frac = min(0.88, max(0.12, 0.5 + 0.25 * clv + 0.15 * body))
+                    unit_usd = (csz * 0.001) if is_usd_base else (csz * 0.001 * mid)
+                    vol_base = rv if rv > 0 else tv
+                    qvol = tv * max(unit_usd, 1.0)
+                    raw_bar_t = int(r["time"])
+                    bar_off = _broker_bar_offset_sec(raw_bar_t, offset_s, use_eu_dst=use_dst)
+                    ts_u = raw_bar_t - bar_off
+                    if snap_sec is not None and snap_sec > 0:
+                        ts_u -= ts_u % snap_sec
+                    parsed.append({
+                        "ts": ts_u,
+                        "o": o,
+                        "h": h,
+                        "l": l,
+                        "c": c,
+                        "vol_base": round(vol_base, 2),
+                        "qvol": round(qvol, 2),
+                        "taker_buy_qvol": round(qvol * tb_frac, 2),
+                        "tick_vol": tv,
+                        "sp_pts": float(r["spread"]),
+                    })
+                return parsed
+
+            out: List[Dict[str, float]] = []
+            if bar_sec > 3600:
+                h1_const, _ = _mt5_tf_const(mt5, "1h")
+                h1_cnt = max(96, min(4000, (int(bars_needed) + 8) * max(1, bar_sec // 3600)))
+                h1_rates = mt5.copy_rates_from_pos(msym, h1_const, 0, h1_cnt)
+                if h1_rates is not None and len(h1_rates) >= 2:
+                    h1_rows = _parse_fx_rates(h1_rates, snap_sec=3600)
+                    if h1_rows:
+                        buckets: Dict[int, Dict[str, float]] = {}
+                        for row in sorted(h1_rows, key=lambda x: int(x["ts"])):
+                            bts = int(row["ts"]) - (int(row["ts"]) % bar_sec)
+                            cur_b = buckets.get(bts)
+                            if cur_b is None:
+                                buckets[bts] = dict(row, ts=bts)
+                            else:
+                                cur_b["h"] = max(cur_b["h"], float(row["h"]))
+                                cur_b["l"] = min(cur_b["l"], float(row["l"]))
+                                cur_b["c"] = float(row["c"])
+                                cur_b["vol_base"] = round(float(cur_b["vol_base"]) + float(row["vol_base"]), 2)
+                                cur_b["qvol"] = round(float(cur_b["qvol"]) + float(row["qvol"]), 2)
+                                cur_b["taker_buy_qvol"] = round(float(cur_b["taker_buy_qvol"]) + float(row["taker_buy_qvol"]), 2)
+                                cur_b["tick_vol"] = float(cur_b["tick_vol"]) + float(row["tick_vol"])
+                        out = [buckets[k] for k in sorted(buckets.keys())]
+                        # Drop leading oldest partial bucket when truncated at the MT5 fetch window boundary.
+                        if len(out) >= 2 and (h1_rows[0]["ts"] % bar_sec) != 0 and len(h1_rows) >= min(3900, h1_cnt - 4):
+                            out = out[1:]
+                        if len(out) > bars_needed:
+                            out = out[-bars_needed:]
+            if not out:
+                cnt = max(48, min(3600, int(bars_needed) + 12))
+                rates = mt5.copy_rates_from_pos(msym, tf_const, 0, cnt)
+                if rates is None or len(rates) == 0:
+                    return [], snap
+                out = _parse_fx_rates(rates, snap_sec=bar_sec if bar_sec <= 3600 else None)
+                if len(out) > bars_needed:
+                    out = out[-bars_needed:]
             # Compute empirical 24h change pct cleanly
             if len(out) >= 2:
                 bar_sec = _bm * 60
@@ -1248,8 +1344,8 @@ def load_fx_klines_and_context(
     if not candles:
         # Honest fallback to Yahoo Finance real market quotes if MT5 terminal is offline
         yh_iv = tf_k if tf_k in ("5m", "15m", "30m", "1h", "1d") else "1h"
-        yh_rng = "60d" if bar_min >= 60 else "30d"
-        raw_yh = fetch_yahoo_series(f"{pair}=X", interval=yh_iv, rng=yh_rng)[-n_bars:]
+        yh_rng = "180d" if bar_min >= 240 else ("60d" if bar_min >= 60 else "30d")
+        raw_yh = fetch_yahoo_series(f"{pair}=X", interval=yh_iv, rng=yh_rng)
         candles = []
         for r in raw_yh:
             rng_px = max(r["h"] - r["l"], 1e-12)
@@ -1260,6 +1356,10 @@ def load_fx_klines_and_context(
                 "vol_base": r["vol"] or 1.0, "qvol": (r["vol"] or 100.0) * 1000.0,
                 "taker_buy_qvol": (r["vol"] or 100.0) * 1000.0 * tb_frac,
             })
+        if yh_iv == "1h" and bar_min > 60 and candles:
+            from liquidation_terminal.server.inhouse_liq_engine import _resample_kline_rows
+            candles = _resample_kline_rows(candles, bar_min * 60)
+        candles = candles[-n_bars:]
         k_src = "yahoo-fx-fallback"
 
     used_pq = False

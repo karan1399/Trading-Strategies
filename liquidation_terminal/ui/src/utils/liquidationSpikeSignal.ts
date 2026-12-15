@@ -717,8 +717,10 @@ export function scanLiquidationSpikeSignals(
       delete lastSqzBar.short;
       delete lastSqzBar.long;
       const gapSec = bar.time - lastClosedAt;
-      if (gapSec < 0 || gapSec > 72 * 3600) {
+      if (gapSec < 0) {
         openTradeIndices = [];
+      }
+      if (gapSec < 0 || gapSec > 72 * 3600) {
         vwDay = -1;
         vwSpv = 0;
         vwSv = 0;
@@ -1242,5 +1244,274 @@ export function scanLiquidationSpikeSignals(
     latestPrice,
     latestFrBps,
     ...(narrRaw ? { narrative: narrRaw, narrativeOnly: true } : {}),
+  };
+}
+
+/**
+ * Snap a signal/trade timestamp to the exact candle time if present, otherwise to
+ * the nearest prior candle timestamp (never forward onto a later bar).
+ */
+export function snapPriorCandleTime(
+  candles: readonly { time: number }[],
+  targetTs: number,
+  tsToIdx?: ReadonlyMap<number, number>,
+): number | null {
+  if (!Number.isFinite(targetTs) || !candles.length) return null;
+  if (tsToIdx ? tsToIdx.has(targetTs) : candles.some((c) => c.time === targetTs)) {
+    return targetTs;
+  }
+  for (let k = candles.length - 1; k >= 0; k--) {
+    const t = candles[k]?.time;
+    if (Number.isFinite(t) && t <= targetTs) return t;
+  }
+  return null;
+}
+
+/**
+ * Pure backend-authoritative reconciliation for Z2 + SQZ signals.
+ * - Rejects out-of-order snapshots whose `ledgerRevision` precedes `lastRevision`.
+ * - Replaces the local list cleanly even on empty (`[]`) or archived-removal DB snapshots.
+ */
+export function applyAuthoritativeZ2Snapshot(
+  curSignals: readonly any[],
+  z2Trades: readonly any[],
+  opts: {
+    ledgerRevision?: number;
+    lastRevision?: number;
+    narrCfg?: any;
+    regMap?: Record<string, { ema233?: number }>;
+    isEligibleSym: (sym: string) => boolean;
+  },
+): { accepted: boolean; nextRevision: number; dirty: boolean; nextSignals: any[] } {
+  const prevRev = typeof opts.lastRevision === "number" && Number.isFinite(opts.lastRevision) ? opts.lastRevision : 0;
+  const incRev = typeof opts.ledgerRevision === "number" && Number.isFinite(opts.ledgerRevision) ? opts.ledgerRevision : null;
+  if (incRev !== null && incRev < prevRev) {
+    return { accepted: false, nextRevision: prevRev, dirty: false, nextSignals: [...curSignals] };
+  }
+  const nextRevision = incRev !== null ? Math.max(prevRev, incRev) : prevRev;
+
+  const narrCfg = opts.narrCfg;
+  const narrOnly = Boolean(narrCfg?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY");
+  const narrAllowSqz = narrOnly ? Boolean(narrCfg?.allow_sqz) : true;
+  const pairOk = (symStr: string, sideStr: string, tagStr: string) => {
+    if (narrOnly) {
+      const cleanS = symStr.toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
+      const entry = narrCfg?.assets?.[cleanS];
+      if (entry?.enabled === false) return false;
+      const nav = String(entry?.narrative || "MIXED").toUpperCase();
+      if (nav !== "SHORT" && nav !== "LONG") return false;
+      if (!narrAllowSqz && tagStr === "SQZ") return false;
+      return sideStr === nav.toLowerCase();
+    }
+    return !Z2_ALLOWLIST_ENABLED || isZ2AllowlistedPair(symStr, sideStr);
+  };
+
+  const byKey = new Map<string, any>();
+  for (const z of z2Trades) {
+    const s = String(z?.sym || "").toUpperCase();
+    const sd = String(z?.side || "").toLowerCase();
+    const cb = Number(z?.confirm_bar_at || 0);
+    const st = String(z?.status || "");
+    const rawTag = String(z?.setup_tag || z?.trail_rule || "Z2").toUpperCase();
+    const tag = rawTag === "SQZ" ? "SQZ" : "Z2";
+    const ePx = Number(z?.entry_price || 0);
+    const sPx = Number(z?.orig_sl_price || z?.sl_price || 0);
+    const tPx = Number(z?.tp_price || 0);
+    const rDist = Math.abs(ePx - sPx);
+    const expR = Number(z?.expected_r ?? (rDist > 0 && tPx > 0 ? Math.abs(tPx - ePx) / rDist : 0));
+    if (tag === "Z2" && Math.abs(expR - 2.5) < 0.05) continue;
+    if (s && opts.isEligibleSym(s) && (sd === "short" || sd === "long") && pairOk(s, sd, tag) && cb > 0 && st !== "DRY_ARCHIVED") {
+      byKey.set(`${s}:${tag}:${sd}:${cb}`, z);
+    }
+  }
+
+  const regMap = opts.regMap || {};
+  let dirty = false;
+  const seenKeys = new Set<string>();
+  const next: any[] = [];
+
+  for (const sig of curSignals) {
+    const sigTag = sig?.setupTag === "SQZ" ? "SQZ" : "Z2";
+    if (!opts.isEligibleSym(sig?.sym) || (sig?.side !== "short" && sig?.side !== "long") || !pairOk(sig.sym, sig.side, sigTag)) {
+      dirty = true;
+      continue;
+    }
+    const sigRiskD = Math.abs(Number(sig.confirmClose || 0) - Number(sig.sl || 0));
+    const sigExpR = Number(sig.tpRMult ?? (sigRiskD > 0 ? Math.abs(Number(sig.tp2r || 0) - Number(sig.confirmClose || 0)) / sigRiskD : 0));
+    if (sigTag === "Z2" && Math.abs(sigExpR - 2.5) < 0.05) {
+      dirty = true;
+      continue;
+    }
+    const k = `${sig.sym}:${sigTag}:${sig.side}:${sig.confirmBarAt}`;
+    if (seenKeys.has(k)) {
+      dirty = true;
+      continue;
+    }
+    const m = byKey.get(k);
+    if (!m) {
+      // Backend snapshot is authoritative: unmatched local rows (including clear_dry_trades or DRY_ARCHIVED) must be removed.
+      dirty = true;
+      continue;
+    }
+    seenKeys.add(k);
+
+    const dbSt = String(m.status || "");
+    const dbReason = String(m.exit_reason || "");
+    const dbMaxR = Number(m.max_r ?? 0);
+    const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
+    const wantStatus = resolveDbTradeOutcomeStatus(dbSt === "DRY_CLOSED", dbReason, m.realized_r, dbSudo, sig.tradeStatus);
+    const nextFrBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : sig.frBps;
+    const nextRiskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : sig.riskUsd;
+    const nextCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : sig.estCostUsd;
+    const nextRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : sig.clusterRank;
+    const nextClusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : sig.clusterSize;
+    const nextCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof nextRank === "number" && nextRank > 3);
+    const nextE89 = Number(sig.ema233 || 0) > 0 ? Number(sig.ema233) : Number(regMap[sig.sym]?.ema233 || 0);
+    const mSl = Number(m.orig_sl_price || m.sl_price || sig.sl || 0);
+    const mTp = Number(m.tp_price || sig.tp2r || 0);
+    const mAtr = Number(m.closed_atr || sig.atr || 0);
+    const mDist = Math.abs(Number(m.entry_price || sig.confirmClose || 0) - mSl);
+    const nextSlAtrMult = mAtr > 0 && mDist > 0 ? Number((mDist / mAtr).toFixed(2)) : sig.slAtrMult;
+    const nextTpRMult = typeof m.expected_r === "number" && Number.isFinite(m.expected_r) && m.expected_r > 0
+      ? Number(m.expected_r)
+      : (mDist > 0 && mTp > 0 ? Number((Math.abs(mTp - Number(m.entry_price || sig.confirmClose || 0)) / mDist).toFixed(2)) : sig.tpRMult);
+    if (
+      wantStatus !== sig.tradeStatus ||
+      dbSudo !== Boolean(sig.sudoTpHit) ||
+      dbMaxR > Number(sig.maxR ?? 0) + 0.01 ||
+      nextRiskUsd !== sig.riskUsd ||
+      nextCapped !== Boolean(sig.clusterCapped) ||
+      nextFrBps !== sig.frBps ||
+      nextE89 !== Number(sig.ema233 || 0) ||
+      Math.abs(mSl - Number(sig.sl || 0)) > 1e-8 ||
+      Math.abs(mTp - Number(sig.tp2r || 0)) > 1e-8 ||
+      nextSlAtrMult !== sig.slAtrMult ||
+      nextTpRMult !== sig.tpRMult
+    ) {
+      dirty = true;
+      next.push({
+        ...sig,
+        sl: mSl || sig.sl,
+        tp2r: mTp || sig.tp2r,
+        atr: mAtr || sig.atr,
+        slAtrMult: nextSlAtrMult,
+        tpRMult: nextTpRMult,
+        tradeStatus: wantStatus,
+        ema89: nextE89,
+        ema233: nextE89,
+        sudoTpHit: dbSudo || sig.sudoTpHit,
+        sudoTpAt: Number(m.sudo_tp_ts || sig.sudoTpAt || 0) || undefined,
+        maxR: Math.max(Number(sig.maxR ?? 0), dbMaxR),
+        maeR: Math.min(Number(sig.maeR ?? 0), Number(m.mae_r ?? 0)),
+        exitAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || sig.exitAt) : sig.exitAt,
+        exitPrice: dbSt === "DRY_CLOSED" ? (Number(m.exit_price || 0) || sig.exitPrice) : sig.exitPrice,
+        realizedR: dbSt === "DRY_CLOSED" ? (Number(m.realized_r ?? (wantStatus === "TP" ? TP_R_MULTIPLE : -1))) : sig.realizedR,
+        frBps: nextFrBps,
+        riskUsd: nextRiskUsd,
+        estCostUsd: nextCostUsd,
+        clusterRank: nextRank,
+        clusterSize: nextClusterSize,
+        clusterCapped: nextCapped,
+      });
+    } else {
+      next.push(sig);
+    }
+  }
+
+  if (next.length !== curSignals.length) dirty = true;
+
+  for (const [k, m] of byKey) {
+    if (seenKeys.has(k)) continue;
+    const sym = String(m.sym || "").toUpperCase();
+    const sd = String(m.side || "").toLowerCase();
+    if (!opts.isEligibleSym(sym) || (sd !== "short" && sd !== "long")) continue;
+    if (Z2_ALLOWLIST_ENABLED && !isZ2AllowlistedPair(sym, sd)) continue;
+    const side = sd as "short" | "long";
+    const cb = Number(m.confirm_bar_at || 0);
+    const entry = Number(m.entry_price || 0);
+    const sl = Number(m.orig_sl_price || m.sl_price || 0);
+    const tp = Number(m.tp_price || 0);
+    const riskDist = Math.abs(entry - sl);
+    if (!sym || !(entry > 0) || !(sl > 0) || !(tp > 0) || !(riskDist > 0)) continue;
+    const spikeAt = Number(m.spike_at || cb);
+    const confirmedAt = Number(m.opened_ts || cb + 1800);
+    const dbSt = String(m.status || "DRY_OPEN");
+    const dbReason = String(m.exit_reason || "");
+    const dbSudo = Boolean(m.sudo_tp_hit) || dbReason === "SUDO_TP_HIT" || dbReason === "FULL_TP_HIT";
+    const tStatus = resolveDbTradeOutcomeStatus(dbSt === "DRY_CLOSED", dbReason, m.realized_r, dbSudo, "RUNNING");
+    const sudoPx = Number((entry + (side === "long" ? 1 : -1) * Number(m.sudo_tp_r || 1.25) * riskDist).toFixed(8));
+    const zScoreVal = Number(m.z_score || 0);
+    const tierVal: "A" | "B" | "C" = zScoreVal >= 3 ? "A" : "B";
+    const clusterRank = typeof m.cluster_rank === "number" && Number.isFinite(m.cluster_rank) ? m.cluster_rank : undefined;
+    const clusterSize = typeof m.cluster_size === "number" && Number.isFinite(m.cluster_size) ? m.cluster_size : undefined;
+    const riskUsd = typeof m.risk_usd === "number" && Number.isFinite(m.risk_usd) ? m.risk_usd : undefined;
+    const estCostUsd = typeof m.est_cost_usd === "number" && Number.isFinite(m.est_cost_usd) ? m.est_cost_usd : undefined;
+    const frBps = typeof m.fr_bps === "number" && Number.isFinite(m.fr_bps) ? m.fr_bps : undefined;
+    const clusterCapped = dbSt === "DRY_CAPPED" || Boolean(m.cluster_capped) || (typeof clusterRank === "number" && clusterRank > 3);
+    const rawTag = String(m.setup_tag || m.trail_rule || "Z2").toUpperCase();
+    const setupTag: "Z2" | "SQZ" = rawTag === "SQZ" ? "SQZ" : "Z2";
+    const closedAtr = Number(m.closed_atr || 0);
+    const slAtrMult = closedAtr > 0 ? Number((riskDist / closedAtr).toFixed(2)) : (setupTag === "SQZ" ? SQZ_SL_ATR_MULT : SL_ATR_MULT);
+    dirty = true;
+    next.push({
+      id: setupTag === "SQZ" ? `${sym}:SQZ:${side}:${spikeAt}` : `${sym}:${side}:${spikeAt}`,
+      sym,
+      side,
+      liqSide: side,
+      setupTag,
+      slAtrMult,
+      tpRMult: Number(m.expected_r || TP_R_MULTIPLE),
+      spikeAt,
+      spikeHigh: entry,
+      spikeLow: entry,
+      latestZ2At: spikeAt,
+      latestZ2High: entry,
+      latestZ2Low: entry,
+      atr: Number(m.closed_atr || 0),
+      estSl: sl,
+      estTp2r: tp,
+      thresholdUsd: Number(m.liq_usd || 0),
+      liquidationUsd: Number(m.liq_usd || 0),
+      source: "synth_mv",
+      zScore: zScoreVal,
+      frBps,
+      clusterRank,
+      clusterSize,
+      clusterCapped,
+      riskUsd,
+      estCostUsd,
+      confirmBarAt: cb,
+      confirmedAt,
+      confirmClose: entry,
+      sl,
+      tp2r: tp,
+      riskUsdDist: riskDist,
+      trendCloseAt: cb,
+      trendClose: entry,
+      ema89: Number(regMap[sym]?.ema233 || 0),
+      ema233: Number(regMap[sym]?.ema233 || 0),
+      tradeStatus: tStatus,
+      sudoTpHit: dbSudo,
+      sudoTpPrice: sudoPx,
+      sudoTpAt: Number(m.sudo_tp_ts || 0) || undefined,
+      maxR: Number(m.max_r ?? 0),
+      maeR: Number(m.mae_r ?? 0),
+      exitBarAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || undefined) : undefined,
+      exitAt: dbSt === "DRY_CLOSED" ? (Number(m.closed_ts || 0) || undefined) : undefined,
+      exitPrice: dbSt === "DRY_CLOSED" ? (Number(m.exit_price || 0) || undefined) : undefined,
+      realizedR: dbSt === "DRY_CLOSED" ? (Number(m.realized_r ?? (tStatus === "TP" ? TP_R_MULTIPLE : -1))) : undefined,
+      confluenceCount: 0,
+      confluence: [],
+      conviction: Math.min(3, Math.max(1, Math.round(zScoreVal))),
+      tier: tierVal,
+    });
+  }
+
+  next.sort((a, b) => Number(b.confirmedAt || 0) - Number(a.confirmedAt || 0));
+  return {
+    accepted: true,
+    nextRevision,
+    dirty,
+    nextSignals: next.slice(0, 2000),
   };
 }

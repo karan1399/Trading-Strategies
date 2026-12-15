@@ -458,14 +458,14 @@ _NON_BINANCE_PERP_BASES = {
     "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
     "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
-    "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
-    "SNDK", "CRCL", "CRWV", "NBIS", "SPCX", "ANT",
+            "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
+    "SNDK", "CRCL", "CRWV", "NBIS", "SPCX", "ANT", "USDCNH",
 }
 
 _INDEX_CFD_ONLY_BASES = {
     "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US2000", "JP225", "HK50", "UK100", "AU200",
     "FR40", "GER40", "STOXX50", "SWISS20", "NETH25", "CHINA50", "UKO", "UKBRENT", "GAUUSD", "USWTI",
-    "SPCX", "OPENAI", "ANT", "JPM", "GS", "XOM",
+    "SPCX", "OPENAI", "ANT", "JPM", "GS", "XOM", "USDCNH",
 }
 _NO_OI_SYMS_LOCK = threading.Lock()
 _NO_OI_SYMS_UNTIL: Dict[str, float] = {}
@@ -698,8 +698,10 @@ def _fetch_mt5_non_binance_klines(
         import MetaTrader5 as mt5  # type: ignore
         from liquidation_terminal.server.inhouse_fx_engine import (
             _MT5_CALL_LOCK,
+            _broker_bar_offset_sec,
             _detect_mt5_server_offset_sec,
             _mt5_tf_const,
+            _should_use_eu_dst,
         )
     except Exception:
         return []
@@ -720,6 +722,8 @@ def _fetch_mt5_non_binance_klines(
             # than 00:00/04:00 UTC. Flooring H4 timestamps backward creates 2h premature
             # bar closes (lookahead). Resample exact hourly MT5 bars into true UTC buckets.
             def _rows_from_rates(rates_in: Any, snap_sec: int | None) -> List[Dict[str, float]]:
+                ref_raw = int(rates_in[-1]["time"]) if rates_in is not None and len(rates_in) > 0 else 0
+                use_dst = _should_use_eu_dst(offset_s, ref_raw)
                 parsed_rows: List[Dict[str, float]] = []
                 for r in rates_in:
                     o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
@@ -729,7 +733,9 @@ def _fetch_mt5_non_binance_klines(
                     qv = vb * c
                     rng = max(h - l, 1e-12)
                     tb_share = min(0.85, max(0.15, 0.5 + 0.35 * ((c - o) / rng)))
-                    ts_u = int(r["time"]) - offset_s
+                    raw_bar_t = int(r["time"])
+                    bar_off = _broker_bar_offset_sec(raw_bar_t, offset_s, use_eu_dst=use_dst)
+                    ts_u = raw_bar_t - bar_off
                     if snap_sec is not None and snap_sec > 0:
                         ts_u -= ts_u % snap_sec
                     parsed_rows.append({
@@ -751,6 +757,8 @@ def _fetch_mt5_non_binance_klines(
                 if h1_rates is not None and len(h1_rates) >= 2:
                     h1_rows = _rows_from_rates(h1_rates, 3600)
                     out = _resample_kline_rows(h1_rows, bar_sec)
+                    if len(out) >= 2 and h1_rows and (h1_rows[0]["ts"] % bar_sec) != 0 and len(h1_rows) >= min(3900, h1_cnt - 4):
+                        out = out[1:]
                     return out[-limit:] if len(out) > limit else out
 
             tf_const, _bm = _mt5_tf_const(mt5, interval)

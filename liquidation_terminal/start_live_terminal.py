@@ -170,8 +170,8 @@ def run_logical_sl_watcher(
             le = getattr(tracker, "live_executor", None)
             st = getattr(tracker, "store", None)
             if le is not None and st is not None:
-                exec_on = bool(st.get_execution_enabled())
-                closed_hits = le.monitor_logical_stops() if exec_on else []
+                # Always enforce protective Bid-SL closes for open MT5 positions even if new-entry execution is toggled OFF.
+                closed_hits = le.monitor_logical_stops()
                 now_mono = time.monotonic()
                 if closed_hits or (now_mono - last_book_refresh) >= refresh_s:
                     last_book_refresh = now_mono
