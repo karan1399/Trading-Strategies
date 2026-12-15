@@ -1385,15 +1385,22 @@ class LiqZ2DryTracker:
             self.narrative_only = True
             self._narrative_was_active = True
             age_s = narrative_age_sec(cfg)
-            if age_s is not None and age_s > NARRATIVE_STALE_TTL_SEC:
-                # Fail-closed on a dead 4h narrative cron: stale LONG/SHORT/MIXED states
-                # must never keep gating live (or dry) signal admission.
+            macro_st_cfg = cfg.get("macro_state") if isinstance(cfg.get("macro_state"), dict) else {}
+            qf_cfg = macro_st_cfg.get("quotes_freshness") if isinstance(macro_st_cfg.get("quotes_freshness"), dict) else {}
+            quotes_stale = bool(qf_cfg.get("stale", False))
+            if (age_s is not None and age_s > NARRATIVE_STALE_TTL_SEC) or quotes_stale:
+                # Fail-closed on a dead 4h narrative cron or stale quote payload:
+                # stale LONG/SHORT/MIXED states must never keep gating signal admission.
                 now_stale = int(time.time())
                 if now_stale - self._last_fail_closed_warn_ts >= 60:
                     self._last_fail_closed_warn_ts = now_stale
+                    why_stale = (
+                        "quotes_freshness.stale=True"
+                        if quotes_stale and (age_s is None or age_s <= NARRATIVE_STALE_TTL_SEC)
+                        else f"{age_s / 3600.0:.1f}h since last cron evaluation > {NARRATIVE_STALE_TTL_SEC // 3600}h TTL"
+                    )
                     print(
-                        f"[LiqZ2DryTracker] FAIL-CLOSED: macro_narrative.json stale "
-                        f"({age_s / 3600.0:.1f}h since last cron evaluation > {NARRATIVE_STALE_TTL_SEC // 3600}h TTL); halting new signals",
+                        f"[LiqZ2DryTracker] FAIL-CLOSED: macro_narrative.json stale ({why_stale}); halting new signals",
                         flush=True,
                     )
                 return (cfg, None, [], True)

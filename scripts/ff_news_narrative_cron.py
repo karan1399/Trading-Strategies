@@ -1611,7 +1611,8 @@ def evaluate_narrative_updates(
         etf_cb_prem = cached_etf.get("coinbase_premium") or {}
 
     core_missing = _record_quotes_freshness(macro_st, quotes, now_s)
-    if not core_missing:
+    quotes_stale = bool((macro_st.get("quotes_freshness") or {}).get("stale"))
+    if not core_missing and not quotes_stale:
         dxy = float(macro_st["dxy"])
         us10y = float(macro_st["us10y"])
         btc = float(macro_st["btc"])
@@ -1800,12 +1801,12 @@ def evaluate_narrative_updates(
             items.append(extra)
         return " / ".join(items[:3]) if items else None
 
-    if core_missing:
-        missing_lbl = ", ".join(core_missing)
-        fail_reason = f"MIXED — Fail-closed: missing core macro quotes ({missing_lbl})."
+    if core_missing or quotes_stale:
+        missing_lbl = ", ".join(core_missing) if core_missing else "live macro quotes stale/empty"
+        fail_reason = f"MIXED — Fail-closed: unavailable live core macro quotes ({missing_lbl})."
         for sym in list(assets.keys()):
             _set_nav(sym, "MIXED", fail_reason, score=0.0)
-        nxt["regime_summary"] = f"FAIL-CLOSED — missing core macro quotes ({missing_lbl})"
+        nxt["regime_summary"] = f"FAIL-CLOSED — unavailable live macro quotes ({missing_lbl})"
         if clean_headlines:
             nxt["latest_ff_headlines"] = clean_headlines[:25]
         macro_st["processed_ff_ids"] = sorted(processed)[-1500:]

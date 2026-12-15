@@ -880,6 +880,66 @@ def test_evaluate_fails_closed_to_mixed_without_hardcoded_bearish_defaults() -> 
     assert qf["core_unavailable"] == ["dxy", "us10y", "vix", "btc"]
 
 
+def test_warm_file_fails_closed_on_empty_live_quotes_and_tracker_halts(tmp_path: Path, monkeypatch) -> None:
+    from scripts.ff_news_narrative_cron import evaluate_narrative_updates
+    from liquidation_terminal.engine import macro_narrative as mn_mod
+    from liquidation_terminal.engine.liq_z2_tracker import LiqZ2DryTracker
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    old_ts = "2026-12-15T02:52:05+00:00"
+    warm_cfg = {
+        "version": 1,
+        "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+        "last_check_utc": old_ts,
+        "macro_state": {
+            "dxy": 105.9,
+            "us10y": 4.86,
+            "vix": 24.6,
+            "btc": 45377.0,
+            "policy_rates": {"USD": 4.25, "CHF": 0.0},
+        },
+        "assets": {
+            "BTC": {"narrative": "SHORT", "enabled": True, "tradeable": True, "conviction_score": -15.3},
+            "XAU": {"narrative": "SHORT", "enabled": True, "tradeable": True, "conviction_score": -12.3},
+        },
+    }
+    nxt, _ = evaluate_narrative_updates(
+        warm_cfg,
+        events=[],
+        headlines=[],
+        quotes={},
+        now_iso="2026-12-15T03:15:00+00:00",
+    )
+    assert nxt["last_check_utc"] == old_ts
+    assert nxt["assets"]["BTC"]["narrative"] == "MIXED"
+    assert nxt["assets"]["BTC"]["tradeable"] is False
+    assert nxt["assets"]["XAU"]["tradeable"] is False
+    assert nxt["macro_state"]["quotes_freshness"]["stale"] is True
+
+    # Even if labels were cached/fresh on disk, quotes_freshness.stale=True halts LiqZ2DryTracker
+    stale_q_path = tmp_path / "macro_narrative_stale_q.json"
+    stale_q_cfg = {
+        "version": 1,
+        "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+        "last_check_utc": "2099-01-01T00:00:00+00:00",
+        "macro_state": {"quotes_freshness": {"stale": True}},
+        "assets": {"BTC": {"narrative": "SHORT", "enabled": True, "tradeable": True}},
+    }
+    stale_q_path.write_text(json.dumps(stale_q_cfg), encoding="utf-8")
+    monkeypatch.setattr(mn_mod, "MACRO_NARRATIVE_PATH", stale_q_path)
+    mn_mod.invalidate_macro_narrative_cache()
+    store = LiveTradeStore(tmp_path / "stale_q.db")
+    try:
+        tracker = LiqZ2DryTracker(store, symbols=["BTC"], narrative_only=True)
+        _, allowed, tradeable, fail_closed = tracker._active_narrative_gate()
+        assert fail_closed is True
+        assert allowed is None
+        assert tradeable == []
+    finally:
+        store.close()
+
+
+
 
 
 
