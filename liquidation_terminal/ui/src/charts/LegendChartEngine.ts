@@ -2291,9 +2291,10 @@ export function mountLegendCharts(
       }
       for (const o of le.pending_orders || []) {
         if (!matchesChartSym(o)) continue;
-        addLine(Number(o.entry), "#38bdf8", 1, `LIM ${String(o.side || "").toUpperCase()} ${o.volume}`);
-        if (o.sl) addLine(Number(o.sl), "#fb7185", 2, "LIM SL");
-        if (o.tp) addLine(Number(o.tp), "#00e5a8", 2, "LIM TP");
+        const scaleO = Number(o.proxy_scale || 1) > 0 ? Number(o.proxy_scale || 1) : 1;
+        addLine(Number(o.entry) / scaleO, "#38bdf8", 1, `LIM ${String(o.side || "").toUpperCase()} ${o.volume}`);
+        if (o.sl) addLine(Number(o.sl) / scaleO, "#fb7185", 2, "LIM SL");
+        if (o.tp) addLine(Number(o.tp) / scaleO, "#00e5a8", 2, "LIM TP");
       }
       const dryActive = (le.db_trades || []).filter(
         (tr: any) =>

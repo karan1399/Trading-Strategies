@@ -185,7 +185,7 @@ def _detect_broker_clock_offset_sec(
             continue
         diff = tk_ts - int(now_ts)
         hr_off = int(round(diff / 3600.0)) * 3600
-        if 0 <= hr_off <= 14400 and abs(diff - hr_off) <= 180:
+        if -28800 <= hr_off <= 28800 and abs(diff - hr_off) <= 180:
             hour_votes.append(hr_off)
     if not hour_votes:
         return 0
@@ -580,7 +580,8 @@ class Z2LiveExecutor:
                 continue
             digits = int(getattr(info, "digits", 2) or 2) if info is not None else 2
             point = float(getattr(info, "point", 10 ** (-digits)) or 10 ** (-digits)) if info is not None else 10 ** (-digits)
-            sl_tol = max(point, 10 ** (-digits))
+            tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0) if info is not None else 0.0
+            sl_tol = max(tick_size, point, 10 ** (-digits))
             # Already-adopted manual position: once `server_sl` matches MT5, never
             # re-cushion it again (otherwise every poll compounds compute_spread_safe_server_sl).
             if existing_logical > 0.0 and existing_server > 0.0 and abs(srv_sl - existing_server) <= sl_tol:

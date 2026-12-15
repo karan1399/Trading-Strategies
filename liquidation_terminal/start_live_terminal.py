@@ -125,11 +125,14 @@ def _warm_primary_caches_bg() -> None:
             fetch_live_icebergs,
             fetch_live_liq_tape,
         )
+        from liquidation_terminal.engine.macro_narrative import get_asset_narrative
         from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry
         from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders
 
         now_i = int(time.time())
         bar_30m = now_i // 1800
+        bn = get_asset_narrative("BTC")
+        btc_narr_key = f"{bn['narrativeOnly']}:{bn['narrative']}:{int(bn.get('enabled', True))}:{int(bn['allowSqz'])}"
         jobs = [
             (("dom", "BTC", 20), 1.0, lambda: fetch_live_dom_snapshot("BTC", levels=20)),
             (("tape", "ALL", 120, 50000), 1.5, lambda: fetch_live_liq_tape("ALL", limit=120, min_usd=50000)),
@@ -137,7 +140,7 @@ def _warm_primary_caches_bg() -> None:
             (("deep-trades", "BTC", 100, 15000), 1.5, lambda: fetch_live_deep_trades("BTC", limit=100, min_usd=15000)),
             (("gex", "BTC"), 25.0, lambda: fetch_live_gex_levels("BTC")),
             (("whales", "BTC", "sym", 120, 25000, False, False, ""), 10.0, lambda: fetch_live_whale_orders("BTC")),
-            (("spike-feed-30m", "BTC", bar_30m), 180.0, lambda: build_spike_feed_payload("BTC", tf="30m", window="14d")),
+            (("spike-feed-30m", "BTC", bar_30m, btc_narr_key), 180.0, lambda: build_spike_feed_payload("BTC", tf="30m", window="14d")),
         ]
         for key, ttl_s, fn in jobs:
             try:
@@ -181,21 +184,20 @@ def run_logical_sl_watcher(
                         mt5_verified=bool(mt5_st.get("account_match")),
                         now_ts=now_i,
                     )
-                    snap = dict(st.get_kv("latest_snapshot") or {})
-                    if snap:
-                        snap.update({
-                            "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
-                            "mt5_status": mt5_st,
-                            "equity_usd": float(raw_eq if mt5_st.get("account_match") else 0.0),
-                            "sizing_equity_usd": float(raw_eq if mt5_st.get("account_match") else 0.0) or snap.get("sizing_equity_usd", 0.0),
-                            "book_risk_usd": float(brk_r),
-                            "open_positions": pos_o,
-                            "pending_orders": ord_o,
-                            "sl_monitor": le.get_sl_monitor_status() if hasattr(le, "get_sl_monitor_status") else snap.get("sl_monitor", {}),
-                        })
-                        if hasattr(st, "get_dry_pnl_summary"):
-                            snap["pnl_summary"] = st.get_dry_pnl_summary()
-                        st.set_kv("latest_snapshot", snap)
+                    patch_snap: dict[str, Any] = {
+                        "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
+                        "mt5_status": mt5_st,
+                        "equity_usd": float(raw_eq if mt5_st.get("account_match") else 0.0),
+                        "book_risk_usd": float(brk_r),
+                        "open_positions": pos_o,
+                        "pending_orders": ord_o,
+                        "sl_monitor": le.get_sl_monitor_status() if hasattr(le, "get_sl_monitor_status") else {},
+                    }
+                    if mt5_st.get("account_match") and float(raw_eq or 0.0) > 0.0:
+                        patch_snap["sizing_equity_usd"] = float(raw_eq)
+                    if hasattr(st, "get_dry_pnl_summary"):
+                        patch_snap["pnl_summary"] = st.get_dry_pnl_summary()
+                    st.update_kv_dict("latest_snapshot", patch_snap)
                     srv_mod.invalidate_live_engine_cache()
         except Exception as exc_tick:
             print(f"[Z2Tracker] logical-SL watcher error: {exc_tick}", flush=True)

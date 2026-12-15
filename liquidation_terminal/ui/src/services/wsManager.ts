@@ -1069,6 +1069,36 @@ function reconcileLocalSignalsWithBackendZ2(z2Trades: any[]) {
     seenKeys.add(k);
     const m = byKey.get(k);
     if (!m) {
+      const sigEntry = Number(sig.confirmClose || 0);
+      const sigSl = Number(sig.sl || 0);
+      const sigLiq = Number(sig.liquidationUsd || 0);
+      let isOffsetClone = false;
+      for (const z of z2Trades) {
+        const zSym = String(z.sym || "").toUpperCase();
+        const zSide = String(z.side || "").toLowerCase();
+        const zTag = String(z.setup_tag || z.trail_rule || "Z2").toUpperCase() === "SQZ" ? "SQZ" : "Z2";
+        const zCb = Number(z.confirm_bar_at || 0);
+        const zEntry = Number(z.entry_price || 0);
+        const zSl = Number(z.orig_sl_price || z.sl_price || 0);
+        const zLiq = Number(z.liq_usd || 0);
+        if (
+          zSym === sig.sym &&
+          zSide === sig.side &&
+          zTag === sigTag &&
+          String(z.status || "") !== "DRY_ARCHIVED" &&
+          Math.abs(zCb - Number(sig.confirmBarAt || 0)) <= 5400 &&
+          Math.abs(zEntry - sigEntry) <= 1e-6 * Math.max(1, Math.abs(sigEntry)) &&
+          Math.abs(zSl - sigSl) <= 1e-5 * Math.max(1, Math.abs(sigSl)) &&
+          Math.abs(zLiq - sigLiq) <= 1.0
+        ) {
+          isOffsetClone = true;
+          break;
+        }
+      }
+      if (isOffsetClone) {
+        dirty = true;
+        continue;
+      }
       next.push(sig);
       continue;
     }

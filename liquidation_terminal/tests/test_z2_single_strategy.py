@@ -2397,4 +2397,314 @@ def test_z2_live_executor_uncapped_dry_parity(tmp_path: Path) -> None:
         store.close()
 
 
+def test_mt5_server_offset_probes_blueberry_crypto_and_ignores_stale_cfd_ticks(monkeypatch) -> None:
+    """_detect_mt5_server_offset_sec must probe BTCUSD.pi and never drift +1800/+3600s on paused CFD ticks."""
+    import time as _time
+    from types import SimpleNamespace
+    from liquidation_terminal.server import inhouse_fx_engine as fx
+
+    now_i = 1_797_320_000
+    monkeypatch.setattr(_time, "time", lambda: float(now_i))
+    fx._MT5_SERVER_OFFSET_CACHE.update({"ts": 0.0, "offset": 0, "verified_live": False})
+
+    class FakeMT5:
+        def __init__(self, *, crypto_live: bool = True) -> None:
+            self.crypto_live = crypto_live
+
+        def symbol_info(self, sym: str):
+            if sym in ("BTCUSD", "BTCUSD.a", "BTCUSDT"):
+                return None
+            if sym in ("BTCUSD.pi", "ETHUSD.pi", "SOLUSD.p") and self.crypto_live:
+                return SimpleNamespace(name=sym, select=True)
+            return None
+
+        def symbol_select(self, sym: str, enable: bool = True) -> bool:
+            return True
+
+        def symbol_info_tick(self, sym: str):
+            if sym in ("BTCUSD.pi", "ETHUSD.pi", "SOLUSD.p") and self.crypto_live:
+                return SimpleNamespace(time=now_i + 7200)
+            return None
+
+    fake = FakeMT5(crypto_live=True)
+    # Paused CHINA50.p tick is 35 min stale (+7200 - 2100 = +5100); must still detect exact +7200s.
+    off1 = fx._detect_mt5_server_offset_sec(fake, ref_tick_time=now_i + 5100)
+    assert off1 == 7200
+    assert fx._MT5_SERVER_OFFSET_CACHE["verified_live"] is True
+
+    # Expire cache TTL and drop live crypto feed temporarily: must keep verified +7200 instead of 3600/5400.
+    now_i += 360
+    fake.crypto_live = False
+    off2 = fx._detect_mt5_server_offset_sec(fake, ref_tick_time=now_i + 3600)
+    assert off2 == 7200
+
+
+def test_archive_and_sync_dedup_mt5_timezone_offset_clones(tmp_path: Path) -> None:
+    """archive_legacy_non_z2_dry_trades + sync_z2_trades must eliminate and block +1800/+3600s offset clones."""
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    cb0 = 1_796_976_000  # 2026-12-11 08:00Z true UTC for CHINA50
+    store = LiveTradeStore(tmp_path / "mt5_clone_dedup.db")
+    try:
+        for idx, off_s in enumerate((0, 1800, 3600)):
+            cb = cb0 + off_s
+            store._conn.execute(
+                """
+                INSERT INTO trades(
+                    trade_key, mode, sym, mt5_symbol, tf, setup_type, side, lots,
+                    entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
+                    status, opened_ts, filled_ts, trail_rule, spike_at, confirm_bar_at,
+                    z_score, liq_usd
+                )
+                VALUES(?, 'DRY', 'CHINA50', 'CHINA50', '30M', '30M_DUAL_Z2_SQZ', 'short', 0.01,
+                       12636.56, 12740.130715, 12274.0625, 12740.130715, 15.0, 3.5,
+                       'DRY_OPEN', ?, ?, 'Z2', ?, ?, 2.99, 3504251.3)
+                """,
+                (
+                    f"DRY:CHINA50:30M:30M_DUAL_Z2_SQZ:Z2:short:{cb}",
+                    cb + 1800,
+                    cb + 1800,
+                    1_796_967_000 + off_s,
+                    cb,
+                ),
+            )
+        store._conn.commit()
+        store.set_kv("z2_sh_migrated_v1", True)
+        store.set_kv("active_z2_setup", "30M_DUAL_Z2_SQZ")
+        store.set_kv("dual_z2_sqz_dedup_v3", True)
+        store.set_kv("pm288_z2_epoch_v1", True)
+        store.set_kv("pm288_z2_keyfree_v1", True)
+
+        moved = store.archive_legacy_non_z2_dry_trades(keep_setup="30M_DUAL_Z2_SQZ", now_ts=cb0 + 10_000)
+        assert moved == 2
+        active = store._conn.execute(
+            "SELECT confirm_bar_at, status FROM trades WHERE sym='CHINA50' AND status != 'DRY_ARCHIVED'"
+        ).fetchall()
+        assert len(active) == 1
+        assert int(active[0]["confirm_bar_at"]) == cb0
+
+        # A stale client re-syncing cb0+1800 or cb0+3600 must be silently ignored.
+        re_sync = store.sync_z2_trades(
+            [
+                {
+                    "sym": "CHINA50",
+                    "side": "short",
+                    "setupTag": "Z2",
+                    "tradeStatus": "RUNNING",
+                    "spikeAt": 1_796_967_000 + 1800,
+                    "confirmBarAt": cb0 + 1800,
+                    "confirmedAt": cb0 + 3600,
+                    "confirmClose": 12636.56,
+                    "sl": 12740.130715,
+                    "tp2r": 12274.0625,
+                    "zScore": 2.99,
+                    "liquidationUsd": 3504251.3,
+                },
+            ],
+            risk_usd=15.0,
+            now_ts=cb0 + 12_000,
+        )
+        assert re_sync["inserted"] == 0
+
+        # A legitimately distinct signal on another bar must still insert cleanly.
+        legit = store.sync_z2_trades(
+            [
+                {
+                    "sym": "CHINA50",
+                    "side": "short",
+                    "setupTag": "Z2",
+                    "tradeStatus": "RUNNING",
+                    "spikeAt": cb0 + 3600,
+                    "confirmBarAt": cb0 + 7200,
+                    "confirmedAt": cb0 + 9000,
+                    "confirmClose": 12612.0,
+                    "sl": 12710.0,
+                    "tp2r": 12269.0,
+                    "zScore": 3.15,
+                    "liquidationUsd": 4100000.0,
+                },
+            ],
+            risk_usd=15.0,
+            now_ts=cb0 + 12_000,
+        )
+        assert legit["inserted"] == 1
+    finally:
+        store.close()
+
+
+def test_archive_disallowed_frees_trade_key_and_migration_restores_re_enabled_asset(tmp_path) -> None:
+    from liquidation_terminal.engine import liq_z2_tracker as z2_mod
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    store = LiveTradeStore(tmp_path / "archdis.db")
+    try:
+        cb0 = 1_796_913_000
+        sig_xau = {
+            "sym": "XAU",
+            "side": "short",
+            "setupTag": "Z2",
+            "tradeStatus": "RUNNING",
+            "spikeAt": cb0 - 1800,
+            "confirmBarAt": cb0,
+            "confirmedAt": cb0 + 1800,
+            "confirmClose": 3770.37,
+            "sl": 3817.61,
+            "tp2r": 3605.03,
+            "zScore": 2.61,
+            "liquidationUsd": 9.2e6,
+        }
+        ins1 = store.sync_z2_trades([sig_xau], setup_type=z2_mod.Z2_SETUP_TYPE, risk_usd=15.0, now_ts=cb0 + 2000)
+        assert ins1["inserted"] == 1
+
+        moved = store.archive_disallowed_z2_trades(frozenset({("BTC", "short")}), keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=cb0 + 2100)
+        assert moved == 1
+        with store._lock:
+            row_arch = store._conn.execute("SELECT status, trade_key FROM trades").fetchone()
+        assert row_arch["status"] == "DRY_ARCHIVED"
+        assert ":ARCHDIS:" in row_arch["trade_key"]
+
+        # Once XAU is re-enabled, sync_z2_trades must cleanly insert under the freed canonical key.
+        ins2 = store.sync_z2_trades([sig_xau], setup_type=z2_mod.Z2_SETUP_TYPE, risk_usd=15.0, now_ts=cb0 + 2200)
+        assert ins2["inserted"] == 1
+
+        # Simulate a legacy DB containing a pre-fix poisoned DRY_ARCHIVED key lacking :ARCH suffix.
+        with store._lock:
+            canon_k = f"DRY:XAU:30M:{z2_mod.Z2_SETUP_TYPE}:Z2:short:{cb0 + 7200}"
+            store._conn.execute(
+                """
+                INSERT INTO trades(
+                    trade_key, mode, sym, mt5_symbol, tf, setup_type, side, lots,
+                    entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
+                    status, opened_ts, filled_ts, confirm_bar_at, spike_at
+                ) VALUES(?, 'DRY', 'XAU', 'XAU', '30M', ?, 'short', 0.01, 3750.0, 3800.0, 3575.0, 3800.0, 15.0, 3.5, 'DRY_ARCHIVED', ?, ?, ?, ?)
+                """,
+                (canon_k, z2_mod.Z2_SETUP_TYPE, cb0 + 9000, cb0 + 9000, cb0 + 7200, cb0 + 5400),
+            )
+            store._conn.commit()
+        store.set_kv("disallowed_arch_keyfree_v1", False)
+        store.archive_legacy_non_z2_dry_trades(keep_setup=z2_mod.Z2_SETUP_TYPE, now_ts=cb0 + 9500)
+        assert store.get_kv("disallowed_arch_keyfree_v1") is True
+        ins3 = store.sync_z2_trades(
+            [{**sig_xau, "spikeAt": cb0 + 5400, "confirmBarAt": cb0 + 7200, "confirmedAt": cb0 + 9000, "confirmClose": 3750.0}],
+            setup_type=z2_mod.Z2_SETUP_TYPE,
+            risk_usd=15.0,
+            now_ts=cb0 + 9600,
+        )
+        assert ins3["inserted"] == 1
+    finally:
+        store.close()
+
+
+def test_mt5_non_binance_4h_klines_resamples_from_h1_without_premature_close_shift(monkeypatch) -> None:
+    import sys
+    import types
+    import liquidation_terminal.server.inhouse_liq_engine as le
+    import liquidation_terminal.server.inhouse_fx_engine as fx
+
+    off_s = 7200  # EET UTC+2 broker server clock
+    # UTC 00:00..07:00 => 8 hourly bars (spanning full 00:00-04:00Z + partial 04:00-07:00Z)
+    t_utc_00 = 1_797_292_800  # 2026-12-15 00:00Z (multiple of 14400)
+    assert t_utc_00 % 14400 == 0
+    h1_rates = [
+        {"time": t_utc_00 + k * 3600 + off_s, "open": 12570.0 + k, "high": 12580.0 + k, "low": 12565.0 + k, "close": 12572.0 + k, "tick_volume": 100, "real_volume": 0}
+        for k in range(8)
+    ]
+
+    class _StubMT5:
+        TIMEFRAME_H1 = 16385
+        TIMEFRAME_H4 = 16388
+        TIMEFRAME_M30 = 30
+        def initialize(self):
+            return True
+        def symbol_info(self, sym):
+            return types.SimpleNamespace(name=sym, visible=True, trade_mode=4)
+        def symbol_select(self, sym, _flag):
+            return True
+        def symbol_info_tick(self, sym):
+            return types.SimpleNamespace(time=t_utc_00 + 7 * 3600 + 300 + off_s, bid=12579.0, ask=12580.0)
+        def copy_rates_from_pos(self, _sym, tf_c, _start, _cnt):
+            assert tf_c == self.TIMEFRAME_H1
+            return h1_rates
+
+    stub_mt5 = _StubMT5()
+    monkeypatch.setitem(sys.modules, "MetaTrader5", stub_mt5)
+    monkeypatch.setattr(fx, "_MT5_SERVER_OFFSET_CACHE", {"ts": 9e18, "offset": off_s, "verified_live": True})
+    monkeypatch.setattr(le, "_resolve_mt5_cfd_symbol", lambda _m, _b: "CHINA50.p")
+
+    bars = le._fetch_mt5_non_binance_klines("CHINA50", "4h", 10)
+    assert len(bars) == 2
+    assert [b["ts"] for b in bars] == [t_utc_00, t_utc_00 + 14400]
+    assert bars[0]["o"] == 12570.0
+    assert bars[0]["c"] == 12575.0  # genuine 03:00Z H1 close, NEVER 05:00Z premature close
+    assert bars[1]["o"] == 12574.0
+    assert bars[1]["c"] == 12579.0
+
+
+def test_load_fx_klines_and_context_sets_honest_kline_venue(monkeypatch) -> None:
+    import liquidation_terminal.server.inhouse_fx_engine as fx
+
+    t0 = 1_797_300_000 - (1_797_300_000 % 1800)
+    sample = [{"ts": t0 - 1800, "o": 0.645, "h": 0.646, "l": 0.644, "c": 0.6452, "vol_base": 100.0, "qvol": 10000.0, "taker_buy_qvol": 5000.0}]
+    monkeypatch.setattr(fx, "fetch_mt5_fx_bars", lambda _p, _t, _n: (sample, {"bid": 0.6452, "ask": 0.6453, "mid": 0.64525}))
+    monkeypatch.setattr(fx, "fetch_yahoo_series", lambda *a, **k: [])
+    monkeypatch.setattr(fx, "fetch_hl_fx_context", lambda *a, **k: None)
+    monkeypatch.setattr(fx, "fetch_fx_live_stats", lambda _p: {"lastPrice": 0.64525, "markPrice": 0.64525})
+
+    _kl, _oi, meta = fx.load_fx_klines_and_context("AUDUSD", "30m", "3d")
+    assert meta["klineVenue"] == "mt5_fx"
+    assert meta["klineFallback"] is False
+
+
+def test_adopt_server_sl_respects_tick_size_tolerance_and_negative_offset(tmp_path) -> None:
+    import types
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+    from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor, _detect_broker_clock_offset_sec
+
+    t_utc = 1_797_300_000
+    class _NegTzMt5:
+        def symbol_info_tick(self, _sym):
+            return types.SimpleNamespace(time=t_utc - 14400)  # UTC-4 New York
+    assert _detect_broker_clock_offset_sec(_NegTzMt5(), t_utc) == -14400
+
+    store = LiveTradeStore(tmp_path / "ticktol.db")
+    try:
+        ex = Z2LiveExecutor(store)
+        send_calls: list[dict] = []
+        class _SnapMt5:
+            TRADE_ACTION_SLTP = 6
+            TRADE_RETCODE_DONE = 10009
+            TRADE_RETCODE_PLACED = 10008
+            def symbol_info(self, sym):
+                return types.SimpleNamespace(name=sym, digits=2, point=0.01, trade_tick_size=0.5, trade_mode=4)
+            def symbol_info_tick(self, _sym):
+                return types.SimpleNamespace(bid=58300.0, ask=58307.0, time=t_utc + 7200, time_msc=(t_utc + 7200) * 1000)
+            def order_send(self, req):
+                send_calls.append(req)
+                return types.SimpleNamespace(retcode=10009)
+
+        store.set_kv("pos_trail", {
+            "21110385": {"logical_sl": 58907.88, "server_sl": 58949.32, "trailing": False}
+        })
+        # Broker reports tick-snapped 58949.50 (delta 0.18 > point=0.01, but <= tick_size=0.5): must NOT re-cushion!
+        changed = ex._adopt_server_sls_to_logical(
+            _SnapMt5(),
+            [{"ticket": 21110385, "symbol": "JP225.p", "sym": "JP225", "side": "short", "entry": 58493.5, "sl": 58949.50, "tp": 57093.45, "magic": 0}],
+            t_utc,
+        )
+        assert changed is False
+        assert len(send_calls) == 0
+
+        # Also verify atomic update_kv_dict preserves concurrent sibling fields
+        store.set_kv("latest_snapshot", {"watches": [{"sym": "BTC"}], "equity_usd": 2500.0})
+        store.update_kv_dict("latest_snapshot", {"equity_usd": 2632.82, "mode": "LIVE"})
+        snap_after = store.get_kv("latest_snapshot")
+        assert snap_after["watches"] == [{"sym": "BTC"}]
+        assert snap_after["equity_usd"] == 2632.82
+        assert snap_after["mode"] == "LIVE"
+    finally:
+        store.close()
+
+
+
+
 

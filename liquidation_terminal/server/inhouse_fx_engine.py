@@ -468,19 +468,25 @@ def _mt5_tf_const(mt5: Any, tf_k: str) -> Tuple[int, int]:
     return m.get(tf_k.lower(), (getattr(mt5, "TIMEFRAME_M15", 15), 15))
 
 
-_MT5_SERVER_OFFSET_CACHE: Dict[str, Any] = {"ts": 0.0, "offset": 0}
+_MT5_SERVER_OFFSET_CACHE: Dict[str, Any] = {"ts": 0.0, "offset": 0, "verified_live": False}
 
 
 def _detect_mt5_server_offset_sec(mt5: Any, ref_tick_time: int | None = None) -> int:
-    """Detect MT5 broker server clock offset vs real UTC in whole 15-min increments."""
+    """Detect MT5 broker server clock offset vs real UTC in whole-hour increments."""
     now_i = int(time.time())
     cached_ts = float(_MT5_SERVER_OFFSET_CACHE.get("ts") or 0.0)
+    cached_verified = bool(_MT5_SERVER_OFFSET_CACHE.get("verified_live"))
     if cached_ts > 0.0 and (now_i - cached_ts) < 300.0:
         return int(_MT5_SERVER_OFFSET_CACHE.get("offset") or 0)
-    probe_ts = 0
+    probe_votes: List[int] = []
     try:
-        # Prefer 24/7 crypto quotes on MT5 so offset stays exact during weekend FX close.
-        for ref_sym in ("BTCUSD", "BTCUSD.a", "BTCUSDT"):
+        # Probe 24/7 crypto quotes FIRST (incl. Blueberry .pi/.p suffixes) so paused FX/CFD
+        # ticks during session breaks or weekends never shift historical bars by +1800/+3600s.
+        for ref_sym in (
+            "BTCUSD.pi", "BTCUSD.p", "BTCUSD", "BTCUSD.a", "BTCUSDT",
+            "ETHUSD.pi", "ETHUSD.p", "ETHUSD", "ETHUSD.a",
+            "SOLUSD.p", "SOLUSD.pi", "BCHUSD.p", "XRPUSD.p",
+        ):
             inf_b = mt5.symbol_info(ref_sym)
             if inf_b is not None:
                 if not getattr(inf_b, "select", False):
@@ -488,20 +494,36 @@ def _detect_mt5_server_offset_sec(mt5: Any, ref_tick_time: int | None = None) ->
                 tk_b = mt5.symbol_info_tick(ref_sym)
                 t_b = int(getattr(tk_b, "time", 0) or 0) if tk_b is not None else 0
                 if t_b > 0 and abs(t_b - now_i) <= 50400:
-                    probe_ts = t_b
-                    break
+                    diff_b = t_b - now_i
+                    hr_b = int(round(diff_b / 3600.0)) * 3600
+                    # Reject stale ticks whose residual from a whole-hour timezone exceeds 180s.
+                    if abs(diff_b - hr_b) <= 180:
+                        probe_votes.append(hr_b)
+                        if len(probe_votes) >= 3:
+                            break
     except Exception:
-        probe_ts = 0
-    if probe_ts <= 0 and ref_tick_time and abs(int(ref_tick_time) - now_i) <= 50400:
-        probe_ts = int(ref_tick_time)
-    if probe_ts <= 0:
+        probe_votes = []
+    if probe_votes:
+        probe_votes.sort()
+        offset_s = int(probe_votes[len(probe_votes) // 2])
+        if abs(offset_s) > 50400:
+            offset_s = 0
+        _MT5_SERVER_OFFSET_CACHE["ts"] = float(now_i)
+        _MT5_SERVER_OFFSET_CACHE["offset"] = offset_s
+        _MT5_SERVER_OFFSET_CACHE["verified_live"] = True
+        return offset_s
+    # Never overwrite a previously verified integer-hour offset with a stale FX/CFD fallback tick.
+    if cached_verified and cached_ts > 0.0:
         return int(_MT5_SERVER_OFFSET_CACHE.get("offset") or 0)
-    offset_s = int(round((probe_ts - now_i) / 900.0) * 900)
-    if abs(offset_s) < 900 or abs(offset_s) > 50400:
-        offset_s = 0
-    _MT5_SERVER_OFFSET_CACHE["ts"] = float(now_i)
-    _MT5_SERVER_OFFSET_CACHE["offset"] = offset_s
-    return offset_s
+    if ref_tick_time and abs(int(ref_tick_time) - now_i) <= 50400:
+        diff_r = int(ref_tick_time) - now_i
+        hr_r = int(round(diff_r / 3600.0)) * 3600
+        if abs(hr_r) <= 50400:
+            _MT5_SERVER_OFFSET_CACHE["ts"] = float(now_i)
+            _MT5_SERVER_OFFSET_CACHE["offset"] = hr_r
+            _MT5_SERVER_OFFSET_CACHE["verified_live"] = False
+            return hr_r
+    return int(_MT5_SERVER_OFFSET_CACHE.get("offset") or 0)
 
 
 def fetch_mt5_fx_snapshot(pair: str) -> Optional[Dict[str, Any]]:
@@ -1338,8 +1360,16 @@ def load_fx_klines_and_context(
     candles = candles[-n_bars:]
     if not live_stats.get("lastPrice") and candles:
         live_stats = {**live_stats, "lastPrice": candles[-1]["c"], "markPrice": candles[-1]["c"]}
+    venue_map = {
+        "mt5-live": "mt5_fx",
+        "yahoo-fx-fallback": "yahoo_fx",
+        "browser-fx-bridge": "client_bridge",
+        "mt5-parquet-archive": "mt5_archive",
+    }
     meta: Dict[str, Any] = {
         "klineSource": k_src + ("+cme-vol" if cme_vol_map else ""),
+        "klineVenue": venue_map.get(k_src, "mt5_fx"),
+        "klineFallback": bool(k_src != "mt5-live"),
         "oiSource": f"hyperliquid-{spec['hl_coin']}" if hl else "none-otc-spot-fx",
         "usedParquet": used_pq,
         "isFx": True,

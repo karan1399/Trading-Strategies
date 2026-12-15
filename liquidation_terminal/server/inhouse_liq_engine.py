@@ -712,35 +712,53 @@ def _fetch_mt5_non_binance_klines(
             msym = _resolve_mt5_cfd_symbol(mt5, base_u)
             if not msym:
                 return []
+            tk = mt5.symbol_info_tick(msym)
+            raw_t = int(getattr(tk, "time", 0) or 0) if tk is not None else 0
+            offset_s = _detect_mt5_server_offset_sec(mt5, raw_t)
+
+            # On UTC+2/+3 MT5 brokers, native H4/D1 bars align to broker midnight rather
+            # than 00:00/04:00 UTC. Flooring H4 timestamps backward creates 2h premature
+            # bar closes (lookahead). Resample exact hourly MT5 bars into true UTC buckets.
+            def _rows_from_rates(rates_in: Any, snap_sec: int | None) -> List[Dict[str, float]]:
+                parsed_rows: List[Dict[str, float]] = []
+                for r in rates_in:
+                    o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+                    if c <= 0.0:
+                        continue
+                    vb = float(r["real_volume"]) if float(r["real_volume"]) > 0 else (float(r["tick_volume"]) if float(r["tick_volume"]) > 0 else 1.0)
+                    qv = vb * c
+                    rng = max(h - l, 1e-12)
+                    tb_share = min(0.85, max(0.15, 0.5 + 0.35 * ((c - o) / rng)))
+                    ts_u = int(r["time"]) - offset_s
+                    if snap_sec is not None and snap_sec > 0:
+                        ts_u -= ts_u % snap_sec
+                    parsed_rows.append({
+                        "ts": ts_u,
+                        "o": o,
+                        "h": h,
+                        "l": l,
+                        "c": c,
+                        "vol_base": vb,
+                        "qvol": qv,
+                        "taker_buy_qvol": qv * tb_share,
+                    })
+                return parsed_rows
+
+            if bar_sec > 3600:
+                h1_const, _ = _mt5_tf_const(mt5, "1h")
+                h1_cnt = max(96, min(4000, (int(limit) + 8) * max(1, bar_sec // 3600)))
+                h1_rates = mt5.copy_rates_from_pos(msym, h1_const, 0, h1_cnt)
+                if h1_rates is not None and len(h1_rates) >= 2:
+                    h1_rows = _rows_from_rates(h1_rates, 3600)
+                    out = _resample_kline_rows(h1_rows, bar_sec)
+                    return out[-limit:] if len(out) > limit else out
+
             tf_const, _bm = _mt5_tf_const(mt5, interval)
             cnt = max(48, min(3600, int(limit) + 12))
             rates = mt5.copy_rates_from_pos(msym, tf_const, 0, cnt)
             if rates is None or len(rates) == 0:
                 return []
-            tk = mt5.symbol_info_tick(msym)
-            raw_t = int(getattr(tk, "time", 0) or 0) if tk is not None else 0
-            offset_s = _detect_mt5_server_offset_sec(mt5, raw_t)
-            out: List[Dict[str, float]] = []
-            for r in rates:
-                o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
-                if c <= 0.0:
-                    continue
-                vb = float(r["real_volume"]) if float(r["real_volume"]) > 0 else (float(r["tick_volume"]) if float(r["tick_volume"]) > 0 else 1.0)
-                qv = vb * c
-                rng = max(h - l, 1e-12)
-                tb_share = min(0.85, max(0.15, 0.5 + 0.35 * ((c - o) / rng)))
-                ts_u = int(r["time"]) - offset_s
-                ts_u -= ts_u % bar_sec
-                out.append({
-                    "ts": ts_u,
-                    "o": o,
-                    "h": h,
-                    "l": l,
-                    "c": c,
-                    "vol_base": vb,
-                    "qvol": qv,
-                    "taker_buy_qvol": qv * tb_share,
-                })
+            out = _rows_from_rates(rates, bar_sec if bar_sec <= 3600 else None)
             return out[-limit:] if len(out) > limit else out
         except Exception:
             return []

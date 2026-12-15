@@ -381,6 +381,27 @@ class LiveTradeStore:
             )
             self._conn.commit()
 
+    def update_kv_dict(self, key: str, updates: dict[str, Any]) -> None:
+        """Atomically patch top-level fields of a JSON dict stored in kv_state."""
+        now_s = _utc_iso()
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return
+            try:
+                cur = json.loads(row["value_json"])
+            except Exception:
+                return
+            if not isinstance(cur, dict):
+                return
+            cur.update(updates)
+            raw = json.dumps(cur, separators=(",", ":"))
+            self._conn.execute(
+                "UPDATE kv_state SET value_json=?, updated_at=? WHERE key=?",
+                (raw, now_s, key),
+            )
+            self._conn.commit()
+
     def append_log(
         self,
         level: str,
@@ -1220,7 +1241,19 @@ class LiveTradeStore:
             need_pm288_epoch = (keep_setup == "30M_DUAL_Z2_SQZ") and (
                 not self.get_kv("pm288_z2_epoch_v1") or not self.get_kv("pm288_z2_keyfree_v1")
             )
-            if not need_setup_migrate and not need_dedup and not need_pm288_epoch:
+            need_mt5_clone_dedup = (keep_setup == "30M_DUAL_Z2_SQZ") and (
+                not self.get_kv("mt5_tz_clone_dedup_v1")
+            )
+            need_disallowed_keyfree = (keep_setup == "30M_DUAL_Z2_SQZ") and (
+                not self.get_kv("disallowed_arch_keyfree_v1")
+            )
+            if (
+                not need_setup_migrate
+                and not need_dedup
+                and not need_pm288_epoch
+                and not need_mt5_clone_dedup
+                and not need_disallowed_keyfree
+            ):
                 return 0
             moved = 0
             if need_setup_migrate:
@@ -1296,6 +1329,66 @@ class LiveTradeStore:
                 )
                 self.set_kv("pm288_z2_epoch_v1", True)
                 self.set_kv("pm288_z2_keyfree_v1", True)
+            if need_mt5_clone_dedup:
+                # Archive +1800s/+3600s offset-shifted MT5 CFD/FX duplicate rows while keeping earliest true-UTC row.
+                cand_rows = self._conn.execute(
+                    """
+                    SELECT id, sym, side, COALESCE(NULLIF(trail_rule, ''), 'Z2') AS tag,
+                           entry_price, COALESCE(orig_sl_price, sl_price) AS sl_ref,
+                           COALESCE(liq_usd, 0.0) AS liq_ref, COALESCE(confirm_bar_at, 0) AS cb_ts
+                    FROM trades
+                    WHERE mode = 'DRY' AND setup_type = ? AND status != 'DRY_ARCHIVED'
+                    ORDER BY confirm_bar_at ASC, id ASC
+                    """,
+                    (keep_setup,),
+                ).fetchall()
+                tz_clone_ids: list[int] = []
+                seen_anchors: dict[tuple[str, str, str, float, float, float], list[int]] = {}
+                for cr in cand_rows:
+                    cb_val = int(cr["cb_ts"] or 0)
+                    sig_fp = (
+                        str(cr["sym"] or "").upper(),
+                        str(cr["side"] or "").lower(),
+                        str(cr["tag"] or "Z2").upper(),
+                        round(float(cr["entry_price"] or 0.0), 6),
+                        round(float(cr["sl_ref"] or 0.0), 5),
+                        round(float(cr["liq_ref"] or 0.0), 1),
+                    )
+                    anchors = seen_anchors.setdefault(sig_fp, [])
+                    if any(abs(cb_val - a_cb) <= 5400 for a_cb in anchors):
+                        tz_clone_ids.append(int(cr["id"]))
+                    else:
+                        anchors.append(cb_val)
+                if tz_clone_ids:
+                    ph_tz = ",".join("?" for _ in tz_clone_ids)
+                    tcur = self._conn.execute(
+                        f"""
+                        UPDATE trades
+                        SET status = 'DRY_ARCHIVED',
+                            unrealized_pnl_usd = 0.0,
+                            trade_key = CASE
+                                WHEN trade_key NOT LIKE '%:ARCHTZ:%' THEN trade_key || ':ARCHTZ:' || CAST(id AS TEXT)
+                                ELSE trade_key
+                            END
+                        WHERE id IN ({ph_tz})
+                        """,
+                        tz_clone_ids,
+                    )
+                    moved += int(tcur.rowcount or 0)
+                self.set_kv("mt5_tz_clone_dedup_v1", True)
+            if need_disallowed_keyfree:
+                # Free canonical trade_key slots held by earlier DRY_ARCHIVED rows lacking :ARCH suffixes
+                # so re-enabling an asset cleanly restores all active 14d setups.
+                self._conn.execute(
+                    """
+                    UPDATE trades
+                    SET trade_key = trade_key || ':ARCHDIS:' || CAST(id AS TEXT)
+                    WHERE mode = 'DRY' AND setup_type = ? AND status = 'DRY_ARCHIVED'
+                      AND trade_key NOT LIKE '%:ARCH%'
+                    """,
+                    (keep_setup,),
+                )
+                self.set_kv("disallowed_arch_keyfree_v1", True)
             if rebal_clusters:
                 self._rebalance_z2_clusters(rebal_clusters, setup_type=keep_setup)
             self._conn.commit()
@@ -1496,7 +1589,16 @@ class LiveTradeStore:
                 return 0
             ph = ",".join("?" for _ in drop_ids)
             cur = self._conn.execute(
-                f"UPDATE trades SET status = 'DRY_ARCHIVED', unrealized_pnl_usd = 0.0 WHERE id IN ({ph})",
+                f"""
+                UPDATE trades
+                SET status = 'DRY_ARCHIVED',
+                    unrealized_pnl_usd = 0.0,
+                    trade_key = CASE
+                        WHEN trade_key NOT LIKE '%:ARCHDIS:%' THEN trade_key || ':ARCHDIS:' || CAST(id AS TEXT)
+                        ELSE trade_key
+                    END
+                WHERE id IN ({ph})
+                """,
                 drop_ids,
             )
             moved = int(cur.rowcount or 0)
@@ -1641,6 +1743,23 @@ class LiveTradeStore:
                     (trade_key,),
                 ).fetchone()
                 if row is None:
+                    clone_row = self._conn.execute(
+                        """
+                        SELECT id FROM trades
+                        WHERE mode = 'DRY' AND sym = ? AND setup_type = ? AND side = ?
+                          AND status != 'DRY_ARCHIVED'
+                          AND COALESCE(NULLIF(trail_rule, ''), 'Z2') = ?
+                          AND ABS(COALESCE(confirm_bar_at, 0) - ?) <= 5400
+                          AND ABS(COALESCE(entry_price, 0.0) - ?) <= 1e-6 * MAX(1.0, ABS(?))
+                          AND ABS(COALESCE(orig_sl_price, sl_price, 0.0) - ?) <= 1e-5 * MAX(1.0, ABS(?))
+                          AND ABS(COALESCE(liq_usd, 0.0) - ?) <= 1.0
+                        ORDER BY confirm_bar_at ASC, id ASC
+                        LIMIT 1
+                        """,
+                        (sym, setup_type, side, sig_tag, confirm_bar_at, entry_px, entry_px, sl_px, sl_px, liq_v),
+                    ).fetchone()
+                    if clone_row is not None:
+                        continue
                     if t_status == "TP":
                         real_r = round(float(sig["realizedR"]), 3) if sig.get("realizedR") is not None else default_tp_r
                         real_pnl = round(real_r * risk_v, 2)
