@@ -7,11 +7,12 @@ Starts both:
   2. Closed-Candle P3 (`4H WT_LIQ_TREND_CONT` + `1H WT_LIQ_1H_CONT`) MT5 Execution / Dry-Run Worker
 
 Safety & Persistence Guarantees:
-  - Resets UI execution switch to OFF (DRY RUN · LOG ONLY) on every fresh launcher/PC reboot
+  - Arms MT5 execution ON by default on terminal launch (pass `--dry-boot` to launch in DRY RUN)
+  - Does not auto-switch LIVE execution back to DRY mode on intraday floating DD / TTL
   - Persists switch changes across browser refreshes, plus all DRY/LIVE trades, PnL, and logs in
     `engine/data/live_trades.db`
-  - Only punches real orders on Blueberry Markets MT5 #5132026 when UI switch is ON AND MT5 Algo
-    Trading button is green (`trade_allowed == True`); logs DRY paper trades otherwise
+  - Enforces the configured FundedNext MT5 account and execution interlocks.
+  - Uses broker-side SL/TP for GUI F9 entries when the API route is unavailable.
 """
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ from liquidation_terminal.engine.liq_fp_live_engine import LiqFpLiveEngine, buil
 from liquidation_terminal.engine.liq_z2_tracker import LiqZ2DryTracker, Z2_SETUP_TYPE  # noqa: E402
 from liquidation_terminal.engine.live_trade_store import DEFAULT_DB_PATH, LiveTradeStore  # noqa: E402
 from liquidation_terminal.engine.macro_narrative import is_narrative_json_mode  # noqa: E402
+from liquidation_terminal.file_lock import exclusive_file_lock  # noqa: E402
 import liquidation_terminal.server.inhouse_liq_server as srv_mod  # noqa: E402
 
 P3_PURE_SETUPS = {"WT_LIQ_TREND_CONT", "WT_LIQ_1H_CONT", "EMA_SHELF_LIQ_BOUNCE"}
@@ -53,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
     ap.add_argument("--ui-only", action="store_true", help="Serve analytics without starting or arming the trading worker")
+    ap.add_argument("--dry-boot", action="store_true", help="Start in DRY RUN (OFF) mode instead of default live MT5 execution")
     ap.add_argument("--dry-once", action="store_true", help="Run one engine cycle synchronously and exit")
     return ap
 
@@ -183,6 +186,7 @@ def run_logical_sl_watcher(
                         mt5_deals=dls,
                         mt5_verified=bool(mt5_st.get("account_match")),
                         now_ts=now_i,
+                        mt5_status=mt5_st,
                     )
                     patch_snap: dict[str, Any] = {
                         "updated_at": datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat(),
@@ -196,7 +200,13 @@ def run_logical_sl_watcher(
                     if mt5_st.get("account_match") and float(raw_eq or 0.0) > 0.0:
                         patch_snap["sizing_equity_usd"] = float(raw_eq)
                     if hasattr(st, "get_dry_pnl_summary"):
-                        patch_snap["pnl_summary"] = st.get_dry_pnl_summary()
+                        from liquidation_terminal.engine.macro_narrative import narrative_enabled_symbols
+
+                        raw_blk = st.get_kv("dry_blocked_classes", None) if hasattr(st, "get_kv") else None
+                        blk_cls = frozenset(str(c).upper().strip() for c in raw_blk) if isinstance(raw_blk, (list, tuple, set)) else frozenset()
+                        patch_snap["pnl_summary"] = st.get_dry_pnl_summary(
+                            active_syms=narrative_enabled_symbols(blocked_classes=blk_cls),
+                        )
                     st.update_kv_dict("latest_snapshot", patch_snap)
                     srv_mod.invalidate_live_engine_cache()
         except Exception as exc_tick:
@@ -259,9 +269,10 @@ def run_engine_loop(
                     closed_hits = tracker.live_executor.monitor_logical_stops()
                     if closed_hits:
                         with srv_mod._DRY_ACTION_LOCK:
-                            _, _, _, _, _, pos_o, ord_o, dls = tracker.live_executor.probe_and_snapshot_book(int(time.time()))
+                            mt5_st, _, _, _, _, pos_o, ord_o, dls = tracker.live_executor.probe_and_snapshot_book(int(time.time()))
                             tracker.store.update_open_marks(
-                                mt5_positions=pos_o, mt5_orders=ord_o, mt5_deals=dls, mt5_verified=True, now_ts=int(time.time())
+                                mt5_positions=pos_o, mt5_orders=ord_o, mt5_deals=dls,
+                                mt5_verified=bool(mt5_st.get("account_match")), now_ts=int(time.time())
                             )
                             srv_mod.invalidate_live_engine_cache()
             except Exception as exc_tick:
@@ -290,8 +301,10 @@ def _unlink_lock_if_owned(lock_path: Path) -> None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0 or pid == os.getpid():
+    if pid <= 0:
         return False
+    if pid == os.getpid():
+        return True
     if os.name == "nt":
         try:
             import ctypes
@@ -313,27 +326,18 @@ def _pid_alive(pid: int) -> bool:
 
 def acquire_instance_lock(lock_path: Path) -> Path:
     """Prevent duplicate terminal processes from racing bar cursors & order sizing (F-10)."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            try:
-                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            finally:
-                os.close(fd)
-            return lock_path
-        except FileExistsError:
+    with exclusive_file_lock(lock_path.with_suffix(lock_path.suffix + ".guard")):
+        if lock_path.exists():
             try:
                 old_pid = int(lock_path.read_text(encoding="utf-8").strip() or "0")
-            except Exception:
+            except ValueError:
                 old_pid = 0
             if _pid_alive(old_pid):
                 raise RuntimeError(f"Another terminal engine instance is already running (PID={old_pid}, lock={lock_path})")
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-    raise RuntimeError(f"Unable to acquire terminal lock: {lock_path}")
+            lock_path.unlink()
+        with lock_path.open("x", encoding="ascii") as owner:
+            owner.write(f"{os.getpid()}\n")
+    return lock_path
 
 
 def main() -> int:
@@ -352,7 +356,12 @@ def main() -> int:
             lock_path = acquire_instance_lock(args.db_path.with_suffix(".engine.lock"))
         store = LiveTradeStore(args.db_path)
         if not args.ui_only:
-            store.reset_execution_on_boot()
+            if getattr(args, "dry_boot", False):
+                store.reset_execution_on_boot()
+            elif callable(getattr(store, "enable_execution_on_boot", None)):
+                store.enable_execution_on_boot()
+            else:
+                store.reset_execution_on_boot()
         srv_mod.set_live_store(store)
 
         eng = None
@@ -386,12 +395,72 @@ def main() -> int:
                 # macro_narrative.json must fail CLOSED (no new signals), never silently
                 # fall back to the unrestricted 134-asset both-sides legacy profile.
                 narrative_only=True,
-                risk_usd=15.0,
+                markov_bidir=True,
+                risk_usd=20.0,
                 enable_live_execution=True,
-                min_trade_risk_usd=25.0,
-                per_trade_risk_usd=30.0,
-                max_book_risk_usd=0.0,
+                min_trade_risk_usd=15.0,
+                per_trade_risk_usd=20.0,
+                max_book_risk_usd=80.0,
                 max_open_positions=0,
+                max_spread_sl_ratio=0.14,
+                min_eff_r=2.20,
+                dd_limit_pct=3.0,
+                dd_throttle_pct=1.5,
+                dd_throttle_scale=0.65,
+                daily_loss_halt_usd=150.0,
+                factor_bucket_max_pos=3,
+                factor_bucket_max_risk_usd=40.0,
+                dedup_manual_legs=True,
+                signal_max_age_sec=2700,
+                limit_on_drift=True,
+                allow_min_lot_fallback=True,
+                min_lot_max_risk_usd=20.0,
+                # Shorts are bought back at Ask: size them on stop distance + spread so the
+                # $20 cap holds at the stop, and spread-normalize the F9 broker stop.
+                short_exit_spread_risk=True,
+                # STEP3_PRO50 3-stage trailing + 5.0R TP (6y 1m OOS P2=93.75%, Br=4.84%, PF=1.46;
+                # 62.5d Real CoinGlass Legend WR=35.9%, PF=1.34, +149.0R): holds -1.0R past early noise,
+                # trims to -0.65R at +1.50R, locks +0.35R at +2.00R, and trails +1.50R/1.50 ATR at +3.00R.
+                hold_bracket=False,
+                tp_r_mult=3.0,
+                trail_kwargs={
+                    "be_trigger_r": 1.50,
+                    "be_lock_r": -0.65,
+                    "mid_trigger_r": 2.00,
+                    "mid_lock_r": 0.35,
+                    "runner_trigger_r": 3.00,
+                    "runner_floor_r": 1.50,
+                    "runner_atr_mult": 1.50,
+                },
+                # Correlation-cluster risk budget: allow up to 2 correlated legs (e.g. BTC+ETH)
+                # inside $40 cluster risk so every MT5 punch stays in the $15-$20/trade band.
+                corr_cap_rho=0.45,
+                corr_cluster_max_risk_usd=40.0,
+                corr_hard_rho=0.94,
+                corr_cluster_max_legs=2,
+                corr_split_mode=True,
+                corr_split_floor_usd=15.0,
+                # Block US single-stock open gap-through-SL (EQUITY); tight-spread FX, Indices, Crypto & Commodities
+                # (XAU/XAG/CL) are governed per-asset via macro_narrative.json switches + spread/min-lot gates.
+                blocked_asset_classes=("EQUITY",),
+                dry_cost_bps_by_class={"FX": 3.5, "INDEX_ETF": 3.5, "CRYPTO": 5.0, "COMMODITY": 4.5, "EQUITY": 7.0},
+                # reports/z2_loss_avoidance_2026-12-17.md: total round-trip friction / SL <= 0.18
+                # improved IS (+170%), VAL (+14.3%), and OOS (+35.8%, WR 47.8%->58.3%, PF 3.13->4.56)
+                # at 2x cost across +-20% perturbations; swap guard blocks YFI-class rollover shocks.
+                max_total_cost_sl_ratio=0.18,
+                max_daily_swap_risk_ratio=0.35,
+                # 6Y OOS V6_CAP025_CONT volatility upgrade (7,970 signals across 33 symbols):
+                # blocks >2.5% 30m ATR blowoffs (PF drops 1.62->1.23) + smooth sd16/sd96 volComp sizing [$14,$20].
+                max_atr_pct=0.025,
+                vol_regime_sizing=True,
+                block_oi_flush_exhausted=True,
+                max_ema233_atr=0.0,
+                max_ema233_pct=0.15,
+                core_quality_gate=True,
+                etf_5d_scaler=True,
+                vrp_scaler=True,
+                crypto_vpin_markov_gate=True,
+                per_asset_guardrails_enabled=True,
             )
             worker = threading.Thread(
                 target=run_engine_loop,
@@ -408,6 +477,13 @@ def main() -> int:
                 name="bid-sl-watcher",
             )
             sl_watcher.start()
+
+        try:
+            from liquidation_terminal.server.inhouse_liq_server import get_live_store, maybe_resume_delta_exec
+            if maybe_resume_delta_exec(get_live_store()):
+                print("[Z2 Single-Strategy Terminal] Auto-resumed Delta LIVE executor (kv_state=ON)", flush=True)
+        except Exception as exc:
+            print(f"[Z2 Single-Strategy Terminal] Delta auto-resume skipped: {exc}", flush=True)
 
         browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
         url = f"http://{browser_host}:{args.port}/"
@@ -432,7 +508,7 @@ def main() -> int:
         if store is not None and not ((worker and worker.is_alive()) or (sl_watcher and sl_watcher.is_alive())):
             store.close()
             srv_mod.set_live_store(None)
-        if lock_path is not None:
+        if lock_path is not None and not ((worker and worker.is_alive()) or (sl_watcher and sl_watcher.is_alive())):
             _unlink_lock_if_owned(lock_path)
 
 

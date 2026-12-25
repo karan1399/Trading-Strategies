@@ -151,7 +151,7 @@ class FakeMT5:
         return SimpleNamespace(trade_allowed=self._trade_allowed)
 
     def account_info(self):
-        return SimpleNamespace(login=5132026, currency="USD", balance=self.equity, equity=self.equity, margin_free=self.equity)
+        return SimpleNamespace(login=12198074, currency="USD", balance=self.equity, equity=self.equity, margin_free=self.equity)
 
     def positions_get(self, **kw):
         return list(self._pos)
@@ -1323,7 +1323,7 @@ def test_sqlite_engine_switch_dry_vs_live_and_pnl_reconciliation(monkeypatch, tm
     from liquidation_terminal.engine.live_trade_store import LiveTradeStore
 
     class DealFakeMT5(FakeMT5):
-        def __init__(self, login=5132026, **kw):
+        def __init__(self, login=12198074, **kw):
             super().__init__(**kw)
             self._login = login
             self._deals = []
@@ -1369,8 +1369,8 @@ def test_sqlite_engine_switch_dry_vs_live_and_pnl_reconciliation(monkeypatch, tm
     assert len(fake_mt5.sent_requests) == 0
     assert any(t["mode"] == "DRY" and t["status"] == "DRY_OPEN" for t in store.get_dashboard_snapshot()["db_trades"])
 
-    # 2. Switch ON with wrong account (11808165 FundedNext) -> must NOT crash & must block live order!
-    fake_mt5._login = 11808165
+    # 2. Switch ON with wrong account (9999999 demo) -> must NOT crash & must block live order!
+    fake_mt5._login = 9999999
     store.set_execution_enabled(True, actor="test")
     setup_stub["bar_ts"] = bar_ts_1 + 3600
     setup_stub["bar_close_ts"] = bar_cts_1 + 3600
@@ -1378,8 +1378,8 @@ def test_sqlite_engine_switch_dry_vs_live_and_pnl_reconciliation(monkeypatch, tm
     assert len(fake_mt5.sent_requests) == 0
     assert st_wrong["mt5_status"]["account_match"] is False
 
-    # 3. Switch ON on correct Blueberry #5132026 -> punches LIVE order & persists to SQLite, then closes via history_deals_get!
-    fake_mt5._login = 5132026
+    # 3. Switch ON on correct FundedNext #12198074 -> punches LIVE order & persists to SQLite, then closes via history_deals_get!
+    fake_mt5._login = 12198074
     setup_stub["bar_ts"] = bar_ts_1 + 7200
     setup_stub["bar_close_ts"] = bar_cts_1 + 7200
     st_live = eng.step_once(now_ts=bar_cts_1 + 7230)

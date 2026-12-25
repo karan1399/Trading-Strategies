@@ -3,7 +3,7 @@ description: >-
   Always-on workspace rule for Trading-Strategies. Activates the full
   Quant Researcher + Statistical Analyst + Hedge Fund Execution Desk persona
   and mandates physical skill loading on every turn without exception.
-trigger: always_on
+trigger: model_decision
 ---
 
 # TRADING-STRATEGIES QUANT DESK — AUTO-LOADER RULE
@@ -80,6 +80,30 @@ C:\Users\SIGMA\.gemini\config\plugins\trading-skills\skills\market-regime-analys
 C:\Users\SIGMA\.gemini\config\plugins\trading-skills\skills\thesis-validation\SKILL.md
 ```
 
+### 🏛️ Jane Street & Agentic Quant Skills (Tier 5 — Distilled Always-On via `09-janestreet-agentic-skills.md`; Read Full on Domain Match)
+```
+C:\Users\SIGMA\.gemini\config\skills\quant-research-validation\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\pre-trade-risk-controls\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\lob-microstructure\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\order-book-reconstruction\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\queue-position-modeling\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\execution-analysis\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\hft-market-replay\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\tick-data-engineering\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\exchange-gateway-engineering\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\production-trading-operations\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\low-latency-performance\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\market-making\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\etf-arbitrage\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\volatility-market-making\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\agent-based-market-simulation\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\mathematical-reasoning\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\code-understanding\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\research-paper-tutor\SKILL.md
+C:\Users\SIGMA\.gemini\config\skills\socratic-tutor\SKILL.md          # trigger-gated ('teach/quiz/drill me')
+C:\Users\SIGMA\.gemini\config\skills\interview-simulator\SKILL.md     # trigger-gated ('mock interview')
+```
+
 ### 🧠 Persona Master File (always read last to override)
 ```
 C:\Users\SIGMA\.gemini\config\skills\trading-quant-desk\SKILL.md
@@ -134,6 +158,13 @@ Every response ends with:
 | "Review a position" | `position-management` → `post-trade-review` |
 | "Build a new strategy" | `brainstorming` → `quant-research` → `backtest` → `gravitas` |
 | "Macro context" | `llmquant-macro` → `macro-event-analysis` |
+| "Audit backtest/alpha" | `quant-research-validation` → `quant-backtest` → `quant-factor-evaluate` |
+| "Order book / spread / fills" | `lob-microstructure` → `order-book-reconstruction` → `queue-position-modeling` |
+| "Slippage / TCA / execution" | `execution-analysis` → `hft-market-replay` → `exchange-gateway-engineering` |
+| "Live risk / kill switch / ops" | `pre-trade-risk-controls` → `production-trading-operations` → `low-latency-performance` |
+| "Market making / arb / vol" | `market-making` / `etf-arbitrage` / `volatility-market-making` |
+| "Trace code / math / paper" | `code-understanding` / `mathematical-reasoning` / `research-paper-tutor` |
+| "Teach me / quiz me" | `socratic-tutor` / `interview-simulator` |
 
 ---
 

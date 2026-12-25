@@ -1,9 +1,10 @@
-import { fetchTerminal, reportApiHealth, sameChartQuery } from "./terminalApi";
+import { fetchTerminal, isEngineSnapshotFresh, reportApiHealth, sameChartQuery, shouldSyncBrowserZ2 } from "./terminalApi";
 import { hydrateBridgeBosSyms, hydrateBridgeForSelection, hydrateBridgeRadarPack, stopClientBridgeLoops, waitCompanionBridgeIfActive, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../utils/realtimeBook";
-import { useTerminalStore } from "../store/terminalStore";
+import { readDismissedTradeSpikes, rememberDismissedTradeSpike, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, FpBarEntry, FpSignal, isFxSym, isZ2EligibleCryptoSym, LaddersPayload, LiqTapeEvent, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import { applyAuthoritativeZ2Snapshot, isZ2AllowlistedPair, resolveDbTradeOutcomeStatus, SL_ATR_MULT, SQZ_SL_ATR_MULT, TP_R_MULTIPLE, TRADE_LOG_STORAGE_KEY, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
+import type { TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
 import { binPriceHalfUp, computeLadderAnalytics, computeLiveZoneCountdownSec, fmtPx, fmtReverseTimer, fmtUsd, niceIcebergStep, tfToSeconds } from "../utils/formatters";
 import { notifyBrowserSweep, playBosSignalChime, playSweepRadarChime } from "./audioAlerts";
 
@@ -237,6 +238,7 @@ let quantReq: { key: string; controller: AbortController } | null = null;
 let domReq: { key: string; controller: AbortController } | null = null;
 let whalesReq: { key: string; controller: AbortController } | null = null;
 let whaleBookmapReq: { key: string; controller: AbortController } | null = null;
+let entityFlowReq: { key: string; controller: AbortController } | null = null;
 let laddersReq: { key: string; controller: AbortController } | null = null;
 let gexReq: { key: string; controller: AbortController } | null = null;
 let chartSeq = 0;
@@ -263,6 +265,7 @@ export function clearRealtimeBuffers() {
   liveBookDepth.clear();
   venueBooks.clear();
   liveTapeBuckets.clear();
+  liveBubbleClusters.clear();
   formingBar = null;
   formingBarOpenAuthoritative = false;
   lastAggTradeMs = 0;
@@ -353,6 +356,97 @@ function updateRealtimeDepth(venue: string, bids: [any, any][], asks: [any, any]
   }
 }
 
+const liveBubbleClusters = new Map<string, {
+  venue: string;
+  sym: string;
+  aggrSide: "buy" | "sell";
+  passiveSide: "buy" | "sell";
+  firstTs: number;
+  lastTs: number;
+  usd: number;
+  qty: number;
+  wPx: number;
+  ticks: number;
+  minPx: number;
+  maxPx: number;
+}>();
+
+function ingestRealtimeBubblePrint(
+  venue: string,
+  sym: string,
+  passiveSide: "buy" | "sell",
+  px: number,
+  qty: number,
+  tMs: number,
+) {
+  const s = useTerminalStore.getState();
+  if (sym !== s.sym || !(px > 0) || !(qty > 0)) return;
+  const aggrSide: "buy" | "sell" = passiveSide === "buy" ? "sell" : "buy";
+  const usd = px * qty;
+  const step = niceIcebergStep(px);
+  const bpx = binPriceHalfUp(px, step, 8);
+  const sliceMs = Math.floor(tMs / 1500) * 1500;
+  const key = `${venue}:${sym}:${aggrSide}:${sliceMs}:${bpx}`;
+  let cl = liveBubbleClusters.get(key);
+  if (!cl) {
+    cl = {
+      venue,
+      sym,
+      aggrSide,
+      passiveSide,
+      firstTs: tMs,
+      lastTs: tMs,
+      usd: 0,
+      qty: 0,
+      wPx: 0,
+      ticks: 0,
+      minPx: px,
+      maxPx: px,
+    };
+    liveBubbleClusters.set(key, cl);
+    if (liveBubbleClusters.size > 240) {
+      const oldest = liveBubbleClusters.keys().next().value;
+      if (oldest) liveBubbleClusters.delete(oldest);
+    }
+  }
+  cl.usd += usd;
+  cl.qty += qty;
+  cl.wPx += px * qty;
+  cl.lastTs = Math.max(cl.lastTs, tMs);
+  cl.ticks += 1;
+  cl.minPx = Math.min(cl.minPx, px);
+  cl.maxPx = Math.max(cl.maxPx, px);
+
+  const minBubbleUsd = Math.max(12_000, s.bubbleMinUsd > 0 ? Math.min(s.bubbleMinUsd, 25_000) : 15_000);
+  if (cl.usd < minBubbleUsd) return;
+
+  const avgPx = cl.wPx / Math.max(cl.qty, 1e-12);
+  const depthUsd = liveBookDepth.get(`${venue}:${sym}:${passiveSide}:${bpx}`) || 0;
+  const spanBps = avgPx > 0 ? Number((((cl.maxPx - cl.minPx) / avgPx) * 10000).toFixed(2)) : 0;
+  const tag = depthUsd >= cl.usd * 0.75 ? "ABSORBED" : (cl.ticks >= 6 || spanBps >= 1.2) ? "SWEEP" : "BLOCK";
+  s.addDeepTradeEvents([{
+    id: `ws:${venue}:${sym}:${aggrSide}:${sliceMs}:${Number(bpx.toFixed(6))}`,
+    t: cl.lastTs,
+    sym,
+    venue,
+    side: aggrSide,
+    passiveSide,
+    price: Number(avgPx.toFixed(6)),
+    qty: Number(cl.qty.toFixed(4)),
+    usd: Math.round(cl.usd),
+    clipMult: 0,
+    zScore: 0,
+    pctRank: 96,
+    ticksCount: cl.ticks,
+    spanBps,
+    impactScore: Math.min(99, Math.round(60 + Math.log10(Math.max(cl.usd, 1000)) * 6)),
+    instTier: cl.usd >= 500_000 ? "MEGA" : cl.usd >= 100_000 ? "WHALE" : "INST",
+    depthUsd: Math.round(depthUsd),
+    tag,
+  }], false);
+  scheduleOverlayRedraw();
+}
+
 export function ingestRealtimeIcebergTrade(
   venue: string,
   sym: string,
@@ -361,6 +455,7 @@ export function ingestRealtimeIcebergTrade(
   qty: number,
   tMs: number,
 ) {
+  ingestRealtimeBubblePrint(venue, sym, passiveSide, px, qty, tMs);
   const s = useTerminalStore.getState();
   if (sym !== s.sym || !(px > 0) || !(qty > 0)) return;
   const usd = px * qty;
@@ -985,6 +1080,15 @@ export function loadLiveEngine(): Promise<void> {
         : undefined;
       if (incomingRev !== undefined && incomingRev < lastAppliedLedgerRevision) return;
       consecutiveEngineFailures = 0;
+      const curState = useTerminalStore.getState();
+      const unavailSyms: string[] = Array.isArray(liveEngine?.unavailable_broker_syms) ? liveEngine.unavailable_broker_syms : [];
+      if (liveEngine?.mt5_status?.connected && unavailSyms.includes(curState.sym)) {
+        for (const ep of ["/api/liq/live", "/api/liq/dom", "/api/liq/chart", "/api/liq/signals", "/api/liq/quant", "/api/liq/sweep-timing", "/api/liq/fp", "/api/liq/ladders"]) {
+          reportApiHealth(ep, undefined);
+        }
+        useTerminalStore.getState().setSym("BTC");
+        void loadAll(true);
+      }
       useTerminalStore.setState({ liveEngine, engineLastReceivedAt: Date.now(), engineError: null });
       if (Array.isArray(liveEngine?.z2_trades)) reconcileLocalSignalsWithBackendZ2(liveEngine.z2_trades, incomingRev);
       _chartHooks?.onEngineOrPinChanged();
@@ -1007,7 +1111,7 @@ let dryTickInFlight = false;
 const Z2_SYNC_ENDPOINT = "/api/liq/z2-sync";
 const Z2_SYNC_RETRY_DELAYS = [2_000, 5_000, 15_000];
 let z2SyncInFlight = false;
-let z2SyncPending = false;
+let z2SyncPending: { signals: TradeSpikeSignal[]; revision: number } | null = null;
 let z2SyncFailures = 0;
 let z2SyncRetryTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1026,13 +1130,26 @@ export function reconcileLocalSignalsWithBackendZ2(z2Trades: any[], ledgerRevisi
   if (!res.accepted) return;
   lastAppliedLedgerRevision = res.nextRevision;
   if (res.dirty) {
-    useTerminalStore.setState({ tradeSpikeSignals: res.nextSignals });
+    const now = Math.floor(Date.now() / 1000);
+    const existing = new Set(st0.tradeSpikeSignals.map((signal) => signal.id));
+    const dismissed = readDismissedTradeSpikes();
+    const alerts = st0.liveEngine?.z2SignalWriter === "backend" && st0.replayBarIdx < 0
+      ? res.nextSignals.filter((signal) => signal.tradeStatus === "RUNNING" &&
+          now - signal.confirmedAt >= 0 && now - signal.confirmedAt <= 120 &&
+          !existing.has(signal.id) && !dismissed.has(signal.id))
+      : [];
+    for (const signal of alerts) rememberDismissedTradeSpike(signal.id);
+    useTerminalStore.setState({
+      tradeSpikeSignals: res.nextSignals,
+      tradeSpikeAlerts: [...alerts.map((signal) => ({ signal, seenAt: now })), ...st0.tradeSpikeAlerts].slice(0, 3),
+    });
+    if (alerts.length && st0.tradeSpikeSound) playBosSignalChime("confirm", alerts[0].side === "long" ? "buy" : "sell", true);
     try { localStorage.setItem(TRADE_LOG_STORAGE_KEY, JSON.stringify(res.nextSignals)); } catch {}
   }
 }
 
-export function syncZ2SignalsToBackend() {
-  z2SyncPending = true;
+export function syncZ2SignalsToBackend(signals = useTerminalStore.getState().tradeSpikeSignals) {
+  z2SyncPending = { signals: signals.slice(0, 500), revision: engineRevision };
   if (z2SyncRetryTimer === undefined) void flushZ2Sync();
 }
 
@@ -1045,9 +1162,10 @@ export function retryZ2Sync() {
 
 async function flushZ2Sync() {
   if (z2SyncInFlight || !z2SyncPending) return;
-  z2SyncPending = false;
-  const { tradeSpikeSignals } = useTerminalStore.getState();
-  if (!tradeSpikeSignals.length) {
+  const batch = z2SyncPending;
+  z2SyncPending = null;
+  const { liveEngine } = useTerminalStore.getState();
+  if (batch.revision !== engineRevision || !shouldSyncBrowserZ2(liveEngine?.z2SignalWriter, batch.signals.length)) {
     reportApiHealth(Z2_SYNC_ENDPOINT);
     z2SyncFailures = 0;
     return;
@@ -1060,7 +1178,7 @@ async function flushZ2Sync() {
     const resp = await fetchTerminal(Z2_SYNC_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
-      body: JSON.stringify({ signals: tradeSpikeSignals.slice(0, 500) }),
+      body: JSON.stringify({ signals: batch.signals }),
     }, 25_000);
     const j = await resp.json();
     if (startEngineRev !== engineRevision) {
@@ -1072,21 +1190,27 @@ async function flushZ2Sync() {
       synced = true;
       return;
     }
-    useTerminalStore.setState({
-      dryPnlTick: {
-        ts: Date.now(),
-        marks: j.marks && typeof j.marks === "object" ? j.marks : {},
-        trades: Array.isArray(j.trades) ? j.trades : [],
-        summary: j.summary || null,
-        z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
-        z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
-      },
-    });
+    if (j.z2SignalWriter !== "backend") {
+      useTerminalStore.setState({
+        dryPnlTick: {
+          ts: Date.now(),
+          marks: j.marks && typeof j.marks === "object" ? j.marks : {},
+          trades: Array.isArray(j.trades) ? j.trades : [],
+          summary: j.summary || null,
+          z2_trades: Array.isArray(j.z2_trades) ? j.z2_trades : [],
+          z2_asset_stats: Array.isArray(j.z2_asset_stats) ? j.z2_asset_stats : [],
+        },
+      });
+    }
     if (Array.isArray(j.z2_trades)) reconcileLocalSignalsWithBackendZ2(j.z2_trades, incRev);
     z2SyncFailures = 0;
     synced = true;
   } catch (error) {
-    z2SyncPending = true;
+    if (startEngineRev !== engineRevision) {
+      synced = true;
+      return;
+    }
+    z2SyncPending ??= batch;
     if (error instanceof TypeError || (error instanceof Error && error.name === "AbortError")) {
       const delay = Z2_SYNC_RETRY_DELAYS[z2SyncFailures++];
       if (delay !== undefined) {
@@ -1246,7 +1370,10 @@ export async function loadIcebergs() {
 export async function loadDeepTrades() {
   const s = useTerminalStore.getState();
   const reqSym = s.sym;
-  const minUsd = Math.max(5000, Number(s.deepTradesMinUsd || 15000));
+  const minUsd = Math.max(
+    10_000,
+    Math.min(Number(s.deepTradesMinUsd || 25_000), s.bubbleMinUsd > 0 ? s.bubbleMinUsd : 15_000),
+  );
   const reqKey = `${reqSym}:${minUsd}`;
   if (deepReq?.key === reqKey) return;
   deepReq?.controller.abort();
@@ -1260,6 +1387,7 @@ export async function loadDeepTrades() {
     if (j?.ok && deepReq?.controller === controller && reqSym === useTerminalStore.getState().sym && Array.isArray(j.events)) {
       useTerminalStore.getState().addDeepTradeEvents(j.events, useTerminalStore.getState().deepTradesSeeded);
       useTerminalStore.setState({ deepTradesSeeded: true });
+      scheduleOverlayRedraw();
     }
   } catch {} finally {
     if (deepReq?.controller === controller) deepReq = null;
@@ -1408,6 +1536,39 @@ export async function loadWhaleBookmap(force = false) {
     if (whaleBookmapReq?.controller === controller) {
       whaleBookmapReq = null;
       useTerminalStore.setState({ whaleBookmapLoading: false });
+    }
+  }
+}
+
+export async function loadEntityFlow(force = false) {
+  const s = useTerminalStore.getState();
+  const reqSym = s.sym;
+  const reqKey = reqSym;
+  if (!force && entityFlowReq?.key === reqKey) return;
+  entityFlowReq?.controller.abort();
+  const controller = new AbortController();
+  entityFlowReq = { key: reqKey, controller };
+  useTerminalStore.setState({ entityFlowLoading: true });
+  try {
+    await waitCompanionBridgeIfActive();
+    if (entityFlowReq?.controller !== controller) return;
+    const url = `/api/liq/entity-flow?sym=${encodeURIComponent(reqSym)}`;
+    const resp = await fetchTerminal(url, { signal: controller.signal }, 18_000);
+    const j = await resp.json();
+    if (entityFlowReq?.controller !== controller || reqSym !== useTerminalStore.getState().sym) return;
+    if (j?.ok) {
+      useTerminalStore.setState({ entityFlowData: j, entityFlowLoading: false });
+    } else {
+      useTerminalStore.setState({ entityFlowLoading: false });
+    }
+  } catch (err: any) {
+    if (entityFlowReq?.controller === controller && err?.name !== "AbortError") {
+      useTerminalStore.setState({ entityFlowLoading: false });
+    }
+  } finally {
+    if (entityFlowReq?.controller === controller) {
+      entityFlowReq = null;
+      useTerminalStore.setState({ entityFlowLoading: false });
     }
   }
 }
@@ -1690,6 +1851,27 @@ async function runBounded(tasks: Array<() => Promise<any>>, concurrency = 4) {
   await Promise.all(workers);
 }
 
+const WAVE2_RETRY_LOADERS: Record<string, () => Promise<any>> = {
+  "/api/liq/signals": () => loadSignals(),
+  "/api/liq/fp": () => loadFootprintBars(),
+  "/api/liq/confluence": () => loadConfluence(),
+  "/api/liq/gex": () => loadGexLevels(),
+  "/api/liq/whales": () => loadWhales(),
+  "/api/liq/whale-bookmap": () => loadWhaleBookmap(true),
+  "/api/liq/ladders": () => Promise.resolve(loadLadders()),
+  "/api/liq/sweep-timing": () => loadSweepTiming(),
+  "/api/liq/sweep-radar": () => loadSweepRadar(),
+};
+
+export async function retryDegradedWave2(apiIssues: ReadonlyArray<{ endpoint: string }>) {
+  const retryTasks = apiIssues
+    .map((issue) => WAVE2_RETRY_LOADERS[issue.endpoint])
+    .filter((fn): fn is () => Promise<any> => Boolean(fn));
+  if (retryTasks.length) {
+    await runBounded(retryTasks, 3);
+  }
+}
+
 export async function loadAll(fit = false) {
   const s = useTerminalStore.getState();
   if (!s.data) clearRealtimeBuffers();
@@ -1718,6 +1900,7 @@ export async function loadAll(fit = false) {
     () => loadDeepTrades(),
     () => loadWhales(),
     () => loadWhaleBookmap(),
+    ...(s.sideTab === "whales" && s.whalesView === "entity_flow" ? [() => loadEntityFlow(true)] : []),
     () => loadLadders(),
     () => loadGexLevels(),
   ];
@@ -1727,12 +1910,28 @@ export async function loadAll(fit = false) {
   await Promise.all([wave1, runBounded(wave2Tasks, 3)]);
 }
 
+export async function toggleDeltaExecutionSwitch() {
+  const cur = useTerminalStore.getState();
+  if (cur.liveEngine?.execution_control_available === false) throw new Error("Execution controls are disabled in UI-only mode");
+  const next = !Boolean(cur.liveEngine?.delta_execution_enabled);
+  const csrfTok = document.querySelector('meta[name="terminal-csrf"]')?.getAttribute("content") || "";
+  const resp = await fetchTerminal("/api/liq/delta-engine/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Terminal-Token": csrfTok },
+    body: JSON.stringify({ enabled: next, actor: "ui" }),
+  });
+  const j = await resp.json();
+  if (!resp.ok || !j.ok) throw new Error(j.error || "Could not update Delta execution mode");
+  ++engineRevision;
+  useTerminalStore.setState({ liveEngine: j, engineLastReceivedAt: Date.now(), engineError: null });
+}
+
 export async function toggleExecutionSwitch() {
   const cur = useTerminalStore.getState();
   if (typeof cur.liveEngine?.execution_enabled !== "boolean") throw new Error("Engine status is not available");
   if (cur.liveEngine.execution_control_available === false) throw new Error("Execution controls are disabled in UI-only mode");
   const next = !cur.liveEngine.execution_enabled;
-  if (next && (cur.engineError || Date.now() - cur.engineLastReceivedAt > 30_000)) {
+  if (next && (cur.engineError || !isEngineSnapshotFresh(cur.liveEngine?.updated_at, Date.now()) || (cur.engineLastReceivedAt > 0 && Date.now() - cur.engineLastReceivedAt > 60_000))) {
     throw new Error("Refresh engine status before enabling execution");
   }
   ++engineRevision; // Invalidate polls started before this operator action.

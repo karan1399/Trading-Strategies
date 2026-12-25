@@ -25,12 +25,14 @@ import {
   SweepTimingPayload,
   WhalesPayload,
   WhaleBookmapPayload,
+  EntityFlowPayload,
 } from "../types/terminal";
 import { fmtPx, fmtUsd, makeLevelKey } from "../utils/formatters";
 import { resolveLayoutDefault, sanitizeLayoutSnapshot } from "../utils/layoutSanitizer";
 import { playBigLiqChime } from "../services/audioAlerts";
-import type { LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
+import type { BlockedWatchMarker, LiquidationSpike, TradeSpikeSignal } from "../utils/liquidationSpikeSignal";
 import type { LiqZMode } from "../utils/liqZScore";
+import type { BubbleScaleMode } from "../utils/tradeBubbles";
 import type { TradeSpikeCoverage } from "../utils/tradeSpikeFeed";
 
 const DISMISSED_SPIKE_KEY = "liquidationSpikeDismissed.v1";
@@ -48,7 +50,7 @@ export interface LayoutSnapshot {
   mode: "coin" | "pair";
   lens: "both" | "walls" | "heat" | "bands";
   sensitivity: "low" | "med" | "high";
-  heatPalette: "deepcharts" | "neon" | "classic";
+  heatPalette: "legend" | "deepcharts" | "neon" | "classic";
   chartTheme: "obsidian" | "legend" | "emerald";
   chartLabels: "compact" | "detailed";
   chartType: "candles" | "footprint" | "fp_liq" | "bookmap";
@@ -69,6 +71,9 @@ export interface LayoutSnapshot {
   showEmaRibbon: boolean;
   showFpDrawer: boolean;
   zenMode: boolean;
+  showTradeBubbles: boolean;
+  bubbleScaleMode: BubbleScaleMode;
+  bubbleMinUsd: number;
 }
 
 function readLayout(): Partial<LayoutSnapshot> {
@@ -140,6 +145,7 @@ export interface MacroNarrativeConfig {
   ok: boolean;
   mode: string;
   skip_mixed?: boolean;
+  markov_bidir?: boolean;
   allow_sqz?: boolean;
   updated_at_utc?: string;
   last_check_utc?: string;
@@ -157,7 +163,7 @@ export interface TerminalState {
   mode: "coin" | "pair";
   lens: "both" | "walls" | "heat" | "bands";
   sensitivity: "low" | "med" | "high";
-  heatPalette: "deepcharts" | "neon" | "classic";
+  heatPalette: "legend" | "deepcharts" | "neon" | "classic";
   chartTheme: "obsidian" | "legend" | "emerald";
   chartLabels: "compact" | "detailed";
   chartType: "candles" | "footprint" | "fp_liq" | "bookmap";
@@ -180,13 +186,17 @@ export interface TerminalState {
   showEmaRibbon: boolean;
   showFpDrawer: boolean;
   zenMode: boolean;
+  showTradeBubbles: boolean;
+  bubbleScaleMode: BubbleScaleMode;
+  bubbleMinUsd: number;
 
   sideTab: "liq" | "ice" | "dom" | "whales" | "stops" | "sweep" | "trade" | "risk" | "institutions";
   liveKissWatches: (ActiveBosWatch & { sym: string })[];
   liveKissSignals: (FpSignal & { sym: string })[];
   tradeSpikeSignals: TradeSpikeSignal[];
   tradeSpikeWatches: LiquidationSpike[];
-  tradeSpikeRegime: Record<string, { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeReason?: string }>;
+  tradeSpikeBlockedWatches: BlockedWatchMarker[];
+  tradeSpikeRegime: Record<string, { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeEnabled?: boolean; narrativeReason?: string; markovBidir?: boolean; markovState?: string | null }>;
   macroNarrativeConfig: MacroNarrativeConfig | null;
   tradeSpikeCoverage: TradeSpikeCoverage;
   tradeSpikeAlerts: { signal: TradeSpikeSignal; seenAt: number }[];
@@ -319,12 +329,14 @@ export interface TerminalState {
   whalesLoading: boolean;
   whalesScope: "sym" | "all";
   whalesFilter: "all" | "named" | "dir" | "smart";
-  whalesView: "cg_book" | "cg_history" | "orders" | "wallets";
+  whalesView: "cg_book" | "cg_history" | "orders" | "wallets" | "entity_flow";
   whalesMinUsd: number;
   customWhaleRaw: string;
 
   whaleBookmapData: WhaleBookmapPayload | null;
   whaleBookmapLoading: boolean;
+  entityFlowData: EntityFlowPayload | null;
+  entityFlowLoading: boolean;
   bookmapMinUsd: number;
   bookmapMarket: "all" | "futures" | "spot";
   bookmapExchange: string;
@@ -349,14 +361,14 @@ export interface TerminalState {
   setMode: (mode: "coin" | "pair") => void;
   setLens: (lens: "both" | "walls" | "heat" | "bands") => void;
   setSens: (sens: "low" | "med" | "high") => void;
-  setHeatPalette: (p: "deepcharts" | "neon" | "classic") => void;
+  setHeatPalette: (p: "legend" | "deepcharts" | "neon" | "classic") => void;
   setChartTheme: (t: "obsidian" | "legend" | "emerald") => void;
   setChartLabels: (labels: TerminalState["chartLabels"]) => void;
   setChartType: (ct: "candles" | "footprint" | "fp_liq" | "bookmap") => void;
   setFpClusterMode: (m: FpClusterMode) => void;
   setFpTickMult: (mult: FpTickMult) => void;
   setSubMode: (sm: "all" | "liqs" | "wt" | "oicvd" | "off") => void;
-  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats") => void;
+  toggleFlag: (key: "showProfile" | "showKeyLevels" | "showSignals" | "showIcebergs" | "showWhaleOrders" | "showSweepTimers" | "showVwap" | "showGex" | "showEmaRibbon" | "showFpDrawer" | "zenMode" | "fpShowVa" | "fpShowImb" | "fpShowFooterStats" | "showTradeBubbles") => void;
   setSideTab: (tab: TerminalState["sideTab"]) => void;
   setDrawer: (open: boolean, tab?: "signals" | "walls" | "conf" | "icebergs" | "quant" | "live" | "strats") => void;
   setDrawerTall: (tall: boolean) => void;
@@ -401,9 +413,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   win: layoutDefault("7d", "win"),
   model: layoutDefault(1, "model"),
   mode: layoutDefault("coin", "mode"),
-  lens: layoutDefault("walls", "lens"),
+  lens: layoutDefault("both", "lens"),
   sensitivity: layoutDefault("med", "sensitivity"),
-  heatPalette: layoutDefault("deepcharts", "heatPalette"),
+  heatPalette: layoutDefault("legend", "heatPalette"),
   chartTheme: layoutDefault(
     (["obsidian", "legend", "emerald"].includes(lsGet("chartTheme", "legend")) ? lsGet("chartTheme", "legend") : "legend") as TerminalState["chartTheme"],
     "chartTheme",
@@ -429,12 +441,21 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   showEmaRibbon: layoutDefault(true, "showEmaRibbon"),
   showFpDrawer: layoutDefault(true, "showFpDrawer"),
   zenMode: layoutDefault(false, "zenMode"),
+  showTradeBubbles: layoutDefault(lsGet("showTradeBubbles", "1") !== "0", "showTradeBubbles"),
+  bubbleScaleMode: layoutDefault(
+    (["sqrt", "linear", "log"].includes(lsGet("bubbleScaleMode", "sqrt"))
+      ? lsGet("bubbleScaleMode", "sqrt")
+      : "sqrt") as BubbleScaleMode,
+    "bubbleScaleMode",
+  ),
+  bubbleMinUsd: layoutDefault(Number(lsGet("bubbleMinUsd", "0")) || 0, "bubbleMinUsd"),
 
-  sideTab: "liq",
+  sideTab: "trade",
   liveKissWatches: [],
   liveKissSignals: [],
   tradeSpikeSignals: [],
   tradeSpikeWatches: [],
+  tradeSpikeBlockedWatches: [],
   tradeSpikeRegime: {},
   macroNarrativeConfig: null,
   tradeSpikeCoverage: { total: 0, ready: 0, pending: 0, delayed: 0, unavailable: 0 },
@@ -526,13 +547,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   enabledSigTypes: (() => {
     try {
-      const saved = lsGet("enabledSigTypes.v2", "");
+      const saved = lsGet("enabledSigTypes.v3", "");
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) return parsed.map(String).filter((x) => !["lqb", "lqr", "krj", "ofb"].includes(x));
       }
     } catch {}
-    return [];
+    return ["exh", "trap", "abs", "sdiv"];
   })(),
   sigFilter: "all",
   sigSearch: "",
@@ -609,13 +630,15 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   whaleBookmapData: null,
   whaleBookmapLoading: false,
+  entityFlowData: null,
+  entityFlowLoading: false,
   bookmapMinUsd: Number(lsGet("bookmapMinUsd", "500000")),
   bookmapMarket: "all",
   bookmapExchange: "all",
   bookmapBandPct: 2,
   bookmapShowBids: true,
   bookmapShowAsks: true,
-  bookmapShowTrades: true,
+  bookmapShowTrades: lsGet("showTradeBubbles", "1") !== "0",
   bookmapShowCancelled: true,
   selectedBookmapWallId: null,
 
@@ -664,6 +687,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       bigDeepBanner: null,
       whalesData: null,
       whaleBookmapData: null,
+      entityFlowData: null,
       selectedBookmapWallId: null,
       laddersData: null,
       liveDelta: 0,
@@ -701,6 +725,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setSubMode: (subMode) => set({ subMode }),
   toggleFlag: (key) => set((s) => {
     const next = !s[key];
+    if (key === "showTradeBubbles") {
+      lsSet("showTradeBubbles", next ? "1" : "0");
+      return { showTradeBubbles: next, bookmapShowTrades: next } as Partial<TerminalState>;
+    }
     if (key === "zenMode" && next) {
       return { [key]: next, drawerOpen: false } as Partial<TerminalState>;
     }
@@ -715,21 +743,19 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     if (patch.chartTheme) lsSet("chartTheme", patch.chartTheme);
     if (patch.laddersView) lsSet("laddersView", patch.laddersView);
     if (patch.laddersGranularity) lsSet("laddersGranularity", patch.laddersGranularity);
+    if (patch.bubbleScaleMode) lsSet("bubbleScaleMode", patch.bubbleScaleMode);
+    if (patch.bubbleMinUsd !== undefined) lsSet("bubbleMinUsd", String(Math.max(0, Number(patch.bubbleMinUsd) || 0)));
+    if (patch.showTradeBubbles !== undefined) {
+      lsSet("showTradeBubbles", patch.showTradeBubbles ? "1" : "0");
+      patch = { ...patch, bookmapShowTrades: patch.showTradeBubbles };
+    } else if (patch.bookmapShowTrades !== undefined) {
+      lsSet("showTradeBubbles", patch.bookmapShowTrades ? "1" : "0");
+      patch = { ...patch, showTradeBubbles: patch.bookmapShowTrades };
+    }
     set(patch);
   },
   saveLayout: () => {
-    const s = get();
-    const snap: LayoutSnapshot = {
-      sym: s.sym, tf: s.tf, win: s.win, model: s.model, mode: s.mode,
-      lens: s.lens, sensitivity: s.sensitivity, heatPalette: s.heatPalette, chartTheme: s.chartTheme,
-      chartLabels: s.chartLabels, chartType: s.chartType, fpClusterMode: s.fpClusterMode,
-      fpTickMult: s.fpTickMult, fpShowVa: s.fpShowVa, fpShowImb: s.fpShowImb,
-      fpShowFooterStats: s.fpShowFooterStats, subMode: s.subMode,
-      showProfile: s.showProfile, showKeyLevels: s.showKeyLevels, showSignals: s.showSignals,
-      showIcebergs: s.showIcebergs, showWhaleOrders: s.showWhaleOrders, showSweepTimers: s.showSweepTimers,
-      showVwap: s.showVwap, showGex: s.showGex, showEmaRibbon: s.showEmaRibbon,
-      showFpDrawer: s.showFpDrawer, zenMode: s.zenMode,
-    };
+    const snap = buildLayoutSnapshot(get());
     try {
       localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));
     } catch {}
@@ -738,7 +764,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   toggleSigType: (t) => set((s) => {
     const has = s.enabledSigTypes.includes(t);
     const next = has ? s.enabledSigTypes.filter((x) => x !== t) : [...s.enabledSigTypes, t];
-    try { localStorage.setItem("enabledSigTypes.v2", JSON.stringify(next)); } catch {}
+    try { localStorage.setItem("enabledSigTypes.v3", JSON.stringify(next)); } catch {}
     return { enabledSigTypes: next };
   }),
 
@@ -925,18 +951,30 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   addDeepTradeEvents: (items, allowAlert = false) => {
     const s = get();
-    const minUsd = Math.max(0, Number(s.deepTradesMinUsd || 0));
-    const filtered = (items || []).filter((e) => e && e.sym === s.sym && e.usd >= minUsd);
+    const storeFloor = Math.max(
+      10_000,
+      Math.min(Number(s.deepTradesMinUsd || 15_000), s.bubbleMinUsd > 0 ? s.bubbleMinUsd : 15_000),
+    );
+    const alertFloor = Math.max(15_000, Number(s.deepTradesMinUsd || 25_000));
+    const map = new Map<string, DeepTradeEvent>();
+    for (const prevEv of s.deepTrades) {
+      if (prevEv && prevEv.sym === s.sym && prevEv.usd >= storeFloor) map.set(prevEv.id, prevEv);
+    }
     let latestBig: DeepTradeEvent | null = null;
-    for (const ev of filtered) {
-      if (allowAlert && !_deepAlerted.has(ev.id) && ev.usd >= minUsd) {
+    for (const ev of items || []) {
+      if (!ev || ev.sym !== s.sym || ev.usd < storeFloor) continue;
+      map.set(ev.id, ev);
+      if (allowAlert && ev.usd >= alertFloor && !_deepAlerted.has(ev.id)) {
         _deepAlerted.add(ev.id);
         if (_deepAlerted.size > 800) _deepAlerted.clear();
         if (!latestBig || ev.usd > latestBig.usd) latestBig = ev;
       }
     }
+    const merged = Array.from(map.values())
+      .sort((a, b) => b.t - a.t || b.usd - a.usd)
+      .slice(0, 240);
     set((cur) => ({
-      deepTrades: filtered.slice(0, 120),
+      deepTrades: merged,
       bigDeepBanner: latestBig
         ? {
             text: `DEEP ${latestBig.tag} ${latestBig.side.toUpperCase()}: ${latestBig.sym} ${fmtUsd(latestBig.usd)} @ ${fmtPx(latestBig.price)} [${latestBig.venue.toUpperCase()}]`,
@@ -1041,6 +1079,21 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 }));
 
+function buildLayoutSnapshot(s: Pick<TerminalState, keyof LayoutSnapshot>): LayoutSnapshot {
+  return {
+    sym: s.sym, tf: s.tf, win: s.win, model: s.model, mode: s.mode,
+    lens: s.lens, sensitivity: s.sensitivity, heatPalette: s.heatPalette, chartTheme: s.chartTheme,
+    chartLabels: s.chartLabels, chartType: s.chartType, fpClusterMode: s.fpClusterMode,
+    fpTickMult: s.fpTickMult, fpShowVa: s.fpShowVa, fpShowImb: s.fpShowImb,
+    fpShowFooterStats: s.fpShowFooterStats, subMode: s.subMode,
+    showProfile: s.showProfile, showKeyLevels: s.showKeyLevels, showSignals: s.showSignals,
+    showIcebergs: s.showIcebergs, showWhaleOrders: s.showWhaleOrders, showSweepTimers: s.showSweepTimers,
+    showVwap: s.showVwap, showGex: s.showGex, showEmaRibbon: s.showEmaRibbon,
+    showFpDrawer: s.showFpDrawer, zenMode: s.zenMode,
+    showTradeBubbles: s.showTradeBubbles, bubbleScaleMode: s.bubbleScaleMode, bubbleMinUsd: s.bubbleMinUsd,
+  };
+}
+
 // Auto-persist the layout snapshot whenever any layout-relevant state changes,
 // so a tuned workspace survives reloads even without an explicit save.
 const _LAYOUT_KEYS: (keyof LayoutSnapshot)[] = [
@@ -1048,7 +1101,7 @@ const _LAYOUT_KEYS: (keyof LayoutSnapshot)[] = [
   "chartLabels", "chartType", "fpClusterMode", "fpTickMult", "fpShowVa", "fpShowImb",
   "fpShowFooterStats", "subMode", "showProfile", "showKeyLevels", "showSignals",
   "showIcebergs", "showWhaleOrders", "showSweepTimers", "showVwap", "showGex",
-  "showEmaRibbon", "showFpDrawer", "zenMode",
+  "showEmaRibbon", "showFpDrawer", "zenMode", "showTradeBubbles", "bubbleScaleMode", "bubbleMinUsd",
 ];
 useTerminalStore.subscribe((state, prev) => {
   let changed = false;
@@ -1057,17 +1110,6 @@ useTerminalStore.subscribe((state, prev) => {
   }
   if (!changed) return;
   try {
-    const snap: LayoutSnapshot = {
-      sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode,
-      lens: state.lens, sensitivity: state.sensitivity, heatPalette: state.heatPalette, chartTheme: state.chartTheme,
-      chartLabels: state.chartLabels, chartType: state.chartType, fpClusterMode: state.fpClusterMode,
-      fpTickMult: state.fpTickMult, fpShowVa: state.fpShowVa, fpShowImb: state.fpShowImb,
-      fpShowFooterStats: state.fpShowFooterStats, subMode: state.subMode,
-      showProfile: state.showProfile, showKeyLevels: state.showKeyLevels, showSignals: state.showSignals,
-      showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
-      showVwap: state.showVwap, showGex: state.showGex, showEmaRibbon: state.showEmaRibbon,
-      showFpDrawer: state.showFpDrawer, zenMode: state.zenMode,
-    };
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify(snap));
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(buildLayoutSnapshot(state)));
   } catch {}
 });

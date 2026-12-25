@@ -11,8 +11,13 @@ Flow (reverse-engineered for interoperability):
  4. key B = inflate( AES-256-ECB-decrypt(b64decode(user_header), keyA_utf8) )   (quotes stripped)
  5. payload = inflate( AES-256-ECB-decrypt(b64decode(resp.data), keyB_utf8) )   (quotes stripped) -> JSON
 """
-import base64, json, sys, time, zlib, importlib.util
+import base64, json, sys, threading, time, zlib, importlib.util
 import urllib.request
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+except ImportError:  # pragma: no cover
+    requests = None  # type: ignore
 
 from pathlib import Path
 spec = importlib.util.spec_from_file_location('cgt', str(Path(__file__).parent / 'cg_token.py'))
@@ -20,24 +25,53 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 from Crypto.Cipher import AES
 
 KEY_A_CONSTS = {"55": "170b070da9654622", "66": "d6537d845a964081", "77": "863f08689c97435b"}
+_TLS = threading.local()
+
+
+def _get_http_session():
+    sess = getattr(_TLS, "cg_sess", None)
+    if sess is None and requests is not None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=0)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _TLS.cg_sess = sess
+    return sess
 
 
 def cg_get(url: str, extra_headers: dict = None, timeout: int = 25):
-    """GET a capi.coinglass.com URL with the web-client auth headers. Returns (status, headers, body_json_or_text)."""
-    now_ms = int(time.time() * 1000)
-    token = m.make_obe_token(now_ms)
+    """GET a capi.coinglass.com URL with persistent keep-alive TLS pooling & web-client auth headers."""
+    now_ms = str((extra_headers or {}).get("cache-ts-v2") or int(time.time() * 1000))
+    token = m.make_obe_token(int(now_ms))
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Origin": "https://www.coinglass.com",
         "Referer": "https://www.coinglass.com/",
         "Accept": "application/json",
+        "Connection": "keep-alive",
         "encryption": "true",
-        "cache-ts-v2": str(now_ms),
+        "cache-ts-v2": now_ms,
         "language": "en",
         "obe": token,
     }
     if extra_headers:
         headers.update(extra_headers)
+    sess = _get_http_session()
+    if sess is not None:
+        for attempt in range(2):
+            try:
+                r = sess.get(url, headers=headers, timeout=(5, timeout))
+                return r.status_code, dict(r.headers), r.text
+            except Exception:
+                # Reset possibly stale keep-alive socket once and retry cleanly
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+                _TLS.cg_sess = None
+                sess = _get_http_session()
+                if attempt == 1:
+                    raise
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -111,7 +145,7 @@ def decrypt_response(headers: dict, body_text: str, cache_ts: str, url: str):
 
 def fetch_decrypted(url: str):
     cache_ts = str(int(time.time() * 1000))
-    status, headers, body = cg_get(url)
+    status, headers, body = cg_get(url, extra_headers={"cache-ts-v2": cache_ts})
     if status != 200:
         return {"http_status": status, "body": body[:300]}
     try:

@@ -1,0 +1,2535 @@
+"""Deterministic unit tests for coinglass_live_3058."""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coinglass_live_3058.engine import CG3058Engine, evaluate_cg_asset_state
+from coinglass_live_3058.server import make_handler
+from coinglass_live_3058.store import CG3058Store
+
+
+def test_store_fail_closed_defaults_and_dedup(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg.db")
+    try:
+        assert st.get_kv("delta_exec_enabled") is False
+        assert st.get_kv("mt5_exec_enabled") is False
+        sig = {
+            "sym": "BTC", "side": "short", "confirm_bar_ts": 1797643800,
+            "spike_bar_ts": 1797642000, "entry_px": 47000.0, "sl_px": 47800.0, "tp_px": 44600.0,
+            "short_z": 2.5, "short_modz": 4.1, "short_liq_usd": 14663381.0, "cusum_up": 3.5,
+        }
+        assert st.record_signal_if_new(sig) is True
+        assert st.record_signal_if_new(sig) is False
+        assert st.open_trade(
+            signal_key="BTC:short:1797643800", sym="BTC", side="short",
+            venue="DRY", mode="DRY", entry_px=47000.0, sl_px=47800.0, tp_px=44600.0, risk_usd=15.0,
+        ) is True
+        # Duplicate trade open must be ignored
+        assert st.open_trade(
+            signal_key="BTC:short:1797643800", sym="BTC", side="short",
+            venue="DRY", mode="DRY", entry_px=47000.0, sl_px=47800.0, tp_px=44600.0, risk_usd=15.0,
+        ) is False
+    finally:
+        st.close()
+
+
+def test_cross_terminal_3057_double_fire_guard(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg.db")
+    try:
+        ds = tmp_path / "delta_state.json"
+        ds.write_text(json.dumps({"last_signals": {"BTCUSD": 1797643800}}), encoding="utf-8")
+        hit = st.check_3057_already_fired("BTC", "BTCUSD", 1797643800, db_3057=tmp_path / "missing.db", delta_state_3057=ds)
+        assert hit is not None and "3057_DELTA_ALREADY_FIRED" in hit
+        miss = st.check_3057_already_fired("BTC", "BTCUSD", 1797650000, db_3057=tmp_path / "missing.db", delta_state_3057=ds)
+        assert miss is None
+    finally:
+        st.close()
+
+
+def test_step3_trailing_and_sl_first(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg.db")
+    try:
+        st.open_trade(
+            signal_key="ETH:short:1", sym="ETH", side="short",
+            venue="DRY", mode="DRY", entry_px=1500.0, sl_px=1550.0, tp_px=1350.0, risk_usd=15.0,
+        )
+        # +2.1R favorable move -> SL locks to +0.35R = 1500 - 17.5 = 1482.5
+        n = st.update_open_trades_step3({"ETH": {"high": 1510.0, "low": 1395.0, "close": 1410.0}})
+        assert n == 1
+        tr = st.snapshot_tables()["trades"][0]
+        assert tr["status"] == "OPEN"
+        assert abs(tr["sl_cur"] - 1482.5) < 1e-6
+        # Next bar touches locked SL -> closes TRAIL_LOCK with +0.35R
+        st.update_open_trades_step3({"ETH": {"high": 1485.0, "low": 1440.0, "close": 1460.0}})
+        tr2 = st.snapshot_tables()["trades"][0]
+        assert tr2["status"] == "CLOSED" and tr2["exit_reason"] == "TRAIL_LOCK"
+        assert abs(tr2["realized_r"] - 0.35) < 1e-4
+    finally:
+        st.close()
+
+
+def test_open_trade_floating_pnl_moves_both_directions(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg_move.db")
+    try:
+        st.open_trade(
+            signal_key="XRP:short:1", sym="XRP", side="short",
+            venue="DRY", mode="DRY", entry_px=0.80, sl_px=0.82, tp_px=0.74, risk_usd=15.0,
+        )
+        # Favorable move: 0.79 -> +0.50R (+$7.50)
+        st.update_open_trades_step3({"XRP": {"high": 0.801, "low": 0.788, "close": 0.79}})
+        s1 = st.snapshot_tables()["summary"]
+        assert abs(s1["open_r"] - 0.50) < 1e-3 and abs(s1["open_usd"] - 7.50) < 0.05
+        # Retrace against position: 0.804 -> -0.20R (-$3.00) MUST update even without new max_r!
+        st.update_open_trades_step3({"XRP": {"high": 0.805, "low": 0.799, "close": 0.804}})
+        s2 = st.snapshot_tables()["summary"]
+        assert abs(s2["open_r"] - (-0.20)) < 1e-3 and abs(s2["open_usd"] - (-3.00)) < 0.05
+    finally:
+        st.close()
+
+
+def test_evaluate_cg_asset_state_r0b_and_warmup() -> None:
+    now_i = 1797669000
+    short_cs = [{"time": now_i - (100 - i) * 1800, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6, "short_liq": 1000.0, "long_liq": 1000.0} for i in range(50)]
+    out = evaluate_cg_asset_state("BTC", short_cs, [], [], now_ts=now_i)
+    assert out["state"] == "WARMUP"
+
+
+def test_http_endpoints_and_toggle_confirm(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg.db")
+    eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+            assert r.status == 200 and b"48-Asset Tri-Layout" in r.read()
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
+            js = json.loads(r.read().decode("utf-8"))
+            assert js["ok"] is True and js["delta_exec_enabled"] is False and js["mt5_exec_enabled"] is False
+        # Enabling without confirm=true MUST fail 400
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/toggle",
+            data=json.dumps({"venue": "delta", "enabled": True}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            urllib.request.urlopen(req, timeout=5)
+        assert ei.value.code == 400
+        # With confirm=true succeeds
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/toggle",
+            data=json.dumps({"venue": "delta", "enabled": True, "confirm": True}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+        assert st.get_kv("delta_exec_enabled") is True
+    finally:
+        srv.shutdown()
+        st.close()
+
+
+def test_forming_bar_live_telemetry_and_no_unclosed_bos() -> None:
+    now_i = 1797671500  # midway through bar starting 1797670800
+    base = 1797670800 - 320 * 1800
+    cs = [
+        {"time": base + i * 1800, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6, "short_liq": 5000.0 + (i % 7) * 500.0, "long_liq": 4000.0}
+        for i in range(320)
+    ]
+    # Append live forming bar with huge short liq spike
+    cs.append({"time": 1797670800, "open": 100.0, "high": 105.0, "low": 98.0, "close": 103.5, "qvol": 5e6, "short_liq": 950000.0, "long_liq": 100.0})
+    out = evaluate_cg_asset_state("BTC", cs, [base + i * 1800 for i in range(320)], [110.0] * 320, now_ts=now_i)
+    assert out["is_forming"] is True
+    assert out["price"] == 103.5
+    assert out["short_liq_usd"] == 950000.0
+    assert out["short_z"] is not None and out["short_z"] > 2.0
+    assert out["long_modz"] is not None
+    # Forming bar MUST NOT confirm a BOS trade before closing
+    assert out["confirmed"] is None
+
+
+def test_gap_detection_prune_events_and_open_sym_guard(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import _count_bar_gaps, _step_decimals
+    assert _count_bar_gaps([{"time": 0}, {"time": 1800}, {"time": 5400}, {"time": 7200}], 1800) == 1
+    assert _step_decimals(0.01) == 2
+    assert _step_decimals(0.001) == 3
+    assert _step_decimals(1.0) == 0
+
+    st = CG3058Store(tmp_path / "cg2.db")
+    try:
+        assert st.has_open_trade_for_sym("ETH", venue="DELTA") is False
+        st.open_trade(
+            signal_key="DELTA:ETH:short:1", sym="ETH", side="short", venue="DELTA", mode="LIVE",
+            entry_px=1500.0, sl_px=1550.0, tp_px=1350.0, risk_usd=0.65,
+        )
+        assert st.has_open_trade_for_sym("ETH", venue="DELTA") is True
+        assert st.has_open_trade_for_sym("ETH", venue="MT5_GUI") is False
+        for k in range(130):
+            st.log("TEST", f"msg {k}")
+        deleted = st.prune_old_events(keep=100)
+        assert deleted >= 30
+    finally:
+        st.close()
+
+
+def test_narrative_decisive_gating_short_long_mixed_stale(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import load_macro_narrative_map
+    now_i = 1797671500
+    base = 1797670800 - 320 * 1800
+    cs = [
+        {"time": base + i * 1800, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6, "short_liq": 5000.0 + (i % 5) * 300.0, "long_liq": 4000.0}
+        for i in range(320)
+    ]
+    h4_ts = [base + i * 1800 for i in range(320)]
+    out_mixed = evaluate_cg_asset_state("BTC", cs, h4_ts, [110.0] * 320, now_ts=now_i, narrative_info={"narrative": "MIXED", "stale": False, "age_h": 1.0, "reason": "conflict"})
+    assert out_mixed["state"] == "NARR_MIXED" and out_mixed["watch"] is None and out_mixed["confirmed"] is None
+    out_stale = evaluate_cg_asset_state("BTC", cs, h4_ts, [110.0] * 320, now_ts=now_i, narrative_info={"narrative": "SHORT", "stale": True, "age_h": 12.0, "reason": "expired"})
+    assert out_stale["state"] == "NARR_STALE" and out_stale["watch"] is None and out_stale["confirmed"] is None
+    out_long = evaluate_cg_asset_state("BTC", cs, h4_ts, [110.0] * 320, now_ts=now_i, narrative_info={"narrative": "LONG", "stale": False, "age_h": 0.5, "reason": "bull"})
+    assert out_long["state"] == "BELOW_4H_E233" and out_long["narrative"] == "LONG"
+    # Verify load_macro_narrative_map marks expired evidence_valid_until as stale
+    nf = tmp_path / "mn.json"
+    nf.write_text(json.dumps({"updated_at_utc": "2026-12-19T09:00:00+00:00", "assets": {"BTC": {"narrative": "SHORT", "updated_at_utc": "2026-12-19T09:00:00+00:00", "evidence_valid_until": now_i - 60}}}), encoding="utf-8")
+    mp = load_macro_narrative_map(nf, now_ts=now_i)
+    assert mp["BTC"]["stale"] is True and mp["BTC"]["evu_expired"] is True
+
+
+def test_champion_b_modz_struct_sl_tp4_and_session_mult() -> None:
+    # Construct 320 closed bars below 4H EMA233=110 with Day VWAP=100; spike bar at index 317 (NY 16:00 UTC) wicks >= VWAP+1.1SD & closes > VWAP, BOS at 318
+    ny_bos_ts = 1797696000  # 2026-12-19 16:00 UTC (NY session)
+    base = ny_bos_ts - 318 * 1800
+    cs = []
+    for i in range(319):
+        t = base + i * 1800
+        if i == 317:
+            cs.append({"time": t, "open": 100.0, "high": 109.0, "low": 100.5, "close": 102.0, "qvol": 5e6, "short_liq": 950000.0, "long_liq": 100.0})
+        elif i == 318:
+            cs.append({"time": t, "open": 102.0, "high": 102.2, "low": 98.8, "close": 99.2, "qvol": 2.5e6, "short_liq": 1000.0, "long_liq": 100.0})
+        else:
+            cs.append({"time": t, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6 + (i % 5) * 1.5e5, "short_liq": 4000.0 + (i % 7) * 400.0, "long_liq": 2000.0})
+    out = evaluate_cg_asset_state("ETH", cs, [base + i * 1800 for i in range(319)], [110.0] * 319, now_ts=ny_bos_ts + 1850, narrative_info={"narrative": "SHORT", "stale": False})
+    cfm = out["confirmed"]
+    assert cfm is not None and cfm["side"] == "short"
+    # Structural SL must clear spike high (109.0 + 0.25*ATR) capped at 4.5*ATR
+    assert cfm["sl_px"] > cfm["entry_px"] + 2.0 * cfm["atr"]
+    # Champion C: TP must be exactly 6.0R from entry to SL
+    assert abs((cfm["entry_px"] - cfm["tp_px"]) / (cfm["sl_px"] - cfm["entry_px"]) - 6.0) < 1e-6
+    assert cfm["is_ny_session"] is True and cfm["session_mult"] == 1.0
+    assert out["vwap_up"] > out["day_vwap"] and out["vwap_dn"] < out["day_vwap"]
+
+
+def test_delta_tp_r_6_and_champion_c_vwap_wick_and_step4r(tmp_path: Path) -> None:
+    src = Path(__file__).resolve().parents[1] / "engine.py"
+    assert 'tp_r=float(cfm.get("tp_r") or 6.0)' in src.read_text(encoding="utf-8")
+    idx_html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    assert "a.short_z > 1.75" in idx_html and "Champion C" in idx_html and "Pure Z&gt;1.75" in idx_html
+    ec_p = Path(__file__).resolve().parents[2] / "historical_data" / "coinglass_real_90d" / "equity_curve.json"
+    ec = json.loads(ec_p.read_text(encoding="utf-8"))
+    assert len(ec.get("points") or []) >= 70 and "eq_m" in ec["points"][0] and "eq_t" in ec["points"][0]
+    assert ec["top16_maker"]["tot_r"] == 354.12
+    assert ec["all32_maker"]["tot_r"] == 598.16
+    assert ec["all36_maker"]["sym_pos"] == 36 and ec["all36_maker"]["sym_tot"] == 36
+    assert ec["points"][-1]["eq_m"] == ec["all36_maker"]["tot_r"]
+
+
+def test_dual_layout_32_assets_and_merged_panes(tmp_path: Path) -> None:
+    tx = [f"T{i}" for i in range(16)]
+    vj = [f"V{i}" for i in range(16)]
+    bs = {
+        "all32_syms": tx + vj,
+        "tx16_syms": tx,
+        "vj16_syms": vj,
+        "per_asset": [{"sym": s, "cg_pair": f"Binance_{s}USDT", "delta_sym": f"{s}USD", "mt5_sym": None} for s in tx + vj],
+    }
+    sp = tmp_path / "bs.json"
+    sp.write_text(json.dumps(bs), encoding="utf-8")
+    st = CG3058Store(tmp_path / "cg32.db")
+    try:
+        eng = CG3058Engine(st, summary_path=sp)
+        assert len(eng.assets) == 32
+        assert sum(1 for a in eng.assets if a["layout_tag"] == "TX") == 16
+        assert sum(1 for a in eng.assets if a["layout_tag"] == "VJ") == 16
+    finally:
+        st.close()
+    # STEP_4R 3rd rung check: max_r >= 3.5R locks +2.50R
+    st = CG3058Store(tmp_path / "cg_s4r.db")
+    try:
+        st.open_trade(
+            signal_key="ETH:short:s4r", sym="ETH", side="short",
+            venue="DRY", mode="DRY", entry_px=1500.0, sl_px=1550.0, tp_px=1200.0, risk_usd=15.0,
+        )
+        st.update_open_trades_step3({"ETH": {"high": 1505.0, "low": 1315.0, "close": 1330.0}})  # fav_r = 3.7R
+        tr = st.snapshot_tables()["trades"][0]
+        assert tr["status"] == "OPEN" and abs(tr["sl_cur"] - 1375.0) < 1e-6  # 1500 - 2.5*50
+    finally:
+        st.close()
+    # Non-sweep wick (< VWAP + 1.1 SD) MUST be vetoed in HIGH_GE_CW mode
+    ts0 = 1797696000
+    base = ts0 - 318 * 1800
+    cs = []
+    for i in range(319):
+        t = base + i * 1800
+        if i == 317:
+            # Tiny close above VWAP (100.1) with high=100.2 < 100 + 1.1*SD (SD~1.4 => up~101.5)
+            cs.append({"time": t, "open": 100.0, "high": 100.2, "low": 99.8, "close": 100.1, "qvol": 5e6, "short_liq": 950000.0, "long_liq": 100.0})
+        elif i == 318:
+            cs.append({"time": t, "open": 100.1, "high": 100.2, "low": 99.0, "close": 99.2, "qvol": 2.5e6, "short_liq": 1000.0, "long_liq": 100.0})
+        else:
+            px_v = 102.0 if i % 2 == 0 else 98.0
+            cs.append({"time": t, "open": px_v, "high": px_v + 1.0, "low": px_v - 1.0, "close": px_v, "qvol": 1e6 + (i % 5) * 1e5, "short_liq": 4000.0 + (i % 7) * 400.0, "long_liq": 2000.0})
+    out_veto = evaluate_cg_asset_state("ETH", cs, [base + i * 1800 for i in range(319)], [110.0] * 319, now_ts=ts0 + 1850)
+    assert out_veto["confirmed"] is None
+
+
+def test_chand325_trail_monotonic_floor_step_and_delta_sync(tmp_path: Path) -> None:
+    from coinglass_live_3058.store import compute_chand_trail
+
+    # Below 1.50R -> stays INITIAL; at 1.8R -> pre-Chandelier guard locks +0.05R BE (99.5)
+    sl_i, mr_i, ph_i, imp_i = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=86.0, atr=2.0, cur_px=86.0)
+    assert imp_i is False and ph_i == "INITIAL" and abs(sl_i - 110.0) < 1e-9 and abs(mr_i - 1.4) < 1e-9
+    sl0, mr0, ph0, imp0 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=82.0, atr=2.0, cur_px=82.0)
+    assert imp0 is True and ph0 == "LOCK_0.05R" and abs(sl0 - 99.5) < 1e-9 and abs(mr0 - 1.8) < 1e-9
+
+    # At 2.1R with atr=2.0: best_fav=79, ch=79+6.5=85.5 (+1.45R tighter than +0.35R floor 96.5) -> locks immediately
+    sl1, mr1, ph1, imp1 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=79.0, atr=2.0, cur_px=80.0)
+    assert imp1 is True and abs(sl1 - 85.5) < 1e-9 and ph1 == "LOCK_1.45R" and abs(mr1 - 2.1) < 1e-9
+
+    # Tiny <0.15R improvement (best_fav=78 -> ch=84.5, delta=0.10R) suppressed (anti-spam)
+    sl2, _, _, imp2 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=85.5, fav_px=78.0, atr=2.0, max_r_seen=2.1, cur_px=79.0)
+    assert imp2 is False and abs(sl2 - 85.5) < 1e-9
+
+    # >=0.15R improvement (best_fav=77 -> ch=83.5, delta=0.20R) ratchets cleanly
+    sl3, _, ph3, imp3 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=85.5, fav_px=77.0, atr=2.0, max_r_seen=2.1, cur_px=78.0)
+    assert imp3 is True and abs(sl3 - 83.5) < 1e-9 and ph3 == "LOCK_1.65R"
+
+    # Wide ATR spike (atr=8.0 -> ch=106.0) still protects +0.35R floor (96.5) on first lock and NEVER widens locked SL
+    sl_fl, _, ph_fl, imp_fl = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=80.0, atr=8.0, cur_px=85.0)
+    assert imp_fl is True and abs(sl_fl - 96.5) < 1e-9 and ph_fl == "LOCK_0.35R"
+    sl_nw, _, _, imp_nw = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=83.5, fav_px=90.0, atr=8.0, max_r_seen=2.3, cur_px=90.0)
+    assert imp_nw is False and abs(sl_nw - 83.5) < 1e-9
+
+    # Long side symmetry
+    sl_l, _, ph_l, imp_l = compute_chand_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=90.0, fav_px=125.0, atr=2.0, cur_px=124.0)
+    assert imp_l is True and abs(sl_l - 118.5) < 1e-9 and ph_l == "LOCK_1.85R"
+
+    # Fallback to STEP_4R when atr missing
+    sl_fb, _, ph_fb, imp_fb = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=74.0, atr=None, cur_px=76.0)
+    assert imp_fb is True and abs(sl_fb - 85.0) < 1e-9 and ph_fb == "LOCK_1.50R"
+
+
+def test_step4r_helper_and_legacy_db_migration(tmp_path: Path) -> None:
+    import sqlite3
+    from coinglass_live_3058.store import compute_step4r_trail
+
+    # Short rungs: +2.0R->+0.35R, +2.5R->+1.50R, +3.5R->+2.50R
+    sl, mr, ph, imp = compute_step4r_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=79.0, cur_px=82.0)
+    assert imp is True and ph == "LOCK_0.35R" and abs(sl - 96.5) < 1e-9 and abs(mr - 2.1) < 1e-9
+    sl2, _, ph2, imp2 = compute_step4r_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=96.5, fav_px=70.0, max_r_seen=2.1, cur_px=74.0)
+    assert imp2 is True and ph2 == "LOCK_1.50R" and abs(sl2 - 85.0) < 1e-9
+    # Never widen on retrace
+    sl3, mr3, ph3, imp3 = compute_step4r_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=85.0, fav_px=95.0, max_r_seen=3.0, cur_px=95.0)
+    assert imp3 is False and abs(sl3 - 85.0) < 1e-9 and mr3 == 3.0 and ph3 == "LOCK_1.50R"
+    # Long rung +3.6R -> +2.50R, blocked if cur_px already below candidate
+    sl4, _, ph4, imp4 = compute_step4r_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=90.0, fav_px=136.0, cur_px=130.0)
+    assert imp4 is True and ph4 == "LOCK_2.50R" and abs(sl4 - 125.0) < 1e-9
+    sl5, _, _, imp5 = compute_step4r_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=90.0, fav_px=136.0, cur_px=120.0)
+    assert imp5 is False and abs(sl5 - 90.0) < 1e-9
+
+    # Legacy DB without new trailing columns must migrate idempotently
+    dbp = tmp_path / "legacy.db"
+    con = sqlite3.connect(str(dbp))
+    con.execute(
+        "CREATE TABLE trades (id INTEGER PRIMARY KEY AUTOINCREMENT, signal_key TEXT UNIQUE NOT NULL, "
+        "sym TEXT NOT NULL, side TEXT NOT NULL, venue TEXT NOT NULL, mode TEXT NOT NULL, "
+        "entry_px REAL NOT NULL, sl_orig REAL NOT NULL, sl_cur REAL NOT NULL, tp_px REAL NOT NULL, "
+        "risk_usd REAL NOT NULL, max_r REAL NOT NULL DEFAULT 0.0, status TEXT NOT NULL, "
+        "exit_px REAL, exit_reason TEXT, realized_r REAL NOT NULL DEFAULT 0.0, "
+        "realized_usd REAL NOT NULL DEFAULT 0.0, opened_ts INTEGER NOT NULL, closed_ts INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO trades(signal_key,sym,side,venue,mode,entry_px,sl_orig,sl_cur,tp_px,risk_usd,status,opened_ts) "
+        "VALUES('DELTA:TRX:short:1','TRX','short','DELTA','LIVE',0.28292,0.28379,0.28379,0.27770,0.28,'OPEN',100)"
+    )
+    con.commit()
+    con.close()
+    st = CG3058Store(dbp)
+    try:
+        rows = st.get_open_live_trades(venue="DELTA")
+        assert len(rows) == 1 and rows[0]["sym"] == "TRX" and rows[0]["trail_phase"] == "INITIAL"
+    finally:
+        st.close()
+
+
+def test_delta_live_trail_sync_ratchet_missing_limit_and_close(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import _fetch_all_delta_open_orders
+
+    class FakeDelta:
+        def __init__(self, *, put_ok: bool = True, paginate: bool = False) -> None:
+            self.put_ok = put_ok
+            self.paginate = paginate
+            self.puts: list[dict] = []
+            self.queries: list[str] = []
+
+        def request(self, method: str, path: str, query: str = "", body_obj: dict | None = None):
+            if method == "GET" and path == "/v2/positions/margined":
+                return {
+                    "success": True,
+                    "result": [
+                        {"product_id": 20193, "product_symbol": "TRXUSD", "size": -319, "mark_price": "0.28028", "unrealized_pnl": "0.82"},
+                        {"product_id": 17328, "product_symbol": "SUIUSD", "size": -46, "mark_price": "0.5940", "unrealized_pnl": "0.05"},
+                        {"product_id": 3136, "product_symbol": "ETHUSD", "size": -2, "mark_price": "1530.0", "unrealized_pnl": "0.75"},
+                    ],
+                }
+            if method == "GET" and path == "/v2/orders":
+                self.queries.append(query)
+                if self.paginate and "after=" not in query:
+                    return {
+                        "success": True,
+                        "meta": {"after": "p2"},
+                        "result": [
+                            {"id": 1001, "product_id": 20193, "product_symbol": "TRXUSD", "side": "buy", "order_type": "market_order", "stop_order_type": "stop_loss_order", "stop_price": "0.28379", "reduce_only": True, "state": "pending", "meta_data": {"parent_type": "position"}},
+                        ],
+                    }
+                return {
+                    "success": True,
+                    "meta": {"after": None},
+                    "result": (
+                        []
+                        if self.paginate
+                        else [
+                            {"id": 1001, "product_id": 20193, "product_symbol": "TRXUSD", "side": "buy", "order_type": "market_order", "stop_order_type": "stop_loss_order", "stop_price": "0.28379", "reduce_only": True, "state": "pending", "meta_data": {"parent_type": "position"}},
+                        ]
+                    )
+                    + [
+                        {"id": 1002, "product_id": 20193, "product_symbol": "TRXUSD", "side": "buy", "order_type": "market_order", "stop_order_type": "take_profit_order", "stop_price": "0.27770", "reduce_only": True, "state": "pending", "meta_data": {"parent_type": "position"}},
+                        {"id": 2001, "product_id": 16615, "product_symbol": "NEARUSD", "side": "sell", "order_type": "limit_order", "stop_order_type": None, "stop_price": None, "limit_price": "2.357", "reduce_only": False, "state": "open"},
+                    ],
+                }
+            if method == "PUT" and path == "/v2/orders":
+                self.puts.append(dict(body_obj or {}))
+                return {"success": self.put_ok, "result": body_obj}
+            return {"success": False}
+
+    st = CG3058Store(tmp_path / "cg_delta.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = 1797780000
+        st.open_trade(signal_key="D:TRX", sym="TRX", side="short", venue="DELTA", mode="LIVE", entry_px=0.28292, sl_px=0.2837907, tp_px=0.27770, risk_usd=0.28, opened_ts=now_i - 300)
+        st.open_trade(signal_key="D:SUI", sym="SUI", side="short", venue="DELTA", mode="LIVE", entry_px=0.595, sl_px=0.6085, tp_px=0.5138, risk_usd=0.62, opened_ts=now_i - 300)
+        st.open_trade(signal_key="D:NEAR", sym="NEAR", side="short", venue="DELTA", mode="LIVE", entry_px=2.357, sl_px=2.4325, tp_px=1.9041, risk_usd=0.60, opened_ts=now_i - 300)
+        st.open_trade(signal_key="D:ARB", sym="ARB", side="short", venue="DELTA", mode="LIVE", entry_px=0.11356, sl_px=0.11615, tp_px=0.09803, risk_usd=0.32, opened_ts=now_i - 300)
+
+        # Verify PUT failure does NOT falsely update DB sl_cur
+        fc_fail = FakeDelta(put_ok=False)
+        prods = {"TRXUSD": {"tick_size": 0.00001}}
+        r_fail = eng.sync_live_delta_trails(client_override=fc_fail, prod_map_override=prods, now_ts=now_i)
+        assert r_fail["ok"] is True and r_fail["trailed"] == 0 and len(fc_fail.puts) == 1
+        assert fc_fail.queries[0].startswith("?states=open,pending")
+        trx_fail = [t for t in st.snapshot_tables()["trades"] if t["sym"] == "TRX"][0]
+        assert abs(trx_fail["sl_cur"] - 0.28379) < 1e-6 and trx_fail["trail_phase"] == "INITIAL"
+
+        # Now PUT succeeds + pagination across 2 pages works
+        fc_ok = FakeDelta(put_ok=True, paginate=True)
+        r_ok = eng.sync_live_delta_trails(client_override=fc_ok, prod_map_override=prods, now_ts=now_i + 30)
+        assert r_ok["ok"] is True and r_ok["trailed"] == 1
+        assert r_ok["sl_missing"] == ["SUIUSD"] and r_ok["unmanaged"] == ["ETHUSD"]
+        assert fc_ok.puts[0] == {"id": 1001, "product_id": 20193, "stop_price": "0.28161"}
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert abs(by_sym["TRX"]["sl_cur"] - 0.28161) < 1e-6 and by_sym["TRX"]["trail_phase"] == "LOCK_1.50R"
+        assert by_sym["TRX"]["sl_order_id"] == "1001" and by_sym["TRX"]["tp_order_id"] == "1002"
+        assert by_sym["SUI"]["trail_phase"] == "SL_MISSING"
+        assert by_sym["NEAR"]["status"] == "OPEN" and by_sym["NEAR"]["trail_phase"] == "LIMIT_OPEN"
+        assert by_sym["ARB"]["status"] == "OPEN" and by_sym["ARB"]["trail_phase"] == "PENDING_RECONCILE"
+        # Verify pagination helper fetched both pages
+        ok_p, all_p, _ = _fetch_all_delta_open_orders(fc_ok)
+        assert ok_p is True and len(all_p) == 3
+    finally:
+        st.close()
+
+
+def test_mt5_live_trail_sync_sltp_algo_off_and_close(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    class FakeMT5:
+        TRADE_ACTION_SLTP = 6
+
+        def __init__(self, *, trade_allowed: bool = True) -> None:
+            self.trade_allowed = trade_allowed
+            self.sent: list[dict] = []
+            self.sl_map = {501: 1.1050}
+
+        def initialize(self) -> bool:
+            return True
+
+        def terminal_info(self):
+            return SimpleNamespace(trade_allowed=self.trade_allowed)
+
+        def positions_get(self, ticket: int | None = None):
+            p = SimpleNamespace(ticket=501, symbol="EURUSD", comment="CG3058_Z2", sl=self.sl_map[501], tp=1.0700, price_current=1.0870, profit=6.5)
+            if ticket is not None:
+                return [p] if ticket == 501 else []
+            return [p]
+
+        def orders_get(self):
+            return []
+
+        def symbol_info(self, sym: str):
+            return SimpleNamespace(digits=4, point=0.0001, trade_stops_level=2)
+
+        def symbol_info_tick(self, sym: str):
+            return SimpleNamespace(bid=1.0869, ask=1.0870)
+
+        def order_send(self, req: dict):
+            self.sent.append(dict(req))
+            self.sl_map[int(req["position"])] = float(req["sl"])
+            return SimpleNamespace(retcode=10009)
+
+        def history_deals_get(self, position: int):
+            if position == 999:
+                return [SimpleNamespace(entry=1, price=1.2010, profit=12.0, commission=-0.5, swap=0.0)]
+            return []
+
+    st = CG3058Store(tmp_path / "cg_mt5.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = 1797780000
+        # Entry 1.1000, SL 1.1050 (risk=0.0050); price 1.0870 => +2.60R => locks +1.50R = 1.0925
+        st.open_trade(signal_key="M:EUR", sym="EUR", side="short", venue="MT5_GUI", mode="LIVE", entry_px=1.1000, sl_px=1.1050, tp_px=1.0700, risk_usd=5.0, venue_pos_id="501", opened_ts=now_i - 300)
+        st.open_trade(signal_key="M:GBP", sym="GBP", side="short", venue="MT5_GUI", mode="LIVE", entry_px=1.2100, sl_px=1.2150, tp_px=1.1800, risk_usd=5.0, venue_pos_id="999", opened_ts=now_i - 300)
+
+        # Algo OFF blocks order_send honestly and closes vanished ticket via deal history
+        fm_off = FakeMT5(trade_allowed=False)
+        r_off = eng.sync_live_mt5_trails(mt5_override=fm_off, now_ts=now_i)
+        assert r_off["ok"] is True and r_off["trailed"] == 0 and r_off["closed"] == 1 and fm_off.sent == []
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["EUR"]["trail_phase"] == "ALGO_OFF" and abs(by_sym["EUR"]["sl_cur"] - 1.1050) < 1e-6
+        assert by_sym["GBP"]["status"] == "CLOSED" and by_sym["GBP"]["exit_reason"] == "MT5_DEAL_CLOSE" and abs(by_sym["GBP"]["realized_usd"] - 11.5) < 1e-6
+
+        # Algo ON sends TRADE_ACTION_SLTP with CUSHIONED server SL (1.0930 = logSL 1.0925 + 0.0005 shield)
+        fm_on = FakeMT5(trade_allowed=True)
+        r_on = eng.sync_live_mt5_trails(mt5_override=fm_on, now_ts=now_i + 30)
+        assert r_on["ok"] is True and r_on["trailed"] == 1 and len(fm_on.sent) == 1
+        assert fm_on.sent[0]["action"] == 6 and abs(fm_on.sent[0]["sl"] - 1.0930) < 1e-6
+        eur = [t for t in st.snapshot_tables()["trades"] if t["sym"] == "EUR"][0]
+        assert abs(eur["sl_cur"] - 1.0925) < 1e-6 and abs(eur["server_sl"] - 1.0930) < 1e-6 and eur["trail_phase"] == "LOCK_1.50R"
+
+        # Verify engine.py fixed the 404 query bug and exposes trail_status
+        eng_src = (Path(__file__).resolve().parents[1] / "engine.py").read_text(encoding="utf-8")
+        assert 'query="state=open"' not in eng_src and '"?states=open,pending&page_size=100"' in eng_src
+        assert eng.status_payload()["trail_status"]["rule"] == "CHAND_3.25ATR"
+    finally:
+        st.close()
+
+
+def test_mt5_sizing_20_25_band_min_lot_and_delta_60_70_inr() -> None:
+    from types import SimpleNamespace
+    from coinglass_live_3058.engine import DELTA_MAX_RISK_INR, DELTA_MIN_RISK_INR, compute_mt5_order_lots
+
+    assert DELTA_MIN_RISK_INR == 60.0 and DELTA_MAX_RISK_INR == 70.0
+
+    class FakeMT5Profit:
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+
+        def __init__(self, loss_per_lot: float) -> None:
+            self.loss_per_lot = loss_per_lot
+
+        def order_calc_profit(self, ot: int, sym: str, lots: float, opx: float, sl: float) -> float:
+            return -self.loss_per_lot * lots
+
+    # LTCUSD bug regression: tick_value=1.0/0.01 (100x wrong) MUST be ignored in favor of order_calc_profit ($0.854/lot)
+    ltc_inf = SimpleNamespace(volume_min=0.01, volume_max=1000.0, volume_step=0.01, trade_contract_size=1.0, trade_tick_value=1.0, trade_tick_size=0.01)
+    lots, loss, mode = compute_mt5_order_lots(mt5_mod=FakeMT5Profit(0.854), mt5_sym="LTCUSD", side="short", fill_px=42.7, sl_px=43.554, inf=ltc_inf, session_mult=1.0)
+    assert mode == "BAND_20_25" and 20.0 <= loss <= 25.0 and lots > 25.0
+    # Off-NY session (0.5x) MUST stay inside [$20, $25], never drop to $10
+    lots_off, loss_off, mode_off = compute_mt5_order_lots(mt5_mod=FakeMT5Profit(0.854), mt5_sym="LTCUSD", side="short", fill_px=42.7, sl_px=43.554, inf=ltc_inf, session_mult=0.5)
+    assert mode_off == "BAND_20_25" and 20.0 <= loss_off <= 25.0 and lots_off < lots
+    # BTCUSD ($684/lot -> 0.03=$20.52): Off-NY fits cleanly inside [$20, $25]
+    btc_inf = SimpleNamespace(volume_min=0.01, volume_max=40.0, volume_step=0.01, trade_contract_size=1.0, trade_tick_value=0.01, trade_tick_size=0.01)
+    lots_b, loss_b, mode_b = compute_mt5_order_lots(mt5_mod=FakeMT5Profit(684.0), mt5_sym="BTCUSD", side="short", fill_px=44942.0, sl_px=45626.0, inf=btc_inf, session_mult=0.5)
+    assert lots_b == 0.03 and mode_b == "BAND_20_25" and abs(loss_b - 20.52) < 0.05
+    # XAGUSD ($2800/lot -> min lot 0.01=$28.00 > $25, <= $45): falls back to MIN_LOT_OVER_25
+    xag_inf = SimpleNamespace(volume_min=0.01, volume_max=50.0, volume_step=0.01, trade_contract_size=5000.0, trade_tick_value=5.0, trade_tick_size=0.001)
+    lots_s, loss_s, mode_s = compute_mt5_order_lots(mt5_mod=FakeMT5Profit(2800.0), mt5_sym="XAGUSD", side="short", fill_px=42.9, sl_px=43.46, inf=xag_inf, session_mult=1.0)
+    assert lots_s == 0.01 and mode_s == "MIN_LOT_OVER_25" and abs(loss_s - 28.0) < 0.05
+    # XAUUSD 2% SL ($7316/lot -> min lot 0.01=$73.16 > $45): vetoed honestly
+    xau_inf = SimpleNamespace(volume_min=0.01, volume_max=50.0, volume_step=0.01, trade_contract_size=100.0, trade_tick_value=1.0, trade_tick_size=0.01)
+    lots_g, loss_g, mode_g = compute_mt5_order_lots(mt5_mod=FakeMT5Profit(7316.0), mt5_sym="XAUUSD", side="short", fill_px=3658.0, sl_px=3731.0, inf=xau_inf, session_mult=1.0)
+    assert lots_g == 0.0 and mode_g.startswith("MIN_LOT_OVER_CAP") and abs(loss_g - 73.16) < 0.05
+    # Step too coarse: 0.01 lot=$15, 0.02 lot=$30 -> picks 0.01 (never breaches $25)
+    lots_c, loss_c, mode_c = compute_mt5_order_lots(mt5_mod=FakeMT5Profit(1500.0), mt5_sym="BTCUSD", side="short", fill_px=60000.0, sl_px=61500.0, inf=btc_inf, session_mult=1.0)
+    assert lots_c == 0.01 and mode_c == "MIN_LOT_UNDER_20" and abs(loss_c - 15.0) < 0.05
+
+
+def test_mt5_spread_immune_bid_sl_short_long_and_intrabar_ticks(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from coinglass_live_3058.engine import evaluate_bid_touch
+
+    # Unit checks on evaluate_bid_touch
+    assert evaluate_bid_touch(True, 46490.0, 46540.0, 46500.0, 25.0, 20.0) is False  # Ask spike NEVER stops SHORT
+    assert evaluate_bid_touch(True, 46500.0, 46525.0, 46500.0, 25.0, 20.0) is True   # Actual Bid hit stops SHORT
+    assert evaluate_bid_touch(False, 99.8, 101.5, 100.0, 25.0, 0.1) is False         # Wide-spread spike NEVER stops LONG
+    assert evaluate_bid_touch(False, 99.9, 100.05, 100.0, 25.0, 0.1) is True         # Normal-spread Bid hit stops LONG
+
+    class FakeBidMT5:
+        TRADE_ACTION_DEAL = 1
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        ORDER_TIME_GTC = 0
+        ORDER_FILLING_IOC = 1
+        COPY_TICKS_ALL = 0
+
+        def __init__(self, positions, ticks_by_sym, hist_ticks=None) -> None:
+            self.positions = positions
+            self.ticks_by_sym = ticks_by_sym
+            self.hist_ticks = hist_ticks or {}
+            self.deals: list[dict] = []
+
+        def initialize(self) -> bool:
+            return True
+
+        def terminal_info(self):
+            return SimpleNamespace(trade_allowed=True)
+
+        def positions_get(self):
+            return self.positions
+
+        def symbol_info(self, sym: str):
+            return SimpleNamespace(digits=2, point=0.01, filling_mode=2)
+
+        def symbol_info_tick(self, sym: str):
+            return self.ticks_by_sym[sym]
+
+        def copy_ticks_from(self, sym: str, since_sec: int, count: int, flags: int):
+            return self.hist_ticks.get(sym, [])
+
+        def order_send(self, req: dict):
+            self.deals.append(dict(req))
+            return SimpleNamespace(retcode=10009, price=req["price"])
+
+    st = CG3058Store(tmp_path / "cg_bidsl.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = 1797785000
+        # SHORT BTC: entry 46000, logical SL 46500, cushioned server SL 46600
+        st.open_trade(
+            signal_key="M:BTC", sym="BTC", side="short", venue="MT5_GUI", mode="LIVE",
+            entry_px=46000.0, sl_px=46500.0, tp_px=43000.0, risk_usd=18.0,
+            venue_pos_id="701", server_sl=46600.0, entry_spread=20.0, entry_sp_bps=4.3,
+            sl_armed_tick_msc=100000, opened_ts=now_i - 300,
+        )
+        p_btc = SimpleNamespace(ticket=701, symbol="BTCUSD", comment="CG3058_Z2", volume=0.02, profit=-10.0, time_msc=100000)
+
+        # 1. Huge spread spike pushes ASK to 46540 (>46500) while BID is only 46490 (<46500) -> MUST NOT CLOSE!
+        fm_sp = FakeBidMT5(
+            [p_btc],
+            {"BTCUSD": SimpleNamespace(bid=46490.0, ask=46540.0, time=now_i, time_msc=105000)},
+            hist_ticks={"BTCUSD": [{"time_msc": 99000, "bid": 46550.0, "ask": 46570.0}]},  # pre-entry tick MUST be ignored
+        )
+        assert eng.monitor_mt5_logical_stops(mt5_override=fm_sp, now_ts=now_i) == []
+        assert fm_sp.deals == []
+
+        # 2. Intrabar actual BID tick after armed_msc hits 46502 -> MUST CLOSE via TRADE_ACTION_DEAL!
+        fm_hit = FakeBidMT5(
+            [p_btc],
+            {"BTCUSD": SimpleNamespace(bid=46480.0, ask=46505.0, time=now_i + 1, time_msc=110000)},
+            hist_ticks={"BTCUSD": [{"time_msc": 108000, "bid": 46502.0, "ask": 46522.0}]},
+        )
+        evs = eng.monitor_mt5_logical_stops(mt5_override=fm_hit, now_ts=now_i + 1)
+        assert len(evs) == 1 and evs[0]["src"] == "INTRABAR_TICK"
+        assert len(fm_hit.deals) == 1 and fm_hit.deals[0]["action"] == 1 and fm_hit.deals[0]["type"] == 0
+        btc = [t for t in st.snapshot_tables()["trades"] if t["sym"] == "BTC"][0]
+        assert btc["status"] == "CLOSED" and btc["exit_reason"] == "LOGICAL_SL_BID_INTRABAR_TICK_PROVISIONAL"
+        assert eng.status_payload()["trail_status"]["sl_mode"] == "BID_LOGICAL+MARK_PRICE"
+    finally:
+        st.close()
+
+
+def test_delta_leverage_endpoint_fix_liq_guard_and_history_pnl(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import _lookup_delta_close_fill
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "coinglass_live_3058/engine.py",
+        "liquidation_terminal/engine/delta_z2_executor.py",
+        "historical_data/delta_exchange/delta_pa_live_trader.py",
+    ):
+        txt = (root / rel).read_text(encoding="utf-8")
+        assert '"/v2/orders/leverage"' not in txt, f"legacy broken leverage endpoint remains in {rel}"
+        assert "/orders/leverage" in txt and "/v2/products/" in txt
+
+    class FakeHistDelta:
+        def request(self, method: str, path: str, query: str = "", body_obj=None):
+            if path == "/v2/orders/history":
+                return {
+                    "success": True,
+                    "result": [
+                        {
+                            "product_symbol": "LINKUSD", "state": "closed", "stop_order_type": "liquidation_order",
+                            "average_fill_price": "7.962", "reduce_only": True,
+                            "updated_at": "2026-12-20T17:27:09Z", "meta_data": {"net_pnl": "-0.1988"},
+                        }
+                    ],
+                }
+            if path == "/v2/positions/margined":
+                return {
+                    "success": True,
+                    "result": [
+                        {"product_id": 15001, "product_symbol": "BCHUSD", "size": -17, "mark_price": "185.4", "liquidation_price": "186.35", "unrealized_pnl": "0.0"}
+                    ],
+                }
+            if path == "/v2/orders":
+                return {
+                    "success": True, "meta": {"after": None},
+                    "result": [
+                        {"id": 99, "product_id": 15001, "product_symbol": "BCHUSD", "side": "buy", "order_type": "market_order", "stop_order_type": "stop_loss_order", "stop_price": "189.0", "stop_trigger_method": "mark_price", "reduce_only": True, "state": "pending"}
+                    ],
+                }
+            return {"success": False}
+
+    px, rsn, pnl = _lookup_delta_close_fill(FakeHistDelta(), "LINKUSD", 1797775200)
+    assert px == 7.962 and rsn == "LIQUIDATION" and abs(pnl - (-0.1988)) < 1e-6
+
+    st = CG3058Store(tmp_path / "cg_liq.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        st.open_trade(signal_key="D:BCH", sym="BCH", side="short", venue="DELTA", mode="LIVE", entry_px=185.4, sl_px=189.0, tp_px=163.8, risk_usd=0.61, opened_ts=1797775200)
+        st.open_trade(signal_key="D:LINK", sym="LINK", side="short", venue="DELTA", mode="LIVE", entry_px=7.917, sl_px=8.073, tp_px=6.983, risk_usd=0.62, opened_ts=1797775200)
+        res = eng.sync_live_delta_trails(client_override=FakeHistDelta(), prod_map_override={"BCHUSD": {"tick_size": 0.1}}, now_ts=1797786000)
+        assert res["ok"] is True and eng.status_payload()["trail_status"]["delta_liq_risk"] == ["BCHUSD"]
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["LINK"]["status"] == "CLOSED" and by_sym["LINK"]["exit_reason"] == "LIQUIDATION" and abs(by_sym["LINK"]["exit_px"] - 7.962) < 1e-6
+    finally:
+        st.close()
+
+
+def test_delta_l1_post_only_retry_and_mt5_clock_offset_xau_basis() -> None:
+    from coinglass_live_3058.engine import _fetch_delta_l1_quotes
+
+    class FakeTickerClient:
+        def get_public(self, path: str):
+            assert path == "/v2/tickers/XAUTUSD"
+            return {"success": True, "result": {"quotes": {"best_bid": "3645.84", "best_ask": "3645.86"}}}
+
+    bb, ba = _fetch_delta_l1_quotes(FakeTickerClient(), "XAUTUSD")
+    assert bb == 3645.84 and ba == 3645.86
+
+    eng_src = (Path(__file__).resolve().parents[1] / "engine.py").read_text(encoding="utf-8")
+    assert "_detect_broker_clock_offset_sec(" in eng_src
+    assert 'immediate_execution_post_only' in eng_src
+    assert '0.006 * mt5_mid' in eng_src
+    assert 'entry_px=float(plan["entry_px"])' in eng_src
+
+
+def test_store_summary_ignores_limit_100(tmp_path: Path) -> None:
+    """snapshot_tables() summary must aggregate ALL trades/signals via SQL, not LIMIT 100 / LIMIT 60."""
+    st = CG3058Store(tmp_path / "cg_lim.db")
+    try:
+        # Insert 1 old OPEN trade older than 105 newer CLOSED trades
+        st.open_trade(
+            signal_key="OLD:BTC:1", sym="BTC", side="short", venue="DRY", mode="LIVE",
+            entry_px=50000.0, sl_px=51000.0, tp_px=44000.0, risk_usd=18.50, opened_ts=1000,
+        )
+        for i in range(105):
+            st.open_trade(
+                signal_key=f"C:ETH:{i}", sym="ETH", side="short", venue="DRY", mode="DRY",
+                entry_px=1500.0, sl_px=1550.0, tp_px=1200.0, risk_usd=15.0, opened_ts=2000 + i,
+            )
+            with st._lock:
+                st._conn.execute(
+                    "UPDATE trades SET status='CLOSED', exit_px=1450.0, exit_reason='TP', realized_r=1.0, realized_usd=15.0, closed_ts=? WHERE signal_key=?",
+                    (3000 + i, f"C:ETH:{i}"),
+                )
+                st._conn.commit()
+        for j in range(65):
+            st.record_signal_if_new({
+                "sym": "BTC", "side": "short", "confirm_bar_ts": 100000 + j * 1800,
+                "entry_px": 50000.0, "sl_px": 51000.0, "tp_px": 44000.0,
+            })
+        snap = st.snapshot_tables()
+        # Display lists stay bounded (trades LIMIT 100, signals LIMIT min(lim, 200))
+        assert len(snap["trades"]) == 100 and len(snap["signals"]) == 65
+        # Summary totals reflect FULL DB, including the old open trade #106 and all 105 closed trades
+        sm = snap["summary"]
+        assert sm["open_count"] == 1 and sm["live_open_count"] == 1
+        assert abs(sm["live_open_risk_usd"] - 18.50) < 1e-6
+        assert abs(sm["closed_r"] - 105.0) < 1e-6 and abs(sm["closed_usd"] - 1575.0) < 1e-6
+        assert sm["signals_total"] == 65
+    finally:
+        st.close()
+
+
+def test_server_favicon_and_h1_and_l3_ui(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg_ui.db")
+    eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=5) as r:
+            assert r.status == 204
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+            html = r.read().decode("utf-8")
+        assert '<h1 class="brand">' in html
+        assert "IOrW8ObS" in html and "L3 ${zL3}" in html and "const totZ = zTx + zVj + zL3;" in html
+        assert "const escHtml =" in html
+        assert "escHtml(l.message)" in html and "escHtml(a.narrative_reason" in html
+        assert "escHtml(a.r0b_blocked)" in html and "escHtml(t.exit_reason" in html
+        assert "bh.all36_maker" in html and "ec.all36_maker" in html
+    finally:
+        srv.shutdown()
+        st.close()
+
+
+def test_bz_basis_and_dry_only_guards(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import mt5_basis_cap_and_sl_dist
+
+    # BZ structural Brent cash-vs-perp offset (+3.1%) must be allowed under 4% cap with scaled SL distance
+    max_b_bz, sl_bz = mt5_basis_cap_and_sl_dist("BZ", mt5_mid=90.35, cg_entry_px=87.66, cg_sl_dist=1.7532, atr=0.8)
+    max_b_intc, sl_intc = mt5_basis_cap_and_sl_dist("INTC", mt5_mid=59.2, cg_entry_px=57.2, cg_sl_dist=1.14, atr=0.6)
+    assert max_b_intc >= abs(59.2 - 57.2) and sl_intc > 1.14
+    assert max_b_bz >= 0.04 * 90.35 - 1e-9
+    assert abs(sl_bz - 1.7532 * (90.35 / 87.66)) < 1e-6
+    # XAU uses 0.6% cap; ordinary asset uses 0.6 * ATR without scaling when offset <= 0.5%
+    max_b_xau, _ = mt5_basis_cap_and_sl_dist("XAU", mt5_mid=3650.0, cg_entry_px=3645.0, cg_sl_dist=20.0, atr=10.0)
+    assert abs(max_b_xau - 0.006 * 3650.0) < 1e-6
+    max_b_eth, sl_eth = mt5_basis_cap_and_sl_dist("ETH", mt5_mid=1551.0, cg_entry_px=1550.0, cg_sl_dist=30.0, atr=12.0)
+    assert abs(max_b_eth - 7.2) < 1e-6 and sl_eth == 30.0
+
+    # Explicit delta_sym=None must remain None (MT5-only CL/BZ), and dry_only=True blocks both venues
+    bs = {
+        "all36_syms": ["CL", "TQQQ"],
+        "tx16_syms": [], "vj16_syms": [], "l3_syms": ["CL", "TQQQ"],
+        "per_asset": [
+            {"sym": "CL", "cg_pair": "Binance_CLUSDT", "delta_sym": None, "mt5_sym": "USOUSD"},
+            {"sym": "TQQQ", "cg_pair": "Binance_TQQQUSDT", "delta_sym": "TQQQBUSD", "mt5_sym": "NDX100", "dry_only": True},
+        ],
+    }
+    sp = tmp_path / "bs36.json"
+    sp.write_text(json.dumps(bs), encoding="utf-8")
+    st = CG3058Store(tmp_path / "cg_dry.db")
+    try:
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("mt5_exec_enabled", True)
+        eng = CG3058Engine(st, summary_path=sp)
+        by_s = {a["sym"]: a for a in eng.assets}
+        assert by_s["CL"]["delta_sym"] is None and by_s["CL"]["mt5_sym"] == "USOUSD"
+        assert by_s["TQQQ"]["dry_only"] is True
+        called: list[str] = []
+        eng._dispatch_delta = lambda *a, **kw: called.append("DELTA")  # type: ignore[method-assign]
+        eng._dispatch_mt5_gui = lambda *a, **kw: called.append("MT5")  # type: ignore[method-assign]
+        now_i = int(time.time())
+        cfm = {
+            "sym": "TQQQ", "side": "short", "confirm_bar_ts": now_i - 1800, "bars_ago_from_now": 0,
+            "spike_bar_ts": now_i - 3600, "entry_px": 55.0, "sl_px": 56.0, "tp_px": 49.0,
+            "short_z": 3.2, "short_modz": 4.1, "short_liq_usd": 50000.0, "cusum_up": 1.0,
+        }
+        ev = {"confirmed": cfm, "narrative": "SHORT", "narrative_stale": False}
+        eng._maybe_dispatch_signal(ev, by_s["TQQQ"])
+        assert called == []
+        logs = [l["event_type"] for l in st.snapshot_tables()["logs"]]
+        assert "DRY_ONLY_SKIP" in logs
+    finally:
+        st.close()
+
+
+def test_mt5_trail_does_not_skip_ticks_on_algo_off(tmp_path: Path) -> None:
+    """When AutoTrading is OFF or SLTP fails, sl_armed_tick_msc must NOT advance past unverified ticks."""
+    from types import SimpleNamespace
+
+    class FakeMT5Tick:
+        TRADE_ACTION_SLTP = 6
+
+        def __init__(self, trade_allowed: bool, retcode: int = 10009) -> None:
+            self.trade_allowed = trade_allowed
+            self.retcode = retcode
+
+        def initialize(self) -> bool:
+            return True
+
+        def terminal_info(self):
+            return SimpleNamespace(trade_allowed=self.trade_allowed)
+
+        def positions_get(self, ticket: int | None = None):
+            return [SimpleNamespace(ticket=801, symbol="EURUSD", comment="CG3058_Z2", sl=1.1060, tp=1.0700, price_current=1.0870, profit=6.5)]
+
+        def orders_get(self):
+            return []
+
+        def symbol_info(self, sym: str):
+            return SimpleNamespace(digits=4, point=0.0001, trade_stops_level=2)
+
+        def symbol_info_tick(self, sym: str):
+            return SimpleNamespace(bid=1.0869, ask=1.0870, time=1797780100, time_msc=555555)
+
+        def order_send(self, req: dict):
+            return SimpleNamespace(retcode=self.retcode)
+
+    st = CG3058Store(tmp_path / "cg_msc.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        st.open_trade(
+            signal_key="M:EUR:MSC", sym="EUR", side="short", venue="MT5_GUI", mode="LIVE",
+            entry_px=1.1000, sl_px=1.1050, tp_px=1.0700, risk_usd=5.0,
+            venue_pos_id="801", server_sl=1.1060, sl_armed_tick_msc=123456, opened_ts=1797779000,
+        )
+        eng.sync_live_mt5_trails(mt5_override=FakeMT5Tick(trade_allowed=False), now_ts=1797780100)
+        row1 = st.get_open_live_trades(venue="MT5_GUI")[0]
+        assert row1["trail_phase"] == "ALGO_OFF" and int(row1["sl_armed_tick_msc"]) == 123456
+        eng.sync_live_mt5_trails(mt5_override=FakeMT5Tick(trade_allowed=True, retcode=10016), now_ts=1797780130)
+        row2 = st.get_open_live_trades(venue="MT5_GUI")[0]
+        assert int(row2["sl_armed_tick_msc"]) == 123456
+    finally:
+        st.close()
+
+
+def test_ct_long_bounce_gate_be_lock_12h_timestop_and_summary_isolation(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import CT_LONG_MAX_CONC, evaluate_ct_long_bounce, extract_btc_flush_ts
+    from coinglass_live_3058.store import CT_LONG_MAX_HOLD_SEC
+
+    # 1. BTC flush detector + VWAP -2.0SD + BTC-flush gate
+    bos_ts = 1797696000
+    base = bos_ts - 318 * 1800
+    cs_l = []
+    for i in range(319):
+        t = base + i * 1800
+        if i == 317:
+            # Deep dump wick below Day VWAP - 2.0 SD (VWAP~100, SD~1.5 -> -2SD~97.0; low=94.0, close=98.2 < VWAP)
+            cs_l.append({"time": t, "open": 100.0, "high": 100.0, "low": 94.0, "close": 98.2, "qvol": 5e6, "short_liq": 100.0, "long_liq": 950000.0})
+        elif i == 318:
+            # BOS close above spike high (100.0)
+            cs_l.append({"time": t, "open": 98.2, "high": 101.0, "low": 98.0, "close": 100.6, "qvol": 2.5e6, "short_liq": 100.0, "long_liq": 1000.0})
+        else:
+            px_v = 101.5 if i % 2 == 0 else 98.5
+            cs_l.append({"time": t, "open": px_v, "high": px_v + 0.5, "low": px_v - 0.5, "close": px_v, "qvol": 1e6 + (i % 5) * 1.5e5, "short_liq": 2000.0, "long_liq": 4000.0 + (i % 7) * 400.0})
+    h4_ts = [base + i * 1800 for i in range(319)]
+    # Without BTC flush -> MUST NOT fire
+    r_no_btc = evaluate_ct_long_bounce("ETH", cs_l, h4_ts, [120.0] * 319, set(), now_ts=bos_ts + 1850)
+    assert r_no_btc["ct_confirmed"] is None and r_no_btc["ct_watch"] is None
+    # With BTC flush at spike bar -> MUST confirm TP=2.0R LONG
+    btc_fl = extract_btc_flush_ts(cs_l, now_ts=bos_ts + 1850)
+    assert (base + 317 * 1800) in btc_fl
+    r_ok = evaluate_ct_long_bounce("ETH", cs_l, h4_ts, [120.0] * 319, btc_fl, now_ts=bos_ts + 1850)
+    c = r_ok["ct_confirmed"]
+    assert c is not None and c["side"] == "long" and c["cfm_bars"] == 1 and abs((c["tp_px"] - c["entry_px"]) / (c["entry_px"] - c["sl_px"]) - 2.0) < 1e-6
+
+    # 1b. Factor-twin dedup in CT_LONG_DRY (XAU open blocks PAXG, does NOT block BTC)
+    st_tw = CG3058Store(tmp_path / "cg_ct_twin.db")
+    try:
+        eng_tw = CG3058Engine(st_tw, summary_path=tmp_path / "none_tw.json")
+        now_t = int(time.time())
+        eng_tw._maybe_dispatch_ct_long({"ct_confirmed": {**c, "sym": "XAU", "confirm_bar_ts": now_t - 1800, "bars_ago_from_now": 0}}, {"sym": "XAU"})
+        eng_tw._maybe_dispatch_ct_long({"ct_confirmed": {**c, "sym": "PAXG", "confirm_bar_ts": now_t - 1800, "bars_ago_from_now": 0}}, {"sym": "PAXG"})
+        eng_tw._maybe_dispatch_ct_long({"ct_confirmed": {**c, "sym": "BTC", "confirm_bar_ts": now_t - 1800, "bars_ago_from_now": 0}}, {"sym": "BTC"})
+        open_syms = sorted(t["sym"] for t in st_tw.snapshot_tables()["trades"] if t["status"] == "OPEN" and t["venue"] == "CT_LONG_DRY")
+        assert open_syms == ["BTC", "XAU"], f"Expected ['BTC', 'XAU'], got {open_syms}"
+        ev_types = [e["event_type"] for e in st_tw.snapshot_tables()["logs"]]
+        assert "CT_LONG_TWIN_SKIP" in ev_types
+    finally:
+        st_tw.close()
+
+    # 2. Store BE@+1.0R -> +0.05R, 12h time-stop, summary isolation, max_conc=3 cap, fail-closed default
+    st = CG3058Store(tmp_path / "cg_ct.db")
+    try:
+        assert st.get_kv("ct_long_exec_enabled") is False
+        st.open_trade(signal_key="ETH:short:1", sym="ETH", side="short", venue="DRY", mode="DRY", entry_px=1500.0, sl_px=1550.0, tp_px=1200.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="CT_LONG:ADA:long:1", sym="ADA", side="long", venue="CT_LONG_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=120.0, risk_usd=7.50, opened_ts=1000)
+        st.open_trade(signal_key="CT_LONG:SOL:long:2", sym="SOL", side="long", venue="CT_LONG_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=120.0, risk_usd=7.50, opened_ts=1000)
+        st.open_trade(signal_key="CT_LONG:XRP:long:3", sym="XRP", side="long", venue="CT_LONG_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=120.0, risk_usd=7.50, opened_ts=1000)
+        assert st.count_open_ct_long() == CT_LONG_MAX_CONC
+        # Champion C summary MUST isolate CT_LONG_DRY completely
+        sm0 = st.snapshot_tables()["summary"]
+        assert sm0["open_count"] == 1 and sm0["dry_open_count"] == 1 and sm0["ct_long_open_count"] == 3
+        # +1.05R locks SL to +0.05R = 100.5 on ADA
+        st.update_open_trades_step3({"ADA": {"high": 110.5, "low": 100.0, "close": 108.0}}, now_ts=2000)
+        ada = [t for t in st.snapshot_tables()["trades"] if t["sym"] == "ADA"][0]
+        assert ada["status"] == "OPEN" and abs(ada["sl_cur"] - 100.5) < 1e-6 and ada["trail_phase"] == "LOCK_0.05R"
+        # 12h time-stop closes SOL at close price with exit_reason=CT_TIME_12H
+        st.update_open_trades_step3({"SOL": {"high": 106.0, "low": 99.0, "close": 104.0}}, now_ts=1000 + CT_LONG_MAX_HOLD_SEC + 5)
+        sol = [t for t in st.snapshot_tables()["trades"] if t["sym"] == "SOL"][0]
+        assert sol["status"] == "CLOSED" and sol["exit_reason"] == "CT_TIME_12H" and abs(sol["realized_r"] - 0.4) < 1e-6
+        # Verify engine cap + never calls Delta/MT5 when dispatching CT long
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        dispatched: list[str] = []
+        eng._dispatch_delta = lambda *a, **kw: dispatched.append("D")  # type: ignore[method-assign]
+        eng._dispatch_mt5_gui = lambda *a, **kw: dispatched.append("M")  # type: ignore[method-assign]
+        now_i = int(time.time())
+        eng._maybe_dispatch_ct_long({"ct_confirmed": {**c, "sym": "LINK", "confirm_bar_ts": now_i - 1800, "bars_ago_from_now": 0}}, {"sym": "LINK"})
+        assert dispatched == []
+        # Test /api/toggle accepts ct_long with confirm=true
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "ct_long", "enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with pytest.raises(urllib.error.HTTPError) as ei:
+                urllib.request.urlopen(req, timeout=5)
+            assert ei.value.code == 400
+            req2 = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "ct_long", "enabled": True, "confirm": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req2, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+        finally:
+            srv.shutdown()
+    finally:
+        st.close()
+
+
+def test_delta_err_formatting_remaining_risk_tp_label_and_fast_endpoints(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import _fmt_delta_err, _lookup_delta_close_fill
+
+    # 1. _fmt_delta_err extracts HTTP status + code + client_ip cleanly
+    msg = _fmt_delta_err({"success": False, "status": 401, "error": {"error": {"code": "ip_not_whitelisted_for_api_key", "context": {"client_ip": "116.50.84.118"}}}})
+    assert "401" in msg and "ip_not_whitelisted_for_api_key" in msg and "116.50.84.118" in msg
+
+    # 2. Profitable stop_loss_order exit classifies as TRAIL_LOCK (not SL_HIT)
+    class FakeHistClient:
+        def request(self, m: str, p: str, query: str = "") -> dict:
+            return {"success": True, "result": [
+                {"product_symbol": "TAOUSD", "state": "closed", "stop_order_type": "stop_loss_order", "reduce_only": True, "average_fill_price": "168.0", "meta_data": {"net_pnl": "0.80"}}
+            ]}
+
+    px, rsn, pnl = _lookup_delta_close_fill(FakeHistClient(), "TAOUSD", 100)
+    assert px == 168.0 and rsn == "TRAIL_LOCK" and pnl == 0.80
+
+    # 3. Dynamic TP label (3R vs 6R), live_remaining_risk_usd, indexes, and lightweight query helpers
+    st = CG3058Store(tmp_path / "fast.db")
+    try:
+        st.open_trade(signal_key="ETH:short:tp3", sym="ETH", side="short", venue="DRY", mode="DRY", entry_px=1500.0, sl_px=1550.0, tp_px=1350.0, risk_usd=15.0)
+        st.update_open_trades_step3({"ETH": {"high": 1490.0, "low": 1340.0, "close": 1350.0}})
+        eth_c = st.snapshot_signals_trades()["trades"][0]
+        assert eth_c["status"] == "CLOSED" and eth_c["exit_reason"] == "TP_3R_HIT"
+
+        # Locked profitable LIVE short contributes $0 remaining downside; INITIAL contributes full risk_usd
+        st.open_trade(signal_key="DELTA:ADA:1", sym="ADA", side="short", venue="DELTA", mode="LIVE", entry_px=0.130, sl_px=0.135, tp_px=0.100, risk_usd=0.60, trail_phase="LOCK_1.50R")
+        st.update_live_trade_state(2, sl_cur=0.1225)
+        st.open_trade(signal_key="DELTA:INJ:1", sym="INJ", side="short", venue="DELTA", mode="LIVE", entry_px=5.00, sl_px=5.10, tp_px=4.40, risk_usd=0.30, trail_phase="INITIAL")
+        sm = st.snapshot_summary()
+        assert abs(sm["live_open_risk_usd"] - 0.90) < 1e-6
+        assert abs(sm["live_remaining_risk_usd"] - 0.30) < 1e-6
+        assert sm["live_trailed_count"] == 1
+        st.log("TEST_EVT", "hello")
+        assert len(st.recent_logs(10)) == 1 and st.recent_logs(10)[0]["event_type"] == "TEST_EVT"
+    finally:
+        st.close()
+
+
+def test_weekly_fib_shadow_tag_strictly_causal() -> None:
+    from coinglass_live_3058.engine import _compute_weekly_fib_levels, _nearest_wfib_tag
+    t0 = 1797206400  # 2026-12-14T00:00:00Z (Monday)
+    cs = [{"time": t0 + k * 1800, "high": 110.0, "low": 90.0, "close": 100.0} for k in range(30)]
+    lv = _compute_weekly_fib_levels(cs, t0 + 7 * 86400)
+    assert lv is not None and abs(lv["P"] - 100.0) < 1e-9 and abs(lv["R1"] - 107.64) < 1e-6 and abs(lv["S1"] - 92.36) < 1e-6
+    lbl, px, d_atr = _nearest_wfib_tag(lv, high=101.0, close=99.5, atr=2.0)
+    assert lbl == "REJ:P" and px == 100.0 and d_atr is not None and d_atr >= 0.0
+
+
+def test_delta_basis_anchor_and_cap() -> None:
+    from coinglass_live_3058.engine import delta_basis_cap_pct
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+
+    prod_xau = {"id": 131253, "contract_value": 0.001, "tick_size": 0.01, "initial_margin": 5.0}
+    sig_xau = {"side": "short", "confirmClose": 3609.46, "sl": 3633.81, "atr": 12.17, "confirmedAt": 1797953400}
+
+    # Exact XAUTUSD vs XAUUSDT basis (-0.51%): anchors to Delta best_ask (3591.08), NOT Binance 3609.46!
+    cap_xau = delta_basis_cap_pct("XAU", 3609.46, 12.17)
+    assert abs(cap_xau - 0.015) < 1e-9
+    plan, rsn = dz2.compute_order_plan(
+        base_sym="XAU", delta_sym="XAUTUSD", signal=sig_xau, prod=prod_xau,
+        equity_usd=36.0, free_margin_usd=20.0, order_mode="maker",
+        best_bid=3591.05, best_ask=3591.08, target_risk_usd=0.82, max_risk_usd=0.82,
+        max_equity_pct=0.03, tp_r=6.0, anchor_to_venue=True, max_basis_pct=cap_xau,
+    )
+    assert rsn == "OK" and plan is not None
+    assert float(plan["payload"]["limit_price"]) == 3591.08
+    assert plan["payload"]["post_only"] is True
+    exp_dist = abs(3609.46 - 3633.81) * (3591.08 / 3609.46)
+    assert abs((plan["sl_px"] - 3591.08) - exp_dist) < 0.02
+    assert abs((3591.08 - plan["tp_px"]) - 6.0 * exp_dist) < 0.05
+
+    # Missing L1 quotes fail closed when anchor_to_venue=True
+    p_miss, r_miss = dz2.compute_order_plan(
+        base_sym="XAU", delta_sym="XAUTUSD", signal=sig_xau, prod=prod_xau,
+        equity_usd=36.0, free_margin_usd=20.0, order_mode="maker",
+        best_bid=None, best_ask=None, target_risk_usd=0.82, max_risk_usd=0.82,
+        max_equity_pct=0.03, tp_r=6.0, anchor_to_venue=True, max_basis_pct=cap_xau,
+    )
+    assert p_miss is None and r_miss == "DELTA_QUOTE_MISSING"
+
+    # Wild/broken feed (>1.5% XAU basis) vetoed cleanly
+    p_bad, r_bad = dz2.compute_order_plan(
+        base_sym="XAU", delta_sym="XAUTUSD", signal=sig_xau, prod=prod_xau,
+        equity_usd=36.0, free_margin_usd=20.0, order_mode="maker",
+        best_bid=3400.0, best_ask=3400.1, target_risk_usd=0.82, max_risk_usd=0.82,
+        max_equity_pct=0.03, tp_r=6.0, anchor_to_venue=True, max_basis_pct=cap_xau,
+    )
+    assert p_bad is None and r_bad.startswith("DELTA_BASIS_REJECT")
+
+
+def test_delta_limit_repeg_expire_and_fill_sync(tmp_path: Path) -> None:
+    class FakeRepegDelta:
+        def __init__(self, bb: float, ba: float, *, pos_fill: dict | None = None) -> None:
+            self.bb, self.ba = bb, ba
+            self.pos_fill = pos_fill
+            self.deleted: list[dict] = []
+            self.posted: list[dict] = []
+            self.open_ord = {
+                "id": 9001, "product_id": 131253, "product_symbol": "XAUTUSD",
+                "size": 31, "unfilled_size": 31, "state": "open", "reduce_only": False,
+                "limit_price": "3593.00", "side": "sell",
+            }
+
+        def get_public(self, path: str) -> dict:
+            return {"success": True, "result": {"quotes": {"best_bid": str(self.bb), "best_ask": str(self.ba)}}}
+
+        def request(self, method: str, path: str, query: str = "", body_obj: dict | None = None) -> dict:
+            if method == "GET" and path == "/v2/positions/margined":
+                return {"success": True, "result": ([self.pos_fill] if self.pos_fill else [])}
+            if method == "GET" and path == "/v2/orders":
+                if self.pos_fill:
+                    return {"success": True, "result": [
+                        {"id": 9101, "product_id": 131253, "product_symbol": "XAUTUSD", "state": "open", "reduce_only": True, "stop_order_type": "stop_loss_order", "side": "buy", "stop_price": "3615.00", "stop_trigger_method": "mark_price"},
+                        {"id": 9102, "product_id": 131253, "product_symbol": "XAUTUSD", "state": "open", "reduce_only": True, "stop_order_type": "take_profit_order", "side": "buy", "stop_price": "3446.00", "stop_trigger_method": "mark_price"},
+                    ], "meta": {"after": None}}
+                return {"success": True, "result": [self.open_ord], "meta": {"after": None}}
+            if method == "DELETE" and path == "/v2/orders":
+                self.deleted.append(dict(body_obj or {}))
+                return {"success": True, "result": {}}
+            if method == "POST" and path == "/v2/orders":
+                self.posted.append(dict(body_obj or {}))
+                return {"success": True, "result": {"id": 9002}}
+            return {"success": False}
+
+    st = CG3058Store(tmp_path / "cg_repeg.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = 1797956000
+        # 1. Repeg inside 180s when L1 moves -2.00 (~0.08R <= 0.35R)
+        st.open_trade(signal_key="D:XAU:1", sym="XAU", side="short", venue="DELTA", mode="LIVE",
+                      entry_px=3593.00, sl_px=3617.00, tp_px=3449.00, risk_usd=0.74, opened_ts=now_i - 60,
+                      venue_pos_id="131253:XAUTUSD", sl_order_id="9001", trail_phase="LIMIT_OPEN")
+        fc = FakeRepegDelta(bb=3590.95, ba=3591.00)
+        eng.sync_live_delta_trails(client_override=fc, prod_map_override={"XAUTUSD": {"tick_size": 0.01}}, now_ts=now_i)
+        assert fc.deleted == [{"id": 9001, "product_id": 131253}]
+        assert len(fc.posted) == 1 and fc.posted[0]["limit_price"] == "3591.00" and fc.posted[0]["post_only"] is True
+        assert fc.posted[0]["bracket_stop_loss_price"] == "3615.00" and fc.posted[0]["bracket_take_profit_price"] == "3447.00"
+        t1 = st.snapshot_tables()["trades"][0]
+        assert t1["entry_px"] == 3591.00 and t1["sl_orig"] == 3615.00 and t1["sl_order_id"] == "9002"
+
+        # 2. Fill sync updates exact DB entry_px
+        fc_fill = FakeRepegDelta(bb=3590.95, ba=3591.00, pos_fill={
+            "product_id": 131253, "product_symbol": "XAUTUSD", "size": -31, "entry_price": "3591.25", "mark_price": "3590.50", "unrealized_pnl": "0.02",
+        })
+        eng.sync_live_delta_trails(client_override=fc_fill, prod_map_override={"XAUTUSD": {"tick_size": 0.01}}, now_ts=now_i + 15)
+        t2 = st.snapshot_tables()["trades"][0]
+        assert abs(t2["entry_px"] - 3591.25) < 1e-6 and t2["trail_phase"] == "INITIAL"
+
+        # 3. Stale LIMIT_OPEN >= 1800s auto-cancels and unlocks DB row
+        st.open_trade(signal_key="D:XAU:2", sym="XAU", side="short", venue="DELTA", mode="LIVE",
+                      entry_px=3593.00, sl_px=3617.00, tp_px=3449.00, risk_usd=0.74, opened_ts=now_i - 1900,
+                      venue_pos_id="131253:XAUTUSD", sl_order_id="9001", trail_phase="LIMIT_OPEN")
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED' WHERE signal_key='D:XAU:1'")
+            st._conn.commit()
+        fc_exp = FakeRepegDelta(bb=3560.0, ba=3560.1)
+        r_exp = eng.sync_live_delta_trails(client_override=fc_exp, prod_map_override={"XAUTUSD": {"tick_size": 0.01}}, now_ts=now_i)
+        assert fc_exp.deleted == [{"id": 9001, "product_id": 131253}] and r_exp["closed"] == 1
+        t3 = [x for x in st.snapshot_tables()["trades"] if x["signal_key"] == "D:XAU:2"][0]
+        assert t3["status"] == "CLOSED" and t3["exit_reason"] == "LIMIT_EXPIRED"
+    finally:
+        st.close()
+
+
+def test_transient_retry_queue_bars_ago_1_and_mt5_basis_caps(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import mt5_basis_cap_and_sl_dist
+
+    # 1. GOOGL (2.5%) and CL (1.5%) structural basis caps prevent false MT5_VETO_BASIS
+    g_cap, g_sl = mt5_basis_cap_and_sl_dist("GOOGL", 284.3, 288.6, 2.0, 1.35)
+    assert abs(284.3 - 288.6) <= g_cap and g_sl < 2.0
+    cl_cap, _ = mt5_basis_cap_and_sl_dist("CL", 84.88, 84.58, 0.9, 0.45)
+    assert abs(84.88 - 84.58) <= cl_cap
+
+    # 2. _maybe_dispatch_signal accepts bars_ago_from_now==1 (recovers bar missed across DNS/restart)
+    st = CG3058Store(tmp_path / "cg_retry.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._caches.clear()
+        now_i = int(time.time())
+        bar_ts = now_i - 2000  # closed 200s ago (<= 2400s fresh)
+        ev = {
+            "narrative": "SHORT", "narrative_stale": False,
+            "confirmed": {
+                "sym": "BTC", "side": "short", "confirm_bar_ts": bar_ts, "spike_bar_ts": bar_ts - 1800,
+                "entry_px": 45000.0, "sl_px": 45600.0, "tp_px": 41400.0, "atr": 300.0,
+                "short_z": 2.0, "short_modz": 3.5, "short_liq_usd": 5e6, "cusum_up": 1.0,
+                "session_mult": 1.0, "tp_r": 6.0, "bars_ago_from_now": 1,
+            },
+        }
+        eng._maybe_dispatch_signal(ev, {"sym": "BTC", "delta_sym": None, "mt5_sym": None, "dry_only": True})
+        assert len(st.snapshot_tables()["trades"]) == 1
+
+        # 3. Transient retry queue stores and expires cleanly (>10m past bar close)
+        eng._queue_retry("DELTA", "BTC:short:1", "BTC", "BTCUSD", ev["confirmed"], "pos_readback:timeout")
+        assert "DELTA:BTC:short:1" in eng._pending_retries
+        eng._pending_retries["DELTA:BTC:short:1"]["next_ts"] = now_i - 1
+        eng._pending_retries["DELTA:BTC:short:1"]["cfm"]["confirm_bar_ts"] = now_i - 3000
+        assert eng._flush_pending_retries(now_ts=now_i) == 0
+        assert "DELTA:BTC:short:1" not in eng._pending_retries
+    finally:
+        st.close()
+
+
+def test_delta_ipv4_preference() -> None:
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+    d_mod = dz2.load_delta_pa_helpers()
+    assert hasattr(d_mod, "_delta_ipv4_getaddrinfo")
+    assert d_mod.socket.getaddrinfo is d_mod._delta_ipv4_getaddrinfo
+
+
+def test_factor_twin_guard_signal_rank_and_snapshot(tmp_path: Path) -> None:
+    from coinglass_live_3058.engine import factor_twin_siblings, signal_rank_score
+
+    assert factor_twin_siblings("XAU") == ("PAXG",)
+    assert factor_twin_siblings("PAXG") == ("XAU",)
+    assert factor_twin_siblings("CL") == ("BZ",)
+    assert factor_twin_siblings("BTC") == ()
+
+    # Ranking uses pure Z * max(0.5, VolZ) so collapsed ModZ dust cannot outrank stronger Z (e.g. DOT Z=3.89 vs XAU Z=3.50)
+    s_hi = signal_rank_score({"short_z": 3.89, "short_modz": 15.53, "cusum_up": 1.2}, {"vol_z": 1.4})
+    s_lo = signal_rank_score({"short_z": 3.50, "short_modz": 33.88, "cusum_up": 2.5}, {"vol_z": 1.33})
+    assert s_hi > s_lo
+
+    st = CG3058Store(tmp_path / "cg_twin.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        st.open_trade(
+            signal_key="DELTA:XAU:1", sym="XAU", side="short", venue="DELTA", mode="LIVE",
+            entry_px=3583.5, sl_px=3607.7, tp_px=3438.3, risk_usd=0.77,
+        )
+        assert eng._has_open_factor_twin("PAXG", "DELTA") == "XAU"
+        assert eng._has_open_factor_twin("BTC", "DELTA") is None
+        eng._dispatch_delta("PAXG:short:1", "PAXG", "PAXGUSD", {"side": "short", "entry_px": 3575.0, "sl_px": 3600.0, "atr": 12.0, "confirm_bar_ts": 1797955200})
+        assert any(e["event_type"] == "DELTA_TWIN_SKIP" for e in st.recent_logs(5))
+    finally:
+        st.close()
+
+
+def test_mt5_free_margin_mode_bypasses_1pct_cap_with_audit_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When mt5_enforce_equity_cap=False (operator directive), MT5 punches on free margin and logs MT5_CAP_BYPASSED."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    placed: list[dict] = []
+
+    class FakeMT5:
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+
+        def initialize(self) -> bool:
+            return True
+
+        def account_info(self):
+            return SimpleNamespace(login=12345, equity=4700.0, margin_free=4500.0)
+
+        def symbol_info(self, sym: str):
+            return SimpleNamespace(digits=2, point=0.01, trade_tick_size=0.01, volume_min=0.01, volume_max=100.0, volume_step=0.01)
+
+        def symbol_info_tick(self, sym: str):
+            return SimpleNamespace(bid=45000.0, ask=45005.0, time=int(time.time()), time_msc=int(time.time() * 1000))
+
+        def order_calc_profit(self, ot: int, sym: str, lots: float, px1: float, px2: float) -> float:
+            return -abs(px1 - px2) * lots
+
+        def order_calc_margin(self, ot: int, sym: str, lots: float, px: float) -> float:
+            return 200.0
+
+        def positions_get(self):
+            # Existing manual position with $30 SL risk -> +$22 new > $47 (1% cap)
+            return [SimpleNamespace(ticket=111, symbol="XAUUSD", type=1, price_open=3600.0, sl=3630.0, volume=1.0)]
+
+        def orders_get(self):
+            return []
+
+    fake_gui = types.ModuleType("liquidation_terminal.engine.mt5_gui_executor")
+
+    def _fake_place(**kw):
+        placed.append(kw)
+        return SimpleNamespace(retcode=10009, comment="GUI_F9", position=999, order=999)
+
+    fake_gui.place_market_order_via_gui = _fake_place  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "MetaTrader5", FakeMT5())
+    monkeypatch.setitem(sys.modules, "liquidation_terminal.engine.mt5_gui_executor", fake_gui)
+
+    st = CG3058Store(tmp_path / "cg_fm.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._mt5_clock_off_sec = 0
+        eng._mt5_clock_ts = int(time.time())
+        cfm = {"side": "short", "entry_px": 45002.0, "sl_px": 45550.0, "tp_r": 6.0, "atr": 250.0, "session_mult": 1.0}
+        # Default True -> blocked by 1% cap
+        eng._dispatch_mt5_gui("BTC:short:1", "BTC", "BTCUSD", cfm)
+        assert len(placed) == 0
+        assert any(e["event_type"] == "MT5_VETO_CAP" for e in st.recent_logs(10))
+        # Operator override False -> free margin OK -> punches & logs MT5_CAP_BYPASSED
+        st.set_kv("mt5_enforce_equity_cap", False)
+        eng._dispatch_mt5_gui("BTC:short:2", "BTC", "BTCUSD", cfm)
+        assert len(placed) == 1
+        logs = [e["event_type"] for e in st.recent_logs(10)]
+        assert "MT5_CAP_BYPASSED" in logs and "MT5_GUI_ORDER" in logs
+    finally:
+        st.close()
+
+
+def test_chand_pre_rungs_btc_sqz_veto_and_spk_vz_sizing(tmp_path: Path) -> None:
+    """Verify CUT_-0.50R @ 1.50R, LOCK_0.05R @ 1.75R, CHAND @ 2.0R, BTC_SQZ_VETO, and SPK_VZ sizing."""
+    from coinglass_live_3058.store import compute_chand_trail
+
+    # 1. Pre-Chandelier guard progression (SHORT: entry=100, sl=110, risk=10, atr=3)
+    sl0, mr0, ph0, imp0 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=86.0, atr=3.0, cur_px=88.0)
+    assert (sl0, ph0, imp0) == (110.0, "INITIAL", False) and abs(mr0 - 1.4) < 1e-9
+
+    sl1, mr1, ph1, imp1 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=84.5, atr=3.0, cur_px=87.0)
+    assert imp1 is True and abs(sl1 - 105.0) < 1e-9 and ph1 == "CUT_-0.50R"
+
+    sl2, mr2, ph2, imp2 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=105.0, fav_px=82.0, atr=3.0, cur_px=86.0)
+    assert imp2 is True and abs(sl2 - 99.5) < 1e-9 and ph2 == "LOCK_0.05R"
+
+    # Never widens SL on smaller max_r_seen
+    sl2b, _, ph2b, imp2b = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=99.5, fav_px=84.0, atr=3.0, max_r_seen=1.80, cur_px=86.0)
+    assert imp2b is False and abs(sl2b - 99.5) < 1e-9 and ph2b == "LOCK_0.05R"
+
+    # Full CHAND kicks in at 2.0R (floor +0.35R = 96.5)
+    sl3, _, ph3, imp3 = compute_chand_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=99.5, fav_px=79.5, atr=3.0, max_r_seen=1.80, cur_px=82.0)
+    assert imp3 is True and sl3 <= 96.5 + 1e-9 and ph3.startswith("LOCK_")
+
+    # 2. BTC macro-squeeze veto (+1.0% BTC bar > +0.8%) blocks alt short dispatch
+    st = CG3058Store(tmp_path / "cg_sqz.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._caches.clear()
+        now_i = int(time.time())
+        t0 = now_i - 3600
+        t1 = now_i - 1800
+        eng._caches["BTC"] = {"candles": [{"time": t0, "close": 45000.0}, {"time": t1, "close": 45450.0}]}
+        assert abs(eng._btc_last_closed_ret30_pct(t1) - 1.0) < 1e-6
+        cfm = {
+            "sym": "ETH", "side": "short", "confirm_bar_ts": t1, "bars_ago_from_now": 0,
+            "spike_bar_ts": t0, "entry_px": 1500.0, "sl_px": 1530.0, "tp_px": 1320.0,
+            "short_z": 3.5, "short_modz": 5.0, "short_liq_usd": 100000.0, "cusum_up": 1.0,
+            "spike_vz": 1.8, "session_mult": 1.0,
+        }
+        eng._maybe_dispatch_signal({"confirmed": cfm, "narrative": "SHORT", "narrative_stale": False}, {"sym": "ETH", "delta_sym": "ETHUSD", "mt5_sym": "ETHUSD"})
+        assert any(e["event_type"] == "BTC_SQZ_VETO" for e in st.recent_logs(5))
+        assert st.snapshot_tables()["summary"]["open_count"] == 0
+
+        # Calm BTC (+0.2%) allows dispatch & applies 1.25x DRY sizing on spike_vz=1.8 >= 1.5;
+        # bos_bars==1 triggers SOFT3 BOS_1B (0.5x -> $9.38); bos_bars>=2 gets full $18.75.
+        eng._caches["BTC"] = {"candles": [{"time": t0, "close": 45000.0}, {"time": t1, "close": 45090.0}]}
+        cfm2 = {**cfm, "sym": "SOL"}
+        eng._maybe_dispatch_signal({"confirmed": cfm2, "narrative": "SHORT", "narrative_stale": False}, {"sym": "SOL", "delta_sym": None, "mt5_sym": None})
+        tr = st.snapshot_tables()["trades"][0]
+        assert abs(tr["risk_usd"] - 9.38) < 1e-6 and tr["size_mult"] == 0.5 and tr["filter_tags"] == "BOS_1B"
+
+        cfm3 = {**cfm, "sym": "ADA", "spike_bar_ts": t0 - 1800}
+        eng._maybe_dispatch_signal({"confirmed": cfm3, "narrative": "SHORT", "narrative_stale": False}, {"sym": "ADA", "delta_sym": None, "mt5_sym": None})
+        tr3 = [x for x in st.snapshot_tables()["trades"] if x["sym"] == "ADA"][0]
+        assert abs(tr3["risk_usd"] - 18.75) < 1e-6 and tr3["size_mult"] == 1.0 and tr3["filter_tags"] is None  # 15.0 * 1.0 * 1.25
+    finally:
+        st.close()
+
+
+def test_enforce_risk_caps_false_allows_min_unit_over_cap_on_delta_and_mt5() -> None:
+    """When allow_min_over_risk / allow_min_lot_over_cap is True, min unit executes if free margin covers collateral."""
+    from types import SimpleNamespace
+    from coinglass_live_3058.engine import compute_mt5_order_lots
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+
+    d_mod = dz2.load_delta_pa_helpers()
+    # Delta BTC wide SL: 1ct risk = $2.15 > $0.71 budget
+    cts_blk, rsn_blk = d_mod.compute_safe_contracts(
+        equity_usd=35.0, free_margin_usd=10.0, entry_px=47584.0, sl_dist=2130.7,
+        contract_value=0.001, initial_margin_pct=10.0, risk_pct=3.0, max_risk_usd=0.71,
+        max_margin_usd=28.0, stress_bps=5.0, max_risk_pct=3.0, allow_min_over_risk=False,
+    )
+    assert cts_blk == 0 and "exceeds budget" in rsn_blk
+
+    cts_ok, rsn_ok = d_mod.compute_safe_contracts(
+        equity_usd=35.0, free_margin_usd=10.0, entry_px=47584.0, sl_dist=2130.7,
+        contract_value=0.001, initial_margin_pct=10.0, risk_pct=3.0, max_risk_usd=0.71,
+        max_margin_usd=28.0, stress_bps=5.0, max_risk_pct=3.0, allow_min_over_risk=True,
+    )
+    assert cts_ok == 1 and rsn_ok.startswith("min_ct_over_risk")
+
+    # Still blocks physically if free margin cannot even cover 1 contract margin (~$4.76)
+    cts_fm, rsn_fm = d_mod.compute_safe_contracts(
+        equity_usd=35.0, free_margin_usd=1.0, entry_px=47584.0, sl_dist=2130.7,
+        contract_value=0.001, initial_margin_pct=10.0, risk_pct=3.0, max_risk_usd=0.71,
+        max_margin_usd=28.0, stress_bps=5.0, max_risk_pct=3.0, allow_min_over_risk=True,
+    )
+    assert cts_fm == 0 and "insufficient_free_margin" in rsn_fm
+
+    # MT5 XAU min lot loss=$73.16 > $45 hard cap
+    class FakeMT5:
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+
+        def order_calc_profit(self, ot: int, sym: str, lots: float, px1: float, px2: float) -> float:
+            return -7316.0 * lots
+
+    xau_inf = SimpleNamespace(volume_min=0.01, volume_max=100.0, volume_step=0.01, digits=2)
+    l_blk, _, m_blk = compute_mt5_order_lots(mt5_mod=FakeMT5(), mt5_sym="XAUUSD", side="short", fill_px=3658.0, sl_px=3731.0, inf=xau_inf, allow_min_lot_over_cap=False)
+    assert l_blk == 0.0 and m_blk.startswith("MIN_LOT_OVER_CAP(")
+    l_ok, loss_ok, m_ok = compute_mt5_order_lots(mt5_mod=FakeMT5(), mt5_sym="XAUUSD", side="short", fill_px=3658.0, sl_px=3731.0, inf=xau_inf, allow_min_lot_over_cap=True)
+    assert l_ok == 0.01 and abs(loss_ok - 73.16) < 0.05 and m_ok.startswith("MIN_LOT_OVER_CAP_ALLOWED")
+
+
+def test_mt5_fail_closed_margin_zero_none_and_readback_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail-closed: margin_free=0.0 never falls back to equity; order_calc_margin=None & positions_get=None veto."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    placed: list[dict] = []
+
+    class FakeMT5:
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+
+        def __init__(self, mf, m_req, poss):
+            self._mf, self._m_req, self._poss = mf, m_req, poss
+
+        def initialize(self) -> bool:
+            return True
+
+        def account_info(self):
+            return SimpleNamespace(login=12345, equity=4700.0, margin_free=self._mf)
+
+        def symbol_info(self, sym: str):
+            return SimpleNamespace(digits=2, point=0.01, trade_tick_size=0.01, volume_min=0.01, volume_max=100.0, volume_step=0.01)
+
+        def symbol_info_tick(self, sym: str):
+            return SimpleNamespace(bid=45000.0, ask=45005.0, time=int(time.time()), time_msc=int(time.time() * 1000))
+
+        def order_calc_profit(self, ot: int, sym: str, lots: float, px1: float, px2: float) -> float:
+            return -abs(px1 - px2) * lots
+
+        def order_calc_margin(self, ot: int, sym: str, lots: float, px: float):
+            return self._m_req
+
+        def positions_get(self):
+            return self._poss
+
+        def orders_get(self):
+            return []
+
+    fake_gui = types.ModuleType("liquidation_terminal.engine.mt5_gui_executor")
+    fake_gui.place_market_order_via_gui = lambda **kw: (placed.append(kw), SimpleNamespace(retcode=10009, comment="GUI_F9", position=999, order=999))[1]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "liquidation_terminal.engine.mt5_gui_executor", fake_gui)
+
+    st = CG3058Store(tmp_path / "cg_fc.db")
+    try:
+        st.set_kv("mt5_enforce_equity_cap", False)
+        st.set_kv("enforce_risk_caps", False)
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._mt5_clock_off_sec = 0
+        eng._mt5_clock_ts = int(time.time())
+        cfm = {"side": "short", "entry_px": 45002.0, "sl_px": 45550.0, "tp_r": 6.0, "atr": 250.0, "session_mult": 1.0}
+
+        # 1. Literal zero free margin -> must veto (never fallback to equity=4700)
+        monkeypatch.setitem(sys.modules, "MetaTrader5", FakeMT5(0.0, 200.0, []))
+        eng._dispatch_mt5_gui("BTC:short:fc1", "BTC", "BTCUSD", cfm)
+        assert len(placed) == 0 and any("200.00 > free=$0.00" in e["message"] for e in st.recent_logs(5))
+
+        # 2. order_calc_margin returns None -> must veto
+        monkeypatch.setitem(sys.modules, "MetaTrader5", FakeMT5(4500.0, None, []))
+        eng._dispatch_mt5_gui("BTC:short:fc2", "BTC", "BTCUSD", cfm)
+        assert len(placed) == 0 and any("order_calc_margin unavailable" in e["message"] for e in st.recent_logs(5))
+
+        # 3. positions_get returns None -> must veto MT5_VETO_READBACK
+        monkeypatch.setitem(sys.modules, "MetaTrader5", FakeMT5(4500.0, 200.0, None))
+        eng._dispatch_mt5_gui("BTC:short:fc3", "BTC", "BTCUSD", cfm)
+        assert len(placed) == 0 and any(e["event_type"] == "MT5_VETO_READBACK" for e in st.recent_logs(5))
+
+        # 4. Healthy readback + free_margin OK (with cap overrides False) -> punches normally!
+        monkeypatch.setitem(sys.modules, "MetaTrader5", FakeMT5(4500.0, 200.0, []))
+        eng._dispatch_mt5_gui("BTC:short:fc4", "BTC", "BTCUSD", cfm)
+        assert len(placed) == 1
+    finally:
+        st.close()
+
+
+def test_delta_missing_fill_pending_reconcile_and_mt5_entry_exit_fees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Delta missing fill never books stale mark; MT5 history sums entry+exit commissions; Bid-SL avoids stale pos.profit."""
+    from types import SimpleNamespace
+    import coinglass_live_3058.engine as eng_mod
+
+    st = CG3058Store(tmp_path / "cg_rec.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        # 1. Delta missing fill -> holds PENDING_RECONCILE, then closes UNRECONCILED (0.0 / 0.0) after 600s
+        monkeypatch.setattr(eng_mod, "_lookup_delta_close_fill", lambda *_a, **_kw: (None, "CLOSED_ON_VENUE", None))
+
+        class FakeDeltaClient:
+            def request(self, method: str, path: str, query: str = "", body_obj=None):
+                if "positions" in path:
+                    return {"success": True, "result": []}
+                if "orders" in path:
+                    return {"success": True, "result": []}
+                return {"success": True, "result": {}}
+
+        t0 = 1798000000
+        st.open_trade(
+            signal_key="DELTA:AVAX:short:1", sym="AVAX", side="short", venue="DELTA", mode="LIVE",
+            entry_px=6.0, sl_px=6.2, tp_px=4.8, risk_usd=0.60, venue_pos_id="1:AVAXUSD", trail_phase="INITIAL", opened_ts=t0,
+        )
+        tid = st.snapshot_tables()["trades"][0]["id"]
+        st.update_live_trade_state(tid, realized_r=2.5, realized_usd=1.50, last_sync_ts=t0 + 10)
+        # First miss (t0+100): enters PENDING_RECONCILE (stays OPEN, does not book stale +$1.50)
+        eng.sync_live_delta_trails(client_override=FakeDeltaClient(), prod_map_override={"AVAXUSD": {"tick_size": "0.001"}}, now_ts=t0 + 100)
+        tr1 = st.snapshot_tables()["trades"][0]
+        assert tr1["status"] == "OPEN" and tr1["trail_phase"] == "PENDING_RECONCILE"
+        # Still inside 600s window (t0+400): stays PENDING_RECONCILE
+        eng.sync_live_delta_trails(client_override=FakeDeltaClient(), prod_map_override={"AVAXUSD": {"tick_size": "0.001"}}, now_ts=t0 + 400)
+        tr2 = st.snapshot_tables()["trades"][0]
+        assert tr2["status"] == "OPEN" and tr2["trail_phase"] == "PENDING_RECONCILE"
+        # Past 600s (t0+705): closes UNRECONCILED with 0.0 / 0.0 (never stale +$1.50!)
+        eng.sync_live_delta_trails(client_override=FakeDeltaClient(), prod_map_override={"AVAXUSD": {"tick_size": "0.001"}}, now_ts=t0 + 705)
+        tr3 = st.snapshot_tables()["trades"][0]
+        assert tr3["status"] == "CLOSED" and tr3["exit_reason"] == "CLOSED_ON_VENUE_UNRECONCILED"
+        assert tr3["realized_r"] == 0.0 and tr3["realized_usd"] == 0.0
+
+        # 2. MT5 history reconciliation includes entry==0 commission + entry==1 profit/commission/swap
+        st.open_trade(
+            signal_key="MT5:BTC:short:1", sym="BTC", side="short", venue="MT5_GUI", mode="LIVE",
+            entry_px=45000.0, sl_px=45500.0, tp_px=42000.0, risk_usd=20.0, venue_pos_id="555", trail_phase="INITIAL", opened_ts=t0,
+        )
+
+        class FakeMT5Rec:
+            def initialize(self) -> bool:
+                return True
+
+            def terminal_info(self):
+                return SimpleNamespace(trade_allowed=True)
+
+            def positions_get(self):
+                return []
+
+            def orders_get(self):
+                return []
+
+            def history_deals_get(self, position: int):
+                return [
+                    SimpleNamespace(entry=0, profit=0.0, commission=-1.50, swap=0.0, price=45000.0),
+                    SimpleNamespace(entry=1, profit=-20.0, commission=-1.50, swap=-0.50, price=45500.0),
+                ]
+
+        eng.sync_live_mt5_trails(mt5_override=FakeMT5Rec(), now_ts=t0 + 120)
+        mt5_tr = next(t for t in st.snapshot_tables()["trades"] if t["venue"] == "MT5_GUI")
+        assert mt5_tr["status"] == "CLOSED" and mt5_tr["exit_reason"] == "MT5_DEAL_CLOSE"
+        assert abs(mt5_tr["realized_usd"] - (-23.50)) < 1e-6  # -20 - 1.5 - 1.5 - 0.5
+        assert abs(mt5_tr["realized_r"] - (-1.175)) < 1e-6
+
+        # 3. status_payload exposes rules_status + live_ledger; UI renders VolZ gate & pre-rungs
+        sp = eng.status_payload()
+        assert sp["rules_status"]["vol_z_new_min"] == 1.5
+        assert sp["rules_status"]["spk_vz_hi_thr"] == 1.5
+        assert sp["rules_status"]["btc_max_ret30_pct"] == 0.8
+        assert sp["rules_status"]["bos_confirm_tf"] == "5m"
+        assert sp["live_ledger"]["n_funded"] == 2
+        assert sp["live_ledger"]["unrec"] == 1
+        assert abs(sp["live_ledger"]["usd"] - (-23.50)) < 1e-6
+        html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+        assert "VolZ≥1.5" in html and "Fund≥0bp" in html and "PreRung" in html and "BTC30≤+0.8%" in html and "capBadge" in html
+    finally:
+        st.close()
+
+
+def test_5m_bos_confirmation_dedup_fallback_and_ui(tmp_path: Path) -> None:
+    """Verify 30M_LIQ_5M_LOW closed-bar BOS, struct_hi/lo sweep tracking, causal BTC veto, restart-safe spike dedup, and 30m fallback."""
+    from coinglass_live_3058.engine import check_5m_bos_confirmation
+
+    spike_ts = 1798041600  # 16:00 UTC 30m spike (closes 16:30 UTC)
+    h4_ts = [spike_ts - 3600, spike_ts + 3600]
+    ev_s = {
+        "sym": "ETH", "narrative": "SHORT", "narrative_stale": False,
+        "atr": 10.0, "ema233_1h": 1550.0, "confirmed": None,
+        "watch": {
+            "side": "short", "spike_ts": spike_ts, "spike_utc": "16:00",
+            "trigger_px": 1500.0, "spike_low": 1500.0, "spike_high": 1520.0,
+            "usd": 1_200_000.0, "cusum": 3.5, "vz": 1.6, "z": 3.2, "modz": 5.4, "bars_left": 12,
+        },
+    }
+    bars_5m = [
+        # Closed 16:30..16:35 sweeps higher to 1526 (updates struct_hi!) without breaking 1500
+        {"time": spike_ts + 1800, "open": 1510.0, "high": 1526.0, "low": 1502.0, "close": 1508.0},
+        # Closed 16:35..16:40 breaks below 1500 cleanly
+        {"time": spike_ts + 2100, "open": 1508.0, "high": 1509.0, "low": 1495.0, "close": 1497.0},
+        # Forming 16:40..16:45 (MUST be ignored!)
+        {"time": spike_ts + 2400, "open": 1497.0, "high": 1500.0, "low": 1480.0, "close": 1485.0},
+    ]
+    # 1. Forming bar at 16:40..16:45 ignored; closed 16:35..16:40 confirms early
+    now_i = spike_ts + 2450
+    c_s = check_5m_bos_confirmation("ETH", ev_s, bars_5m, h4_ts, [1600.0, 1600.0], now_ts=now_i)
+    assert c_s is not None and c_s["confirm_tf"] == "5m" and c_s["confirm_bar_ts"] == spike_ts + 2100
+    assert c_s["bars_ago_from_now"] == 0 and c_s["struct_hi"] == 1526.0
+    # SL clears swept 1526 + 0.25*10 = 1528.5 (dist 31.5, >= 2*10 and <= 4.5*10)
+    assert abs(c_s["sl_px"] - 1528.5) < 1e-6
+    assert abs((c_s["entry_px"] - c_s["tp_px"]) / (c_s["sl_px"] - c_s["entry_px"]) - 6.0) < 1e-6
+
+    # 2. Only forming bar below trigger -> MUST NOT confirm
+    assert check_5m_bos_confirmation("ETH", ev_s, [bars_5m[2]], h4_ts, [1600.0, 1600.0], now_ts=now_i) is None
+    # 3. Empty 5m feed -> clean None (30m fallback)
+    assert check_5m_bos_confirmation("ETH", ev_s, [], h4_ts, [1600.0, 1600.0], now_ts=now_i) is None
+
+    # 4. Long symmetry (GOOGL-style) tracks intermediate 5m sweep lower (struct_lo)
+    ev_l = {
+        "sym": "GOOGL", "narrative": "LONG", "narrative_stale": False,
+        "atr": 1.5, "ema233_1h": 280.0, "confirmed": None,
+        "watch": {
+            "side": "long", "spike_ts": spike_ts, "spike_utc": "16:00",
+            "trigger_px": 290.0, "spike_low": 286.0, "spike_high": 290.0,
+            "usd": 500_000.0, "cusum": 0.5, "vz": 1.2, "z": 4.8, "modz": 13.0, "bars_left": 10,
+        },
+    }
+    bars_l = [
+        {"time": spike_ts + 1800, "open": 288.0, "high": 289.5, "low": 285.0, "close": 289.0},
+        {"time": spike_ts + 2100, "open": 289.0, "high": 291.5, "low": 288.5, "close": 291.0},
+    ]
+    c_l = check_5m_bos_confirmation("GOOGL", ev_l, bars_l, h4_ts, [275.0, 275.0], now_ts=now_i)
+    assert c_l is not None and c_l["confirm_tf"] == "5m" and c_l["struct_lo"] == 285.0
+    assert abs(c_l["sl_px"] - (285.0 - 0.25 * 1.5)) < 1e-6
+
+    # 5. Restart-safe spike dedup blocks 30m confirm for SAME (sym, side, spike_ts) + causal BTC 30m veto check
+    st = CG3058Store(tmp_path / "cg_5m_dedup.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._caches.clear()
+        # BTC 30m bar at spike_ts (closed 16:30) was +0.1%, forming bar at spike_ts+1800 (closes 17:00) ripped +5%
+        eng._caches["BTC"] = {
+            "candles": [
+                {"time": spike_ts - 1800, "close": 45000.0},
+                {"time": spike_ts, "close": 45045.0},
+                {"time": spike_ts + 1800, "close": 47297.25},
+            ]
+        }
+        # For 5m confirm at 16:35..16:40, MUST read closed spike_ts bar (+0.1%), NOT unclosed spike_ts+1800 bar (+5.0%)!
+        r_5m = eng._btc_last_closed_ret30_pct(spike_ts + 2100, bar_sec=300)
+        assert r_5m is not None and abs(r_5m - 0.1) < 1e-6
+
+        eng._maybe_dispatch_signal({"confirmed": c_s, "narrative": "SHORT", "narrative_stale": False}, {"sym": "ETH", "delta_sym": None, "mt5_sym": None, "dry_only": True})
+        assert len(st.snapshot_tables()["trades"]) == 1
+        assert any("5M BOS" in e["message"] for e in st.recent_logs(10))
+
+        # Simulate restart with fresh engine instance; later 30m confirm on SAME spike_ts MUST be blocked!
+        eng2 = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        assert ("ETH", "short", spike_ts) in eng2._confirmed_spikes
+        c_30_dup = {**c_s, "confirm_tf": "30m", "confirm_bar_ts": spike_ts + 3600}
+        eng2._maybe_dispatch_signal({"confirmed": c_30_dup, "narrative": "SHORT", "narrative_stale": False}, {"sym": "ETH", "delta_sym": None, "mt5_sym": None, "dry_only": True})
+        assert len(st.snapshot_tables()["trades"]) == 1
+
+        # UI strings + status payload checks
+        sp = eng2.status_payload()
+        assert sp["rules_status"]["bos_confirm_tf"] == "5m" and sp["rules_status"]["bos_fallback_tf"] == "30m"
+        assert sp["rules_status"]["short_min_z"] == 1.75 and sp["rules_status"]["short_min_modz"] == -99.0
+        assert sp["rules_status"]["long_min_z"] == 1.75 and sp["rules_status"]["long_min_modz"] == -99.0
+        html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+        assert "BOS 5m&lt;SpikeLow (30m fb)" in html and "a.confirmed.confirm_tf" in html and "a.watch.confirm_tf" in html
+        assert "STALE " in html and "sAge > 180" in html and "all48_maker_chand_z3" in html
+    finally:
+        st.close()
+
+
+def test_z3_blocks_collapsed_modz_dust_spike() -> None:
+    """Verify sparse zero-inflated dust bars (XAU-style MAD<=0.15 -> ModZ>4, Z<3) NEVER arm or confirm, while true Z>3 arms cleanly."""
+    ny_bos_ts = 1797696000
+    base = ny_bos_ts - 318 * 1800
+    # 70% zeros + 30% small dust + periodic real outliers ($5k-$20k) so MAD hits 0.15 floor while SD stays wide!
+    cs = []
+    for i in range(319):
+        t = base + i * 1800
+        if i == 317:
+            # Dust spike ($331 vs pos_med ~ $189): ModZ > 4.0, Z < 3.0
+            cs.append({"time": t, "open": 100.0, "high": 109.0, "low": 100.5, "close": 102.0, "qvol": 5e6, "short_liq": 331.0, "long_liq": 0.0})
+        elif i == 318:
+            cs.append({"time": t, "open": 102.0, "high": 102.2, "low": 98.8, "close": 99.2, "qvol": 2.5e6, "short_liq": 0.0, "long_liq": 0.0})
+        else:
+            if i % 29 == 0:
+                s_liq = 18000.0
+            elif i % 3 == 0:
+                s_liq = 189.0
+            else:
+                s_liq = 0.0
+            cs.append({"time": t, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6 + (i % 5) * 1.5e5, "short_liq": s_liq, "long_liq": 0.0})
+    out_dust = evaluate_cg_asset_state("XAU", cs, [base + i * 1800 for i in range(319)], [110.0] * 319, now_ts=ny_bos_ts + 1850, narrative_info={"narrative": "SHORT", "stale": False})
+    # Confirm our fixture reproduces the exact bug: ModZ > 4 on $331 dust while Z < 2
+    from liquidation_terminal.engine.z2_scores import posmed_log1p_z, posmed_modz_log1p
+    hist = [float(c["short_liq"]) for c in cs[317 - 288:317]]
+    z_dust = posmed_log1p_z(hist, 331.0, win=288)
+    mz_dust = posmed_modz_log1p(hist, 331.0, win=288)
+    assert mz_dust is not None and mz_dust > 4.0 and z_dust is not None and z_dust < 2.0
+    assert out_dust["watch"] is None and out_dust["confirmed"] is None
+
+    # Also verify a mid-range Z>2.0 spike ($2,500) arms and confirms under Pure Z>2.0
+    cs_mid = [dict(c) for c in cs]
+    cs_mid[317]["short_liq"] = 2500.0
+    z_mid = posmed_log1p_z(hist, 2500.0, win=288)
+    assert z_mid is not None and 2.0 < z_mid < 3.0
+    out_mid = evaluate_cg_asset_state("XAU", cs_mid, [base + i * 1800 for i in range(319)], [110.0] * 319, now_ts=ny_bos_ts + 1850, narrative_info={"narrative": "SHORT", "stale": False})
+    assert out_mid["confirmed"] is not None and out_mid["confirmed"]["short_z"] > 2.0
+
+    # Same fixture with a true Z>3.0 spike ($25,000) MUST arm and confirm cleanly
+    cs_real = [dict(c) for c in cs]
+    cs_real[317]["short_liq"] = 25000.0
+    z_real = posmed_log1p_z(hist, 25000.0, win=288)
+    assert z_real is not None and z_real > 3.0
+    out_real = evaluate_cg_asset_state("XAU", cs_real, [base + i * 1800 for i in range(319)], [110.0] * 319, now_ts=ny_bos_ts + 1850, narrative_info={"narrative": "SHORT", "stale": False})
+    assert out_real["confirmed"] is not None and out_real["confirmed"]["short_z"] > 3.0
+
+    # Symmetric LONG check: pure Z>3.0 arms/confirms even if ModZ threshold disabled
+    cs_long = [dict(c) for c in cs]
+    for c in cs_long:
+        c["long_liq"], c["short_liq"] = c["short_liq"], 0.0
+    cs_long[317].update({"open": 100.0, "high": 99.5, "low": 91.0, "close": 98.0, "long_liq": 25000.0})
+    cs_long[318].update({"open": 98.0, "high": 101.2, "low": 97.8, "close": 100.8})
+    out_long = evaluate_cg_asset_state("XAU", cs_long, [base + i * 1800 for i in range(319)], [90.0] * 319, now_ts=ny_bos_ts + 1850, narrative_info={"narrative": "LONG", "stale": False})
+    assert out_long["confirmed"] is not None and out_long["confirmed"]["side"] == "long" and out_long["confirmed"]["short_z"] > 3.0
+
+
+def test_post_only_retry_honors_enforce_risk_caps_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When post_only rejects on 1st attempt with enforce_risk_caps=False, retry loop MUST preserve allow_min_over_risk=True."""
+    from types import SimpleNamespace
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+
+    d_real = dz2.load_delta_pa_helpers()
+    posts: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, k: str, s: str) -> None:
+            pass
+
+        def get_public(self, path: str, query: str = "") -> dict:
+            if path == "/v2/products":
+                return {"success": True, "result": [{"id": 27, "symbol": "BTCUSD", "trading_status": "operational", "contract_value": 0.001, "tick_size": 0.5, "initial_margin": 10.0}]}
+            if path.startswith("/v2/tickers/"):
+                return {"success": True, "result": {"quotes": {"best_bid": "47580.0", "best_ask": "47585.0"}}}
+            return {"success": True, "result": {}}
+
+        def request(self, method: str, path: str, query: str = "", body_obj=None) -> dict:
+            if method == "GET" and path == "/v2/positions/margined":
+                return {"success": True, "result": []}
+            if method == "GET" and path == "/v2/orders":
+                return {"success": True, "result": [], "meta": {}}
+            if method == "GET" and path == "/v2/wallet/balances":
+                return {"success": True, "result": [{"asset_symbol": "USD", "balance": "35.0", "available_balance": "20.0"}]}
+            if method == "POST" and path.endswith("/orders/leverage"):
+                return {"success": True, "result": {}}
+            if method == "POST" and path == "/v2/orders":
+                posts.append(dict(body_obj))
+                if len(posts) == 1:
+                    return {"success": False, "status": 400, "error": "immediate_execution_post_only"}
+                return {"success": True, "result": {"id": 987654}}
+            return {"success": True, "result": {}}
+
+    fake_dmod = SimpleNamespace(
+        load_env_config=lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"},
+        DeltaClient=FakeClient,
+        compute_safe_contracts=d_real.compute_safe_contracts,
+        round_to_tick=d_real.round_to_tick,
+    )
+    monkeypatch.setattr(dz2, "load_delta_pa_helpers", lambda: fake_dmod)
+
+    st = CG3058Store(tmp_path / "cg_retry_caps.db")
+    try:
+        st.set_kv("enforce_risk_caps", False)
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        # 1ct BTC sl_dist=$2000 -> risk=$2.00 > $0.71 target cap; requires allow_min_over_risk=True on retry!
+        cfm = {"side": "short", "entry_px": 47585.0, "sl_px": 49585.0, "atr": 400.0, "confirm_bar_ts": int(time.time()) - 60, "tp_r": 6.0, "session_mult": 1.0}
+        eng._dispatch_delta("BTC:short:1", "BTC", "BTCUSD", cfm)
+        assert len(posts) == 2
+        assert posts[0]["size"] == 1 and posts[1]["size"] == 1
+        assert float(posts[1]["limit_price"]) > float(posts[0]["limit_price"])
+        trs = st.snapshot_tables()["trades"]
+        assert len(trs) == 1 and trs[0]["venue"] == "DELTA" and trs[0]["sl_order_id"] == "987654"
+    finally:
+        st.close()
+
+
+def test_ct_long_pure_z3_snapshot_and_subcent_precision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CT_LONG uses Pure Z>3, bar snapshots include s_z/l_z, and sub-cent USD closes preserve 4-decimal precision."""
+    import coinglass_live_3058.engine as eng_mod
+    from coinglass_live_3058.engine import evaluate_ct_long_bounce
+
+    bos_ts = 1797696000
+    base = bos_ts - 318 * 1800
+    # Sparse long_liq history so $331 dust gives ModZ>4 but Z<3
+    cs_l = []
+    for i in range(319):
+        t = base + i * 1800
+        if i == 317:
+            cs_l.append({"time": t, "open": 100.0, "high": 100.0, "low": 94.0, "close": 98.2, "qvol": 5e6, "short_liq": 0.0, "long_liq": 331.0})
+        elif i == 318:
+            cs_l.append({"time": t, "open": 98.2, "high": 101.0, "low": 98.0, "close": 100.6, "qvol": 2.5e6, "short_liq": 0.0, "long_liq": 0.0})
+        else:
+            ll = 18000.0 if i % 29 == 0 else (189.0 if i % 3 == 0 else 0.0)
+            px_v = 101.5 if i % 2 == 0 else 98.5
+            cs_l.append({"time": t, "open": px_v, "high": px_v + 0.5, "low": px_v - 0.5, "close": px_v, "qvol": 1e6 + (i % 5) * 1.5e5, "short_liq": 0.0, "long_liq": ll})
+    h4_ts = [base + i * 1800 for i in range(319)]
+    btc_fl = {base + 317 * 1800}
+    # Dust ($331): ModZ>4, Z<3 -> MUST NOT arm or confirm CT_LONG
+    r_dust = evaluate_ct_long_bounce("ETH", cs_l, h4_ts, [120.0] * 319, btc_fl, now_ts=bos_ts + 1850)
+    assert r_dust["ct_confirmed"] is None and r_dust["ct_watch"] is None
+    # Real Z>3 ($25,000) -> MUST confirm CT_LONG
+    cs_real = [dict(c) for c in cs_l]
+    cs_real[317]["long_liq"] = 25000.0
+    r_real = evaluate_ct_long_bounce("ETH", cs_real, h4_ts, [120.0] * 319, btc_fl, now_ts=bos_ts + 1850)
+    assert r_real["ct_confirmed"] is not None and r_real["ct_confirmed"]["short_z"] > 3.0
+
+    # Bar snapshot includes s_z & l_z + store sub-cent USD preserves 4 decimals
+    snap_dir = tmp_path / "snaps"
+    monkeypatch.setattr(eng_mod, "SNAPSHOT_DIR", snap_dir)
+    st = CG3058Store(tmp_path / "cg_subcent.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._record_bar_snapshot({
+            "sym": "ARB", "last_bar_ts": 1798099200, "closed_price": 0.11, "high": 0.112, "low": 0.109,
+            "atr": 0.002, "closed_short_liq_usd": 17000.0, "closed_long_liq_usd": 0.0,
+            "short_z": 3.45, "long_z": -0.2, "short_modz": 12.1, "long_modz": 0.0, "vol_z": 1.3,
+        })
+        fp = snap_dir / "2026-12-24.jsonl"
+        row = json.loads(fp.read_text(encoding="utf-8").strip())
+        assert row["s_z"] == 3.45 and row["l_z"] == -0.2
+        st.open_trade(signal_key="DELTA:ARB:1", sym="ARB", side="short", venue="DELTA", mode="LIVE", entry_px=0.108, sl_px=0.112, tp_px=0.084, risk_usd=0.004)
+        tid = st.snapshot_tables()["trades"][0]["id"]
+        st.close_trade(tid, exit_px=0.112, exit_reason="SL_HIT", realized_r=-1.0, realized_usd=-0.0042)
+        closed_arb = st.snapshot_tables()["trades"][0]
+        assert abs(closed_arb["realized_usd"] - (-0.0042)) < 1e-6
+    finally:
+        st.close()
+
+
+def test_fund_z_shadow_causal_isolation_toggle_snapshot_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end check for FUND_Z15_VW11_5MBOS shadow lane (DRY-only, causal, isolated, auditable)."""
+    import sqlite3
+    import threading
+    import urllib.request
+    import coinglass_live_3058.engine as eng_mod
+    import scripts.audit_running_trades_3058 as aud_mod
+    from coinglass_live_3058.engine import (
+        FUND_Z_MAX_CONC,
+        FUND_Z_MODEL,
+        compute_funding_z_metrics,
+        evaluate_fund_z_short,
+    )
+    from coinglass_live_3058.server import make_handler
+    from http.server import ThreadingHTTPServer
+
+    bos_ts = 1797696000
+    base = bos_ts - 318 * 1800
+    # 1. Causal Funding Z computation (ignores future rows, scores latest vs strictly prior settlements)
+    f_rows = [{"fundingTime": (bos_ts - (22 - k) * 28800) * 1000, "fundingRate": "0.0001"} for k in range(21)]
+    f_rows.append({"fundingTime": (bos_ts - 1000) * 1000, "fundingRate": "0.0005"})  # settled before spike bar 317 closes
+    f_rows.append({"fundingTime": (bos_ts + 99999) * 1000, "fundingRate": "0.01"})   # future -> MUST be ignored
+    fm = compute_funding_z_metrics(f_rows, now_ts=bos_ts + 1850)
+    assert fm["fund_bp"] == 5.0
+    assert fm["fund_z_6d"] is not None and fm["fund_z_6d"] >= 1.50
+    assert fm["fund_z_14d"] is not None and fm["fund_z_14d"] >= 1.50
+    assert all(ts <= bos_ts + 1850 for ts, *_ in fm["history"])
+
+    # 2. Evaluates short setup with ZERO liquidation (short_liq=0), rejects low FZ and close>=4H E233
+    cs_s = []
+    for i in range(319):
+        t = base + i * 1800
+        if i == 317:
+            cs_s.append({"time": t, "open": 100.0, "high": 106.0, "low": 99.5, "close": 101.8, "qvol": 5e6, "short_liq": 0.0, "long_liq": 0.0})
+        elif i == 318:
+            cs_s.append({"time": t, "open": 101.8, "high": 102.0, "low": 98.5, "close": 99.0, "qvol": 2.5e6, "short_liq": 0.0, "long_liq": 0.0})
+        else:
+            px_v = 101.0 if i % 2 == 0 else 99.0
+            cs_s.append({"time": t, "open": px_v, "high": px_v + 0.5, "low": px_v - 0.5, "close": px_v, "qvol": 1e6 + (i % 5) * 1.5e5, "short_liq": 0.0, "long_liq": 0.0})
+    h4_ts = [base + i * 1800 for i in range(319)]
+    # Low funding history -> rejected
+    low_hist = [(base + k * 1800, 1.0, 0.5, 0.5) for k in range(319)]
+    assert evaluate_fund_z_short("ETH", cs_s, h4_ts, [115.0] * 319, low_hist, now_ts=bos_ts + 1850)["fz_confirmed"] is None
+    # Above 4H E233 -> rejected
+    assert evaluate_fund_z_short("ETH", cs_s, h4_ts, [90.0] * 319, fm["history"], now_ts=bos_ts + 1850)["fz_confirmed"] is None
+    # Valid <4H E233 + de4<=18% + FZ>=1.50 + zero liq -> CONFIRMS!
+    r_ok = evaluate_fund_z_short("ETH", cs_s, h4_ts, [115.0] * 319, fm["history"], now_ts=bos_ts + 1850)
+    cfm = r_ok["fz_confirmed"]
+    assert cfm is not None and cfm["model"] == FUND_Z_MODEL and cfm["fund_z_6d"] >= 1.50 and cfm["tp_r"] == 6.0
+
+    # 3. Store isolation, cap=6, hard DRY-only gate, restart spike dedup, JSONL fields & /api/toggle
+    snap_dir = tmp_path / "snaps"
+    monkeypatch.setattr(eng_mod, "SNAPSHOT_DIR", snap_dir)
+    db_fp = tmp_path / "cg_fz.db"
+    st = CG3058Store(db_fp)
+    try:
+        assert st.get_kv("fund_z_exec_enabled") is False
+        st.open_trade(signal_key="CORE:BTC:1", sym="BTC", side="short", venue="DRY", mode="DRY", entry_px=50000.0, sl_px=51000.0, tp_px=44000.0, risk_usd=15.0)
+        for k in range(FUND_Z_MAX_CONC):
+            st.open_trade(signal_key=f"FUND_Z:S{k}:short:{k}", sym=f"S{k}", side="short", venue="FUND_Z_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=70.0, risk_usd=15.0)
+        assert st.count_open_fund_z() == FUND_Z_MAX_CONC
+        sm = st.snapshot_summary()
+        assert sm["open_count"] == 1 and sm["dry_open_count"] == 1 and sm["fund_z_open_count"] == FUND_Z_MAX_CONC
+        ll = st.snapshot_live_ledger()
+        assert ll["n_funded"] == 0 and ll["usd"] == 0.0
+
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = int(time.time())
+        st.set_kv("fund_z_exec_enabled", True)
+        eng._maybe_dispatch_fund_z(
+            {"narrative": "MIXED", "fz_confirmed": {**cfm, "sym": "LINK", "confirm_bar_ts": now_i, "spike_bar_ts": now_i - 1800, "bars_ago_from_now": 0}},
+            {"sym": "LINK"},
+        )
+        assert any(e["event_type"] == "FUND_Z_CAP" for e in st.recent_logs(20))
+        # Close one slot and verify fresh dispatch opens DRY-only even with fund_z_exec_enabled=True
+        tid0 = next(t["id"] for t in st.snapshot_tables()["trades"] if t["venue"] == "FUND_Z_DRY")
+        st.close_trade(tid0, exit_px=70.0, exit_reason="TP_6R_HIT", realized_r=6.0, realized_usd=90.0)
+        eng._maybe_dispatch_fund_z(
+            {"narrative": "LONG", "fz_confirmed": {**cfm, "sym": "DOT", "confirm_bar_ts": now_i + 1, "spike_bar_ts": now_i - 900, "bars_ago_from_now": 0}},
+            {"sym": "DOT"},
+        )
+        dot_t = [t for t in st.snapshot_tables()["trades"] if t["sym"] == "DOT"]
+        assert len(dot_t) == 1 and dot_t[0]["venue"] == "FUND_Z_DRY" and dot_t[0]["mode"] == "DRY"
+        assert any(e["event_type"] == "FUND_Z_LIVE_GATE" for e in st.recent_logs(20))
+        # Restart dedup: fresh engine loads _confirmed_fz_spikes from DB
+        eng2 = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        assert ("DOT", "short", now_i - 900) in eng2._confirmed_fz_spikes
+        # JSONL snapshot records fb, fz6, fz14
+        eng2._record_bar_snapshot({
+            "sym": "DOT", "last_bar_ts": 1798101000, "closed_price": 0.55, "high": 0.56, "low": 0.54,
+            "atr": 0.01, "closed_short_liq_usd": 0.0, "closed_long_liq_usd": 0.0,
+            "short_z": 0.1, "long_z": 0.0, "short_modz": 0.0, "long_modz": 0.0, "vol_z": 1.2,
+            "fund_bp": 5.0, "fund_z_6d": 2.4, "fund_z_14d": 1.9,
+        })
+        jrow = json.loads((snap_dir / "2026-12-24.jsonl").read_text(encoding="utf-8").strip())
+        assert jrow["fb"] == 5.0 and jrow["fz6"] == 2.4 and jrow["fz14"] == 1.9
+        # /api/toggle supports fund_z
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng2, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/toggle",
+                data=json.dumps({"venue": "fund_z", "enabled": False, "confirm": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                assert body == {"ok": True, "venue": "fund_z", "enabled": False}
+            sp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5).read().decode("utf-8"))
+            assert sp["fund_z_status"]["model"] == FUND_Z_MODEL and sp["fund_z_status"]["mode"] == "SHADOW_DRY_ONLY"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. audit_running_trades_3058 passes FUND_Z_DRY signal (short_z=0, fund_z_6d>=1.50, TP=6R)
+        old_db = aud_mod.DB_PATH
+        aud_mod.DB_PATH = db_fp
+        try:
+            vs: list[str] = []
+            ws: list[str] = []
+            aud_mod.audit_db(vs, ws, trail_rule="CHAND_3.25ATR")
+            assert not any("SIG_Z_LE_3" in v or "FUND_Z" in v for v in vs), f"Unexpected violations: {vs}"
+            assert not any("NARRATIVE_OPPOSED" in w and "DOT" in w for w in ws)
+        finally:
+            aud_mod.DB_PATH = old_db
+    finally:
+        st.close()
+
+
+def test_watch_max_bars_eq_tradfi_vs_crypto_metals():
+    from coinglass_live_3058.engine import (
+        WATCH_MAX_BARS_DEFAULT,
+        WATCH_MAX_BARS_EQ_TRADFI,
+        check_5m_bos_confirmation,
+        watch_max_bars_for,
+    )
+
+    assert watch_max_bars_for("BTC") == WATCH_MAX_BARS_DEFAULT == 12
+    assert watch_max_bars_for("XAU") == 12
+    assert watch_max_bars_for("XAG") == 12
+    assert watch_max_bars_for("CL") == 12
+    assert watch_max_bars_for("BZ") == 12
+    for eq in ("NVDA", "QQQ", "TQQQ", "MSTR", "GOOGL", "INTC", "SPCX"):
+        assert watch_max_bars_for(eq) == WATCH_MAX_BARS_EQ_TRADFI == 6
+
+    # 5m BOS bar strictly at +4.0h (spike_ts + 8*1800) must confirm BTC (6h TTL) and expire NVDA (3h TTL)
+    spike_ts = 1_798_000_000
+    bos_ts = spike_ts + 8 * 1800
+    bars_5m = [
+        {"time": bos_ts, "open": 100.0, "high": 100.5, "low": 98.5, "close": 98.8},
+    ]
+    h4_close_ts = [spike_ts]
+    h4_ema = [110.0]
+    base_ev = {
+        "narrative": "SHORT",
+        "narrative_stale": False,
+        "confirmed": None,
+        "atr": 1.0,
+        "ema233_1h": 105.0,
+        "watch": {
+            "side": "short",
+            "spike_ts": spike_ts,
+            "trigger_px": 99.5,
+            "spike_high": 101.0,
+            "spike_low": 99.5,
+            "z": 2.6,
+            "modz": 4.0,
+            "usd": 500_000.0,
+            "cusum": 3.5,
+            "vz": 1.4,
+        },
+    }
+    now_ts = bos_ts + 600
+    assert check_5m_bos_confirmation("BTC", base_ev, bars_5m, h4_close_ts, h4_ema, now_ts=now_ts) is not None
+    assert check_5m_bos_confirmation("XAU", base_ev, bars_5m, h4_close_ts, h4_ema, now_ts=now_ts) is not None
+    assert check_5m_bos_confirmation("NVDA", base_ev, bars_5m, h4_close_ts, h4_ema, now_ts=now_ts) is None
+    # Inside 3h window (at +2.5h), NVDA still confirms
+    bos_early = spike_ts + 5 * 1800
+    bars_early = [{"time": bos_early, "open": 100.0, "high": 100.5, "low": 98.5, "close": 98.8}]
+    assert check_5m_bos_confirmation("NVDA", base_ev, bars_early, h4_close_ts, h4_ema, now_ts=bos_early + 600) is not None
+
+
+def test_neg_fund_veto_and_volz_15_gate(tmp_path: Path):
+    from coinglass_live_3058.engine import CG3058Engine, NO_NEG_FUND_SHORT, VOL_Z_NEW_MIN
+    from coinglass_live_3058.store import CG3058Store
+
+    assert VOL_Z_NEW_MIN == 1.5
+    assert NO_NEG_FUND_SHORT is True
+
+    db_fp = tmp_path / "cg3058_nf.db"
+    st = CG3058Store(db_fp)
+    try:
+        eng = CG3058Engine(st)
+        eng._caches.clear()
+        sp = eng.status_payload()
+        assert sp["rules_status"]["vol_z_new_min"] == 1.5
+        assert sp["rules_status"]["no_neg_fund_short"] is True
+
+        now_i = int(time.time())
+        bar_ts = now_i - (now_i % 1800) - 1800
+        meta = {"sym": "BTC", "delta_sym": None, "mt5_sym": None, "dry_only": True}
+
+        def _mk_ev(sym: str, spk_off: int, fbp):
+            cts = bar_ts + spk_off
+            return {
+                "sym": sym, "narrative": "SHORT", "narrative_stale": False, "fund_bp": fbp,
+                "confirmed": {
+                    "sym": sym, "side": "short", "confirm_tf": "5m",
+                    "confirm_bar_ts": cts, "spike_bar_ts": cts - 1800,
+                    "entry_px": 50000.0, "sl_px": 51000.0, "tp_px": 44000.0,
+                    "atr": 400.0, "short_z": 2.4, "short_modz": 3.8, "short_liq_usd": 5_000_000.0,
+                    "cusum_up": 2.0, "spike_vz": 1.8, "is_ny_session": True, "session_mult": 1.0,
+                    "tp_r": 6.0, "bars_ago_from_now": 0,
+                },
+            }
+
+        # 1. Negative funding vetoes SHORT (zero trade rows opened, NEG_FUND_VETO event logged)
+        eng._maybe_dispatch_signal(_mk_ev("BTC", 0, -0.5), meta)
+        assert len(st.snapshot_tables()["trades"]) == 0
+        evs = st.recent_logs(limit=10)
+        assert any(e["event_type"] == "NEG_FUND_VETO" for e in evs)
+
+        # 2. Zero funding passes
+        eng._maybe_dispatch_signal(_mk_ev("ETH", -3600, 0.0), {**meta, "sym": "ETH"})
+        assert len(st.snapshot_tables()["trades"]) == 1
+
+        # 3. Missing (None) funding fails open
+        eng._maybe_dispatch_signal(_mk_ev("SOL", -7200, None), {**meta, "sym": "SOL"})
+        assert len(st.snapshot_tables()["trades"]) == 2
+    finally:
+        st.close()
+
+
+def test_live_z_consistency_and_live_rule_headline(tmp_path: Path) -> None:
+    """Verify autoretry single-source live_z, UI self-consistent legendZ & Cur VZ, and live-rule backtest headline."""
+    from coinglass_live_3058.engine import CG3058Engine
+    from coinglass_live_3058.store import CG3058Store
+
+    ar_src = (Path(__file__).resolve().parents[2] / "scripts" / "cg_legend_autoretry.py").read_text(encoding="utf-8")
+    assert 'res["live_z"] = sum(1 for v in res["panes"].values() if v.get("status") == "LIVE")' in ar_src
+    assert r"Short Z\\s*[+-]?[0-9]" in ar_src
+
+    html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    assert "const totZ = zTx + zVj + zL3;" in html
+    assert ">Cur VZ</th>" in html
+    assert "90D Live Rule (C6)" in html
+    assert "all48_live_z175_cap6" in html
+
+    st = CG3058Store(tmp_path / "cg3058_hl.db")
+    try:
+        eng = CG3058Engine(st)
+        eng._caches.clear()
+        bh = eng.status_payload()["backtest_headline"]
+        assert bh["all48_live_z175_cap6"]["tot_r"] == 150.8
+        assert bh["all48_live_z175_unlim"]["tot_r"] == 364.1
+        assert bh["all22_5m_z175_cap6"]["tot_r"] == 164.4
+    finally:
+        st.close()
+
+
+def test_mt5_trail_no_redundant_sltp_modify_on_subtick_rounding(tmp_path: Path) -> None:
+    """XAU #133 regression: 3660.805 rounding to 3660.81 with srv_sl already at 3662.42 must NOT spam SLTP modify."""
+    from types import SimpleNamespace
+    from coinglass_live_3058.engine import CG3058Engine
+    from coinglass_live_3058.store import CG3058Store
+
+    st = CG3058Store(tmp_path / "cg3058_noop.db")
+    try:
+        eng = CG3058Engine(st)
+        eng._caches.clear()
+        now_i = int(time.time())
+        st.open_trade(
+            signal_key="MT5:XAU:short:1", sym="XAU", side="short", venue="MT5_GUI", mode="LIVE",
+            entry_px=3652.79, sl_px=3668.82, tp_px=3556.59, risk_usd=16.03,
+            venue_pos_id="218370228", trail_phase="CUT_-0.50R", server_sl=3662.42, entry_spread=1.61,
+        )
+        tid = st.snapshot_tables()["trades"][0]["id"]
+        st.update_live_trade_state(tid, sl_cur=3660.81, server_sl=3662.42, max_r=1.5028, trail_phase="CUT_-0.50R")
+        sent: list[dict] = []
+
+        class FakeMT5Noop:
+            TRADE_ACTION_SLTP = 6
+            TRADE_RETCODE_DONE = 10009
+            def initialize(self): return True
+            def shutdown(self): pass
+            def account_info(self): return SimpleNamespace(login=12198074, trade_allowed=True, trade_expert=True)
+            def terminal_info(self): return SimpleNamespace(trade_allowed=True)
+            def positions_get(self, **kw):
+                return [SimpleNamespace(ticket=218370228, symbol="XAUUSD", type=1, sl=3662.42, tp=3556.59, profit=18.0, price_current=3634.0, comment="CG3058_Z2")]
+            def symbol_info(self, sym):
+                return SimpleNamespace(digits=2, point=0.01, trade_tick_size=0.01, trade_stops_level=0)
+            def symbol_info_tick(self, sym):
+                return SimpleNamespace(bid=3634.0, ask=3634.44, time=now_i, time_msc=now_i * 1000)
+            def order_send(self, req):
+                sent.append(req)
+                return SimpleNamespace(retcode=10009)
+
+        eng.sync_live_mt5_trails(mt5_override=FakeMT5Noop(), now_ts=now_i)
+        assert sent == []
+    finally:
+        st.close()
+
+
+def test_strategy_perf_separates_live_and_dry_and_excludes_void(tmp_path: Path) -> None:
+    st = CG3058Store(tmp_path / "cg_perf.db")
+    try:
+        st.open_trade(signal_key="L1", sym="BTC", side="short", venue="DELTA", mode="LIVE", entry_px=100.0, sl_px=110.0, tp_px=40.0, risk_usd=10.0, opened_ts=1000)
+        st.open_trade(signal_key="L2", sym="ETH", side="short", venue="MT5_GUI", mode="LIVE", entry_px=100.0, sl_px=110.0, tp_px=40.0, risk_usd=20.0, opened_ts=1010)
+        st.open_trade(signal_key="L3", sym="ADA", side="short", venue="DELTA", mode="LIVE", entry_px=100.0, sl_px=110.0, tp_px=40.0, risk_usd=10.0, opened_ts=1020)
+        st.open_trade(signal_key="D1", sym="SOL", side="short", venue="DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=40.0, risk_usd=15.0, opened_ts=1030)
+        st.open_trade(signal_key="CT1", sym="XAU", side="long", venue="CT_LONG_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=120.0, risk_usd=7.5, opened_ts=1040)
+        st.open_trade(signal_key="FZ1", sym="DOGE", side="short", venue="FUND_Z_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=40.0, risk_usd=15.0, opened_ts=1050)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED', exit_px=80.0, exit_reason='TP_HIT', realized_r=2.0, realized_usd=20.0, closed_ts=2000 WHERE signal_key='L1'")
+            st._conn.execute("UPDATE trades SET status='CLOSED', exit_px=110.0, exit_reason='SL_HIT', realized_r=-1.0, realized_usd=-20.0, closed_ts=2100 WHERE signal_key='L2'")
+            st._conn.execute("UPDATE trades SET status='CLOSED', exit_px=NULL, exit_reason='LIMIT_EXPIRED', realized_r=0.0, realized_usd=0.0, closed_ts=2200 WHERE signal_key='L3'")
+            st._conn.execute("UPDATE trades SET status='CLOSED', exit_px=70.0, exit_reason='TP_HIT', realized_r=3.0, realized_usd=45.0, closed_ts=2300 WHERE signal_key='D1'")
+            st._conn.commit()
+        perf = st.snapshot_strategy_perf()["lanes"]
+        assert perf["LIVE_TOTAL"]["closed_cnt"] == 2 and perf["LIVE_TOTAL"]["expired_cnt"] == 1
+        assert perf["LIVE_TOTAL"]["flat_r"] == 1.0 and perf["LIVE_TOTAL"]["closed_usd"] == 0.0
+        assert perf["LIVE_DELTA"]["closed_cnt"] == 1 and perf["LIVE_DELTA"]["flat_r"] == 2.0
+        assert perf["LIVE_MT5"]["closed_cnt"] == 1 and perf["LIVE_MT5"]["flat_r"] == -1.0
+        assert perf["DRY_TOTAL"]["open_cnt"] == 2 and perf["DRY_TOTAL"]["closed_cnt"] == 1
+        assert perf["DRY_CHAMP"]["closed_cnt"] == 1 and perf["DRY_CHAMP"]["flat_r"] == 3.0
+        assert perf["DRY_CT"]["open_cnt"] == 1 and perf["DRY_FZ"]["open_cnt"] == 1
+        ll = st.snapshot_live_ledger()
+        assert ll["n_funded"] == 2 and ll["unrec"] == 0, f"Expected LIMIT_EXPIRED excluded, got {ll}"
+    finally:
+        st.close()
+
+
+def test_delta_partial_fill_remainder_cleanup_and_close_reconcile(tmp_path: Path) -> None:
+    """Partial fills must cancel stale remainders once >=30m/trailed and reconcile closes instead of reverting to LIMIT_OPEN."""
+    class FakePartialDelta:
+        def __init__(self, *, pos_open: bool, rem_present: bool = True) -> None:
+            self.pos_open = pos_open
+            self.rem_present = rem_present
+            self.deleted: list[dict] = []
+
+        def get_public(self, path: str) -> dict:
+            return {"success": True, "result": {}}
+
+        def request(self, method: str, path: str, query: str = "", body_obj: dict | None = None) -> dict:
+            if method == "GET" and path == "/v2/wallet/balances":
+                return {"success": True, "result": [{"asset_symbol": "USD", "available_balance": "11.0"}]}
+            if method == "GET" and path == "/v2/positions/margined":
+                return {"success": True, "result": ([{"product_id": 19618, "product_symbol": "OPUSD", "size": -3200, "entry_price": "0.067", "mark_price": "0.0652", "liquidation_price": "0.072", "unrealized_pnl": "0.576"}] if self.pos_open else [])}
+            if method == "GET" and path == "/v2/orders":
+                ords: list[dict] = []
+                if self.rem_present:
+                    ords.append({
+                        "id": 1810264811, "product_id": 19618, "product_symbol": "OPUSD",
+                        "order_type": "limit_order", "stop_order_type": None, "side": "sell",
+                        "size": 6000, "unfilled_size": 2800, "limit_price": "0.067",
+                        "reduce_only": False, "state": "open", "client_order_id": "z2d_OP_1798134300",
+                    })
+                if self.pos_open:
+                    ords.extend([
+                        {"id": 1810264815, "product_id": 19618, "product_symbol": "OPUSD", "side": "buy", "order_type": "market_order", "stop_order_type": "stop_loss_order", "stop_price": "0.0659", "reduce_only": True, "state": "pending", "stop_trigger_method": "mark_price", "meta_data": {"parent_type": "position"}},
+                        {"id": 1810264816, "product_id": 19618, "product_symbol": "OPUSD", "side": "buy", "order_type": "market_order", "stop_order_type": "take_profit_order", "stop_price": "0.0601", "reduce_only": True, "state": "pending", "stop_trigger_method": "mark_price", "meta_data": {"parent_type": "position"}},
+                    ])
+                return {"success": True, "result": ords, "meta": {"after": None}}
+            if method == "GET" and path == "/v2/orders/history":
+                return {"success": True, "result": [
+                    {"id": 1810264815, "product_symbol": "OPUSD", "state": "closed", "stop_order_type": "stop_loss_order", "reduce_only": True, "average_fill_price": "0.0659", "updated_at": "2026-12-25T06:40:00Z", "meta_data": {"net_pnl": "0.33955808"}},
+                ]}
+            if method == "DELETE" and path == "/v2/orders":
+                self.deleted.append(dict(body_obj or {}))
+                self.rem_present = False
+                return {"success": True, "result": {}}
+            return {"success": False}
+
+    st = CG3058Store(tmp_path / "cg_partial.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = 1798182000
+        # 1. Open partial fill past expiry cancels stale remainder without closing position
+        st.open_trade(
+            signal_key="DELTA:OP:1", sym="OP", side="short", venue="DELTA", mode="LIVE",
+            entry_px=0.067, sl_px=0.0681, tp_px=0.0601, risk_usd=0.6857, opened_ts=now_i - 3600,
+            venue_pos_id="19618:OPUSD", sl_order_id="1810264811", trail_phase="LIMIT_OPEN",
+        )
+        fc1 = FakePartialDelta(pos_open=True, rem_present=True)
+        r1 = eng.sync_live_delta_trails(client_override=fc1, prod_map_override={"OPUSD": {"tick_size": 0.0001}}, now_ts=now_i)
+        assert r1["ok"] is True and fc1.deleted == [{"id": 1810264811, "product_id": 19618}]
+        t1 = st.snapshot_tables()["trades"][0]
+        assert t1["status"] == "OPEN" and t1["trail_phase"] == "LOCK_1.00R"
+
+        # 2. If position closed earlier while unfilled remainder lingered, cancel remainder & reconcile close cleanly
+        st.open_trade(
+            signal_key="DELTA:OP:2", sym="OP", side="short", venue="DELTA", mode="LIVE",
+            entry_px=0.067, sl_px=0.0681, tp_px=0.0601, risk_usd=0.6857, opened_ts=now_i - 3600,
+            venue_pos_id="19618:OPUSD", sl_order_id="1810264811", trail_phase="LIMIT_OPEN",
+        )
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED' WHERE signal_key='DELTA:OP:1'")
+            st._conn.commit()
+        fc2 = FakePartialDelta(pos_open=False, rem_present=True)
+        r2 = eng.sync_live_delta_trails(client_override=fc2, prod_map_override={"OPUSD": {"tick_size": 0.0001}}, now_ts=now_i)
+        assert r2["closed"] == 1 and fc2.deleted == [{"id": 1810264811, "product_id": 19618}]
+        t2 = [x for x in st.snapshot_tables()["trades"] if x["signal_key"] == "DELTA:OP:2"][0]
+        assert t2["status"] == "CLOSED" and t2["exit_reason"] == "TRAIL_LOCK" and abs(t2["exit_px"] - 0.0659) < 1e-6
+        assert abs(t2["realized_usd"] - 0.34) < 0.01 and t2["realized_r"] > 0.45
+    finally:
+        st.close()
+
+
+def test_store_entry_telemetry_columns_and_migration(tmp_path: Path) -> None:
+    """Legacy DBs migrate cleanly and persist all 8 entry telemetry columns."""
+    import sqlite3
+
+    dbp = tmp_path / "legacy.db"
+    con = sqlite3.connect(str(dbp))
+    con.execute(
+        """CREATE TABLE trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_key TEXT UNIQUE NOT NULL,
+            sym TEXT NOT NULL, side TEXT NOT NULL, venue TEXT NOT NULL, mode TEXT NOT NULL,
+            entry_px REAL NOT NULL, sl_orig REAL NOT NULL, sl_cur REAL NOT NULL, tp_px REAL NOT NULL,
+            risk_usd REAL NOT NULL, max_r REAL NOT NULL DEFAULT 0.0,
+            realized_r REAL NOT NULL DEFAULT 0.0, realized_usd REAL NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL DEFAULT 'OPEN', exit_px REAL, exit_reason TEXT,
+            opened_ts INTEGER NOT NULL, closed_ts INTEGER
+        )"""
+    )
+    con.commit()
+    con.close()
+
+    st = CG3058Store(dbp)
+    try:
+        cols = {r[1] for r in st._conn.execute("PRAGMA table_info(trades)").fetchall()}
+        for col in ("bos_tf", "bos_bars", "risk_pct", "cost_r", "btc_r24h", "btc_de233", "size_mult", "filter_tags"):
+            assert col in cols, f"Missing migrated column: {col}"
+        assert st.open_trade(
+            signal_key="TEL:1", sym="ETH", side="short", venue="DRY", mode="DRY",
+            entry_px=1500.0, sl_px=1530.0, tp_px=1320.0, risk_usd=7.5,
+            bos_tf="5m", bos_bars=1.0, risk_pct=2.0, cost_r=0.05,
+            btc_r24h=1.45, btc_de233=0.62, size_mult=0.25,
+            filter_tags="BTC_E233_UP,BTC_R24H_GT1,BOS_1B",
+        )
+        row = st.snapshot_tables()["trades"][0]
+        assert row["bos_tf"] == "5m" and row["bos_bars"] == 1.0
+        assert abs(row["risk_pct"] - 2.0) < 1e-6 and abs(row["cost_r"] - 0.05) < 1e-6
+        assert abs(row["btc_r24h"] - 1.45) < 1e-6 and abs(row["btc_de233"] - 0.62) < 1e-6
+        assert abs(row["size_mult"] - 0.25) < 1e-6
+        assert row["filter_tags"] == "BTC_E233_UP,BTC_R24H_GT1,BOS_1B"
+    finally:
+        st.close()
+
+
+def test_soft3_regime_throttle_and_btc_telemetry(tmp_path: Path) -> None:
+    """SOFT3_FL25 scales shorts by 0.5x per flag (floor 0.25x), fails open on None, ignores longs, and logs telemetry."""
+    from coinglass_live_3058.engine import compute_soft_regime_mult
+
+    assert compute_soft_regime_mult(None, None, None, side="short") == (1.0, [])
+    assert compute_soft_regime_mult(-1.2, 0.4, 2.0, side="short") == (1.0, [])
+    assert compute_soft_regime_mult(0.5, 0.4, 2.0, side="short") == (0.5, ["BTC_E233_UP"])
+    assert compute_soft_regime_mult(0.5, 1.8, 2.0, side="short") == (0.25, ["BTC_E233_UP", "BTC_R24H_GT1"])
+    assert compute_soft_regime_mult(0.5, 1.8, 1.0, side="short") == (0.25, ["BTC_E233_UP", "BTC_R24H_GT1", "BOS_1B"])
+    assert compute_soft_regime_mult(1.0, 3.0, 1.0, side="long") == (1.0, [])
+
+    st = CG3058Store(tmp_path / "cg_soft3.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._caches.clear()
+        # Build 60 causal BTC 30m candles: 24h return +2.0% (50000 -> 51000), H4 EMA233 = 50500 (+0.99% above)
+        t0 = 1798100000 - (1798100000 % 1800)
+        btc_cs = []
+        for i in range(60):
+            px = 50000.0 + (1000.0 * max(0, i - 10) / 48.0) if i < 58 else 51000.0
+            if i == 59:
+                px = 51000.0
+            btc_cs.append({"time": t0 + i * 1800, "open": px, "high": px + 50, "low": px - 50, "close": px, "qvol": 1e6})
+        confirm_ts = t0 + 59 * 1800
+        eng._caches["BTC"] = {"candles": btc_cs, "h4_ts": [confirm_ts], "h4_ema": [50500.0]}
+        tel = eng._btc_regime_telemetry(confirm_ts, bar_sec=1800)
+        assert tel["btc_r30"] is not None and abs(tel["btc_r30"]) < 0.01
+        assert tel["btc_r24h"] is not None and tel["btc_r24h"] > 1.5
+        assert tel["btc_de233"] is not None and tel["btc_de233"] > 0.5
+
+        ev = {
+            "narrative": "SHORT", "narrative_stale": False, "fund_bp": 1.0,
+            "confirmed": {
+                "sym": "ETH", "side": "short", "confirm_tf": "5m",
+                "confirm_bar_ts": confirm_ts + 300, "spike_bar_ts": confirm_ts - 1800,
+                "entry_px": 1500.0, "sl_px": 1530.0, "tp_px": 1320.0, "atr": 12.0,
+                "short_z": 2.2, "short_modz": 3.0, "short_liq_usd": 1e6, "cusum_up": 0.5,
+                "spike_vz": 1.8, "session_mult": 1.0, "tp_r": 6.0, "bars_ago_from_now": 0,
+            },
+        }
+        eng._maybe_dispatch_signal(ev, {"sym": "ETH", "dry_only": True})
+        t_row = st.snapshot_tables()["trades"][0]
+        assert t_row["bos_tf"] == "5m" and t_row["bos_bars"] == 1.0
+        assert abs(t_row["risk_pct"] - 2.0) < 1e-4 and abs(t_row["cost_r"] - 0.05) < 1e-4
+        assert abs(t_row["size_mult"] - 0.25) < 1e-6
+        assert "BTC_E233_UP" in t_row["filter_tags"] and "BTC_R24H_GT1" in t_row["filter_tags"] and "BOS_1B" in t_row["filter_tags"]
+        # DRY base 15.0 * NY 1.0 * vz 1.25 * SOFT3 0.25 = 4.69
+        assert abs(t_row["risk_usd"] - 4.69) < 1e-6
+    finally:
+        st.close()
+
+
+def test_market_liq_imbalance_and_sqz_veto_gate(tmp_path: Path) -> None:
+    """MKT_IMB_24H > +0.30 (>=12 active assets) vetoes new shorts; <=+0.30 allows and persists mkt_imb_24h."""
+    from coinglass_live_3058.engine import compute_market_liq_imbalance
+
+    now_i = int(time.time())
+    t0 = now_i - (now_i % 1800) - 52 * 1800
+    confirm_ts = t0 + 50 * 1800
+
+    def _mk_cache(s_val: float, l_val: float, future_s: float = 0.0) -> dict:
+        cs = [
+            {"time": t0 + i * 1800, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6, "short_liq": s_val, "long_liq": l_val}
+            for i in range(51)
+        ]
+        # Future unclosed bar must be ignored causally
+        cs.append({"time": t0 + 51 * 1800, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "qvol": 1e6, "short_liq": future_s, "long_liq": 0.0})
+        return {"candles": cs, "h4_ts": [], "h4_ema": []}
+
+    # Warmup (<12 assets) fails open
+    small = {"BTC": _mk_cache(1000.0, 100.0)}
+    w_res = compute_market_liq_imbalance(small, confirm_ts=confirm_ts, bar_sec=1800)
+    assert w_res["regime"] == "WARMUP" and w_res["assets_with_liq_24h"] == 1
+
+    # 14 assets: short liq dominates (+0.60) -> SHORT_SQZ_VETO
+    syms = ["BTC", "ETH"] + [f"A{i}" for i in range(12)]
+    sqz_caches = {s: _mk_cache(800.0, 200.0, future_s=1e9) for s in syms}
+    r_sqz = compute_market_liq_imbalance(sqz_caches, confirm_ts=confirm_ts, bar_sec=1800)
+    assert r_sqz["regime"] == "SHORT_SQZ_VETO"
+    assert abs(r_sqz["imb_24h"] - 0.6) < 1e-4 and abs(r_sqz["imb_12h"] - 0.6) < 1e-4
+    assert abs(r_sqz["alt_imb_24h"] - 0.6) < 1e-4 and r_sqz["sdom_24h"] == 1.0
+    assert r_sqz["assets_with_liq_24h"] == 14
+
+    st = CG3058Store(tmp_path / "cg_mktsqz.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        eng._caches = sqz_caches
+        ev = {
+            "narrative": "SHORT", "narrative_stale": False, "fund_bp": 1.0,
+            "confirmed": {
+                "sym": "SOL", "side": "short", "confirm_tf": "30m",
+                "confirm_bar_ts": confirm_ts, "spike_bar_ts": confirm_ts - 3600,
+                "entry_px": 60.0, "sl_px": 61.5, "tp_px": 51.0, "atr": 0.5,
+                "short_z": 2.4, "short_modz": 4.0, "short_liq_usd": 5e5, "cusum_up": 1.0,
+                "spike_vz": 1.8, "session_mult": 1.0, "tp_r": 6.0, "bars_ago_from_now": 0,
+            },
+        }
+        eng._maybe_dispatch_signal(ev, {"sym": "SOL", "dry_only": True})
+        assert st.snapshot_tables()["summary"]["open_count"] == 0
+        assert any(e["event_type"] == "MKT_SQZ_VETO" for e in st.recent_logs(5))
+
+        # Flip to balanced/bear flow (-0.20) -> trade allowed and mkt_imb_24h persisted!
+        eng._caches = {s: _mk_cache(400.0, 600.0) for s in syms}
+        ev2 = {**ev, "confirmed": {**ev["confirmed"], "sym": "AVAX"}}
+        eng._maybe_dispatch_signal(ev2, {"sym": "AVAX", "dry_only": True})
+        rows = st.snapshot_tables()["trades"]
+        assert len(rows) == 1 and rows[0]["sym"] == "AVAX"
+        assert rows[0]["mkt_imb_24h"] is not None and abs(rows[0]["mkt_imb_24h"] - (-0.2)) < 1e-4
+    finally:
+        st.close()
+
+
+def test_h4_bidir_and_perpdisc_bidirectional_shadow_sleeves(tmp_path: Path) -> None:
+    """Zero-lookahead H4-Bidir (Long VOLT no-BE + Short BE) & PerpDisc (EX_OIL narrative-free) + UI/store isolation."""
+    from coinglass_live_3058.engine import (
+        evaluate_h4_donchian_bidir,
+        evaluate_perpdisc_pre,
+        evaluate_perpdisc_short,
+        extract_btc_h4_bull_ts,
+        check_5m_bos_confirmation,
+    )
+    from coinglass_live_3058.store import H4_BIDIR_MAX_HOLD_SEC
+
+    # 1. Build 220 deterministic closed 4H bars with BTC uptrend -> Long Donchian20 breakout on ETH + VOLT
+    h4_now = 1800000000 - (1800000000 % 14400) + 1800  # inside next 4h bar
+    cur_closed_open = (h4_now // 14400) * 14400 - 14400
+    base4 = cur_closed_open - 219 * 14400
+    btc_h4 = [
+        {"time": base4 + k * 14400, "open": 40000.0 + k * 25.0, "high": 40100.0 + k * 25.0, "low": 39900.0 + k * 25.0, "close": 40050.0 + k * 25.0}
+        for k in range(220)
+    ]
+    # Append future unclosed bar that MUST be ignored
+    btc_h4.append({"time": cur_closed_open + 14400, "open": 1000.0, "high": 1000.0, "low": 1000.0, "close": 1000.0})
+    btc_bull = extract_btc_h4_bull_ts(btc_h4, now_ts=h4_now)
+    assert cur_closed_open in btc_bull and (cur_closed_open + 14400) not in btc_bull
+
+    eth_h4 = [
+        {"time": base4 + k * 14400, "open": 1500.0 + k * 1.0, "high": 1510.0 + k * 1.0, "low": 1490.0 + k * 1.0, "close": 1505.0 + k * 1.0}
+        for k in range(219)
+    ]
+    eth_h4.append({"time": cur_closed_open, "open": 1720.0, "high": 1785.0, "low": 1715.0, "close": 1775.0})
+    res_l = evaluate_h4_donchian_bidir("ETH", eth_h4, btc_bull, now_ts=h4_now)
+    c_l = res_l["h4_confirmed"]
+    assert c_l is not None and c_l["side"] == "long" and c_l["model"] == "4H_DON20_MAJ_L_VOLT"
+    assert abs((c_l["tp_px"] - c_l["entry_px"]) / (c_l["entry_px"] - c_l["sl_px"]) - 8.0) < 1e-6
+    assert 7.5 <= c_l["risk_usd"] <= 22.5
+    # Non-major asset (UNI) MUST NOT fire H4_DON20 Long breakout
+    assert evaluate_h4_donchian_bidir("UNI", eth_h4, btc_bull, now_ts=h4_now)["h4_confirmed"] is None
+
+    # Short Donchian40 breakdown fires on ANY asset regardless of BTC bull
+    alt_down = [
+        {"time": base4 + k * 14400, "open": 100.0 - k * 0.1, "high": 101.0 - k * 0.1, "low": 99.0 - k * 0.1, "close": 100.0 - k * 0.1}
+        for k in range(219)
+    ]
+    alt_down.append({"time": cur_closed_open, "open": 78.0, "high": 78.5, "low": 73.0, "close": 74.0})
+    res_s = evaluate_h4_donchian_bidir("ONDO", alt_down, set(), now_ts=h4_now)
+    c_s = res_s["h4_confirmed"]
+    assert c_s is not None and c_s["side"] == "short" and c_s["model"] == "4H_DON40_S_BE"
+
+    # 2. PerpDisc pre-screen excludes CL/BZ, catches perp-discount wick exhaustion & confirms via causal 5m BOS above EMA233
+    m30_now = 1797696000 + 600
+    base30 = (m30_now // 1800) * 1800 - 65 * 1800
+    cs_pd = []
+    for k in range(65):
+        t30 = base30 + k * 1800
+        if k == 63:
+            # +4% rally in 48 bars, new 6-bar high, upper wick >= 0.45
+            cs_pd.append({"time": t30, "open": 103.0, "high": 108.0, "low": 102.5, "close": 103.5, "qvol": 4e6, "short_liq": 0.0, "long_liq": 0.0})
+        elif k == 64:
+            # BOS breakdown below spike low 102.5
+            cs_pd.append({"time": t30, "open": 103.4, "high": 103.6, "low": 101.5, "close": 101.9, "qvol": 3e6, "short_liq": 0.0, "long_liq": 0.0})
+        else:
+            cs_pd.append({"time": t30, "open": 99.0 + (k % 3) * 0.2, "high": 99.5 + (k % 3) * 0.2, "low": 98.5, "close": 99.2 + (k % 3) * 0.1, "qvol": 1e6 + (k % 4) * 1e5, "short_liq": 0.0, "long_liq": 0.0})
+    assert evaluate_perpdisc_pre("CL", cs_pd, now_ts=m30_now) == []
+    hits = evaluate_perpdisc_pre("SOL", cs_pd, now_ts=m30_now)
+    spike30_ts = base30 + 63 * 1800
+    assert spike30_ts in hits
+    pd_res = evaluate_perpdisc_short("SOL", cs_pd, {spike30_ts: (1_200_000.0, -7.5)}, now_ts=m30_now)
+    c_pd = pd_res["pd_confirmed"]
+    assert c_pd is not None and c_pd["side"] == "short" and abs((c_pd["entry_px"] - c_pd["tp_px"]) / (c_pd["sl_px"] - c_pd["entry_px"]) - 4.0) < 1e-6
+
+    # Also verify check_5m_bos_confirmation allows bull-regime PerpDisc when narrative_gate=False & require_ema233_trend=False
+    cs_pd_watch_only = cs_pd[:-1]
+    w_res = evaluate_perpdisc_short("SOL", cs_pd_watch_only, {spike30_ts: (1_200_000.0, -7.5)}, now_ts=m30_now)
+    assert w_res["pd_watch"] is not None
+    bars_5m = [{"time": spike30_ts + 1800 + b * 300, "open": 103.0, "high": 103.2, "low": 101.8, "close": 102.0} for b in range(2)]
+    cfm5_pd = check_5m_bos_confirmation(
+        "SOL", {"watch": w_res["pd_watch"], "confirmed": None, "narrative": "MIXED", "narrative_stale": False, "atr": 1.0},
+        bars_5m, [base30 + 63 * 1800], [80.0],  # close 102 > EMA233 80 must still pass!
+        r0b_pct=0.0, tp_r=4.0, narrative_gate=False, require_ema233_trend=False, now_ts=spike30_ts + 2500,
+    )
+    assert cfm5_pd is not None and cfm5_pd["confirm_tf"] == "5m" and cfm5_pd["entry_px"] == 102.0
+
+    # 3. Store isolation + fail-closed KV defaults + H4 Long no-1.5R BE vs Short 1.5R BE + /api/toggle & /api/performance
+    st = CG3058Store(tmp_path / "cg_bidir.db")
+    try:
+        assert st.get_kv("h4_bidir_exec_enabled") is False
+        assert st.get_kv("perpdisc_exec_enabled") is False
+        eng = CG3058Engine(st, summary_path=tmp_path / "none_bd.json")
+        dispatched: list[str] = []
+        eng._dispatch_delta = lambda *a, **kw: dispatched.append("D")  # type: ignore[method-assign]
+        eng._dispatch_mt5_gui = lambda *a, **kw: dispatched.append("M")  # type: ignore[method-assign]
+
+        st.open_trade(signal_key="CHAMP:BTC:short:1", sym="BTC", side="short", venue="DRY", mode="DRY", entry_px=50000.0, sl_px=51000.0, tp_px=44000.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="H4_BIDIR:ETH:long:1", sym="ETH", side="long", venue="H4_BIDIR_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=180.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="H4_BIDIR:ONDO:short:1", sym="ONDO", side="short", venue="H4_BIDIR_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=20.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="PERPDISC:SOL:short:1", sym="SOL", side="short", venue="PERPDISC_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=60.0, risk_usd=15.0, opened_ts=1000)
+
+        # At +1.6R, H4 Long has NO BE choke (INITIAL), whereas H4 Short locks +0.05R (99.5) via H4_SHORT_PRE_RUNGS!
+        st.update_open_trades_step3({
+            "ETH": {"high": 116.0, "low": 99.0, "close": 115.0, "atr": 1.0, "atr_h4": 3.0},
+            "ONDO": {"high": 101.0, "low": 84.0, "close": 85.0, "atr": 1.0, "atr_h4": 3.0},
+        }, now_ts=5000)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["ETH"]["trail_phase"] == "INITIAL" and by_sym["ETH"]["sl_cur"] == 90.0
+        assert by_sym["ONDO"]["trail_phase"] == "LOCK_0.05R" and abs(by_sym["ONDO"]["sl_cur"] - 99.5) < 1e-6
+
+        # H4 Long at +3.0R trails using atr_h4=3.0 (best 130 - 3.25*3 = 120.25 -> +2.025R!), NOT m30 atr=1.0
+        st.update_open_trades_step3({"ETH": {"high": 130.0, "low": 115.0, "close": 128.0, "atr": 1.0, "atr_h4": 3.0}}, now_ts=9000)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert abs(by_sym["ETH"]["sl_cur"] - 120.25) < 1e-6
+
+        # 30d time-stop closes H4_BIDIR_DRY cleanly
+        st.update_open_trades_step3({"ONDO": {"high": 90.0, "low": 82.0, "close": 86.0, "atr_h4": 3.0}}, now_ts=1000 + H4_BIDIR_MAX_HOLD_SEC + 10)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["ONDO"]["status"] == "CLOSED" and by_sym["ONDO"]["exit_reason"] == "H4_TIME_30D"
+
+        # Champion C DRY summary completely isolates H4_BIDIR_DRY and PERPDISC_DRY
+        sm = st.snapshot_summary()
+        assert sm["open_count"] == 1 and sm["dry_open_count"] == 1
+        assert sm["h4_bidir_open_count"] == 1 and sm["h4_bidir_closed_count"] == 1
+        assert sm["perpdisc_open_count"] == 1
+        perf = st.snapshot_strategy_perf()
+        assert "DRY_H4" in perf["lanes"] and "DRY_PD" in perf["lanes"]
+        assert perf["lanes"]["DRY_H4"]["open_cnt"] == 1 and perf["lanes"]["DRY_H4"]["closed_cnt"] == 1
+
+        # Status + toggle endpoints expose new fields & require confirm=true
+        st_pay = eng.status_payload()
+        assert "h4_bidir_status" in st_pay and "perpdisc_status" in st_pay
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            for vn in ("h4_bidir", "perpdisc"):
+                req_ok = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": vn, "enabled": True, "confirm": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req_ok, timeout=5) as r:
+                    assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+        finally:
+            srv.shutdown()
+        assert dispatched == []
+    finally:
+        st.close()
+
+
+
+

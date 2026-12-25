@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { TRADE_LOG_STORAGE_KEY } from '../../ui/src/utils/liquidationSpikeSignal.ts';
 
 // The HTTP server and calculations are real; market/ledger inputs are explicit
 // deterministic TEST fixtures. These tests do NOT certify exchange/MT5 access.
@@ -6,6 +7,9 @@ test.beforeEach(async ({ page }) => {
   page._errors = [];
   page.on('pageerror', error => page._errors.push(error.message));
   await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort());
+  await page.route('**/health', route => route.fulfill({
+    json: { ok: true, outbound_exchange_reachable: true },
+  }));
   await page.routeWebSocket(/wss?:\/\//, ws => ws.close());
 });
 test.afterEach(async ({ page }) => { expect(page._errors).toEqual([]); });
@@ -20,6 +24,12 @@ async function settings(page) {
     await page.locator('.chart-settings > summary').click();
   }
 }
+async function selectFlow(page, selector) {
+  const menu = page.locator('.flow-views-menu');
+  if ((await menu.getAttribute('open')) === null) await menu.locator('summary').click();
+  await menu.locator(selector).click();
+}
+
 async function changeQuery(page, action, param, value) {
   const response = page.waitForResponse(r => {
     const u = new URL(r.url());
@@ -33,6 +43,106 @@ async function changeQuery(page, action, param, value) {
   return data;
 }
 
+test('account strip renders verified risk, then redacts it when the snapshot is stale', async ({ page }) => {
+  const snapshotTime = new Date();
+  await page.clock.install({ time: snapshotTime });
+  await page.route('**/api/liq/live-engine', route => route.fulfill({ json: {
+    ok: true,
+    updated_at: snapshotTime.toISOString(),
+    execution_control_available: false,
+    equity_verified: true,
+    equity_usd: 4980,
+    mt5_status: { connected: true, account_match: true, company: 'FundedNext', balance: 4950, book_risk_verified: true },
+    prop_firm: { phase_start_balance_usd: 5000, profit_target_usd: 200 },
+    breaker_state: { day_start_eq: 5020, daily_drop_usd: 40, peak_eq: 5020, dd_pct: 0.8 },
+    dd_limit_pct: 3,
+    spread_gate: { enabled: true, daily_loss_halt_usd: 150, max_sl_ratio: 0.14 },
+    book_risk_usd: 20,
+    max_book_risk_usd: 80,
+    open_positions: [],
+  } }));
+  await page.goto('/');
+  const hud = page.locator('.top-cards-dock').getByRole('region', { name: 'Live account and risk' });
+  await expect(hud).toContainText('$4,980.00');
+  await expect(hud).toContainText('$250.00');
+  await expect(hud).toContainText('$110.00');
+  await expect(hud.locator('.propfirm-kpi-card')).toHaveCount(6);
+  await expect(hud).toContainText('No open legs');
+  await page.clock.fastForward(61_000);
+  await expect(hud).toContainText('Verified MT5 snapshot unavailable');
+  await expect(hud.locator('.propfirm-kpi-card')).toHaveCount(0);
+  await expect(hud).not.toContainText('$4,980.00');
+});
+
+for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }]) {
+  test(`two-row chrome and three-layer cards fit ${viewport.width}x${viewport.height}`, async ({ page }, testInfo) => {
+    const consoleErrors = [];
+    page.on('console', message => {
+      if (message.type() === 'error' && !/^Failed to load resource|^WebSocket connection/.test(message.text())) consoleErrors.push(message.text());
+    });
+    await page.setViewportSize(viewport);
+    const confirmedAt = Math.floor(Date.now() / 1800_000) * 1800;
+    const row = { sym: 'BTC', side: 'short', status: 'DRY_OPEN', setup_tag: 'Z2', confirm_bar_at: confirmedAt - 1800,
+      opened_ts: confirmedAt, spike_at: confirmedAt - 3600, entry_price: 40125.33, sl_price: 40275.45,
+      tp_price: 39600, expected_r: 3.5, z_score: 3.14, closed_atr: 65, liq_usd: 920000, risk_usd: 6, fr_bps: 0.12 };
+    await page.route('**/api/liq/narrative-config', route => route.fulfill({ json: { ok: true, mode: 'LEGACY_EMA', assets: {} } }));
+    await page.route('**/api/liq/dry-tick', route => route.fulfill({ json: { ok: true, ledger_revision: 100, z2_trades: [row] } }));
+    await page.route('**/api/liq/live-engine', route => route.fulfill({ json: {
+      ok: true, updated_at: new Date().toISOString(), execution_control_available: false, equity_verified: true,
+      equity_usd: 4998, mt5_status: { connected: true, account_match: true, book_risk_verified: true, company: 'FundedNext', balance: 4951 },
+      pnl_summary: { mt5_closed_pnl_usd: 17.5 },
+      prop_firm: { phase_start_balance_usd: 5000, profit_target_usd: 200 },
+      breaker_state: { day_start_eq: 5000, daily_drop_usd: 2 }, spread_gate: { enabled: true, daily_loss_halt_usd: 150 },
+      book_risk_usd: 21, open_positions: [], ledger_revision: 100, z2_trades: [row], z2SignalWriter: 'backend',
+      signal_telemetry: [{ sym: 'BTC', side: 'short', setupTag: 'Z2', confirmBarAt: confirmedAt - 1800,
+        confirmedAt, convictionTier: 'A+', legendAligned: true, physScore: 4 }],
+    } }));
+    await openChart(page);
+    await expect(page.locator('#sideTabTradeBtn')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.top-cards-dock .propfirm-kpi-card')).toHaveCount(7);
+    await expect(page.locator('#kpiRibbon')).toBeVisible();
+    await expect(page.locator('#kpiRibbon .market-metric')).toHaveCount(7);
+    await expect(page.getByRole('region', { name: 'Analytics workspace' })).toHaveCount(0);
+    const { header, toolbar, chart, canvas, footer, controlsFit } = await page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+      const fit = (container, selectors) => {
+        const bounds = box(container);
+        return selectors.map(box).every((item, i, items) => item.left >= bounds.left - 1 && item.right <= bounds.right + 1 &&
+          item.top >= bounds.top - 1 && item.bottom <= bounds.bottom + 1 && (!i || item.left >= items[i - 1].right - 1));
+      };
+      return { header: box('.workspace-header'), toolbar: box('.chart-toolbar'), chart: box('.chart-panel'), canvas: box('.chart-viewport'), footer: box('.workspace-footer'),
+        controlsFit: fit('.workspace-header', ['.workspace-context', '#cmdKBtn', '.workspace-actions']) &&
+          fit('.chart-toolbar', ['.chart-toolbar-main', '.chart-actions']) && fit('.chart-primary-controls', ['#tfGrp', '#chartTypeGrp']) &&
+          document.documentElement.scrollWidth <= innerWidth };
+    });
+    expect(header.height).toBe(44);
+    expect(toolbar.height).toBe(40);
+    expect(chart.top).toBeLessThanOrEqual(210);
+    expect(canvas.top).toBeLessThanOrEqual(260);
+    expect(chart.height).toBeGreaterThan(viewport.height * .66);
+    expect(footer.height).toBe(32);
+    expect(controlsFit).toBe(true);
+    const card = page.getByRole('article', { name: 'BTC short RUNNING' }).first();
+    await expect(card).toBeVisible();
+    await expect(card).toContainText('Legend A+');
+    await expect(card.locator('.signal-price')).toHaveCount(4);
+    expect(await card.locator('.signal-price').evaluateAll(cells => cells.every((cell, i) => {
+      const current = cell.getBoundingClientRect();
+      const first = cells[0].getBoundingClientRect();
+      return Math.abs(current.top - first.top) < 1 && cell.scrollWidth <= cell.clientWidth + 1 &&
+        (!i || current.left >= cells[i - 1].getBoundingClientRect().right - 1);
+    }))).toBe(true);
+    if (process.env.TERMINAL_CAPTURE_LAYOUT) await page.screenshot({ path: testInfo.outputPath('compact.png') });
+    await expect(card.getByText('Funding · non-gating')).toHaveCount(0);
+    await card.getByRole('button', { name: 'Details' }).click();
+    await expect(card).toContainText('0.12 bps');
+    await expect(card).toContainText('Crypto Init 4/5');
+    await card.getByRole('button', { name: 'Details' }).click();
+    await expect(card.getByText('Funding · non-gating')).toHaveCount(0);
+    expect(consoleErrors).toEqual([]);
+  });
+}
+
 test('HTTP chart data becomes painted candles, metrics and footprint ladder; execution is disabled', async ({ page, request }) => {
   const chartResponse = page.waitForResponse(r => r.url().includes('/api/liq/chart?') && r.ok());
   await openChart(page);
@@ -41,6 +151,7 @@ test('HTTP chart data becomes painted candles, metrics and footprint ladder; exe
   expect(payload.walls.length).toBeGreaterThan(0);
   await expect(page.getByRole('switch', { name: /MT5 auto execution/ })).toBeDisabled();
   await expect(page.locator('#kpiRibbon')).toContainText('$5.00M');
+  await selectFlow(page, '#sideTabLiqBtn');
   await expect(page.locator('.footprint-ladder')).toContainText('POC');
   // Inspect actual raster output: mounting an empty canvas is NOT a chart pass.
   await expect.poll(() => page.locator('.chart-viewport canvas').evaluateAll(canvases => {
@@ -89,8 +200,8 @@ test('history, model, scope, display settings and saved layout survive reload', 
   await expect(page.locator('#sensGrp')).toHaveValue('high');
   await expect(page.locator('#heatPaletteBtn')).toHaveValue('neon');
   await page.keyboard.press('Escape');
-  for (const [label, win] of [['1D','24h'], ['5D','5d'], ['1M','30d'], ['ALL','all'], ['1W','7d']]) {
-    await changeQuery(page, () => page.getByRole('group', { name: 'Quick history ranges' }).getByRole('button', { name: label, exact: true }).click(), 'window', win);
+  for (const win of ['24h', '5d', '30d', 'all', '7d']) {
+    await changeQuery(page, () => page.getByRole('combobox', { name: 'History window' }).selectOption(win), 'window', win);
   }
 });
 
@@ -101,6 +212,8 @@ test('market search changes HTTP query and rendered market, not only the label',
   await dialog.getByRole('combobox').fill('ETH');
   await changeQuery(page, () => dialog.getByRole('option', { name: /Ethereum/ }).first().click(), 'sym', 'ETH');
   await expect(dialog).not.toBeVisible();
+  await page.locator('#symSelect').hover();
+  await expect(page.locator('#symSelect')).toHaveText('ETH');
   await expect(page.locator('.chart-readout')).toContainText('ETH');
   await expect(page.locator('#livePrice')).toContainText('20');
 });
@@ -116,6 +229,7 @@ test('footprint modes, cluster modes, tick sizing and overlays interact without 
   const fpResponse = page.waitForResponse(r => r.url().includes('/api/liq/fp?') && new URL(r.url()).searchParams.get('tick_mult') === '2');
   await page.locator('#fpTickMultGrp').selectOption('2');
   expect((await (await fpResponse).json()).coveredBars).toBeGreaterThan(0);
+  await page.locator('.overlay-disclosure > summary').click();
   for (const label of ['EMA ribbon', 'VWAP bands', 'Key levels', 'Liq profile', 'Signals', 'GEX levels', 'Icebergs', 'Whale orders']) {
     const control = page.locator('.settings-toggles').getByLabel(label, { exact: true });
     const original = await control.isChecked();
@@ -144,14 +258,14 @@ test('replay steps and exits; focus mode can be exited', async ({ page }) => {
 test('order-flow views and tape filters are usable; unavailable APIs remain explicitly degraded', async ({ page }) => {
   await openChart(page);
   for (const [button, panel] of [['#sideTabIceBtn','#liveIceSection'], ['#sideTabDomBtn','#liveDomSection'], ['#sideTabWhalesBtn','#liveWhalesSection']]) {
-    await page.locator(button).click();
+    await selectFlow(page, button);
     await expect(page.locator(panel)).toBeVisible();
   }
-  await page.locator('#sideTabSweepBtn').click();
+  await selectFlow(page, '#sideTabSweepBtn');
   await expect(page.locator('.orderflow-panel')).toContainText(/Sweep/i);
-  await page.locator('#sideTabRiskBtn').click();
+  await selectFlow(page, '#sideTabRiskBtn');
   await expect(page.locator('.orderflow-panel')).toContainText(/Risk/i);
-  await page.locator('#sideTabLiqBtn').click();
+  await selectFlow(page, '#sideTabLiqBtn');
   await expect(page.locator('#liveLiqList')).toContainText('400.0K');
   await page.locator('#liqVenueGrp').getByRole('button', { name: 'OKX', exact: true }).click();
   await expect(page.locator('#liveLiqList')).toContainText('No matching liquidations');
@@ -159,27 +273,30 @@ test('order-flow views and tape filters are usable; unavailable APIs remain expl
   await expect(page.locator('#liveLiqList')).toContainText('400.0K');
   await page.locator('#liqThreshSel').selectOption('500000');
   await expect(page.locator('#liveLiqList')).toContainText('No matching liquidations');
-  await page.locator('#tradeSignalsBtn').click();
+  await page.locator('#sideTabTradeBtn').click();
   await expect(page.getByRole('region', { name: 'Scrollable Wait and Confirmed 30m Z>2 setups' })).toBeVisible();
+  await page.locator('.signal-filter-details > summary').click();
   const sound = page.getByRole('switch', { name: 'Trade signal sound' });
   const old = await sound.getAttribute('aria-checked');
   await sound.click();
   await expect(sound).toHaveAttribute('aria-checked', old === 'true' ? 'false' : 'true');
   await page.getByRole('button', { name: 'Setup rules' }).click();
-  await expect(page.locator('.trade-signals-panel')).toContainText(/JSON NARRATIVE ONLY|4H E233 L\+S/);
+  await expect(page.locator('.trade-signals-panel')).toContainText(/JSON NARRATIVE ONLY|4H E233 L\+S|MARKOV\+4H BIDIR/);
 });
 
 test('each analytics drawer opens, including explicit quant-unavailable state', async ({ page }) => {
   await page.route('**/api/liq/quant?**', route => route.fulfill({status: 502, contentType: 'application/json', body: JSON.stringify({ok:false, error:'TEST: quant upstream offline'})}));
   await openChart(page);
   const nav = page.getByRole('navigation', { name: 'Analytics panels' });
-  for (const name of [/^Signals/, /^Walls/, /Conf & GEX/, /^Icebergs/, /^Quant/, /^ML Engine/]) {
-    const button = nav.getByRole('button', { name });
+  for (const [name, inMore] of [['Signals', false], ['Walls', false], ['Conf & GEX', false], ['Icebergs', true], ['Quant', false], ['ML Engine', true], ['Strategy Lab', true]]) {
+    const button = nav.getByRole('button', { name, exact: true });
+    if (inMore) await nav.locator('.analytics-more > summary').click();
     await button.click();
     await expect(page.getByRole('region', { name: 'Analytics workspace' })).toBeVisible();
+    if (inMore) await nav.locator('.analytics-more > summary').click();
     await expect(button).toHaveAttribute('aria-expanded', 'true');
     await button.click();
-    await expect(button).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByRole('region', { name: 'Analytics workspace' })).toHaveCount(0);
   }
   await expect(page.locator('.api-health-banner')).toContainText('Data APIs degraded');
   await page.locator('.api-health-banner > summary').click();
@@ -211,19 +328,19 @@ test('an interrupted Z2 sync retries and the API health button can replay it', a
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ ok: false, mode: 'LEGACY_EMA', assets: {} }),
+      body: JSON.stringify({ ok: true, mode: 'LEGACY_EMA', assets: {} }),
     });
   });
-  await page.addInitScript(() => {
+  await page.addInitScript((storageKey) => {
     if (location.hostname !== '127.0.0.1') return;
     const barAt = Math.floor(Date.now() / 1800_000) * 1800 - 3600;
-    localStorage.setItem('liquidationSpikeTradeLog.v13', JSON.stringify([{
+    localStorage.setItem(storageKey, JSON.stringify([{
       id: 'test-z2-retry', sym: 'BTC', side: 'long', setupTag: 'Z2', source: 'synth_of',
       spikeAt: barAt - 1800, spikeLow: 39900, spikeHigh: 40100, confirmBarAt: barAt,
       confirmedAt: barAt + 1800, confirmClose: 40100, sl: 39900, tp2r: 40600,
       atr: 100, tradeStatus: 'RUNNING', zScore: 2.8, liquidationUsd: 100000,
     }]));
-  });
+  }, TRADE_LOG_STORAGE_KEY);
   let recovered = false;
   const calls = [];
   await page.route('**/api/liq/z2-sync', async route => {
@@ -265,20 +382,21 @@ test('mobile chart, settings, order-flow navigation and error diagnostics fit vi
 
 test('seeded iceberg, DOM, deep-trade and whale records render and pin/clear chart levels', async ({ page }) => {
   await openChart(page);
-  await page.locator('#sideTabIceBtn').click();
+  await selectFlow(page, '#sideTabIceBtn');
   await expect(page.locator('#liveIceList')).toContainText('BUY ICE');
   await page.locator('#liveIceList').getByText('BUY ICE', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Clear Pin', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Clear Pin', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Clear Pin', exact: true })).toHaveCount(0);
-  await page.locator('#sideTabDomBtn').click();
+  await selectFlow(page, '#sideTabDomBtn');
   await expect(page.locator('#liveDomSection')).toContainText('MID $40005.0');
   await page.locator('#liveDomSection').getByText('40010.0', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Clear Pin', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Clear Pin', exact: true }).click();
   await page.locator('#deepTradesModeBtn').click();
   await expect(page.locator('#liveDomSection')).toContainText('800.0K');
-  await page.locator('#sideTabWhalesBtn').click();
+  await selectFlow(page, '#sideTabWhalesBtn');
+  await page.getByRole('button', {name: 'HL Ord', exact: true}).click();
   await expect(page.locator('#liveWhalesList')).toContainText('TEST Whale');
   await page.locator('#liveWhalesList').getByText('TEST Whale', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Clear Pin', exact: true })).toBeVisible();
@@ -306,7 +424,7 @@ test('positive quant production equations reach the drawer; recompute preserves 
 
 test('local risk sizing handles long/short, wrong-side stops, invalid equity and persistence without claiming live authorization', async ({page}) => {
   await openChart(page);
-  await page.locator('#sideTabRiskBtn').click();
+  await selectFlow(page, '#sideTabRiskBtn');
   const risk = page.getByRole('region', {name:'Risk & portfolio layer'});
   await expect(risk).toContainText('NOT LIVE ACCOUNT');
   await risk.getByLabel('Sizing direction').selectOption('long');
@@ -328,14 +446,14 @@ test('local risk sizing handles long/short, wrong-side stops, invalid equity and
   await risk.getByLabel('$ risk / trade', {exact:true}).fill('1000');
   await expect(risk).toContainText('$0.10 (1.00%)');
   await page.reload();
-  await page.locator('#sideTabRiskBtn').click();
+  await selectFlow(page, '#sideTabRiskBtn');
   await expect(page.getByRole('region', {name:'Risk & portfolio layer'}).getByLabel('Equity', {exact:true})).toHaveValue('10');
 });
 
 test('flow failures and partial source coverage remain visible rather than saying no activity; healthy retry clears status', async ({page}) => {
   await page.route('**/api/liq/icebergs?**', route => route.fulfill({status:502, contentType:'application/json', body:JSON.stringify({ok:false, available:false, error:'TEST: all iceberg sources offline', sourceHealth:{}})}));
   await openChart(page);
-  await page.locator('#sideTabIceBtn').click();
+  await selectFlow(page, '#sideTabIceBtn');
   await expect(page.locator('.flow-api-warning')).toContainText('all iceberg sources offline');
   await expect(page.locator('#liveIceList')).toContainText('Iceberg scan unavailable');
   await page.unroute('**/api/liq/icebergs?**');
@@ -406,7 +524,7 @@ test('wall table filters, sorting, CSV export and confluence/tier controls act o
 
 test('institutional panel shows evidence, partial BTC transfers and contract distinction without trade claims', async ({page}) => {
   await openChart(page);
-  await page.locator('#sideTabInstitutionsBtn').click();
+  await selectFlow(page, '#sideTabInstitutionsBtn');
   const panel = page.getByRole('region', {name:'Institutional evidence and flows'});
   await expect(panel).toContainText('Transfers ≠ buys / sells');
   await expect(panel.getByTestId('institutional-attribution')).toHaveText('third party attributed');
@@ -434,7 +552,7 @@ test('institutional panel shows evidence, partial BTC transfers and contract dis
 
 test('institutional API outage never displays zero balance or previous selected wallet; refresh recovers', async ({page}) => {
   await openChart(page);
-  await page.locator('#sideTabInstitutionsBtn').click();
+  await selectFlow(page, '#sideTabInstitutionsBtn');
   const panel = page.getByRole('region', {name:'Institutional evidence and flows'});
   await expect(panel.getByTestId('institutional-snapshot')).toBeVisible();
   await page.route('**/api/liq/institutional-flows?**', route => route.fulfill({status:502, contentType:'application/json', body:JSON.stringify({ok:false, available:false, error:'TEST chain provider offline', confirmedBalanceSats:null, events:null})}));

@@ -307,6 +307,10 @@ FX_ALIASES: Dict[str, str] = {
 }
 
 _G8_CCY_CODES = {"EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "USD"}
+_FUNDEDNEXT_EXTRA_FX_PAIRS = frozenset({
+    "USDCNH", "USDDKK", "EURHKD", "USDSGD", "EURSGD", "SGDJPY", "GBPSGD",
+    "AUDSGD", "NZDSGD", "USDMXN", "USDZAR", "USDSEK", "EURNOK", "USDNOK", "USDHUF",
+})
 _CCY_TO_CFTC = {
     "EUR": "099741",
     "GBP": "096742",
@@ -325,6 +329,15 @@ _CCY_TO_BIS = {
     "CAD": "CA",
     "CHF": "CH",
     "NZD": "NZ",
+    "CNH": "CN",
+    "DKK": "DK",
+    "HKD": "HK",
+    "SGD": "SG",
+    "MXN": "MX",
+    "ZAR": "ZA",
+    "SEK": "SE",
+    "NOK": "NO",
+    "HUF": "HU",
 }
 
 
@@ -336,7 +349,7 @@ def normalize_fx_symbol(sym: str) -> str:
     if clean.endswith("USDT") and len(clean) > 6:
         clean = clean[:-4]
     clean = FX_ALIASES.get(clean, clean)
-    if clean in FX_UNIVERSE:
+    if clean in FX_UNIVERSE or clean in _FUNDEDNEXT_EXTRA_FX_PAIRS:
         return clean
     if len(clean) == 6 and clean[:3] in _G8_CCY_CODES and clean[3:] in _G8_CCY_CODES and clean[:3] != clean[3:]:
         return clean
@@ -349,12 +362,12 @@ def is_fx_symbol(sym: str) -> bool:
 
 
 def get_fx_spec(sym: str) -> Dict[str, Any]:
-    """Return full metadata spec for canonical or generic G8 FX cross."""
+    """Return full metadata spec for canonical or generic G8/FundedNext FX cross."""
     pair = normalize_fx_symbol(sym) or "EURUSD"
     if pair in FX_UNIVERSE:
         return {"pair": pair, **FX_UNIVERSE[pair]}
     base, quote = pair[:3], pair[3:]
-    is_jpy = quote == "JPY"
+    is_jpy_or_huf = quote in ("JPY", "HUF")
     return {
         "pair": pair,
         "label": f"{base} / {quote}",
@@ -368,8 +381,8 @@ def get_fx_spec(sym: str) -> Dict[str, Any]:
         "hl_coin": None,
         "hl_inv": False,
         "kraken_pair": None,
-        "pip": 0.01 if is_jpy else 0.0001,
-        "decimals": 3 if is_jpy else 5,
+        "pip": 0.01 if is_jpy_or_huf else 0.0001,
+        "decimals": 3 if is_jpy_or_huf else 5,
     }
 
 
@@ -568,10 +581,23 @@ def _detect_mt5_server_offset_sec(mt5: Any, ref_tick_time: int | None = None) ->
     # Never overwrite a previously verified integer-hour offset with a stale FX/CFD fallback tick.
     if cached_verified and cached_ts > 0.0:
         return int(_MT5_SERVER_OFFSET_CACHE.get("offset") or 0)
-    if ref_tick_time and abs(int(ref_tick_time) - now_i) <= 50400:
+    # Only accept ref_tick_time when it aligns to a whole-hour server offset within 180s
+    # AND is near real-time (abs <= 14h); never shift bars from a stale weekend-close tick!
+    try:
+        acc_srv = str(getattr(mt5.account_info(), "server", "") or "")
+    except Exception:
+        acc_srv = ""
+    if "fundednext" in acc_srv.lower():
+        # FundedNext runs fixed EET/EEST (UTC+2 winter / UTC+3 summer); avoid weekend drift
+        offset_fn = _eu_dst_offset_utc(now_i)
+        _MT5_SERVER_OFFSET_CACHE["ts"] = float(now_i)
+        _MT5_SERVER_OFFSET_CACHE["offset"] = offset_fn
+        _MT5_SERVER_OFFSET_CACHE["verified_live"] = True
+        return offset_fn
+    if ref_tick_time and abs(int(ref_tick_time) - now_i) <= 14400:
         diff_r = int(ref_tick_time) - now_i
         hr_r = int(round(diff_r / 3600.0)) * 3600
-        if abs(hr_r) <= 50400:
+        if abs(diff_r - hr_r) <= 180:
             _MT5_SERVER_OFFSET_CACHE["ts"] = float(now_i)
             _MT5_SERVER_OFFSET_CACHE["offset"] = hr_r
             _MT5_SERVER_OFFSET_CACHE["verified_live"] = False

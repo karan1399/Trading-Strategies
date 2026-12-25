@@ -13,6 +13,7 @@ HISTORICAL_ROOT = Path(__file__).resolve().parent
 MT5_DIR = HISTORICAL_ROOT / "mt5_parquet"
 DELTA_DIR = HISTORICAL_ROOT / "delta_exchange"
 BINANCE_DIR = HISTORICAL_ROOT / "binance_footprint"
+TERMINAL_DUMP_DIR = HISTORICAL_ROOT / "terminal_liq_dump"
 
 _TF_CANON = {
     "1m": "1M",
@@ -21,6 +22,8 @@ _TF_CANON = {
     "m5": "5M",
     "15m": "15M",
     "m15": "15M",
+    "30m": "30M",
+    "m30": "30M",
     "1h": "1H",
     "h1": "1H",
     "2h": "2H",
@@ -310,3 +313,9 @@ def delta_state_path(filename: str = "live_state.json", base_dir: Path | None = 
 def delta_report_path(filename: str = "delta_pa_optimization_report.json", base_dir: Path | None = None, *, for_write: bool = False) -> Path:
     base = Path(base_dir) if base_dir is not None else DELTA_DIR
     return _resolve_file(base / "reports" / filename, (base / filename,), for_write=for_write)
+
+
+def terminal_dump_path(symbol: str, tf: str, base_dir: Path | None = None, *, for_write: bool = False) -> Path:
+    """Return path to canonical upgraded-liq dump under terminal_liq_dump/<TF>/<SYM>.parquet."""
+    base = Path(base_dir) if base_dir is not None else TERMINAL_DUMP_DIR
+    return _resolve_file(base / canon_tf(tf) / f"{symbol.upper()}.parquet", (), for_write=for_write)

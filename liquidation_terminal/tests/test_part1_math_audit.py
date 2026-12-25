@@ -374,3 +374,119 @@ def test_fp_fetch_state_pollution_is_reset_between_tests() -> None:
     assert fps._is_fp_fapi_geo_blocked() is True
     reset_fp_fetch_state()
     assert fps._is_fp_fapi_geo_blocked() is False
+
+
+def test_coinglass_legend_exact_badge_formulas() -> None:
+    """Verify CoinGlass Legend reverse-engineered equations for abs/exh/trap/div/sdiv & causal confirm."""
+    candles: List[Dict[str, Any]] = []
+    fp_buckets: Dict[int, Dict[float, Tuple[float, float]]] = {}
+    base_ts = 1_700_000_000
+    for i in range(45):
+        ts = base_ts + i * 900
+        candles.append({
+            "time": ts, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+            "qvol": 100000.0, "cvd": i * 100.0,
+        })
+        fp_buckets[ts] = {99.0: (25.0, 25.0), 99.5: (25.0, 25.0), 100.0: (25.0, 25.0), 100.5: (25.0, 25.0), 101.0: (25.0, 25.0)}
+
+    # 1. Exhaustion (Bear): 10-bar high > 101.0 AND topmost single row <= 12% of mean row volume (bar 15)
+    candles[15].update({"open": 100.5, "high": 102.0, "low": 100.2, "close": 101.2})
+    fp_buckets[candles[15]["time"]] = {
+        100.2: (50.0, 50.0), 100.7: (50.0, 50.0), 101.2: (50.0, 50.0), 101.7: (50.0, 50.0),
+        102.0: (2.0, 2.0),  # total=4 vs mean_row=404/5=80.8 -> 4 <= 0.12*80.8=9.7!
+    }
+
+    # 2. Bar divergence (Bear): bullish candle body >= 30% range AND delta/vol <= -8% (bar 18)
+    candles[18].update({"open": 100.0, "high": 101.0, "low": 99.9, "close": 100.8})
+    fp_buckets[candles[18]["time"]] = {100.0: (20.0, 50.0), 100.5: (20.0, 50.0), 100.8: (20.0, 40.0)}  # delta = -80 / 200 = -40%
+
+    # 3. Absorption (Bull): bottom zone sell >= 1.5x buy, >= 1.2x mean_row, CLV >= 0.55, close > bottom zone high (bar 22)
+    candles[22].update({"open": 100.2, "high": 101.0, "low": 99.0, "close": 100.8})
+    fp_buckets[candles[22]["time"]] = {
+        99.0: (10.0, 90.0),  # h=1, sell=90 >= 1.5*10, 100 >= 1.2*(160/5)=38.4, clv=0.9>=0.55, close 100.8 > 99.04
+        99.5: (10.0, 5.0), 100.0: (10.0, 5.0), 100.5: (10.0, 5.0), 101.0: (10.0, 5.0),
+    }
+
+    # 4. Trapped longs: 10-bar high > 102.0 with positive bar delta on bar 26, first close < low[26] at bar 28
+    candles[26].update({"open": 101.0, "high": 103.5, "low": 100.8, "close": 102.8})
+    fp_buckets[candles[26]["time"]] = {
+        101.0: (40.0, 10.0), 102.0: (50.0, 10.0), 102.5: (60.0, 10.0), 103.5: (80.0, 10.0),  # delta = +190 > 0
+    }
+    candles[27].update({"open": 102.5, "high": 102.8, "low": 100.9, "close": 101.1})  # >= 100.8
+    candles[28].update({"open": 101.1, "high": 101.2, "low": 100.0, "close": 100.2})  # < 100.8 -> Trapped longs!
+
+    with patch("liquidation_terminal.server.inhouse_fp_signals._load_parquet_fp_buckets", return_value=(fp_buckets, "parquet")):
+        res = compute_signals_and_study("SOL", candles, bar_minutes=15)
+
+    sigs = res["signals"]
+    exh = [s for s in sigs if s["t"] == "exh" and s["i"] == 15]
+    div = [s for s in sigs if s["t"] == "div" and s["i"] == 18]
+    ab = [s for s in sigs if s["t"] == "abs" and s["i"] == 22]
+    tr = [s for s in sigs if s["t"] == "trap" and s["i"] == 26]
+    assert len(exh) == 1 and exh[0]["side"] == "sell" and exh[0]["title"] == "Exhaustion"
+    assert len(div) == 1 and div[0]["side"] == "sell" and div[0]["title"] == "Bar divergence"
+    assert len(ab) == 1 and ab[0]["side"] == "buy" and ab[0]["title"] == "Absorption"
+    assert len(tr) == 1 and tr[0]["side"] == "sell" and tr[0]["title"] == "Trapped longs" and tr[0]["confirmBar"] == 28
+    assert "zoneLow" in tr[0] and "zoneHigh" in tr[0]
+
+
+def test_model1_subbar_5m_impulse_qvol_blend_and_cex_tiers() -> None:
+    """Model 1 must use 5m sub-bar OI bursts inside 15m candles, pair vs coin parity, and full CEX 100x tiers for majors."""
+    from liquidation_terminal.server.inhouse_liq_engine import resolve_leverage_tiers
+
+    btc_tiers, btc_cap = resolve_leverage_tiers(1, sym="BTC")
+    assert btc_cap == 125.0
+    assert [lv for lv, _, _ in btc_tiers] == [100, 50, 25]
+
+    kl15 = []
+    oi_sub = {}
+    t0 = 1_700_000_700
+    t0 -= t0 % 900
+    for i in range(40):
+        ts = t0 + i * 900
+        px = 50000.0
+        kl15.append({"ts": ts, "o": px, "h": px + 50.0, "l": px - 50.0, "c": px, "qvol": 15_000_000.0, "taker_buy_qvol": 7_500_000.0})
+        # Intra-bar 5m OI jump followed by intra-bar flush -> net 15m dOI <= 0 while 5m sub-bar surged +8 bps!
+        base_oi = 100_000.0
+        oi_sub[ts] = base_oi
+        oi_sub[ts + 300] = base_oi + (90.0 if i == 25 else 5.0)
+        oi_sub[ts + 600] = base_oi - (50.0 if i == 25 else 5.0)
+        oi_sub[ts + 900] = base_oi - (20.0 if i == 25 else 0.0)
+
+    res_pair = build_liq_heatmap(kl15, oi_sub, bar_minutes=15, model_id=1, mode="pair", sym="BTC")
+    res_coin = build_liq_heatmap(kl15, oi_sub, bar_minutes=15, model_id=1, mode="coin", sym="BTC")
+    assert res_pair["modelCalibrated"] is True
+    assert res_pair["subbar5mBars"] == 40
+    assert 25 in res_pair["_births"]
+    assert res_pair["overview"]["total"] > 0.0
+    assert res_coin["overview"]["total"] == pytest.approx(res_pair["overview"]["total"] * 2.043, rel=2e-2)
+
+
+def test_model1_coinfuty_partial_clear_churn_and_range_splat() -> None:
+    """Model 1 partial clear (0.70), 3% churn, and 3-anchor range splat retain exact pair/coin scaling & non-zero residual."""
+    t0 = 1_700_000_700
+    t0 -= t0 % 900
+    kl = [
+        {"ts": t0 + i * 900, "o": 50000.0, "h": 50060.0, "l": 49940.0, "c": 50000.0, "qvol": 12_000_000.0, "taker_buy_qvol": 6_000_000.0}
+        for i in range(45)
+    ]
+    oi = {}
+    for i, c in enumerate(kl):
+        ts = c["ts"]
+        base = 100_000.0
+        oi[ts] = base
+        oi[ts + 300] = base + (120.0 if i == 25 else 4.0)
+        oi[ts + 600] = base + (120.0 if i == 25 else 2.0)
+        oi[ts + 900] = base + (120.0 if i == 25 else 0.0)
+    # Bar 30 wicks through the 100x short cluster (~50500) -> 70% cleared, 30% retained
+    kl[30]["h"] = 50700.0
+
+    r_coinfuty_pair = build_liq_heatmap(kl, oi, bar_minutes=15, model_id=1, mode="pair", sym="BTC")
+    r_coinfuty_coin = build_liq_heatmap(kl, oi, bar_minutes=15, model_id=1, mode="coin", sym="BTC")
+    r_partial_nochurn = build_liq_heatmap(kl, oi, bar_minutes=15, model_id=1, mode="pair", sym="BTC", clear_ratio=0.70, churn_ratio=0.0, range_splat=True)
+    r_hard = build_liq_heatmap(kl, oi, bar_minutes=15, model_id=1, mode="pair", sym="BTC", clear_ratio=1.0, churn_ratio=0.0, range_splat=False)
+
+    assert r_coinfuty_coin["overview"]["total"] == pytest.approx(r_coinfuty_pair["overview"]["total"] * 2.043, rel=2e-2)
+    assert r_partial_nochurn["overview"]["shorts"] > r_hard["overview"]["shorts"]
+    assert 0.0 < r_coinfuty_pair["overview"]["shorts"] < r_partial_nochurn["overview"]["shorts"]
+

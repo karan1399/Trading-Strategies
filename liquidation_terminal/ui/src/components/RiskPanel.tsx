@@ -5,6 +5,7 @@ import { useTerminalStore } from "../store/terminalStore";
 import { isZ2EligibleCryptoSym } from "../types/terminal";
 import { isZ2AllowlistedPair, SL_ATR_MULT, SUDO_TP_R_MULTIPLE, TP_R_MULTIPLE, Z2_ALLOWLIST_ENABLED } from "../utils/liquidationSpikeSignal";
 import { DEFAULT_RISK_CONFIG, RiskConfig, riskState, sizeSignal, SignalRisk } from "../utils/riskCalc";
+import { ExecutionHud } from "./ExecutionHud";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
 const LS_KEY = "lt_risk_config";
@@ -25,8 +26,8 @@ function loadCfg(): RiskConfig {
 }
 
 export const RiskPanel = React.memo(function RiskPanel() {
-  const { sym, tradeSpikeSignals, tradeSpikeWatches, data } = useTerminalStore(useShallow((s) => ({
-    sym: s.sym, tradeSpikeSignals: s.tradeSpikeSignals, tradeSpikeWatches: s.tradeSpikeWatches, data: s.data,
+  const { sym, tradeSpikeSignals, tradeSpikeWatches, data, liveEngine } = useTerminalStore(useShallow((s) => ({
+    sym: s.sym, tradeSpikeSignals: s.tradeSpikeSignals, tradeSpikeWatches: s.tradeSpikeWatches, data: s.data, liveEngine: s.liveEngine,
   })));
   const [cfg, setCfg] = useState<RiskConfig>(loadCfg);
   const [realizedPnl, setRealizedPnl] = useState(0);
@@ -98,6 +99,7 @@ export const RiskPanel = React.memo(function RiskPanel() {
 
   return (
     <section className="trade-signals-panel" aria-label="Risk & portfolio layer">
+      <ExecutionHud engine={liveEngine} sym={sym} detailed />
       <div className="trade-monitor-banner">
         <span className="trade-monitor-status tone-up"><ShieldCheck size={13} aria-hidden="true" /> Local sizing simulator</span>
         <span className="trade-monitor-status tone-warm">{state.halted ? "LOCAL GUARD HALTED" : "MANUAL INPUTS · NOT LIVE ACCOUNT"}</span>

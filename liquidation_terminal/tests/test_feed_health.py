@@ -586,3 +586,29 @@ def test_cfd_symbols_return_clean_200_unsupported_and_exact_mt5_scale_marks(monk
         srv.server_close()
 
 
+def test_equities_preipo_use_fapi_and_gauusd_scales_from_xau(monkeypatch):
+    """TradFi Binance FAPI equities/pre-IPO perps must not be blocked by _INDEX_CFD_ONLY_BASES, and GAUUSD scales from XAU."""
+    for sym in ("JPM", "GS", "XOM", "OPENAI", "ANT", "SPCX"):
+        assert sym not in engine._INDEX_CFD_ONLY_BASES
+
+    monkeypatch.setattr(
+        engine,
+        "_resolve_mt5_cfd_symbol",
+        lambda _m, base: "XAUUSD" if base == "XAU" else None,
+    )
+    import MetaTrader5 as mt5  # type: ignore
+
+    class _FakeTick:
+        bid = 3732.42
+        ask = 3733.10
+        time = 1_797_500_000
+
+    monkeypatch.setattr(mt5, "initialize", lambda: True)
+    monkeypatch.setattr(mt5, "symbol_info_tick", lambda msym: _FakeTick() if msym == "XAUUSD" else None)
+    q = engine._fetch_mt5_non_binance_quote("GAUUSD")
+    assert q is not None
+    assert q["mt5Symbol"] == "XAUUSD"
+    assert q["mid"] == pytest.approx(3732.76 / engine._TROY_OZ_TO_GRAMS, rel=1e-4)
+
+
+

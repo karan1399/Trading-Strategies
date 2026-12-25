@@ -57,7 +57,7 @@ def _http_json(url: str) -> tuple[int, Dict[str, Any]]:
 # 1. Verified Equity, Intraday DD Breaker Protection & Negative-EV Quant Gate
 # ---------------------------------------------------------------------------
 def test_wrong_account_and_nan_equity_never_poison_dd_breaker(tmp_path):
-    """Wrong MT5 login (#11808165 $100k demo) or NaN equity must never anchor peak_eq and trip DD on #5132026."""
+    """Wrong MT5 login (#9999999 demo) or NaN equity must never anchor peak_eq and trip DD on #12198074."""
     store = LiveTradeStore(tmp_path / "dd_guard.db")
     try:
         store.set_execution_enabled(True, actor="test")
@@ -72,7 +72,7 @@ def test_wrong_account_and_nan_equity_never_poison_dd_breaker(tmp_path):
                 return True
 
             def account_info(self):
-                return type("Acc", (), {"login": 11808165, "currency": "USD", "equity": 100_000.0, "balance": 100_000.0, "server": "Demo", "company": "Test"})()
+                return type("Acc", (), {"login": 9999999, "currency": "USD", "equity": 100_000.0, "balance": 100_000.0, "server": "Demo", "company": "Test"})()
 
             def terminal_info(self):
                 return type("Term", (), {"trade_allowed": True})()
@@ -93,7 +93,7 @@ def test_wrong_account_and_nan_equity_never_poison_dd_breaker(tmp_path):
         store.check_and_enforce_breakers(st["equity"], now_ts=1_796_500_010)
         assert store.get_kv("dd_anchor") is None
 
-        # Real verified account (#5132026 with $2,466) connects right after: must NOT trip false 97.5% DD!
+        # Real verified account (#12198074 with $2,466) connects right after: must NOT trip false 97.5% DD!
         exec_real, reason_real = store.check_and_enforce_breakers(2466.0, now_ts=1_796_500_060)
         assert exec_real is True
         assert reason_real is None
@@ -622,3 +622,50 @@ def test_launcher_companion_state_and_owned_lock_unlink(tmp_path):
     own_lock.write_text(f"{launcher.os.getpid()}\n", encoding="utf-8")
     launcher._unlink_lock_if_owned(own_lock)
     assert not own_lock.exists()
+
+
+def test_z2_executor_never_auto_switches_to_dry_on_dd_or_ttl_and_rearm_clears_anchor(tmp_path):
+    """Z2LiveExecutor keeps MT5 LIVE execution enabled across drawdown/TTL unless manually toggled off."""
+    from types import SimpleNamespace
+    from liquidation_terminal.engine.z2_live_executor import Z2LiveExecutor
+
+    store = LiveTradeStore(tmp_path / "no_auto_dry.db")
+    try:
+        store.enable_execution_on_boot(now_ts=1_800_000_000)
+        assert store.get_execution_enabled() is True
+
+        # Old DD peak + 6% drawdown + >12h TTL must NOT flip execution_enabled to DRY in Z2LiveExecutor
+        store.check_and_enforce_breakers(2700.0, now_ts=1_800_000_010, dd_limit_pct=3.5, auto_disarm=False)
+        armed, reason = store.check_and_enforce_breakers(
+            2530.0, now_ts=1_800_050_000, dd_limit_pct=3.5, auto_disarm=False
+        )
+        assert armed is True and reason is None
+        assert store.get_execution_enabled() is True
+
+        # Re-arming clears stale dd_anchor so even auto_disarm=True starts fresh at current equity
+        store.set_execution_enabled(False, actor="op", now_ts=1_800_050_010)
+        store.set_execution_enabled(True, actor="op", now_ts=1_800_050_020)
+        assert store.get_kv("dd_anchor") is None
+        armed2, reason2 = store.check_and_enforce_breakers(2530.0, now_ts=1_800_050_030, dd_limit_pct=3.5, auto_disarm=True)
+        assert armed2 is True and reason2 is None
+
+        # Z2LiveExecutor default auto_disarm_breakers is False
+        class DummyMT5:
+            TRADE_RETCODE_DONE = 10009
+            TRADE_RETCODE_PLACED = 10008
+            def initialize(self, **kw): return True
+            def account_info(self):
+                return SimpleNamespace(login=12198074, currency="USD", equity=2530.0, balance=2600.0, margin_free=100.0, margin_level=200.0, trade_allowed=True)
+            def terminal_info(self): return SimpleNamespace(trade_allowed=True)
+            def positions_get(self): return []
+            def orders_get(self): return []
+            def history_deals_get(self, *a, **kw): return []
+        exe = Z2LiveExecutor(store=store, mt5_mod=DummyMT5())
+        assert exe.auto_disarm_breakers is False
+        store.set_kv("dd_anchor", {"day": "2027-01-15", "peak_eq": 2700.0, "last_eq": 2530.0})
+        res = exe.step(signals=[], closed_bars_by_sym={}, now_ts=1_800_050_040)
+        assert res["execution_enabled"] is True
+        assert res["mode"] == "LIVE"
+        assert store.get_execution_enabled() is True
+    finally:
+        store.close()

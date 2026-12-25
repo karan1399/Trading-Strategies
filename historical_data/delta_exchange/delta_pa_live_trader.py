@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -46,6 +47,17 @@ from historical_data.paths import (
 )
 
 BASE_URL = "https://api.india.delta.exchange"
+
+# Prefer IPv4 for api.india.delta.exchange so ISP IPv6 (2409:...) rotation doesn't cause 401 ip_not_whitelisted.
+_ORIG_GETADDRINFO = socket.getaddrinfo
+def _delta_ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    res = _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    if host and "delta.exchange" in str(host).lower():
+        v4 = [r for r in res if r[0] == socket.AF_INET]
+        if v4:
+            return v4
+    return res
+socket.getaddrinfo = _delta_ipv4_getaddrinfo
 REPORT_PATH = delta_report_path("delta_pa_optimization_report.json", DATA_DIR)
 CATALOG_PATH = delta_catalog_path("delta_products_catalog.json", DATA_DIR)
 STATE_PATH = delta_state_path("live_state.json", DATA_DIR)
@@ -300,8 +312,10 @@ def compute_safe_contracts(
     max_risk_usd: float = 0.50,
     max_margin_usd: float = 1.50,
     stress_bps: float = 25.0,
+    max_risk_pct: float = 1.0,
+    allow_min_over_risk: bool = False,
 ) -> tuple[int, str]:
-    """Floor contracts to the binding equity, dollar and initial-margin budgets."""
+    """Floor contracts to the binding equity, dollar and initial-margin budgets (or 1 ct if allow_min_over_risk)."""
     required = (equity_usd, entry_px, sl_dist, contract_value, risk_pct, max_risk_usd, max_margin_usd)
     if not all(math.isfinite(v) and v > 0 for v in required) or not math.isfinite(stress_bps) or stress_bps < 0:
         return 0, "invalid_inputs"
@@ -312,15 +326,21 @@ def compute_safe_contracts(
     eff_im_pct = max(float(initial_margin_pct or 5.0), 5.0)
     mgn_1ct = notional_1ct * (eff_im_pct / 100.0)
 
-    target_risk = min(equity_usd * min(risk_pct, 1.0) / 100.0, max_risk_usd)
+    eff_pct_cap = max(0.0, float(max_risk_pct))
+    target_risk = min(equity_usd * min(risk_pct, eff_pct_cap) / 100.0, max_risk_usd)
     cts = int(math.floor(target_risk / loss_1ct))
+    over_note = ""
     if cts == 0:
-        return 0, f"minimum contract stressed risk ${loss_1ct:.4f} exceeds budget ${target_risk:.4f}"
+        if not allow_min_over_risk:
+            return 0, f"minimum contract stressed risk ${loss_1ct:.4f} exceeds budget ${target_risk:.4f}"
+        if free_margin_usd + 1e-9 < mgn_1ct:
+            return 0, f"insufficient_free_margin(need=${mgn_1ct:.2f},free=${free_margin_usd:.2f})"
+        return 1, f"min_ct_over_risk(${loss_1ct:.4f}>${target_risk:.4f})"
     max_mgn_cts = int(math.floor(min(max(0.0, free_margin_usd), max_margin_usd) / max(1e-9, mgn_1ct)))
     cts = min(cts, max_mgn_cts)
     if cts <= 0:
         return 0, f"insufficient_free_margin(need=${mgn_1ct:.2f},free=${free_margin_usd:.2f})"
-    return cts, "ok"
+    return cts, (over_note or "ok")
 
 
 def load_tier_a15_recipes() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -663,7 +683,10 @@ def run_cycle(client: DeltaClient, cfg: dict[str, str], tier_a: list[dict[str, A
             )
 
             if live_mode:
-                client.request("POST", "/v2/orders/leverage", body_obj={"product_id": int(prod["id"]), "leverage": str(safe_lev)})
+                lev_r = client.request("POST", f"/v2/products/{int(prod['id'])}/orders/leverage", body_obj={"leverage": int(safe_lev)})
+                if not lev_r.get("success"):
+                    print(f"  [SKIP] {sym}: leverage {safe_lev}x rejected ({lev_r.get('status')}): {str(lev_r.get('error'))[:120]}", flush=True)
+                    continue
                 order_payload = {
                     "product_id": int(prod["id"]),
                     "product_symbol": sym,

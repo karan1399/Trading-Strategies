@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
+from collections import deque
 import hashlib
 import json
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -212,14 +214,32 @@ HIST_FOOTPRINT_DIR = os.path.join(
     "binance_footprint",
 )
 
+_CEX_PERP_100X_MAJORS = frozenset({
+    "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "LINK", "LTC",
+    "DOT", "BCH", "UNI", "NEAR", "ATOM", "SUI", "SEI", "INJ", "TIA", "ARB",
+    "OP", "APT", "TRX", "WLD", "1000PEPE", "PEPE", "1000SHIB", "1000BONK",
+    "XLM", "XMR", "FIL", "HBAR", "AAVE", "ENA", "WIF", "TAO", "PENDLE", "RENDER", "ONDO",
+})
+_CEX_PERP_50X_ALTS = frozenset({
+    "HYPE", "ZEC", "TRUMP", "FARTCOIN", "DASH", "GRT", "NEO", "VET", "YFI", "ZRX",
+})
+
 # Reverse-engineered Model 1/2/3 leverage ladders: (leverage, pct_offset, long_w, short_w)
 MODEL_SPECS: Dict[int, Dict[str, Any]] = {
     1: {
-        "name": "Model 1 (Intraday High-Leverage)",
+        "name": "Model 1 (Intraday High-Leverage · CG v2 + Coinfuty Calibrated)",
         "tiers": [(100, 0.01, 4.0), (50, 0.02, 2.0), (25, 0.04, 1.0)],
-        "step_ratio": 0.00075,   # ~0.075% base bin width on 5m/24h, scales with window span
-        "oi_scale": 3.93,        # Empirically calibrated against R855 (corr=0.77 with dOI)
-        "doi_pct_thresh": 0.00034,  # 3.4 bps of OI per 5m bar (100% recall on R855+R836)
+        "step_ratio": 0.00080,   # Matches CoinGlass Model 1 (~$39.55 at 24h / ~$45.76 at 3d on BTC)
+        "oi_scale": 3.93,        # Fallback multiplier when qvol == 0
+        "doi_pct_thresh": 0.00040,  # 4.0 bps 5m OI floor (exact CoinGlass Model 1 min across 24h & 3d)
+        "subbar_5m_gate": True,  # Evaluate causal 5m OI impulses inside 15m/30m bars when available
+        "q_thresh_pct": 0.72,    # Uniform rolling 5m OI impulse quantile across timeframes
+        "qvol_blend_doi_w": 1.23,   # Normalized against coin_mult=2.043 -> exact pair & coin parity
+        "qvol_blend_sqrt_w": 2.45,
+        "hi_vol_100x_cut": 1.0,  # CoinGlass Model 1 keeps exact 4:2:1 weights on high-range bars
+        "clear_ratio": 0.70,     # Partial sweep retention (Coinfuty empirical rank rho +0.10/+0.12)
+        "range_splat": True,     # Spread births across [L, Mid, H] weighted (0.25, 0.50, 0.25)
+        "churn_ratio": 0.03,     # Per-bar voluntary close-out decay (3%/bar) on resting clusters
         "max_rows": 160,
         "min_rows": 115,
     },
@@ -251,15 +271,25 @@ def resolve_leverage_tiers(
 ) -> Tuple[List[Tuple[int, float, float]], Optional[float]]:
     """
     Resolve leverage tiers bounded by instrument `maxLeverage` when `sym` or `max_leverage` is provided.
-    Preserves exact `MODEL_SPECS[model_id]["tiers"]` when both are unset so unit tests stay invariant.
+    Preserves exact `MODEL_SPECS[model_id]["tiers"]` when both are unset so unit tests stay invariant,
+    and keeps Binance/CoinGlass CEX perpetuals (`BTC`/`ETH`/`SOL` majors) on full CEX tiers rather than HL DEX caps.
     """
     base_tiers: List[Tuple[int, float, float]] = list(MODEL_SPECS[model_id]["tiers"])
     if not sym and max_leverage is None:
         return base_tiers, None
 
-    from liquidation_terminal.server.inhouse_stops_ladder import fetch_asset_max_leverage
+    from liquidation_terminal.server.inhouse_stops_ladder import fetch_asset_max_leverage, normalize_ladder_sym
 
-    eff_cap = max(3.0, float(max_leverage if (max_leverage and max_leverage > 0) else fetch_asset_max_leverage(sym)))
+    if max_leverage and max_leverage > 0:
+        eff_cap = max(3.0, float(max_leverage))
+    else:
+        norm_s = normalize_ladder_sym(sym)
+        if norm_s in _CEX_PERP_100X_MAJORS:
+            eff_cap = 125.0 if norm_s in ("BTC", "ETH") else 100.0
+        elif norm_s in _CEX_PERP_50X_ALTS:
+            eff_cap = 50.0
+        else:
+            eff_cap = max(3.0, float(fetch_asset_max_leverage(sym)))
     if eff_cap >= max(t[0] for t in base_tiers):
         return base_tiers, eff_cap
 
@@ -349,7 +379,7 @@ def _http_get_json(url: str, timeout: float = 10.0, ttl_s: float = 20.0) -> Any:
     if "://www.okx.com/" in url:
         urls_to_try.append(url.replace("://www.okx.com/", "://aws.okx.com/", 1))
     sem = _FAPI_SEM if "fapi.binance.com" in url else _HTTP_SEM
-    eff_timeout = min(timeout, 3.8) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout
+    eff_timeout = min(timeout, 5.0) if urllib.request.urlopen is _ORIG_ENG_URLOPEN else timeout
     for candidate_url in urls_to_try:
         max_attempts = 2 if urllib.request.urlopen is _ORIG_ENG_URLOPEN else (3 if len(urls_to_try) > 1 else 4)
         for attempt in range(max_attempts):
@@ -453,19 +483,21 @@ def _okx_inst_id(bsym: str) -> str:
 _NON_BINANCE_PERP_BASES = {
     "XPT", "PLATINUM", "XPD", "PALLADIUM", "CL", "USO", "USWTI", "WTI", "UKO", "BZ", "UKBRENT", "BRENT",
     "NATGAS", "NG", "COPPER", "HG", "GAUUSD",
-    "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US2000", "JP225", "HK50", "UK100", "AU200",
-    "FR40", "GER40", "STOXX50", "SWISS20", "NETH25", "CHINA50", "HYPE",
+    "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US30", "US2000", "JP225", "HK50", "UK100", "AU200",
+    "FR40", "GER40", "GER30", "STOXX50", "SWISS20", "NETH25", "CHINA50", "HYPE",
     "SPY", "QQQ", "IWM", "SOXL", "SOXS", "TQQQ", "SMH", "XLE", "GDX", "IBIT", "EWY", "EWJ", "KORU",
     "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
             "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
     "SNDK", "CRCL", "CRWV", "NBIS", "SPCX", "ANT", "USDCNH",
+    "MC", "MBG", "ADS", "BAYN", "BMW", "VOW3", "NKE", "KO",
 }
 
 _INDEX_CFD_ONLY_BASES = {
-    "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US2000", "JP225", "HK50", "UK100", "AU200",
-    "FR40", "GER40", "STOXX50", "SWISS20", "NETH25", "CHINA50", "UKO", "UKBRENT", "GAUUSD", "USWTI",
-    "SPCX", "OPENAI", "ANT", "JPM", "GS", "XOM", "USDCNH",
+    "SPX500", "SP500", "NDX100", "XYZ100", "NAS100", "DJ30", "US30", "US2000", "JP225", "HK50", "UK100", "AU200",
+    "FR40", "GER40", "GER30", "STOXX50", "SWISS20", "NETH25", "CHINA50", "UKO", "UKBRENT", "GAUUSD", "USWTI",
+    "USDCNH",
+    "MC", "MBG", "ADS", "BAYN", "BMW", "VOW3", "NKE", "KO",
 }
 _NO_OI_SYMS_LOCK = threading.Lock()
 _NO_OI_SYMS_UNTIL: Dict[str, float] = {}
@@ -475,7 +507,7 @@ _YAHOO_FALLBACK_TICKERS = {
     "NVDA", "AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "META", "TSLA", "AMD", "AVGO", "TSM",
     "PLTR", "MSTR", "COIN", "HOOD", "INTC", "MU", "ARM", "ASML", "ORCL", "NFLX", "CRWD",
     "PANW", "SNOW", "SMCI", "DELL", "BABA", "LLY", "GME", "RKLB", "QCOM", "MRVL",
-    "JPM", "GS", "XOM", "SNDK", "CRCL",
+    "JPM", "GS", "XOM", "SNDK", "CRCL", "NKE", "KO", "MC", "MBG", "ADS", "BAYN", "BMW", "VOW3",
 }
 _YAHOO_ONLY_ETFS = {"SPY", "QQQ", "IWM", "GDX", "IBIT"}
 
@@ -483,10 +515,11 @@ _YAHOO_ONLY_ETFS = {"SPY", "QQQ", "IWM", "GDX", "IBIT"}
 # Never include scale-mismatched ETFs such as FXI (~$31) for CHINA50 (~12,600).
 _INDEX_YAHOO_TICKERS = {
     "SPX500": "^GSPC", "SP500": "^GSPC", "NDX100": "^NDX", "XYZ100": "^NDX",
-    "NAS100": "^NDX", "US2000": "^RUT", "JP225": "^N225", "HK50": "^HSI",
-    "UK100": "^FTSE", "AU200": "^AXJO", "FR40": "^FCHI", "GER40": "^GDAXI",
+    "NAS100": "^NDX", "DJ30": "^DJI", "US30": "^DJI", "US2000": "^RUT", "JP225": "^N225", "HK50": "^HSI",
+    "UK100": "^FTSE", "AU200": "^AXJO", "FR40": "^FCHI", "GER40": "^GDAXI", "GER30": "^GDAXI",
     "STOXX50": "^STOXX50E", "UKO": "BZ=F", "BZ": "BZ=F",
     "UKBRENT": "BZ=F", "CL": "CL=F", "USWTI": "CL=F",
+    "MC": "MC.PA", "MBG": "MBG.DE", "ADS": "ADS.DE", "BAYN": "BAYN.DE", "BMW": "BMW.DE", "VOW3": "VOW3.DE",
 }
 
 
@@ -658,6 +691,21 @@ def _resolve_mt5_cfd_symbol(mt5: Any, base_u: str) -> Optional[str]:
     return None
 
 
+_TROY_OZ_TO_GRAMS = 31.1034768
+
+
+def _resolve_mt5_cfd_symbol_with_scale(mt5: Any, base_u: str) -> Tuple[Optional[str], float]:
+    """Resolve MT5 symbol + unit scale (e.g. GAUUSD 1g derived from XAUUSD / 31.1034768 on FundedNext)."""
+    msym = _resolve_mt5_cfd_symbol(mt5, base_u)
+    if msym:
+        return msym, 1.0
+    if base_u == "GAUUSD":
+        xau_sym = _resolve_mt5_cfd_symbol(mt5, "XAU")
+        if xau_sym:
+            return xau_sym, 1.0 / _TROY_OZ_TO_GRAMS
+    return None, 1.0
+
+
 def _fetch_mt5_non_binance_quote(base_u: str) -> Optional[Dict[str, Any]]:
     """Fetch live L1 MT5 Bid/Ask/Mid & spread_bps for non-Binance CFD bases."""
     try:
@@ -669,14 +717,14 @@ def _fetch_mt5_non_binance_quote(base_u: str) -> Optional[Dict[str, Any]]:
         try:
             if not mt5.initialize():
                 return None
-            msym = _resolve_mt5_cfd_symbol(mt5, base_u)
+            msym, scale = _resolve_mt5_cfd_symbol_with_scale(mt5, base_u)
             if not msym:
                 return None
             tk = mt5.symbol_info_tick(msym)
             if tk is None:
                 return None
-            bid = float(getattr(tk, "bid", 0.0) or 0.0)
-            ask = float(getattr(tk, "ask", 0.0) or 0.0)
+            bid = float(getattr(tk, "bid", 0.0) or 0.0) * scale
+            ask = float(getattr(tk, "ask", 0.0) or 0.0) * scale
             if bid <= 0.0:
                 return None
             if ask <= 0.0:
@@ -693,7 +741,7 @@ def _fetch_mt5_non_binance_klines(
     interval: str,
     limit: int,
 ) -> List[Dict[str, float]]:
-    """Fetch live OHLCV bars from local Blueberry MT5 terminal for non-Binance CFD bases."""
+    """Fetch live OHLCV bars from local MT5 terminal for non-Binance CFD bases."""
     try:
         import MetaTrader5 as mt5  # type: ignore
         from liquidation_terminal.server.inhouse_fx_engine import (
@@ -711,7 +759,7 @@ def _fetch_mt5_non_binance_klines(
         try:
             if not mt5.initialize():
                 return []
-            msym = _resolve_mt5_cfd_symbol(mt5, base_u)
+            msym, px_scale = _resolve_mt5_cfd_symbol_with_scale(mt5, base_u)
             if not msym:
                 return []
             tk = mt5.symbol_info_tick(msym)
@@ -726,7 +774,10 @@ def _fetch_mt5_non_binance_klines(
                 use_dst = _should_use_eu_dst(offset_s, ref_raw)
                 parsed_rows: List[Dict[str, float]] = []
                 for r in rates_in:
-                    o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+                    o = float(r["open"]) * px_scale
+                    h = float(r["high"]) * px_scale
+                    l = float(r["low"]) * px_scale
+                    c = float(r["close"]) * px_scale
                     if c <= 0.0:
                         continue
                     vb = float(r["real_volume"]) if float(r["real_volume"]) > 0 else (float(r["tick_volume"]) if float(r["tick_volume"]) > 0 else 1.0)
@@ -851,7 +902,8 @@ def fetch_binance_klines(
                 yh_iv = interval if interval in ("5m", "15m", "30m", "1h", "1d") else "1h"
                 bar_m = TF_MINUTES.get(interval, 15)
                 yh_rng = "180d" if bar_m >= 240 else ("60d" if bar_m >= 60 else ("30d" if bar_m >= 15 else "5d"))
-                yh_rows = fetch_yahoo_series(base_u, interval=yh_iv, rng=yh_rng)
+                yh_sym = _INDEX_YAHOO_TICKERS.get(base_u, base_u)
+                yh_rows = fetch_yahoo_series(yh_sym, interval=yh_iv, rng=yh_rng)
                 yh_parsed: List[Dict[str, float]] = []
                 for r in yh_rows:
                     c_px = float(r["c"])
@@ -1285,7 +1337,11 @@ def fetch_binance_live_stats(symbol: str) -> Dict[str, Any]:
                             out["liveOiUsd"] = round(float(ctx.get("oiUsd") or 0.0), 2) or None
                             out["fundingRatePct"] = round(float(ctx.get("fundingPct1h") or 0.0), 4)
                 if out["lastPrice"] is None:
-                    yh_sym = base_u if base_u in _YAHOO_ONLY_ETFS else _INDEX_YAHOO_TICKERS.get(base_u)
+                    yh_sym = (
+                        base_u
+                        if (base_u in _YAHOO_ONLY_ETFS or base_u in _YAHOO_FALLBACK_TICKERS)
+                        else _INDEX_YAHOO_TICKERS.get(base_u)
+                    )
                     if yh_sym:
                         yr = fetch_yahoo_series(yh_sym, interval="15m", rng="5d")
                         if yr and float(yr[-1].get("c") or 0.0) > 0:
@@ -1490,6 +1546,21 @@ def load_hybrid_klines_and_oi(
                         ).fetchall()
                         for bts, oi_val in rows_oi:
                             oi_map[int(bts)] = float(oi_val)
+                        if bar_min in (15, 30):
+                            rows_oi5 = con.execute(
+                                f"""
+                                SELECT
+                                    CAST(FLOOR(ts / 300) * 300 AS BIGINT) AS ts5,
+                                    FIRST(oi_coin ORDER BY ts) AS oi_coin
+                                FROM "{mp_path}"
+                                WHERE ts >= ? AND ts <= ? AND oi_coin IS NOT NULL AND oi_coin > 0
+                                GROUP BY 1
+                                ORDER BY 1
+                                """,
+                                [start_sec - bar_sec, end_sec + bar_sec],
+                            ).fetchall()
+                            for ts5, oi_v5 in rows_oi5:
+                                oi_map.setdefault(int(ts5), float(oi_v5))
                         if rows_oi:
                             used_pq_oi = True
                             pq_oi_max_sec = max(oi_map.keys())
@@ -1657,6 +1728,16 @@ def load_hybrid_klines_and_oi(
         try:
             oi_rest = fetch_binance_oi(sym, tf_k, need_oi_bars, start_ms=rest_oi_start_ms, end_ms=end_ms)
             oi_map.update(oi_rest)
+            if bar_min in (15, 30) and (bars * bar_min) <= 4320:
+                try:
+                    sub_mult = max(1, bar_min // 5)
+                    oi_5m_rest = fetch_binance_oi(
+                        sym, "5m", min(1500, need_oi_bars * sub_mult), start_ms=rest_oi_start_ms, end_ms=end_ms
+                    )
+                    for ts5, oi_v5 in oi_5m_rest.items():
+                        oi_map.setdefault(int(ts5), float(oi_v5))
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -2009,12 +2090,18 @@ def build_liq_heatmap(
     mmr: float = 0.0,
     sym: str = "",
     max_leverage: Optional[float] = None,
+    clear_ratio: Optional[float] = None,
+    range_splat: Optional[bool] = None,
+    churn_ratio: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Construct full 2D liquidation heatmap matrix mat[bar, price_bin] purely from OHLCV + OI,
     bounded by instrument `maxLeverage` when `sym` or `max_leverage` is supplied.
     """
     spec = MODEL_SPECS[model_id]
+    eff_clear = max(0.05, min(1.0, float(spec.get("clear_ratio", 1.0) if clear_ratio is None else clear_ratio)))
+    eff_range_splat = bool(spec.get("range_splat", False) if range_splat is None else range_splat)
+    eff_churn = max(0.0, min(0.50, float(spec.get("churn_ratio", 0.0) if churn_ratio is None else churn_ratio)))
     tiers, eff_max_lev = resolve_leverage_tiers(model_id, sym=sym, max_leverage=max_leverage)
     max_off = max(t[1] for t in tiers)
     mult = coin_mult if mode == "coin" else 1.0
@@ -2043,6 +2130,21 @@ def build_liq_heatmap(
                 dois[i] = closing - opening
     oi_cov_pct = round(100 * np.isfinite(dois).mean(), 1)
     base_pct = spec["doi_pct_thresh"] * math.sqrt(bar_minutes / 5.0)
+    use_subbar_5m = bool(spec.get("subbar_5m_gate"))
+    q_pct = float(spec.get("q_thresh_pct", 0.72))
+    hi_vol_100x_cut = float(spec.get("hi_vol_100x_cut", 0.85))
+    qvol_blend_doi_w = float(spec.get("qvol_blend_doi_w", 0.0))
+    qvol_blend_sqrt_w = float(spec.get("qvol_blend_sqrt_w", 0.0))
+    sub_pos_hist: deque[float] = deque(maxlen=bar_baseline)
+    if use_subbar_5m and candles:
+        first_c_ts = int(candles[0]["ts"])
+        seed_t0 = first_c_ts - bar_baseline * 300
+        for t_s in range(seed_t0, first_c_ts, 300):
+            o_prev = float(oi_series.get(t_s, math.nan))
+            o_next = float(oi_series.get(t_s + 300, math.nan))
+            if math.isfinite(o_prev) and math.isfinite(o_next) and o_prev > 0.0 and (o_next - o_prev) > 0.0:
+                sub_pos_hist.append(o_next - o_prev)
+    subbar_bars_used = 0
 
     cur: dict[int, tuple[float, float]] = {}
     changes_by_bar: list[dict[int, float]] = []
@@ -2058,40 +2160,111 @@ def build_liq_heatmap(
         last_key = math.floor(math.log(max(hi_px, 1e-12)) / grid_step)
         for key in tuple(cur):
             if first_key <= key <= last_key:
-                long_usd, short_usd = cur.pop(key)
-                swept_long[i] += long_usd
-                swept_short[i] += short_usd
-                changes[key] = -long_usd - short_usd
+                if eff_clear >= 0.9999:
+                    long_usd, short_usd = cur.pop(key)
+                    swept_long[i] += long_usd
+                    swept_short[i] += short_usd
+                    changes[key] = -long_usd - short_usd
+                else:
+                    long_usd, short_usd = cur[key]
+                    cleared_l = long_usd * eff_clear
+                    cleared_s = short_usd * eff_clear
+                    rem_l = long_usd - cleared_l
+                    rem_s = short_usd - cleared_s
+                    swept_long[i] += cleared_l
+                    swept_short[i] += cleared_s
+                    changes[key] = -(cleared_l + cleared_s)
+                    if rem_l + rem_s <= 1e-6:
+                        cur.pop(key, None)
+                    else:
+                        cur[key] = (rem_l, rem_s)
+            elif eff_churn > 0.0:
+                long_usd, short_usd = cur[key]
+                dec_l = long_usd * eff_churn
+                dec_s = short_usd * eff_churn
+                rem_l = long_usd - dec_l
+                rem_s = short_usd - dec_s
+                changes[key] = changes.get(key, 0.0) - (dec_l + dec_s)
+                if rem_l + rem_s <= 1e-6:
+                    cur.pop(key, None)
+                else:
+                    cur[key] = (rem_l, rem_s)
 
         prev = slice(max(0, i - bar_baseline), i)
         past_oi = oi_levels[prev]
         past_oi = past_oi[np.isfinite(past_oi)]
         baseline_oi = float(np.median(past_oi)) if past_oi.size else oi_levels[i]
-        positive = dois[prev]
-        positive = positive[positive > 0]
-        q_thresh = float(np.quantile(positive, 0.72)) if bar_minutes > 5 and positive.size >= 15 else 0.0
-        if dois[i] > 0 and dois[i] >= max(float(baseline_oi) * base_pct, q_thresh):
+
+        birth_doi = 0.0
+        sub_pairs_found = 0
+        if use_subbar_5m and bar_minutes in (5, 15, 30):
+            c_ts0 = int(c["ts"])
+            n_sub = bar_minutes // 5
+            sub_steps: list[tuple[float, float]] = []
+            for k_sub in range(n_sub):
+                ta = c_ts0 + k_sub * 300
+                tb = ta + 300
+                oa = float(oi_series.get(ta, math.nan))
+                ob = float(oi_series.get(tb, math.nan))
+                if math.isfinite(oa) and math.isfinite(ob) and oa > 0.0:
+                    sub_steps.append((oa, ob))
+            sub_pairs_found = len(sub_steps)
+            if sub_pairs_found == n_sub or (n_sub > 1 and sub_pairs_found >= 2):
+                subbar_bars_used += 1
+                for oa, ob in sub_steps:
+                    d_sub = ob - oa
+                    qt_sub = float(np.quantile(sub_pos_hist, q_pct)) if len(sub_pos_hist) >= 15 else 0.0
+                    if d_sub > 0.0 and (d_sub / oa) >= float(spec["doi_pct_thresh"]) and d_sub >= qt_sub:
+                        birth_doi += d_sub
+                    if d_sub > 0.0:
+                        sub_pos_hist.append(d_sub)
+
+        if not (use_subbar_5m and bar_minutes in (5, 15, 30) and (sub_pairs_found == (bar_minutes // 5) or (bar_minutes > 5 and sub_pairs_found >= 2))):
+            positive = dois[prev]
+            positive = positive[positive > 0]
+            if use_subbar_5m:
+                # Bar-level fallback (1h/4h/synthetic): ease quantile with timeframe span so >5m bars never starve
+                eff_q = max(0.35, q_pct - 0.14 * math.log2(max(1.0, bar_minutes / 5.0)))
+                q_thresh = float(np.quantile(positive, eff_q)) if positive.size >= 15 else 0.0
+            else:
+                q_thresh = float(np.quantile(positive, 0.72)) if bar_minutes > 5 and positive.size >= 15 else 0.0
+            if dois[i] > 0 and dois[i] >= max(float(baseline_oi) * base_pct, q_thresh):
+                birth_doi = float(dois[i])
+
+        if birth_doi > 0.0:
             births_by_bar.add(i)
             mid = float(mids[i])
-            notional = spec["oi_scale"] * dois[i] * mid * (mult / 2.043) / w_sum
+            doi_usd = birth_doi * mid
             qv = float(c.get("qvol", 0.0))
+            if qvol_blend_sqrt_w > 0.0 and qv > 0.0:
+                qv5 = qv / max(1.0, float(bar_minutes) / 5.0)
+                raw_birth_usd = qvol_blend_doi_w * doi_usd + qvol_blend_sqrt_w * math.sqrt(doi_usd * qv5)
+            else:
+                raw_birth_usd = float(spec["oi_scale"]) * doi_usd
+            notional = raw_birth_usd * (mult / 2.043) / w_sum
             tb_share = float(c.get("taker_buy_qvol", 0.5 * qv)) / qv if qv > 0 else 0.5
             long_tilt = 0.70 + 0.60 * max(0.25, min(0.75, tb_share))
             past_vol = rel_vol_arr[prev]
             med_bar_vol = float(np.median(past_vol)) if past_vol.size else 0.002
+            anchors = (
+                ((lo_px, 0.25), (mid, 0.50), (hi_px, 0.25))
+                if (eff_range_splat and hi_px > lo_px > 0.0)
+                else ((mid, 1.0),)
+            )
             for lev, off, weight in tiers:
                 eff_off = max(0.002, off - mmr)
-                weight *= 0.85 if lev >= 100 and rel_vol_arr[i] > 2.2 * max(med_bar_vol, 1e-12) else 1.0
-                for side, offset, tilt in ((0, -eff_off, long_tilt), (1, eff_off, 2.0 - long_tilt)):
-                    price = mid * (1.0 + offset)
-                    key = int(round(math.log(max(price, 1e-12)) / grid_step))
-                    if first_key <= key <= last_key:
-                        continue
-                    old_long, old_short = cur.get(key, (0.0, 0.0))
-                    amount = weight * tilt * notional
-                    cur[key] = (old_long + amount, old_short) if side == 0 else (old_long, old_short + amount)
-                    changes[key] = changes.get(key, 0.0) + amount
-                    keys.add(key)
+                weight *= hi_vol_100x_cut if lev >= 100 and rel_vol_arr[i] > 2.2 * max(med_bar_vol, 1e-12) else 1.0
+                for anchor_px, anchor_w in anchors:
+                    for side, offset, tilt in ((0, -eff_off, long_tilt), (1, eff_off, 2.0 - long_tilt)):
+                        price = anchor_px * (1.0 + offset)
+                        key = int(round(math.log(max(price, 1e-12)) / grid_step))
+                        if first_key <= key <= last_key:
+                            continue
+                        old_long, old_short = cur.get(key, (0.0, 0.0))
+                        amount = weight * tilt * notional * anchor_w
+                        cur[key] = (old_long + amount, old_short) if side == 0 else (old_long, old_short + amount)
+                        changes[key] = changes.get(key, 0.0) + amount
+                        keys.add(key)
         changes_by_bar.append(changes)
 
     vol_metrics = compute_volatility_metrics(candles, bar_minutes)
@@ -2140,6 +2313,8 @@ def build_liq_heatmap(
         "rows": n_rows,
         "cols": n_bars,
         "births": len(births_by_bar),
+        "modelCalibrated": bool(use_subbar_5m),
+        "subbar5mBars": subbar_bars_used,
         "oiCoveragePct": oi_cov_pct,
         "volatility": vol_metrics,
         "overview": {
@@ -2160,6 +2335,7 @@ def build_liq_heatmap(
         "_tail": tail,
         "_dois": np.nan_to_num(dois, nan=0.0),
         "_oi_known": np.isfinite(dois),
+        "_oi_chg_pct": np.where(np.isfinite(dois) & np.isfinite(oi_levels) & (oi_levels > 0.0), 100.0 * dois / oi_levels, np.nan),
         "_swept_long": swept_long,
         "_swept_short": swept_short,
         "_births": births_by_bar,
@@ -2500,6 +2676,26 @@ def _lookup_orderflow_liq_overlay(
             logging.getLogger(__name__).warning("Warehouse read failed for %s/%s", sym_clean, tf_k, exc_info=True)
 
     missing_idx = [idx for idx in range(n) if out_l[idx] is None]
+    if missing_idx and cacheable and tf_duck and os.environ.get("CG_LIVE_LIQ_OVERLAY", "1") != "0":
+        try:
+            from liquidation_terminal.engine.cg_legend_live import fetch_live_legend_liq_map
+
+            cg_live_map = fetch_live_legend_liq_map(
+                sym_clean,
+                tf_k,
+                binance_sym=_binance_symbol(sym_clean),
+            )
+            if cg_live_map:
+                for idx in list(missing_idx):
+                    pair_live = cg_live_map.get(int(ts_list[idx]))
+                    if pair_live is not None:
+                        out_l[idx] = max(0.0, float(pair_live[0]))
+                        out_s[idx] = max(0.0, float(pair_live[1]))
+                        src_l[idx] = "legend"
+                missing_idx = [idx for idx in range(n) if out_l[idx] is None]
+        except Exception:
+            pass
+
     tf_synth = "m30" if tf_k == "30m" else tf_duck
     if missing_idx and tf_synth in ("m5", "m15", "m30", "h1", "h4", "d1") and n >= 40:
         try:
@@ -2553,10 +2749,17 @@ def _lookup_orderflow_liq_overlay(
                 )
                 al_arr = pred.get("algo_l")
                 as_arr = pred.get("algo_s")
+                eq_scale = 1.0
+                try:
+                    from liquidation_terminal.engine.z2_live_executor import _symbol_asset_class
+                    if _symbol_asset_class(sym_clean) == "EQUITY" and str(bundle.get("symbol", "")).startswith("UNIVERSAL"):
+                        eq_scale = 0.10
+                except Exception:
+                    eq_scale = 1.0
                 if al_arr is not None and as_arr is not None and len(al_arr) == n:
                     for idx in missing_idx:
-                        out_l[idx] = max(0.0, float(al_arr[idx]))
-                        out_s[idx] = max(0.0, float(as_arr[idx]))
+                        out_l[idx] = max(0.0, float(al_arr[idx]) * eq_scale)
+                        out_s[idx] = max(0.0, float(as_arr[idx]) * eq_scale)
                         src_l[idx] = "synth_of_runtime"
         except Exception:
             pass
@@ -3097,7 +3300,11 @@ def _fetch_cfd_venue_stub_market_data(sym_u: str) -> Dict[str, Any]:
         try:
             from liquidation_terminal.server.inhouse_fx_engine import fetch_yahoo_series
 
-            yh_sym = sym_u if sym_u in _YAHOO_ONLY_ETFS else _INDEX_YAHOO_TICKERS.get(sym_u)
+            yh_sym = (
+                sym_u
+                if (sym_u in _YAHOO_ONLY_ETFS or sym_u in _YAHOO_FALLBACK_TICKERS)
+                else _INDEX_YAHOO_TICKERS.get(sym_u)
+            )
             if yh_sym:
                 yr = fetch_yahoo_series(yh_sym, interval="15m", rng="5d")
                 if yr and float(yr[-1].get("c") or 0.0) > 0.0:
@@ -3175,7 +3382,7 @@ def _fetch_multi_venue_market_data(
     sources: Dict[str, Optional[str]] = {}
     unlisted_sources: Dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = {k: pool.submit(_http_get_json, u, ttl_s=1.0 if not need_trades else 1.5, timeout=3.5) for k, u in urls.items()}
+        futs = {k: pool.submit(_http_get_json, u, ttl_s=1.0 if not need_trades else 1.5, timeout=5.0) for k, u in urls.items()}
         for k, f in futs.items():
             try:
                 value = f.result()
@@ -4242,6 +4449,87 @@ def _load_causal_funding_series(
     return sorted(combined.items())
 
 
+def _load_causal_top_ls_series(
+    sym: str,
+    start_sec: int,
+    end_sec: int,
+) -> List[Tuple[int, float]]:
+    """Load sorted (ts_sec, top_trader_long_short_ratio) series for crypto perps; skip FX/TradFi."""
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+
+    sym_u = str(sym or "").upper().strip()
+    if not sym_u or is_fx_symbol(sym_u):
+        return []
+    base_u = sym_u[:-4] if sym_u.endswith("USDT") and len(sym_u) > 4 else sym_u
+    if base_u in _TRADFI_FUNDING_SKIP_BASES:
+        return []
+    bsym = _binance_symbol(base_u)
+
+    rest_map: Dict[int, float] = {}
+    if not (_http_get_json.__module__ == __name__ and _is_fapi_geo_blocked()):
+        try:
+            q = f"https://fapi.binance.com/futures/data/topLongShortPositionRatio?symbol={bsym}&period=30m&limit=200"
+            rows_ls = _http_get_json(q, timeout=4.0, ttl_s=120.0)
+            if isinstance(rows_ls, list):
+                for item in rows_ls:
+                    if not isinstance(item, dict):
+                        continue
+                    ts_raw = item.get("timestamp")
+                    ls_raw = item.get("longShortRatio")
+                    if ts_raw is None or ls_raw is None:
+                        continue
+                    tts = int(ts_raw) // 1000
+                    ls_f = float(ls_raw)
+                    if tts > 0 and math.isfinite(ls_f) and ls_f > 0.0:
+                        rest_map[tts] = ls_f
+        except urllib.error.HTTPError as herr:
+            if herr.code in (451, 403):
+                _mark_fapi_geo_blocked()
+        except Exception:
+            pass
+
+    duck_map: Dict[int, float] = {}
+    duck_path = PKG_ROOT.parent / "data" / "orderflow_liq.duckdb"
+    need_duck = duck_path.exists() and (not rest_map or int(start_sec) < min(rest_map))
+    if need_duck:
+        try:
+            import duckdb  # type: ignore
+
+            con = duckdb.connect(str(duck_path), read_only=True)
+            try:
+                upper_ts = (min(rest_map) - 1) if rest_map else int(end_sec)
+                lower_ts = int(start_sec) - 86400
+                if upper_ts >= lower_ts:
+                    for tf_q in ("m30", "h1"):
+                        drows = con.execute(
+                            "SELECT ts, top_ls FROM orderflow_liq_bars "
+                            "WHERE symbol = ? AND tf = ? AND ts BETWEEN ? AND ? AND top_ls IS NOT NULL AND top_ls > 0 "
+                            "ORDER BY ts ASC",
+                            [base_u, tf_q, lower_ts, upper_ts],
+                        ).fetchall()
+                        if drows:
+                            for ts_v, ls_v in drows:
+                                ls_f = float(ls_v)
+                                if math.isfinite(ls_f) and ls_f > 0.0:
+                                    duck_map[int(ts_v)] = ls_f
+                            break
+            finally:
+                con.close()
+        except Exception:
+            duck_map.clear()
+
+    if duck_map:
+        max_duck = max(duck_map)
+        if rest_map and min(rest_map) > max_duck + 86400:
+            duck_map.clear()
+        elif not rest_map and max_duck < int(end_sec) - 86400:
+            duck_map.clear()
+
+    combined = dict(duck_map)
+    combined.update(rest_map)
+    return sorted(combined.items())
+
+
 def build_light_bos_candles(
     sym: str,
     tf: str = "15m",
@@ -4273,6 +4561,7 @@ def build_light_bos_candles(
     )
     clv_arr, atr_arr, vwz_arr, zero_top, zero_bot = _enrich_orderflow_features(kl_synth)
     fr_series: List[Tuple[int, float]] = []
+    tls_series: List[Tuple[int, float]] = []
     if kl:
         try:
             fr_series = _load_causal_funding_series(
@@ -4282,7 +4571,16 @@ def build_light_bos_candles(
             )
         except Exception:
             fr_series = []
+        try:
+            tls_series = _load_causal_top_ls_series(
+                sym,
+                int(kl[0]["ts"]),
+                int(kl[-1]["ts"]) + bar_min * 60,
+            )
+        except Exception:
+            tls_series = []
     fr_times = [p[0] for p in fr_series]
+    tls_times = [p[0] for p in tls_series]
 
     rows: List[Dict[str, Any]] = []
     for i, c in enumerate(kl_synth):
@@ -4294,6 +4592,11 @@ def build_light_bos_candles(
             pos = bisect_right(fr_times, min(confirm_at, as_of)) - 1
             if pos >= 0:
                 fr_val = round(float(fr_series[pos][1]), 8)
+        tls_val: Optional[float] = None
+        if tls_times:
+            pos_ls = bisect_right(tls_times, min(confirm_at, as_of)) - 1
+            if pos_ls >= 0:
+                tls_val = round(float(tls_series[pos_ls][1]), 4)
         rows.append(
             {
                 "time": c["ts"],
@@ -4309,6 +4612,7 @@ def build_light_bos_candles(
                 "synthShortLiqUsd": round(s_val, 1),
                 "liqSource": of_src[i],
                 "fr": fr_val,
+                "topLs": tls_val,
                 # Order-flow confirmation features for the confluence-gated Trade
                 # Signals upgrade (validated OOS on the 4h footprint cache).
                 "clv": _round_opt(clv_arr[i]),
@@ -4488,6 +4792,7 @@ def build_spike_feed_payload(
         "narrativeTradeable": bool(narr_info["tradeable"]),
         "narrativeReason": narr_info["reason"],
         "allowSqz": bool(narr_info["allowSqz"]),
+        "markovBidir": bool(narr_info.get("markovBidir", False)),
         "maxLeverage": eff_lev,
         "dominoSummary": {
             "available": bool(lad_fast and lad_fast.get("available")),
@@ -4540,20 +4845,24 @@ def build_chart_payload(
         sys.path.insert(0, root_dir)
     from liquidation_terminal.engine.synth_liq_wt import predict_tf_direct_liquidations
 
+    kl_synth = kl
+    if is_fx and kl:
+        kl_synth = []
+        for c in kl:
+            bq = float(c.get("base_qvol") or c.get("qvol") or 0.0)
+            oq = max(float(c.get("qvol") or 1.0), 1e-9)
+            tb_frac = float(c.get("taker_buy_qvol") or (0.5 * oq)) / oq
+            kl_synth.append({**c, "qvol": bq, "taker_buy_qvol": bq * tb_frac})
     synth_wt = predict_tf_direct_liquidations(
-        kl, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl], tf_sec=bar_min * 60, oi_is_coin=True
+        kl_synth, [float(oi.get(c["ts"], 0.0) or 0.0) for c in kl_synth], tf_sec=bar_min * 60, oi_is_coin=True
     )
-    if is_fx:
-        of_l = [None] * len(kl)
-        of_s = [None] * len(kl)
-        of_src = ["fx_swept_pools"] * len(kl)
-    else:
-        of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl, oi_map=oi)
+    of_l, of_s, of_src = _lookup_orderflow_liq_overlay(sym, tf_k, kl_synth, oi_map=oi)
 
     y = res["_y"]
     mat = res["_mat"]
     tail = res["_tail"]
     dois = res["_dois"]
+    oi_chg_pcts = res.get("_oi_chg_pct")
     swept_long = res["_swept_long"]
     swept_short = res["_swept_short"]
     births_set = res["_births"]
@@ -4596,18 +4905,23 @@ def build_chart_payload(
         if v_base <= 0.0 and mid > 0.0 and qv > 0.0:
             v_base = qv / mid
         amp = ((c["h"] - c["l"]) / max(c["l"], 1e-12)) * 100.0
-        if is_fx:
+        if of_l[i] is not None and of_s[i] is not None:
+            l_val = float(of_l[i])
+            s_val = float(of_s[i])
+            l_src = of_src[i]
+        elif is_fx:
             l_val = float(swept_long[i])
             s_val = float(swept_short[i])
+            l_src = "fx_swept_pools"
         else:
-            l_val = float(of_l[i]) if of_l[i] is not None else float(synth_wt["synth_l"][i])
-            s_val = float(of_s[i]) if of_s[i] is not None else float(synth_wt["synth_s"][i])
-        l_src = of_src[i]
+            l_val = float(synth_wt["synth_l"][i])
+            s_val = float(synth_wt["synth_s"][i])
+            l_src = of_src[i]
         if l_src == "legend":
             real_bars += 1
         elif l_src == "synth_mv":
             mv_bars += 1
-        elif l_src == "synth_of":
+        elif l_src in ("synth_of", "synth_of_runtime"):
             of_bars += 1
         candle_rows.append(
             {
@@ -4622,6 +4936,11 @@ def build_chart_payload(
                 "takerBuyQvol": round(tbv, 1),
                 "ampPct": round(amp, 2),
                 "doiUsd": round(float(dois[i]) * mid, 1) if res.get("_oi_known") is None or res["_oi_known"][i] else None,
+                "oiChgPct": (
+                    round(float(oi_chg_pcts[i]), 4)
+                    if oi_chg_pcts is not None and i < len(oi_chg_pcts) and math.isfinite(float(oi_chg_pcts[i]))
+                    else None
+                ),
                 "sweptLongUsd": round(float(swept_long[i]), 1),
                 "sweptShortUsd": round(float(swept_short[i]), 1),
                 "synthLongLiqUsd": round(l_val, 1),
@@ -4639,7 +4958,7 @@ def build_chart_payload(
     attach_bar_context(candle_rows, bar_min * 60, as_of, stale=bool(src_meta.get("stale")))
     closed_idx = next((i for i in range(len(candle_rows) - 1, -1, -1) if candle_rows[i]["isClosed"]), None)
     closed_tail = None if closed_idx is None else (res.get("_historical_tail", tail) if closed_idx == len(candle_rows) - 1 else mat[closed_idx])
-    # Also highlight peak Max Short (highest USD above) and Max Long (highest USD below)
+    # Highlight nearest peak Max Short (above) and Max Long (below) matching CoinGlass Legend intraday hunting zones
     ov = res["overview"]
     above_kl = res["keyLevels"]["above"]
     below_kl = res["keyLevels"]["below"]

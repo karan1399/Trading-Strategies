@@ -1,3 +1,8 @@
+---
+description: Trading constitution, document authority, Tricouncil protocol, equity caps, and canonical master specification reference.
+trigger: model_decision
+---
+
 # TRADING CONSTITUTION & RISK GOVERNANCE
 
 ## 1. Document Authority & Tricouncil Protocol

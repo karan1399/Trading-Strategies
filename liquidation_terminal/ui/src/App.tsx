@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Activity, Bell, ChevronLeft, ChevronRight, Clock, Pause, Play, Radio, RotateCcw, SkipForward, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { AnimatePresence } from "framer-motion";
 import {
   ChartController,
   HoverHudPayload,
@@ -12,7 +13,8 @@ import { BottomAnalyticsDrawer } from "./components/BottomAnalyticsDrawer";
 import { CommandPaletteModal } from "./components/CommandPaletteModal";
 import { LeftToolRail } from "./components/LeftToolRail";
 import { RightOrderFlowDock } from "./components/RightOrderFlowDock";
-import { ChartToolbar, MarketOverview, WorkspaceHeader } from "./components/WorkspaceHeader";
+import { ChartToolbar, ChromeDisclosure, TopCardsDock, WorkspaceHeader } from "./components/WorkspaceHeader";
+import { getApiIssues } from "./services/terminalApi";
 import { monitorTradeSpikes } from "./services/tradeSpikeMonitor";
 import {
   disconnectAllWs,
@@ -31,8 +33,10 @@ import {
   loadSweepRadar,
   loadSweepTiming,
   loadWhaleBookmap,
+  loadEntityFlow,
   loadWhales,
   refreshLiveStats,
+  retryDegradedWave2,
 } from "./services/wsManager";
 import { useTerminalStore } from "./store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "./types/terminal";
@@ -46,14 +50,6 @@ import {
   formatCandleCountdown,
 } from "./utils/formatters";
 
-const QUICK_RANGES = [
-  ["24h", "1D"],
-  ["5d", "5D"],
-  ["7d", "1W"],
-  ["30d", "1M"],
-  ["all", "ALL"],
-] as const;
-
 const popupUtcTime = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC",
   month: "short",
@@ -65,6 +61,368 @@ function formatPopupUtc(sec: number): string {
   return `${popupUtcTime.format(sec * 1000)} UTC`;
 }
 
+interface ExternalSlot<T> {
+  get: () => T;
+  set: (next: T) => void;
+  sub: (cb: () => void) => () => void;
+}
+function createExternalSlot<T>(initial: T): ExternalSlot<T> {
+  let val = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => val,
+    set: (next: T) => {
+      if (Object.is(val, next)) return;
+      val = next;
+      for (const fn of listeners) fn();
+    },
+    sub: (cb: () => void) => {
+      listeners.add(cb);
+      return () => { listeners.delete(cb); };
+    },
+  };
+}
+
+const HoverReadoutSlot = React.memo(function HoverReadoutSlot({
+  slot,
+  fallback,
+}: {
+  slot: ExternalSlot<HoverHudPayload | null>;
+  fallback: string;
+}) {
+  const hoverHud = useSyncExternalStore(slot.sub, slot.get);
+  return (
+    <>
+      {hoverHud?.ohlcHtml ? (
+        <span className="truncate text-[#eef4ff]" dangerouslySetInnerHTML={{ __html: hoverHud.ohlcHtml }} />
+      ) : (
+        <span className="truncate text-[#9db0d1]">{fallback}</span>
+      )}
+      {hoverHud?.fpSummary && (
+        <div className="hidden md:inline-flex items-center gap-1 flex-wrap">
+          <span className="hud-chip text-amber-300 border-amber-400/30">
+            POC {fmtPx(hoverHud.fpSummary.poc)}
+          </span>
+          <span className="hud-chip text-sky-300 border-sky-400/30">
+            VA {fmtPx(hoverHud.fpSummary.val)}–{fmtPx(hoverHud.fpSummary.vah)}
+          </span>
+          <span className={`hud-chip ${hoverHud.fpSummary.delta >= 0 ? "text-[#00e5a8] border-[#00e5a8]/30" : "text-[#ff3b6b] border-[#ff3b6b]/30"}`}>
+            Δ {hoverHud.fpSummary.delta >= 0 ? "+" : ""}{hoverHud.fpSummary.delta.toFixed(1)} ({hoverHud.fpSummary.deltaPct >= 0 ? "+" : ""}{hoverHud.fpSummary.deltaPct.toFixed(1)}%)
+          </span>
+          <span className="hud-chip text-cyan-200 border-cyan-400/25">
+            CumΔ {hoverHud.fpSummary.cumDelta >= 0 ? "+" : ""}{hoverHud.fpSummary.cumDelta.toFixed(1)}
+          </span>
+          {hoverHud.fpSummary.imbCount > 0 && (
+            <span className="hud-chip text-violet-200 border-violet-400/35">
+              Imb {hoverHud.fpSummary.imbCount}
+            </span>
+          )}
+          {hoverHud.fpSummary.auctionTag && (
+            <span className="hud-chip text-amber-200 border-amber-400/35">
+              {hoverHud.fpSummary.auctionTag}
+            </span>
+          )}
+        </div>
+      )}
+    </>
+  );
+});
+
+const SubpaneLiqLabelSlot = React.memo(function SubpaneLiqLabelSlot({
+  slot,
+  subMode,
+}: {
+  slot: ExternalSlot<HoverHudPayload | null>;
+  subMode: string;
+}) {
+  const hoverHud = useSyncExternalStore(slot.sub, slot.get);
+  return (
+    <span>
+      {subMode === "oicvd" ? "Open interest · cumulative delta" : "Aggregated liquidations"}{" "}
+      {hoverHud?.subLiqText ? `· ${hoverHud.subLiqText}` : ""}
+    </span>
+  );
+});
+
+const FloatingHoverInspector = React.memo(function FloatingHoverInspector({
+  slot,
+  sym,
+  tf,
+  priceStep,
+  priceDecimals,
+  mainElRef,
+}: {
+  slot: ExternalSlot<HoverWallState>;
+  sym: string;
+  tf: string;
+  priceStep?: number;
+  priceDecimals?: number;
+  mainElRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const hoverWall = useSyncExternalStore(slot.sub, slot.get);
+  const pfx = isFxSym(sym) ? "" : "$";
+  if (hoverWall.bubble) {
+    const b = hoverWall.bubble;
+    const buyPct = Math.round(b.buyShare * 100);
+    const sellPct = Math.max(0, 100 - buyPct);
+    const isBuy = b.side === "buy";
+    const tagTone = b.tag === "ABSORBED"
+      ? "text-amber-300 border-amber-400/45 bg-amber-500/15"
+      : b.tag === "BATTLE"
+        ? "text-violet-300 border-violet-400/45 bg-violet-500/15"
+        : isBuy
+          ? "text-[#00e5a8] border-[#00e5a8]/40 bg-[#00e5a8]/15"
+          : "text-[#ff8aa6] border-[#ff4d6d]/40 bg-[#ff4d6d]/15";
+    return (
+      <div
+        id="bubbleHoverCard"
+        style={{
+          left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 280) - 270, hoverWall.x + 18)),
+          top: Math.max(12, Math.min((mainElRef.current?.clientHeight ?? 420) - 180, hoverWall.y - 16)),
+        }}
+        className="pointer-events-none absolute z-30 w-64 p-2.5 rounded-lg bg-[#0d111a]/95 border border-white/[0.14] shadow-2xl text-[10.5px] font-mono backdrop-blur-md space-y-1.5"
+      >
+        <div className="flex items-center justify-between gap-1.5 pb-1 border-b border-white/[0.08]">
+          <span className={`px-1.5 py-0.5 rounded border text-[9px] font-extrabold ${tagTone}`}>
+            {b.tag} · {isBuy ? "BUY" : "SELL"}
+          </span>
+          <span className="text-[#ffffff] font-extrabold">{fmtUsd(b.totalUsd)}</span>
+        </div>
+        <div className="space-y-0.5">
+          <div className="flex items-center justify-between text-[9.5px] tab-num">
+            <span className="text-[#00e5a8] font-bold">Buy {buyPct}% ({fmtUsd(b.buyUsd)})</span>
+            <span className="text-[#ff8aa6] font-bold">{sellPct}% ({fmtUsd(b.sellUsd)})</span>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-[#1a2232] overflow-hidden flex">
+            <div style={{ width: `${buyPct}%` }} className="h-full bg-[#00e5a8]" />
+            <div style={{ width: `${sellPct}%` }} className="h-full bg-[#ff4d6d]" />
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-y-0.5 text-[10px] tab-num">
+          <span className="text-[#8b94a8]">Price</span>
+          <span className="text-right text-[#f1f3f8] font-semibold">{pfx}{fmtPx(b.price, priceStep, priceDecimals)}</span>
+          <span className="text-[#8b94a8]">Net Delta</span>
+          <span className={`text-right font-bold ${b.netDeltaUsd >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+            {b.netDeltaUsd >= 0 ? "+" : "-"}{fmtUsd(Math.abs(b.netDeltaUsd))}
+          </span>
+          <span className="text-[#8b94a8]">Empirical Z</span>
+          <span className="text-right text-sky-300 font-bold">Z {b.zScore >= 0 ? "+" : ""}{b.zScore.toFixed(2)}σ</span>
+          {b.wallUsd > 0 && <>
+            <span className="text-[#8b94a8]">Resting Wall</span>
+            <span className="text-right text-amber-300 font-bold">{fmtUsd(b.wallUsd)}</span>
+          </>}
+          <span className="text-[#8b94a8]">Fills · Time</span>
+          <span className="text-right text-[#cbd5e1]">{b.fillCount}× · {formatPopupUtc(b.tsSec)}</span>
+          {b.venues.length > 0 && <>
+            <span className="text-[#8b94a8]">Venues</span>
+            <span className="text-right text-[#cbd5e1] truncate">{b.venues.join(", ")}</span>
+          </>}
+        </div>
+      </div>
+    );
+  }
+  if (!hoverWall.wall) return null;
+  const w = hoverWall.wall;
+  const atr = hoverWall.atr ?? null;
+  const isShortWall = w.side === "short";
+  return (
+    <div
+      style={{
+        left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 280) - 252, hoverWall.x + 16)),
+        top: Math.max(12, Math.min((mainElRef.current?.clientHeight ?? 420) - (atr ? 186 : 110), hoverWall.y - 12)),
+      }}
+      className="pointer-events-none absolute z-30 w-64 p-2.5 rounded-lg bg-[#12161f]/95 border border-white/[0.12] shadow-2xl text-[11px] font-mono backdrop-blur-md space-y-1.5"
+    >
+      <div className="flex items-center justify-between font-bold pb-1 border-b border-white/[0.08]">
+        <span className={isShortWall ? "tone-up" : "tone-down"}>
+          {w.side.toUpperCase()} LIQ · {w.tier}
+        </span>
+        <span className="text-[#e2e8f0]">{fmtUsd(w.peak_usd)}</span>
+      </div>
+      <div className="grid grid-cols-2 gap-y-0.5 text-[10.5px] tab-num">
+        <span className="text-[#8b94a8]">Level</span>
+        <span className="text-right text-[#f1f3f8] font-semibold">{pfx}{fmtPx(w.price, priceStep, priceDecimals)}</span>
+        <span className="text-[#8b94a8]">Distance</span>
+        <span className="text-right text-[#cbd5e1]">{w.status} · {w.dist_pct.toFixed(2)}%</span>
+        <span className="text-[#8b94a8]">Reaction</span>
+        <span className="text-right text-[#cbd5e1]">{w.reaction || "—"} ({w.bounce_pct.toFixed(1)}%)</span>
+      </div>
+      {atr != null && atr > 0 && (
+        <div className="pt-1 border-t border-white/[0.08] space-y-0.5 text-[10.5px] tab-num">
+          <div className="flex items-center justify-between">
+            <span className="text-[#8b94a8]">ATR(14) · {tf}</span>
+            <span className="text-sky-300 font-semibold">{pfx}{fmtPx(atr, priceStep, priceDecimals)}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#8b94a8]">SL ±0.5 ATR</span>
+            <span className="text-right">
+              <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
+                {fmtPx(w.price - 0.5 * atr, priceStep, priceDecimals)}
+              </span>
+              <span className="text-[#64789c] mx-1">/</span>
+              <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
+                {fmtPx(w.price + 0.5 * atr, priceStep, priceDecimals)}
+              </span>
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#8b94a8]">SL ±1.0 ATR</span>
+            <span className="text-right">
+              <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
+                {fmtPx(w.price - atr, priceStep, priceDecimals)}
+              </span>
+              <span className="text-[#64789c] mx-1">/</span>
+              <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
+                {fmtPx(w.price + atr, priceStep, priceDecimals)}
+              </span>
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#8b94a8]">SL ±1.25 ATR</span>
+            <span className="text-right">
+              <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
+                {fmtPx(w.price - 1.25 * atr, priceStep, priceDecimals)}
+              </span>
+              <span className="text-[#64789c] mx-1">/</span>
+              <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
+                {fmtPx(w.price + 1.25 * atr, priceStep, priceDecimals)}
+              </span>
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+const WorkspaceClockSlot = React.memo(function WorkspaceClockSlot({ slot }: { slot: ExternalSlot<number> }) {
+  const nowTickMs = useSyncExternalStore(slot.sub, slot.get);
+  const clock = new Date(nowTickMs).toISOString().slice(11, 19);
+  return <span className="workspace-clock"><Clock size={12} />{clock} UTC</span>;
+});
+
+const HudSweepPills = React.memo(function HudSweepPills({
+  tickSlot,
+  sym,
+  sweepTiming,
+  sweepRadar,
+  livePrice,
+  sweepTimerMode,
+  sweepAlertLeadMin,
+  showSweepTimers,
+  priceStep,
+  priceDecimals,
+  onSelectSymSweep,
+  onOpenSweep,
+}: {
+  tickSlot: ExternalSlot<number>;
+  sym: string;
+  sweepTiming: any;
+  sweepRadar: any;
+  livePrice: number | null;
+  sweepTimerMode: any;
+  sweepAlertLeadMin: number;
+  showSweepTimers: boolean;
+  priceStep?: number;
+  priceDecimals?: number;
+  onSelectSymSweep: (targetSym: string) => void;
+  onOpenSweep: () => void;
+}) {
+  const nowTickMs = useSyncExternalStore(tickSlot.sub, tickSlot.get);
+  const hudSweepInfo = useMemo(() => {
+    const st = sweepTiming;
+    if (!st?.ok) return null;
+    const candidates = [
+      ...(st.short_walls_above || []).slice(0, 2),
+      ...(st.long_walls_below || []).slice(0, 2),
+    ];
+    if (!candidates.length) return null;
+    let best = candidates[0];
+    let bestRem = computeLiveZoneCountdownSec(best, st.computed_at_ms, st.spot_price, livePrice, sweepTimerMode, nowTickMs);
+    for (let i = 1; i < candidates.length; i++) {
+      const r = computeLiveZoneCountdownSec(candidates[i], st.computed_at_ms, st.spot_price, livePrice, sweepTimerMode, nowTickMs);
+      if (r < bestRem) {
+        best = candidates[i];
+        bestRem = r;
+      }
+    }
+    return {
+      zone: best,
+      remSec: bestRem,
+      cdStr: fmtReverseTimer(bestRem),
+      p4: Math.round((best.sweep_prob["4h"] || 0) * 100),
+    };
+  }, [sweepTiming, livePrice, sweepTimerMode, nowTickMs]);
+
+  const hudCrossAssetAlert = useMemo(() => {
+    const items = sweepRadar?.items || [];
+    let best: { sym: string; side: "short" | "long"; remSec: number; cdStr: string; price: number } | null = null;
+    for (const item of items) {
+      if (item.sym === sym) continue;
+      const rem = computeLiveZoneCountdownSec(
+        item.hottest_zone,
+        item.computed_at_ms,
+        item.spot_price,
+        null,
+        sweepTimerMode,
+        nowTickMs,
+      );
+      if (rem <= sweepAlertLeadMin * 60 && (item.hottest_zone.sweep_prob["4h"] || 0) >= 0.25) {
+        if (!best || rem < best.remSec) {
+          best = {
+            sym: item.sym,
+            side: item.hottest_zone.side,
+            remSec: rem,
+            cdStr: fmtReverseTimer(rem),
+            price: item.hottest_zone.wall_price,
+          };
+        }
+      }
+    }
+    return best;
+  }, [sweepRadar, sym, sweepTimerMode, sweepAlertLeadMin, nowTickMs]);
+
+  return (
+    <>
+      {hudCrossAssetAlert && (
+        <button
+          id="hudCrossAssetAlertPill"
+          onClick={() => onSelectSymSweep(hudCrossAssetAlert.sym)}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/25 text-amber-200 text-[10.5px] font-extrabold animate-pulse cursor-pointer"
+          title={`Hands-Free Radar Alert: ${hudCrossAssetAlert.sym} ${hudCrossAssetAlert.side.toUpperCase()} sweep zone ${isFxSym(hudCrossAssetAlert.sym) ? "" : "$"}${fmtPx(hudCrossAssetAlert.price)} in ${hudCrossAssetAlert.cdStr} — Click to switch`}
+        >
+          <Bell className="w-3 h-3 text-amber-300" />
+          <span>
+            {hudCrossAssetAlert.sym} {hudCrossAssetAlert.side === "short" ? "↑" : "↓"} {hudCrossAssetAlert.cdStr}
+          </span>
+        </button>
+      )}
+      {hudSweepInfo && (
+        <button
+          id="hudSweepCountdownPill"
+          onClick={() => {
+            onOpenSweep();
+            if (!showSweepTimers) useTerminalStore.getState().toggleFlag("showSweepTimers");
+          }}
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-bold transition cursor-pointer ${
+            hudSweepInfo.remSec <= 1800
+              ? "bg-amber-400/20 text-amber-200 border-amber-400/55 shadow-[0_0_10px_rgba(245,158,11,0.18)]"
+              : hudSweepInfo.zone.side === "short"
+                ? "bg-[#00e5a8]/15 text-[#00e5a8] border-[#00e5a8]/40"
+                : "bg-[#ff3b6b]/15 text-[#ff8aa6] border-[#ff3b6b]/40"
+          }`}
+          title={`Next Predicted ${sym} Heatmap Sweep Zone (${isFxSym(sym) ? "" : "$"}${fmtPx(hudSweepInfo.zone.zone_low, priceStep, priceDecimals)}–${isFxSym(sym) ? "" : "$"}${fmtPx(hudSweepInfo.zone.zone_high, priceStep, priceDecimals)}) · Click to open Sweep Radar`}
+        >
+          <Clock className="w-3 h-3" />
+          <span>
+            {hudSweepInfo.zone.side === "short" ? "S↑" : "L↓"} {isFxSym(sym) ? "" : "$"}{fmtPx(hudSweepInfo.zone.wall_price, priceStep, priceDecimals)} · {hudSweepInfo.cdStr} ({hudSweepInfo.p4}%)
+          </span>
+        </button>
+      )}
+    </>
+  );
+});
+
 export const App: React.FC = () => {
   const s = useTerminalStore(useShallow((state) => ({
     sym: state.sym, tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, chartTheme: state.chartTheme, chartType: state.chartType, fpShowFooterStats: state.fpShowFooterStats,
@@ -75,6 +433,7 @@ export const App: React.FC = () => {
     sweepRadar: state.sweepRadar, sweepAlertLeadMin: state.sweepAlertLeadMin,
     replayBarIdx: state.replayBarIdx, leftEdgePrompt: state.leftEdgePrompt, hitToasts: state.hitToasts,
     showSweepTimers: state.showSweepTimers, showSignals: state.showSignals, showVwap: state.showVwap,
+    showTradeBubbles: state.showTradeBubbles,
     enabledSigTypes: state.enabledSigTypes, selectedSigIdx: state.selectedSigIdx,
     selectedTradeSpikeId: state.selectedTradeSpikeId, selectedTradeWatch: state.selectedTradeWatch,
     tradeSpikeSignals: state.tradeSpikeSignals, tradeSpikeAlerts: state.tradeSpikeAlerts,
@@ -92,16 +451,16 @@ export const App: React.FC = () => {
   const wtElRef = useRef<HTMLDivElement | null>(null);
   const chartCtrlRef = useRef<ChartController | null>(null);
 
-  const [hoverWall, setHoverWall] = useState<HoverWallState>({ wall: null, x: 0, y: 0 });
-  const [hoverHud, setHoverHud] = useState<HoverHudPayload | null>(null);
+  const hoverWallSlot = useMemo(() => createExternalSlot<HoverWallState>({ wall: null, x: 0, y: 0 }), []);
+  const hoverHudSlot = useMemo(() => createExternalSlot<HoverHudPayload | null>(null), []);
+  const nowTickSlot = useMemo(() => createExternalSlot<number>(Date.now()), []);
   const [replayPlaying, setReplayPlaying] = useState(false);
   const [mobileFlowOpen, setMobileFlowOpen] = useState(false);
-  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [candleCd, setCandleCd] = useState(() => formatCandleCountdown(s.tf));
   const [axisCdY, setAxisCdY] = useState<number | null>(null);
   const [axisW, setAxisW] = useState(84);
   const [dockWidthPx, setDockWidthPx] = useState<number>(() => {
-    try { const n = Number(localStorage.getItem("dockWidthPx")); return Number.isFinite(n) && n >= 280 && n <= 560 ? Math.max(n, 396) : 396; } catch { return 396; }
+    try { const n = Number(localStorage.getItem("dockWidthPx")); return Number.isFinite(n) && n >= 310 && n <= 560 ? n : 336; } catch { return 336; }
   });
   const [liqPaneH, setLiqPaneH] = useState<number>(() => {
     try { const n = Number(localStorage.getItem("liqPaneH")); return Number.isFinite(n) && n >= 48 && n <= 240 ? n : 78; } catch { return 78; }
@@ -158,10 +517,6 @@ export const App: React.FC = () => {
     setMobileFlowOpen(true);
   }, []);
   const closeOrderFlow = useCallback(() => setMobileFlowOpen(false), []);
-  const showTradeSignals = useCallback(() => {
-    useTerminalStore.getState().setSideTab("trade");
-    showOrderFlow();
-  }, [showOrderFlow]);
   const focusedTradeSpike = useRef<string | null>(null);
   const focusedTradeWatch = useRef<string | null>(null);
   const focusTradeSpike = useCallback((signal: TradeSpikeSignal, data: any) => {
@@ -373,8 +728,8 @@ export const App: React.FC = () => {
       mainElRef.current,
       subElRef.current,
       wtElRef.current,
-      setHoverWall,
-      setHoverHud,
+      hoverWallSlot.set,
+      hoverHudSlot.set,
     );
     chartCtrlRef.current = ctrl;
 
@@ -388,6 +743,8 @@ export const App: React.FC = () => {
       if (cur.sideTab === "ice" || cur.showIcebergs) loadIcebergs();
       if (cur.sideTab === "dom") {
         loadDomSnapshot();
+      }
+      if (cur.sideTab === "dom" || cur.showTradeBubbles) {
         loadDeepTrades();
       }
     }, 3000);
@@ -395,7 +752,13 @@ export const App: React.FC = () => {
       if (isHidden()) return;
       const cur = useTerminalStore.getState();
       if (cur.syncing) return;
-      if (cur.sideTab === "whales" || cur.showWhaleOrders) loadWhales();
+      if (cur.sideTab === "whales" || cur.showWhaleOrders) {
+        loadWhales();
+        if (cur.whalesView === "entity_flow" && !cur.entityFlowLoading) void loadEntityFlow(true);
+      }
+      if (cur.showTradeBubbles || cur.chartType === "bookmap" || cur.sideTab === "whales" || cur.showWhaleOrders) {
+        void loadWhaleBookmap(true);
+      }
       if (cur.sideTab === "stops") loadLadders();
     }, 15000);
     const quantTimer = window.setInterval(() => {
@@ -415,7 +778,10 @@ export const App: React.FC = () => {
     const chartBgTimer = window.setInterval(() => {
       if (isHidden()) return;
       const cur = useTerminalStore.getState();
-      if (!cur.syncing && cur.replayBarIdx < 0) loadChart(false, true);
+      if (!cur.syncing && cur.replayBarIdx < 0) {
+        loadChart(false, true);
+        void retryDegradedWave2(getApiIssues());
+      }
     }, 20000);
     let lastEnginePollMs = 0;
     const engineTimer = window.setInterval(() => {
@@ -461,7 +827,7 @@ export const App: React.FC = () => {
       syncAxisCdPos();
       evaluateSweepZoneAlerts(nowMs);
       if (cur.sweepTiming?.ok || cur.sweepRadar?.items?.length) {
-        setNowTickMs(nowMs);
+        nowTickSlot.set(nowMs);
       }
       if (cur.showSweepTimers && cur.sweepTiming?.ok && cur.replayBarIdx < 0 && nowMs - lastTimerRedrawMs >= 3000) {
         lastTimerRedrawMs = nowMs;
@@ -601,62 +967,7 @@ export const App: React.FC = () => {
     return parts.join(" · ");
   }, [s.data, s.sym, s.tf, s.model]);
 
-  const hudSweepInfo = useMemo(() => {
-    const st = s.sweepTiming;
-    if (!st?.ok) return null;
-    const candidates = [
-      ...(st.short_walls_above || []).slice(0, 2),
-      ...(st.long_walls_below || []).slice(0, 2),
-    ];
-    if (!candidates.length) return null;
-    let best = candidates[0];
-    let bestRem = computeLiveZoneCountdownSec(best, st.computed_at_ms, st.spot_price, s.livePrice, s.sweepTimerMode, nowTickMs);
-    for (let i = 1; i < candidates.length; i++) {
-      const r = computeLiveZoneCountdownSec(candidates[i], st.computed_at_ms, st.spot_price, s.livePrice, s.sweepTimerMode, nowTickMs);
-      if (r < bestRem) {
-        best = candidates[i];
-        bestRem = r;
-      }
-    }
-    return {
-      zone: best,
-      remSec: bestRem,
-      cdStr: fmtReverseTimer(bestRem),
-      p4: Math.round((best.sweep_prob["4h"] || 0) * 100),
-    };
-  }, [s.sweepTiming, s.livePrice, s.sweepTimerMode, nowTickMs]);
-
-  const hudCrossAssetAlert = useMemo(() => {
-    const items = s.sweepRadar?.items || [];
-    let best: { sym: string; side: "short" | "long"; remSec: number; cdStr: string; price: number } | null = null;
-    for (const item of items) {
-      if (item.sym === s.sym) continue;
-      const rem = computeLiveZoneCountdownSec(
-        item.hottest_zone,
-        item.computed_at_ms,
-        item.spot_price,
-        null,
-        s.sweepTimerMode,
-        nowTickMs,
-      );
-      if (rem <= s.sweepAlertLeadMin * 60 && (item.hottest_zone.sweep_prob["4h"] || 0) >= 0.25) {
-        if (!best || rem < best.remSec) {
-          best = {
-            sym: item.sym,
-            side: item.hottest_zone.side,
-            remSec: rem,
-            cdStr: fmtReverseTimer(rem),
-            price: item.hottest_zone.wall_price,
-          };
-        }
-      }
-    }
-    return best;
-  }, [s.sweepRadar, s.sym, s.sweepTimerMode, s.sweepAlertLeadMin, nowTickMs]);
-
-  const activeWallsCount = s.data?.behaviorStats?.total_walls ?? 0;
   const candlesLen = s.data?.candles?.length || 0;
-  const clock = new Date(nowTickMs).toISOString().slice(11, 19);
   const replayActive = s.replayBarIdx >= 0;
   const bosPlan = displayedBosPlan(s);
   const legacyFxPlan = isFxSym(s.sym) && bosPlan?.liqSource !== "fx_stop_pool_estimate";
@@ -664,50 +975,20 @@ export const App: React.FC = () => {
 
   return (
     <div className={`terminal-shell ${s.zenMode ? "is-focused" : ""}`} data-theme={s.chartTheme}>
-      {!s.zenMode && <><WorkspaceHeader /><MarketOverview /></>}
+      {!s.zenMode && <><WorkspaceHeader /><TopCardsDock /></>}
+      <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} />
       <div
         className={`workspace-grid ${mobileFlowOpen ? "mobile-flow-open" : ""}`}
         style={!s.zenMode ? ({ "--dock-w": `${dockWidthPx}px` } as React.CSSProperties) : undefined}
       >
         <main className="chart-panel" aria-label="Market chart workspace">
           <ApiHealthBanner />
-          <ChartToolbar chartCtrl={chartCtrlRef} onShowFlow={showOrderFlow} onShowTradeSignals={showTradeSignals} />
           <div className="chart-body">
             {!s.zenMode && <LeftToolRail chartCtrl={chartCtrlRef} />}
             <div className="chart-stack">
           <div className="chart-hud">
             <div className="chart-readout">
-              {hoverHud?.ohlcHtml ? (
-                <span className="truncate text-[#eef4ff]" dangerouslySetInnerHTML={{ __html: hoverHud.ohlcHtml }} />
-              ) : (
-                <span className="truncate text-[#9db0d1]">{s.customHudText || defaultHudSummary}</span>
-              )}
-              {hoverHud?.fpSummary && (
-                <div className="hidden md:inline-flex items-center gap-1 flex-wrap">
-                  <span className="hud-chip text-amber-300 border-amber-400/30">
-                    POC {fmtPx(hoverHud.fpSummary.poc)}
-                  </span>
-                  <span className="hud-chip text-sky-300 border-sky-400/30">
-                    VA {fmtPx(hoverHud.fpSummary.val)}–{fmtPx(hoverHud.fpSummary.vah)}
-                  </span>
-                  <span className={`hud-chip ${hoverHud.fpSummary.delta >= 0 ? "text-[#00e5a8] border-[#00e5a8]/30" : "text-[#ff3b6b] border-[#ff3b6b]/30"}`}>
-                    Δ {hoverHud.fpSummary.delta >= 0 ? "+" : ""}{hoverHud.fpSummary.delta.toFixed(1)} ({hoverHud.fpSummary.deltaPct >= 0 ? "+" : ""}{hoverHud.fpSummary.deltaPct.toFixed(1)}%)
-                  </span>
-                  <span className="hud-chip text-cyan-200 border-cyan-400/25">
-                    CumΔ {hoverHud.fpSummary.cumDelta >= 0 ? "+" : ""}{hoverHud.fpSummary.cumDelta.toFixed(1)}
-                  </span>
-                  {hoverHud.fpSummary.imbCount > 0 && (
-                    <span className="hud-chip text-violet-200 border-violet-400/35">
-                      Imb {hoverHud.fpSummary.imbCount}
-                    </span>
-                  )}
-                  {hoverHud.fpSummary.auctionTag && (
-                    <span className="hud-chip text-amber-200 border-amber-400/35">
-                      {hoverHud.fpSummary.auctionTag}
-                    </span>
-                  )}
-                </div>
-              )}
+              <HoverReadoutSlot slot={hoverHudSlot} fallback={s.customHudText || defaultHudSummary} />
               {s.highlightedLevels.length > 0 && (
                 <button
                   onClick={() => { s.clearLevelHighlights(); chartCtrlRef.current?.redraw(); }}
@@ -720,60 +1001,28 @@ export const App: React.FC = () => {
             </div>
 
             <div className="hud-actions">
-              {hudCrossAssetAlert && (
-                <button
-                  id="hudCrossAssetAlertPill"
-                  onClick={() => {
-                    s.setSym(hudCrossAssetAlert.sym);
-                    s.setSideTab("sweep");
-                    showOrderFlow();
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/25 text-amber-200 text-[10.5px] font-extrabold animate-pulse cursor-pointer"
-                  title={`Hands-Free Radar Alert: ${hudCrossAssetAlert.sym} ${hudCrossAssetAlert.side.toUpperCase()} sweep zone ${isFxSym(hudCrossAssetAlert.sym) ? "" : "$"}${fmtPx(hudCrossAssetAlert.price)} in ${hudCrossAssetAlert.cdStr} — Click to switch`}
-                >
-                  <Bell className="w-3 h-3 text-amber-300" />
-                  <span>
-                    {hudCrossAssetAlert.sym} {hudCrossAssetAlert.side === "short" ? "↑" : "↓"} {hudCrossAssetAlert.cdStr}
-                  </span>
-                </button>
-              )}
-
-              {hudSweepInfo && (
-                <button
-                  id="hudSweepCountdownPill"
-                  onClick={() => {
-                    s.setSideTab("sweep");
-                    showOrderFlow();
-                    if (!s.showSweepTimers) s.toggleFlag("showSweepTimers");
-                  }}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-bold transition cursor-pointer ${
-                    hudSweepInfo.remSec <= 1800
-                      ? "bg-amber-400/20 text-amber-200 border-amber-400/55 shadow-[0_0_10px_rgba(245,158,11,0.18)]"
-                      : hudSweepInfo.zone.side === "short"
-                        ? "bg-[#00e5a8]/15 text-[#00e5a8] border-[#00e5a8]/40"
-                        : "bg-[#ff3b6b]/15 text-[#ff8aa6] border-[#ff3b6b]/40"
-                  }`}
-                  title={`Next Predicted ${s.sym} Heatmap Sweep Zone (${isFxSym(s.sym) ? "" : "$"}${fmtPx(hudSweepInfo.zone.zone_low, s.data?.priceStep, s.data?.priceDecimals)}–${isFxSym(s.sym) ? "" : "$"}${fmtPx(hudSweepInfo.zone.zone_high, s.data?.priceStep, s.data?.priceDecimals)}) · Click to open Sweep Radar`}
-                >
-                  <Clock className="w-3 h-3" />
-                  <span>
-                    {hudSweepInfo.zone.side === "short" ? "S↑" : "L↓"} {isFxSym(s.sym) ? "" : "$"}{fmtPx(hudSweepInfo.zone.wall_price, s.data?.priceStep, s.data?.priceDecimals)} · {hudSweepInfo.cdStr} ({hudSweepInfo.p4}%)
-                  </span>
-                </button>
-              )}
-
-              <button
-                className="hud-button"
-                disabled={candlesLen < 2}
-                aria-pressed={replayActive}
-                onClick={() => {
-                  setReplayPlaying(false);
-                  useTerminalStore.setState({ replayBarIdx: replayActive ? -1 : Math.max(0, candlesLen - 25) });
+              <HudSweepPills
+                tickSlot={nowTickSlot}
+                sym={s.sym}
+                sweepTiming={s.sweepTiming}
+                sweepRadar={s.sweepRadar}
+                livePrice={s.livePrice}
+                sweepTimerMode={s.sweepTimerMode}
+                sweepAlertLeadMin={s.sweepAlertLeadMin}
+                showSweepTimers={s.showSweepTimers}
+                priceStep={s.data?.priceStep}
+                priceDecimals={s.data?.priceDecimals}
+                onSelectSymSweep={(targetSym) => {
+                  s.setSym(targetSym);
+                  s.setSideTab("sweep");
+                  showOrderFlow();
                 }}
-                title={replayActive ? "Exit replay" : "Enter replay"}
-              >
-                {replayActive ? <><X size={12} /> Exit replay</> : <><Play size={12} /> Replay</>}
-              </button>
+                onOpenSweep={() => {
+                  s.setSideTab("sweep");
+                  showOrderFlow();
+                }}
+              />
+
               {replayActive && <>
                 <span className="replay-count">{s.replayBarIdx + 1}/{candlesLen}</span>
                 <button className="hud-button" aria-label={replayPlaying ? "Pause replay" : "Play replay"}
@@ -789,14 +1038,6 @@ export const App: React.FC = () => {
                     useTerminalStore.setState({ replayBarIdx: Math.min(candlesLen - 1, s.replayBarIdx + 1) });
                   }}><SkipForward size={12} /></button>
               </>}
-              <button
-                onClick={() => chartCtrlRef.current?.resetAllScales(true)}
-                className="hud-button"
-                title="Reset chart scales"
-                aria-label="Reset chart scales"
-              >
-                <RotateCcw className="w-3 h-3" />
-              </button>
             </div>
           </div>
 
@@ -870,9 +1111,9 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => s.setFilterState({ bookmapShowTrades: !s.bookmapShowTrades })}
+                  onClick={() => s.toggleFlag("showTradeBubbles")}
                   className={`px-1.5 py-0.5 rounded border transition ${
-                    s.bookmapShowTrades
+                    s.showTradeBubbles
                       ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
                       : "bg-white/5 text-[#64789c] border-white/10"
                   }`}
@@ -1000,83 +1241,15 @@ export const App: React.FC = () => {
               </button>
             )}
 
-            {/* Floating Wall Hover Inspector Card (Obsidian / CoinGlass Legend styling) */}
-            {hoverWall.wall && (() => {
-              const w = hoverWall.wall;
-              const atr = hoverWall.atr ?? null;
-              const pfx = isFxSym(s.sym) ? "" : "$";
-              const stp = s.data?.priceStep;
-              const dec = s.data?.priceDecimals;
-              const isShortWall = w.side === "short";
-              return (
-                <div
-                  style={{
-                    left: Math.max(8, Math.min((mainElRef.current?.clientWidth ?? 280) - 252, hoverWall.x + 16)),
-                    top: Math.max(12, Math.min((mainElRef.current?.clientHeight ?? 420) - (atr ? 186 : 110), hoverWall.y - 12)),
-                  }}
-                  className="pointer-events-none absolute z-30 w-64 p-2.5 rounded-lg bg-[#12161f]/95 border border-white/[0.12] shadow-2xl text-[11px] font-mono backdrop-blur-md space-y-1.5"
-                >
-                  <div className="flex items-center justify-between font-bold pb-1 border-b border-white/[0.08]">
-                    <span className={isShortWall ? "tone-up" : "tone-down"}>
-                      {w.side.toUpperCase()} LIQ · {w.tier}
-                    </span>
-                    <span className="text-[#e2e8f0]">{fmtUsd(w.peak_usd)}</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-y-0.5 text-[10.5px] tab-num">
-                    <span className="text-[#8b94a8]">Level</span>
-                    <span className="text-right text-[#f1f3f8] font-semibold">{pfx}{fmtPx(w.price, stp, dec)}</span>
-                    <span className="text-[#8b94a8]">Distance</span>
-                    <span className="text-right text-[#cbd5e1]">{w.status} · {w.dist_pct.toFixed(2)}%</span>
-                    <span className="text-[#8b94a8]">Reaction</span>
-                    <span className="text-right text-[#cbd5e1]">{w.reaction || "—"} ({w.bounce_pct.toFixed(1)}%)</span>
-                  </div>
-                  {atr != null && atr > 0 && (
-                    <div className="pt-1 border-t border-white/[0.08] space-y-0.5 text-[10.5px] tab-num">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[#8b94a8]">ATR(14) · {s.tf}</span>
-                        <span className="text-sky-300 font-semibold">{pfx}{fmtPx(atr, stp, dec)}</span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-[#8b94a8]">SL ±0.5 ATR</span>
-                        <span className="text-right">
-                          <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
-                            {fmtPx(w.price - 0.5 * atr, stp, dec)}
-                          </span>
-                          <span className="text-[#64789c] mx-1">/</span>
-                          <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
-                            {fmtPx(w.price + 0.5 * atr, stp, dec)}
-                          </span>
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-[#8b94a8]">SL ±1.0 ATR</span>
-                        <span className="text-right">
-                          <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
-                            {fmtPx(w.price - atr, stp, dec)}
-                          </span>
-                          <span className="text-[#64789c] mx-1">/</span>
-                          <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
-                            {fmtPx(w.price + atr, stp, dec)}
-                          </span>
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-[#8b94a8]">SL ±1.25 ATR</span>
-                        <span className="text-right">
-                          <span className={!isShortWall ? "text-[#00e5a8] font-bold" : "text-[#9db0d1]"}>
-                            {fmtPx(w.price - 1.25 * atr, stp, dec)}
-                          </span>
-                          <span className="text-[#64789c] mx-1">/</span>
-                          <span className={isShortWall ? "text-[#ff8aa6] font-bold" : "text-[#9db0d1]"}>
-                            {fmtPx(w.price + 1.25 * atr, stp, dec)}
-                          </span>
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+            {/* Floating Trade Bubble + Wall Hover Inspector Card (Isolated from App re-renders) */}
+            <FloatingHoverInspector
+              slot={hoverWallSlot}
+              sym={s.sym}
+              tf={s.tf}
+              priceStep={s.data?.priceStep}
+              priceDecimals={s.data?.priceDecimals}
+              mainElRef={mainElRef}
+            />
 
             {/* Non-Blocking Bottom-Left Level Hit & Live Trade Signal Notifications */}
             <div
@@ -1176,7 +1349,7 @@ export const App: React.FC = () => {
             } chart-subpane liq-subpane`}
           >
             <div className="px-2.5 py-0.5 text-[9.5px] font-mono text-[#8b94a8] flex items-center justify-between">
-              <span>{s.subMode === "oicvd" ? "Open interest · cumulative delta" : "Aggregated liquidations"} {hoverHud?.subLiqText ? `· ${hoverHud.subLiqText}` : ""}</span>
+              <SubpaneLiqLabelSlot slot={hoverHudSlot} subMode={s.subMode} />
             </div>
             <div ref={subElRef} className="flex-1 min-h-0" />
           </div>
@@ -1229,56 +1402,38 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* EXPANDABLE ANALYTICS STUDIO DRAWER */}
-      {!s.zenMode && s.drawerOpen && <BottomAnalyticsDrawer chartCtrl={chartCtrlRef} />}
-
-      {/* BOTTOM FOOTER DOCK */}
+      <AnimatePresence initial={false}>
+        {!s.zenMode && s.drawerOpen && <BottomAnalyticsDrawer key="analytics" chartCtrl={chartCtrlRef} />}
+      </AnimatePresence>
       <footer className="workspace-footer">
-        <div className="workspace-footer-controls">
-          <div className="lg-seg" role="group" aria-label="Quick history ranges">
-            {QUICK_RANGES.map(([val, lbl]) => (
-              <button
-                key={val}
-                onClick={() => s.setWin(val)}
-                aria-pressed={s.win === val}
-                className={`pill-btn ${s.win === val ? "active" : ""}`}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-
-          {!s.zenMode && <nav className="analytics-nav" aria-label="Analytics panels">
-          {([
-            ["signals", `Signals (${(s.sigData?.signals || []).filter((sig: any) => s.enabledSigTypes.includes(sig.t)).length})`],
-            ["walls", `Walls (${activeWallsCount})`],
-            ["conf", `Conf & GEX`],
-            ["icebergs", `Icebergs (${s.iceEvents.filter((e) => e.totalUsd >= s.iceThreshUsd).length})`],
-            ["quant", s.quanRegime ? `Quant · ${s.quanRegime}` : "Quant"],
-            ["live", (() => {
-              const leObj = s.liveEngine;
-              const readyCnt = (leObj?.active_setups || []).filter((x: any) => (x.status === "READY_SETUP" || x.status === "SHADOW_OBSERVE") && x.ml_pass).length;
-              const openDryCnt = Number(leObj?.pnl_summary?.dry_open || 0) + Number(leObj?.pnl_summary?.dry_pending || 0);
-              const openLiveCnt = (leObj?.open_positions || []).length;
-              return `ML Engine (${readyCnt + openDryCnt + openLiveCnt})`;
-            })()],
-          ] as const).map(([tab, lbl]) => {
-            const active = s.drawerOpen && s.studioTab === tab;
-            return (
-              <button
-                key={tab}
-                onClick={() => s.setDrawer(!active, tab)}
-                aria-expanded={active}
-                className="analytics-tab"
-              >
-                {lbl}
-              </button>
-            );
-          })}</nav>}
-        </div>
-
+        <nav className="analytics-nav" aria-label="Analytics panels">
+          {!s.zenMode && <>
+            {([ ["signals", "Signals"], ["walls", "Walls"], ["conf", "Conf & GEX"], ["quant", "Quant"] ] as const).map(([tab, label]) => {
+              const active = s.drawerOpen && s.studioTab === tab;
+              return <button key={tab} onClick={() => s.setDrawer(!active, tab)} aria-expanded={active} className="analytics-tab">{label}</button>;
+            })}
+            <ChromeDisclosure className="analytics-more" label={<span>More</span>}>{() => (
+              <div className="analytics-extra">
+                {([ ["icebergs", "Icebergs"], ["live", "ML Engine"], ["strats", "Strategy Lab"] ] as const).map(([tab, label]) => (
+                  <button key={tab} className="analytics-tab" aria-expanded={s.drawerOpen && s.studioTab === tab} onClick={(event) => {
+                    s.setDrawer(!(s.drawerOpen && s.studioTab === tab), tab);
+                    const disclosure = event.currentTarget.closest("details");
+                    if (disclosure) { disclosure.open = false; disclosure.querySelector("summary")?.focus(); }
+                  }}>{label}</button>
+                ))}
+              </div>
+            )}</ChromeDisclosure>
+          </>}
+          <button className="analytics-tab replay-toggle" disabled={candlesLen < 2} aria-pressed={replayActive}
+            title={replayActive ? "Exit replay" : "Enter replay"} onClick={() => {
+              setReplayPlaying(false);
+              useTerminalStore.setState({ replayBarIdx: replayActive ? -1 : Math.max(0, candlesLen - 25) });
+            }}>
+            {replayActive ? <><X size={12} /> Exit replay</> : <><Play size={12} /> Replay</>}
+          </button>
+        </nav>
         {s.latestLiquidation && <span className="workspace-print" title={s.latestLiquidation}>{s.latestLiquidation}</span>}
-        <span className="workspace-clock"><Clock size={12} />{clock} UTC</span>
+        <WorkspaceClockSlot slot={nowTickSlot} />
       </footer>
 
       {/* CMD+K SPOTLIGHT MODAL */}

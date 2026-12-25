@@ -1499,7 +1499,7 @@ class LiqFpLiveEngine:
         mt5 = self._ensure_mt5()
         ai = mt5.account_info()
         if ai is None or int(ai.login) != ACCOUNT_LOGIN:
-            raise RuntimeError(f"Configured Blueberry MT5 #{ACCOUNT_LOGIN} account unavailable")
+            raise RuntimeError(f"Configured MT5 #{ACCOUNT_LOGIN} account unavailable")
         eq = float(ai.equity)
         tot = 0.0
         pos_out: list[dict[str, Any]] = []

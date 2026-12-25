@@ -135,8 +135,11 @@ test("resolveDbTradeOutcomeStatus hydrates SUDO_TP_HIT rows as SUDO_TP and prese
   const preserveGapR = Number((-2.11 ?? (true ? 3.5 : -1)));
   assert.equal(preserveGapR, -2.11);
 
-  // FULL_TP_HIT / positive realized_r -> TP (even without the reason string)
-  assert.equal(resolveDbTradeOutcomeStatus(true, "FULL_TP_HIT", 3.5, true, "RUNNING"), "TP");
+  // Stepped trail exits (SUDO_TP_HIT +0.35R / +1.50R) stay SUDO_TP rather than collapsing to FULL TP
+  assert.equal(resolveDbTradeOutcomeStatus(true, "SUDO_TP_HIT", 0.35, true, "RUNNING"), "SUDO_TP");
+  assert.equal(resolveDbTradeOutcomeStatus(true, "SUDO_TP_HIT", 1.5, true, "RUNNING"), "SUDO_TP");
+  // FULL_TP_HIT / positive realized_r (without SUDO_TP_HIT reason) -> TP
+  assert.equal(resolveDbTradeOutcomeStatus(true, "FULL_TP_HIT", 5.0, true, "RUNNING"), "TP");
   assert.equal(resolveDbTradeOutcomeStatus(true, "", 2.1, false, "RUNNING"), "TP");
   // Plain SL_HIT without sudo -> SL
   assert.equal(resolveDbTradeOutcomeStatus(true, "SL_HIT", -1.0, false, "RUNNING"), "SL");

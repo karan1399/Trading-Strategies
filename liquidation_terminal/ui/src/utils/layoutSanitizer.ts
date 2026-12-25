@@ -5,13 +5,14 @@ export const LAYOUT_ENUMS: Record<string, ReadonlySet<string | number>> = {
   mode: new Set(["coin", "pair"]),
   lens: new Set(["both", "walls", "heat", "bands"]),
   sensitivity: new Set(["low", "med", "high"]),
-  heatPalette: new Set(["deepcharts", "neon", "classic"]),
+  heatPalette: new Set(["legend", "deepcharts", "neon", "classic"]),
   chartTheme: new Set(["obsidian", "legend", "emerald"]),
   chartLabels: new Set(["compact", "detailed"]),
   chartType: new Set(["candles", "footprint", "fp_liq", "bookmap"]),
   fpClusterMode: new Set(["bid_ask", "delta_profile", "vol_delta", "heat_ladder", "vol_profile"]),
   fpTickMult: new Set([0, 0.5, 1, 2, 5, 10]),
   subMode: new Set(["all", "liqs", "wt", "oicvd", "off"]),
+  bubbleScaleMode: new Set(["sqrt", "linear", "log"]),
 };
 
 export function sanitizeLayoutSnapshot<T extends Record<string, any> = Record<string, any>>(raw: unknown): Partial<T> {

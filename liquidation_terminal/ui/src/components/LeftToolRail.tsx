@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { ChartController } from "../charts/LegendChartEngine";
 import { loadFootprintBars } from "../services/wsManager";
+import { useShallow } from "zustand/react/shallow";
 import { useTerminalStore } from "../store/terminalStore";
 
 interface Props {
@@ -22,16 +23,32 @@ interface Props {
 
 export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
   const { chartCtrl } = props;
-  const s = useTerminalStore();
+  const s = useTerminalStore(useShallow((state) => ({
+    chartType: state.chartType,
+    showKeyLevels: state.showKeyLevels,
+    showProfile: state.showProfile,
+    showSignals: state.showSignals,
+    showIcebergs: state.showIcebergs,
+    showWhaleOrders: state.showWhaleOrders,
+    subMode: state.subMode,
+    drawerOpen: state.drawerOpen,
+    studioTab: state.studioTab,
+    setChartType: state.setChartType,
+    toggleFlag: state.toggleFlag,
+    setSubMode: state.setSubMode,
+    setDrawer: state.setDrawer,
+    clearLevelHighlights: state.clearLevelHighlights,
+  })));
 
   return (
-    <aside
+    <nav
       id="leftToolRail"
       className="chart-tool-rail"
       aria-label="Chart tools"
     >
       <button
         id="railCandlesBtn"
+        aria-pressed={s.chartType === "candles"}
         className={`rail-btn ${s.chartType === "candles" ? "active" : ""}`}
         title="Candles + Liq / Heatmap View"
         onClick={() => s.setChartType("candles")}
@@ -40,7 +57,8 @@ export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
       </button>
       <button
         id="railFpBtn"
-        className={`rail-btn ${s.chartType !== "candles" ? "active" : ""}`}
+        aria-pressed={s.chartType === "footprint" || s.chartType === "fp_liq"}
+        className={`rail-btn ${s.chartType === "footprint" || s.chartType === "fp_liq" ? "active" : ""}`}
         title="Footprint Order-Flow Mode (F)"
         onClick={() => {
           const nxt = s.chartType === "footprint" ? "fp_liq" : "footprint";
@@ -54,6 +72,7 @@ export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
 
       <button
         id="railLevelsBtn"
+        aria-pressed={s.showKeyLevels}
         className={`rail-btn ${s.showKeyLevels ? "active" : ""}`}
         title="Toggle Max Short / Max Long Key Levels (K)"
         onClick={() => s.toggleFlag("showKeyLevels")}
@@ -62,6 +81,7 @@ export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
       </button>
       <button
         id="railProfileBtn"
+        aria-pressed={s.showProfile}
         className={`rail-btn ${s.showProfile ? "active" : ""}`}
         title="Toggle Right-Axis Liquidation Profile (P)"
         onClick={() => s.toggleFlag("showProfile")}
@@ -70,6 +90,7 @@ export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
       </button>
       <button
         id="railSignalsBtn"
+        aria-pressed={s.showSignals}
         className={`rail-btn ${s.showSignals ? "active" : ""}`}
         title="Toggle Footprint & FIN Signals (S)"
         onClick={() => s.toggleFlag("showSignals")}
@@ -140,6 +161,6 @@ export const LeftToolRail = React.memo(function LeftToolRail(props: Props) {
           <Maximize className="w-4 h-4" />
         </button>
       </div>
-    </aside>
+    </nav>
   );
 });

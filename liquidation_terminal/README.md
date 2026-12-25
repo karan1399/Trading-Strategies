@@ -2,6 +2,13 @@
 
 Self-contained real-time Binance-direct liquidation heatmap, order-flow footprint, iceberg/DOM tape, and P3 closed-candle execution terminal serving at `http://127.0.0.1:3057/`. Zero dependency on external CoinGlass web cookies for core Model 1/2/3 grids, orderflow-synthesized liquidations, or live strategy execution.
 
+## Account HUD and initiation research
+
+- The HUD shows only fresh, matched MT5 account data. **Daily loss room** is the engine's daily cap less measured loss, not permission to add risk; **Peak DD room** uses the separately configured engine breaker. Spread/SL is for observed open legs, not a proposed entry quote.
+- Set `Z2_FUNDEDNEXT_PHASE_START_BALANCE_USD` in the terminal API process to the operator-verified Phase 2 opening balance. Until set, distance to the configured +$200 scenario is unavailable. The calculation uses realized balance and is not a firm pass confirmation.
+- A+ and Legend pills come from the current server signal snapshot and match symbol, setup, side and confirmation bar. The displayed Crypto Physics score is not the archived HF score. No score is imputed for other classes or for missing signal metadata.
+- Run `python -m liquidation_terminal.scripts.z2_initiation_research --output liquidation_terminal/reports/z2_initiation_2026-12-18.json` for the offline benchmark and matched 10,000-path scenarios. The report labels the Z2+BOS control as a proxy, lists unobserved data, and does not authorize promotion or change execution settings.
+
 ## Architecture & Directory Layout
 
 ```text

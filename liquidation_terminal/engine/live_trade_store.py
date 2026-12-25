@@ -282,7 +282,15 @@ class LiveTradeStore:
                 """,
                 (tog_ts, now_s),
             )
+            if enabled:
+                # Re-anchor intraday drawdown when explicitly armed so an older peak does not re-trip immediately.
+                self._conn.execute("DELETE FROM kv_state WHERE key = 'dd_anchor'")
             self._conn.commit()
+        if enabled:
+            self.set_kv(
+                "breaker_state",
+                {"armed": True, "dd_pct": 0.0, "peak_eq": 0.0, "toggled_ts": int(tog_ts), "tripped": None},
+            )
         self.append_log(
             level="WARN" if enabled else "INFO",
             mode=mode_lbl,
@@ -292,6 +300,40 @@ class LiveTradeStore:
             ts=now_i,
         )
         return {"ok": True, "execution_enabled": bool(enabled), "mode": mode_lbl, "updated_at": now_s, "execution_toggled_ts": int(tog_ts)}
+
+    def enable_execution_on_boot(self, now_ts: int | None = None) -> None:
+        now_i = int(time.time() if now_ts is None else now_ts)
+        now_s = _utc_iso(now_i)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO engine_settings(key, value, updated_at)
+                VALUES('execution_enabled', '1', ?)
+                ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at
+                """,
+                (now_s,),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO engine_settings(key, value, updated_at)
+                VALUES('execution_toggled_ts', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (str(now_i), now_s),
+            )
+            self._conn.execute("DELETE FROM kv_state WHERE key = 'dd_anchor'")
+            self._conn.commit()
+        self.set_kv(
+            "breaker_state",
+            {"armed": True, "dd_pct": 0.0, "peak_eq": 0.0, "toggled_ts": now_i, "tripped": None, "auto_disarm": False},
+        )
+        self.append_log(
+            level="INFO",
+            mode="LIVE",
+            event_type="BOOT",
+            message="Terminal launched with MT5 execution ON (default LIVE mode); SQLite trade ledger & PnL restored.",
+            ts=now_i,
+        )
 
     def reset_execution_on_boot(self) -> None:
         now_s = _utc_iso()
@@ -327,37 +369,77 @@ class LiveTradeStore:
         dd_limit_pct: float = 2.0,
         ttl_sec: int = 12 * 3600,
         max_consec_losses: int = 4,
+        auto_disarm: bool = True,
+        daily_loss_cap_usd: float | None = None,
+        day_start_eq_override: float | None = None,
     ) -> tuple[bool, str | None]:
-        """Enforce Q-10 persistent breakers: 12h session TTL, -2% intraday DD, 4-loss streak (disarm-only)."""
+        """Track intraday DD / EOD daily loss / streak telemetry; halt entries safely on breach."""
         now_i = int(time.time() if now_ts is None else now_ts)
         utc_day = datetime.fromtimestamp(now_i, tz=timezone.utc).strftime("%Y-%m-%d")
         raw_eq = float(equity_usd) if equity_usd is not None else 0.0
         eq = raw_eq if math.isfinite(raw_eq) and raw_eq > 0.0 else 0.0
         anc = self.get_kv("dd_anchor", {}) or {}
+        daily_anc = self.get_kv("daily_eq_anchor", {}) or {}
         dd_pct = 0.0
-        peak_eq = float(anc.get("peak_eq", 0.0) or 0.0) if anc.get("day") == utc_day else 0.0
+        daily_drop_usd = 0.0
+        same_day = anc.get("day") == utc_day
+        daily_same_day = daily_anc.get("day") == utc_day
+        peak_eq = float(anc.get("peak_eq", 0.0) or 0.0) if same_day else 0.0
+        day_start_eq = float(anc.get("day_start_eq", 0.0) or 0.0) if same_day else 0.0
+        if daily_same_day:
+            day_start_eq = max(day_start_eq, float(daily_anc.get("day_start_eq", 0.0) or 0.0))
 
         if eq > 0.0:
-            if anc.get("day") != utc_day or peak_eq <= 0.0:
+            if (not same_day) or peak_eq <= 0.0:
                 peak_eq = eq
+                if day_start_eq <= 0.0:
+                    day_start_eq = eq
             else:
                 peak_eq = max(peak_eq, eq)
-            self.set_kv("dd_anchor", {"day": utc_day, "peak_eq": round(peak_eq, 2), "last_eq": round(eq, 2)})
+                if day_start_eq <= 0.0:
+                    day_start_eq = eq
+            if day_start_eq_override is not None:
+                ov = float(day_start_eq_override)
+                if math.isfinite(ov) and ov > 0.0:
+                    day_start_eq = max(day_start_eq, round(ov, 2))
+            # Keep daily_eq_anchor/day_start_eq strictly for daily_drop_usd & DAILY_LOSS_HALT;
+            # never pull a pre-rearm day_start_eq back into peak_eq after dd_anchor was cleared.
+            self.set_kv("dd_anchor", {
+                "day": utc_day,
+                "day_start_eq": round(day_start_eq, 2),
+                "peak_eq": round(peak_eq, 2),
+                "last_eq": round(eq, 2),
+            })
+            self.set_kv("daily_eq_anchor", {
+                "day": utc_day,
+                "day_start_eq": round(day_start_eq, 2),
+            })
             dd_pct = max(0.0, (peak_eq - eq) / max(peak_eq, 1e-9) * 100.0)
+            daily_drop_usd = max(0.0, day_start_eq - eq)
 
         if not self.get_execution_enabled():
-            self.set_kv("breaker_state", {"armed": False, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "tripped": None})
+            self.set_kv("breaker_state", {
+                "armed": False,
+                "dd_pct": round(dd_pct, 2),
+                "day_start_eq": round(day_start_eq, 2),
+                "daily_drop_usd": round(daily_drop_usd, 2),
+                "peak_eq": round(peak_eq, 2),
+                "tripped": None,
+            })
             return False, None
 
         toggled_ts = self.get_execution_toggled_ts()
         reason: str | None = None
         actor = "breaker"
-        if toggled_ts > 0 and (now_i - toggled_ts) >= int(ttl_sec):
-            reason = f"SESSION_TTL_EXPIRED({(now_i - toggled_ts)/3600:.1f}h>={ttl_sec/3600:.0f}h)"
-            actor = "ttl_breaker"
+        if eq > 0.0 and daily_loss_cap_usd is not None and float(daily_loss_cap_usd) > 0.0 and daily_drop_usd >= float(daily_loss_cap_usd):
+            reason = f"DAILY_LOSS_HALT(-${daily_drop_usd:.2f}>=-${float(daily_loss_cap_usd):.0f})"
+            actor = "daily_loss_breaker"
         elif eq > 0.0 and dd_pct >= float(dd_limit_pct):
             reason = f"INTRADAY_DD_BREAKER(-{dd_pct:.2f}%>=-{dd_limit_pct:.1f}%)"
             actor = "dd_breaker"
+        elif toggled_ts > 0 and (now_i - toggled_ts) >= int(ttl_sec):
+            reason = f"SESSION_TTL_EXPIRED({(now_i - toggled_ts)/3600:.1f}h>={ttl_sec/3600:.0f}h)"
+            actor = "ttl_breaker"
         else:
             with self._lock:
                 recent = self._conn.execute(
@@ -372,32 +454,68 @@ class LiveTradeStore:
                 reason = f"LOSS_STREAK_BREAKER({max_consec_losses}_CONSEC_LIVE_LOSSES)"
                 actor = "loss_streak_breaker"
 
-        if reason:
+        if reason and auto_disarm:
             self.set_execution_enabled(False, actor=actor, now_ts=now_i)
             self.append_log(
                 level="WARN",
                 mode="DRY",
                 event_type="BREAKER",
                 message=f"Auto-disarmed execution ({actor}): {reason}. Manual re-arm required.",
-                payload={"actor": actor, "reason": reason, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "equity": round(eq, 2)},
+                payload={"actor": actor, "reason": reason, "dd_pct": round(dd_pct, 2), "daily_drop_usd": round(daily_drop_usd, 2), "peak_eq": round(peak_eq, 2), "equity": round(eq, 2)},
                 ts=now_i,
             )
-            self.set_kv("breaker_state", {"armed": False, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "tripped": reason, "tripped_ts": now_i})
+            self.set_kv("breaker_state", {
+                "armed": False,
+                "dd_pct": round(dd_pct, 2),
+                "day_start_eq": round(day_start_eq, 2),
+                "daily_drop_usd": round(daily_drop_usd, 2),
+                "peak_eq": round(peak_eq, 2),
+                "daily_halted": bool(str(reason).startswith("DAILY_LOSS_HALT")),
+                "tripped": reason,
+                "tripped_ts": now_i,
+            })
             return False, reason
 
-        self.set_kv("breaker_state", {"armed": True, "dd_pct": round(dd_pct, 2), "peak_eq": round(peak_eq, 2), "toggled_ts": toggled_ts, "tripped": None})
+        self.set_kv(
+            "breaker_state",
+            {
+                "armed": True,
+                "dd_pct": round(dd_pct, 2),
+                "day_start_eq": round(day_start_eq, 2),
+                "daily_drop_usd": round(daily_drop_usd, 2),
+                "peak_eq": round(peak_eq, 2),
+                "toggled_ts": toggled_ts,
+                "daily_halted": bool(reason and str(reason).startswith("DAILY_LOSS_HALT")),
+                "tripped": None,
+                "advisory": reason,
+                "auto_disarm": bool(auto_disarm),
+            },
+        )
         return True, None
+
+    def live_account_epoch_ts(self) -> int:
+        """Start of the connected MT5 account's own history (0 = unknown, no scoping).
+
+        The ledger outlives accounts: LIVE rows opened before this timestamp were traded on a
+        previous login and must not count toward this account's statistics or cooldowns.
+        """
+        epoch = self.get_kv("live_account_epoch", {}) or {}
+        try:
+            return max(0, int(epoch.get("ts") or 0)) if isinstance(epoch, dict) else 0
+        except (TypeError, ValueError):
+            return 0
 
     def has_symbol_loss_cooldown(self, sym: str, now_ts: int, streak: int = 3, cooldown_sec: int = 24 * 3600) -> bool:
         """Return True when `sym` suffered `streak` consecutive LIVE losses within `cooldown_sec` (Q-8)."""
+        epoch_ts = self.live_account_epoch_ts()
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT realized_pnl_usd, closed_ts FROM trades
-                WHERE mode='LIVE' AND status='CLOSED' AND sym=?
+                WHERE mode='LIVE' AND status='CLOSED' AND sym=? AND opened_ts >= ?
                 ORDER BY closed_ts DESC, id DESC LIMIT ?
                 """,
-                (sym, int(streak)),
+                (sym, epoch_ts, int(streak)),
             ).fetchall()
         if len(rows) < int(streak):
             return False
@@ -405,6 +523,37 @@ class LiveTradeStore:
             return False
         last_close = int(rows[0]["closed_ts"] or 0)
         return last_close > 0 and (int(now_ts) - last_close) < int(cooldown_sec)
+
+    def last_symbol_sl_ts(self, sym: str, cooldown_sec: int = 12 * 3600, now_ts: int | None = None) -> int | None:
+        """Return the latest active (DRY_CLOSED or current-epoch LIVE) SL close timestamp for `sym` within `cooldown_sec`."""
+        clean = str(sym or "").upper().strip()
+        if clean.endswith("USDT") and len(clean) > 4:
+            clean = clean[:-4]
+        if not clean:
+            return None
+        now_i = int(time.time() if now_ts is None else now_ts)
+        since_ts = max(0, now_i - max(0, int(cooldown_sec)))
+        epoch_ts = self.live_account_epoch_ts()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT MAX(closed_ts) AS last_sl_ts FROM trades
+                WHERE sym IN (?, ?)
+                  AND closed_ts IS NOT NULL
+                  AND closed_ts >= ?
+                  AND exit_reason != 'CLUSTER_CAPPED'
+                  AND realized_r IS NOT NULL AND realized_r < 0.0
+                  AND (
+                    (mode='DRY' AND status='DRY_CLOSED')
+                    OR (mode='LIVE' AND status='CLOSED' AND opened_ts >= ?)
+                  )
+                """,
+                (clean, f"{clean}USDT", since_ts, epoch_ts),
+            ).fetchone()
+        if not row or row["last_sl_ts"] is None:
+            return None
+        ts_val = int(row["last_sl_ts"])
+        return ts_val if ts_val > 0 else None
 
     def get_kv(self, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -636,31 +785,74 @@ class LiveTradeStore:
             self._conn.commit()
         return out
 
-    def get_dry_pnl_summary(self) -> dict[str, Any]:
+    @staticmethod
+    def _norm_active_syms(
+        active_syms: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None,
+    ) -> frozenset[str] | None:
+        if active_syms is None:
+            return None
+        out: set[str] = set()
+        for s in active_syms:
+            su = str(s or "").upper().strip()
+            if su.endswith("USDT") and len(su) > 4:
+                su = su[:-4]
+            if su:
+                out.add(su)
+        return frozenset(out)
+
+    def get_dry_pnl_summary(
+        self,
+        *,
+        active_syms: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
         """Light dry-PnL summary (no logs/trades payloads) for high-frequency UI polling."""
         row = None
+        dry_row = None
         snap = None
         mt5_book = None
+        epoch_ts = self.live_account_epoch_ts()
+        active_set = self._norm_active_syms(active_syms)
         with self._lock:
+            if active_set is None:
+                dry_where = ""
+                dry_params: tuple[Any, ...] = ()
+            elif not active_set:
+                dry_where = " AND 1=0"
+                dry_params = ()
+            else:
+                syms_s = sorted(active_set)
+                ph = ",".join("?" for _ in syms_s)
+                dry_where = f" AND (CASE WHEN UPPER(sym) LIKE '%USDT' AND LENGTH(sym) > 4 THEN SUBSTR(UPPER(sym), 1, LENGTH(sym)-4) ELSE UPPER(sym) END) IN ({ph})"
+                dry_params = tuple(syms_s)
+            dry_row = self._conn.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(CASE WHEN status='DRY_CLOSED' THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS dry_closed,
+                    COALESCE(SUM(CASE WHEN status='DRY_OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS dry_flt,
+                    COALESCE(SUM(CASE WHEN status='DRY_CLOSED' THEN est_cost_usd ELSE 0.0 END), 0.0) AS dry_costs,
+                    SUM(CASE WHEN status='DRY_OPEN' THEN 1 ELSE 0 END) AS dry_open,
+                    SUM(CASE WHEN status='DRY_PENDING' THEN 1 ELSE 0 END) AS dry_pending,
+                    SUM(CASE WHEN status='DRY_CLOSED' THEN 1 ELSE 0 END) AS dry_closed_n
+                FROM trades
+                WHERE mode='DRY' AND status IN ('DRY_OPEN', 'DRY_PENDING', 'DRY_CLOSED'){dry_where}
+                """,
+                dry_params,
+            ).fetchone()
             row = self._conn.execute(
                 """
                 SELECT
-                    COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS dry_closed,
-                    COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS dry_flt,
-                    COALESCE(SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN est_cost_usd ELSE 0.0 END), 0.0) AS dry_costs,
-                    COALESCE(SUM(CASE WHEN mode='LIVE' AND status='CLOSED' THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS live_closed,
-                    COALESCE(SUM(CASE WHEN mode='LIVE' AND status='OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS live_flt,
-                    SUM(CASE WHEN mode='DRY' AND status='DRY_OPEN' THEN 1 ELSE 0 END) AS dry_open,
-                    SUM(CASE WHEN mode='DRY' AND status='DRY_PENDING' THEN 1 ELSE 0 END) AS dry_pending,
-                    SUM(CASE WHEN mode='DRY' AND status='DRY_CLOSED' THEN 1 ELSE 0 END) AS dry_closed_n
+                    COALESCE(SUM(CASE WHEN mode='LIVE' AND status='CLOSED' AND opened_ts >= ? THEN realized_pnl_usd ELSE 0.0 END), 0.0) AS live_closed,
+                    SUM(CASE WHEN mode='LIVE' AND opened_ts < ? THEN 1 ELSE 0 END) AS live_prior_n,
+                    COALESCE(SUM(CASE WHEN mode='LIVE' AND status='OPEN' THEN unrealized_pnl_usd ELSE 0.0 END), 0.0) AS live_flt
                 FROM trades
-                """
+                """,
+                (epoch_ts, epoch_ts),
             ).fetchone()
             snap = self.get_kv("latest_snapshot", {}) or {}
             mt5_book = self.get_kv("mt5_live_book", {}) or {}
-        closed = round(float(row["dry_closed"] or 0.0), 2)
-        flt = round(float(row["dry_flt"] or 0.0), 2)
-        costs = round(float(row["dry_costs"] or 0.0), 2)
+        closed = round(float(dry_row["dry_closed"] or 0.0), 2)
+        flt = round(float(dry_row["dry_flt"] or 0.0), 2)
+        costs = round(float(dry_row["dry_costs"] or 0.0), 2)
         mt5_st = (snap.get("mt5_status") if isinstance(snap, dict) else None) or {}
         mt5_conn = bool(mt5_book.get("connected") if mt5_book else (mt5_st.get("connected") and mt5_st.get("account_match")))
         mt5_flt = round(float(mt5_book.get("floating_pnl_usd") if mt5_book and "floating_pnl_usd" in mt5_book else (mt5_st.get("floating_profit") or 0.0)), 2)
@@ -672,12 +864,13 @@ class LiveTradeStore:
             "dry_total_pnl_usd": round(closed + flt, 2),
             "dry_est_costs_usd": costs,
             "dry_net_after_cost_usd": round(closed + flt - costs, 2),
-            "dry_open": int(row["dry_open"] or 0),
-            "dry_pending": int(row["dry_pending"] or 0),
-            "dry_closed": int(row["dry_closed_n"] or 0),
+            "dry_open": int(dry_row["dry_open"] or 0),
+            "dry_pending": int(dry_row["dry_pending"] or 0),
+            "dry_closed": int(dry_row["dry_closed_n"] or 0),
             "live_closed_pnl_usd": round(float(row["live_closed"] or 0.0), 2),
             "live_floating_pnl_usd": round(float(row["live_flt"] or 0.0), 2),
             "live_total_pnl_usd": round(float(row["live_closed"] or 0.0) + float(row["live_flt"] or 0.0), 2),
+            "live_prior_account_trades": int(row["live_prior_n"] or 0),
             "mt5_connected": mt5_conn,
             "mt5_open_count": mt5_cnt,
             "mt5_floating_pnl_usd": mt5_flt,
@@ -716,6 +909,10 @@ class LiveTradeStore:
         opened_bar_cts: int = 0,
         confirm_bar_at: int = 0,
         position_id: int | None = None,
+        spike_at: int | None = None,
+        z_score: float | None = None,
+        liq_usd: float | None = None,
+        fr_bps: float | None = None,
     ) -> int:
         mode_u = mode.upper()
         ord_u = str(order_type).upper()
@@ -733,6 +930,10 @@ class LiveTradeStore:
         else:
             pos_id_val = int(position_id) if position_id else (int(ticket) if ticket else None)
         cb_val = int(confirm_bar_at) if confirm_bar_at else None
+        sp_val = int(spike_at) if spike_at else None
+        z_val = float(z_score) if z_score is not None and math.isfinite(float(z_score)) else None
+        liq_val = float(liq_usd) if liq_usd is not None and math.isfinite(float(liq_usd)) else None
+        fr_val = float(fr_bps) if fr_bps is not None and math.isfinite(float(fr_bps)) else None
         with self._lock:
             existing = self._conn.execute("SELECT id FROM trades WHERE trade_key = ?", (trade_key,)).fetchone()
             if existing:
@@ -744,9 +945,10 @@ class LiveTradeStore:
                     entry_price, sl_price, tp_price, orig_sl_price, risk_usd, expected_r,
                     status, ticket, position_id, opened_ts, best_px, trail_sl,
                     trail_rule, trail_phase, fp_signals_json, notes, closed_atr, last_tf_cts,
-                    filled_ts, mark_price, est_cost_usd, confirm_bar_at
+                    filled_ts, mark_price, est_cost_usd, confirm_bar_at,
+                    spike_at, z_score, liq_usd, fr_bps
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INIT', ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trade_key, mode_u, sym, mt5_symbol, tf, setup_type, side.lower(),
@@ -756,6 +958,7 @@ class LiveTradeStore:
                     status, int(ticket) if ticket else None, pos_id_val,
                     int(opened_ts), float(entry_price), float(sl_price), trail_rule, fp_json, notes,
                     atr_v, int(opened_bar_cts or 0), fill_ts_init, mark_init, est_cost_init, cb_val,
+                    sp_val, z_val, liq_val, fr_val,
                 ),
             )
             self._bump_ledger_revision_locked(opened_ts)
@@ -871,6 +1074,7 @@ class LiveTradeStore:
         mt5_verified: bool = True,
         now_ts: int | None = None,
         tf_quotes: dict[tuple[str, str], dict[str, Any]] | None = None,
+        mt5_status: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Reconcile open LIVE MT5 positions/deals (partial-close safe) and TF-calibrated DRY PnL."""
         now_i = int(time.time() if now_ts is None else now_ts)
@@ -881,9 +1085,23 @@ class LiveTradeStore:
         ord_by_tk = {int(o["ticket"]): o for o in (mt5_orders or []) if o.get("ticket")}
 
         deals_out: dict[int, list[Any]] = {}
+        deals_in: dict[int, list[Any]] = {}
+        opening_position_by_order: dict[int, int] = {}
         for d in (mt5_deals or []):
-            entry_flag = d.get("entry") if isinstance(d, dict) else getattr(d, "entry", -1)
-            if int(entry_flag) != 1:  # MT5 DEAL_ENTRY_OUT
+            entry_flag = d.get("entry") if isinstance(d, dict) else getattr(d, "entry", None)
+            if entry_flag is None:
+                continue
+            entry_flag = int(entry_flag)
+            if entry_flag == 0:  # DEAL_ENTRY_IN links an order to a potentially different position ticket.
+                order = int((d.get("order") if isinstance(d, dict) else getattr(d, "order", 0)) or 0)
+                position = int((d.get("position_id") if isinstance(d, dict) else getattr(d, "position_id", 0)) or 0)
+                if order > 0 and position > 0:
+                    opening_position_by_order[order] = position
+                for key_attr in ("position_id", "order"):
+                    val = d.get(key_attr) if isinstance(d, dict) else getattr(d, key_attr, 0)
+                    if val and int(val) > 0:
+                        deals_in.setdefault(int(val), []).append(d)
+            if entry_flag not in (1, 2, 3):  # OUT, INOUT, OUT_BY
                 continue
             for key_attr in ("position_id", "order"):
                 val = d.get(key_attr) if isinstance(d, dict) else getattr(d, key_attr, 0)
@@ -913,25 +1131,38 @@ class LiveTradeStore:
                 prev_mae_r = float(row["mae_r"] or 0.0) if "mae_r" in row.keys() else 0.0
 
                 if mode == "LIVE":
+                    if not mt5_verified:
+                        continue
                     tk = int(row["ticket"] or 0)
-                    pos_id = int(row["position_id"] or tk)
-                    p_matched = pos_by_tk.get(pos_id) or pos_by_tk.get(tk) or pos_by_ident.get(tk)
+                    pos_id = int(row["position_id"] or opening_position_by_order.get(tk) or tk)
+                    p_matched = pos_by_tk.get(pos_id) or pos_by_ident.get(pos_id)
                     still_open = p_matched is not None
-                    resolved_pid = int(p_matched.get("ticket") or 0) if p_matched else pos_id
-                    matched_deals = deals_out.get(resolved_pid) or deals_out.get(pos_id) or deals_out.get(tk) or []
+                    resolved_pid = int(p_matched.get("identifier") or p_matched.get("ticket") or 0) if p_matched else pos_id
+                    matched_deals = deals_out.get(resolved_pid) or deals_out.get(pos_id) or []
                     if matched_deals:
                         seen_d: set[int] = set()
                         uniq_deals = []
                         for md in matched_deals:
-                            if id(md) not in seen_d:
-                                seen_d.add(id(md))
+                            deal_ticket = int((md.get("ticket") if isinstance(md, dict) else getattr(md, "ticket", 0)) or 0)
+                            deal_key = deal_ticket or id(md)
+                            if deal_key not in seen_d:
+                                seen_d.add(deal_key)
                                 uniq_deals.append(md)
-                        net_pnl = sum(
-                            float((m.get("profit") if isinstance(m, dict) else getattr(m, "profit", 0.0)) or 0.0)
-                            + float((m.get("commission") if isinstance(m, dict) else getattr(m, "commission", 0.0)) or 0.0)
-                            + float((m.get("swap") if isinstance(m, dict) else getattr(m, "swap", 0.0)) or 0.0)
-                            for m in uniq_deals
-                        )
+                        in_deals = deals_in.get(resolved_pid) or deals_in.get(pos_id) or []
+                        uniq_in = []
+                        for md in in_deals:
+                            deal_ticket = int((md.get("ticket") if isinstance(md, dict) else getattr(md, "ticket", 0)) or 0)
+                            deal_key = deal_ticket or id(md)
+                            if deal_key not in seen_d:
+                                seen_d.add(deal_key)
+                                uniq_in.append(md)
+                        def _deal_field(obj: Any, fld: str) -> float:
+                            return float((obj.get(fld) if isinstance(obj, dict) else getattr(obj, fld, 0.0)) or 0.0)
+                        profit_sum = sum(_deal_field(m, "profit") for m in uniq_deals)
+                        comm_sum = sum(_deal_field(m, "commission") for m in uniq_deals) + sum(_deal_field(m, "commission") for m in uniq_in)
+                        swap_sum = sum(_deal_field(m, "swap") for m in uniq_deals) + sum(_deal_field(m, "swap") for m in uniq_in)
+                        fee_sum = sum(_deal_field(m, "fee") for m in uniq_deals) + sum(_deal_field(m, "fee") for m in uniq_in)
+                        net_pnl = profit_sum + comm_sum + swap_sum + fee_sum
                         if still_open:
                             # F-09: Partial exit leaves residual open position in MT5; keep OPEN until flat
                             p = p_matched or {}
@@ -945,7 +1176,10 @@ class LiveTradeStore:
                                 (resolved_pid or None, round(net_pnl, 2), round(pnl_f, 2), sl_cur, tid),
                             )
                             continue
-                        last_d = uniq_deals[-1]
+                        last_d = max(uniq_deals, key=lambda deal: int(
+                            (deal.get("time_msc") or int(deal.get("time") or 0) * 1000) if isinstance(deal, dict)
+                            else (getattr(deal, "time_msc", 0) or int(getattr(deal, "time", 0)) * 1000)
+                        ))
                         ex_px = float((last_d.get("price") if isinstance(last_d, dict) else getattr(last_d, "price", entry_px)) or entry_px)
                         ex_ts = int((last_d.get("time") if isinstance(last_d, dict) else getattr(last_d, "time", now_i)) or now_i)
                         real_r = round(net_pnl / risk_usd, 3)
@@ -962,6 +1196,8 @@ class LiveTradeStore:
                             "id": tid, "mode": "LIVE", "sym": sym, "tf": tf, "setup_type": setup_type,
                             "side": side, "entry_price": entry_px, "exit_price": ex_px, "reason": "MT5_DEAL_CLOSE",
                             "ticket": tk, "pnl": round(net_pnl, 2), "r": real_r, "ts": ex_ts,
+                            "profit_usd": round(profit_sum, 2), "commission_usd": round(comm_sum, 2),
+                            "swap_usd": round(swap_sum, 2), "fee_usd": round(fee_sum, 2),
                         })
                     elif still_open:
                         p = p_matched or {}
@@ -1160,12 +1396,12 @@ class LiveTradeStore:
                 sum(
                     float(p.get("pnl") if p.get("pnl") is not None else float(p.get("profit") or 0.0))
                     for p in pos_list
-                    if int(p.get("magic") or 0) == 42010
+                    if bool(p.get("is_engine")) or int(p.get("magic") or 0) == 42010
                 ),
                 2,
             )
             man_flt = round(mt5_flt_all - eng_flt, 2)
-            def _is_closed_trade_deal(d_obj: Any) -> bool:
+            def _is_trade_deal(d_obj: Any) -> bool:
                 if isinstance(d_obj, dict):
                     e_val = d_obj.get("entry")
                     t_val = d_obj.get("type")
@@ -1175,24 +1411,35 @@ class LiveTradeStore:
                 return (
                     e_val is not None
                     and t_val is not None
-                    and int(e_val) == 1
+                    and int(e_val) in (0, 1, 2, 3)
                     and int(t_val) in (0, 1)
                 )
 
-            deals_closed_net = round(
-                sum(
+            seen_trade_deals: set[int] = set()
+            deals_closed_sum = 0.0
+            for d in (mt5_deals or []):
+                if not _is_trade_deal(d):
+                    continue
+                dtk = int((d.get("ticket") if isinstance(d, dict) else getattr(d, "ticket", 0)) or 0)
+                dkey = dtk or id(d)
+                if dkey in seen_trade_deals:
+                    continue
+                seen_trade_deals.add(dkey)
+                deals_closed_sum += (
                     float((d.get("profit") if isinstance(d, dict) else getattr(d, "profit", 0.0)) or 0.0)
                     + float((d.get("commission") if isinstance(d, dict) else getattr(d, "commission", 0.0)) or 0.0)
                     + float((d.get("swap") if isinstance(d, dict) else getattr(d, "swap", 0.0)) or 0.0)
-                    for d in (mt5_deals or [])
-                    if _is_closed_trade_deal(d)
-                ),
-                2,
-            )
+                    + float((d.get("fee") if isinstance(d, dict) else getattr(d, "fee", 0.0)) or 0.0)
+                )
+            deals_closed_net = round(deals_closed_sum, 2)
             with self._lock:
                 prev_book = self.get_kv("mt5_live_book", {}) or {}
                 snap_cur = self.get_kv("latest_snapshot", {}) or {}
-                mt5_st_cur = (snap_cur.get("mt5_status") if isinstance(snap_cur, dict) else None) or {}
+                mt5_st_cur = (
+                    mt5_status
+                    if isinstance(mt5_status, dict) and mt5_status
+                    else ((snap_cur.get("mt5_status") if isinstance(snap_cur, dict) else None) or {})
+                )
                 eq_v = float(mt5_st_cur.get("equity") or prev_book.get("equity_usd") or 0.0)
                 bal_v = float(mt5_st_cur.get("balance") or prev_book.get("balance_usd") or 0.0)
                 mf_v = float(mt5_st_cur.get("margin_free") or prev_book.get("margin_free_usd") or 0.0)
@@ -1230,7 +1477,14 @@ class LiveTradeStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_dashboard_snapshot(self, log_limit: int = 200, trade_limit: int = 200) -> dict[str, Any]:
+    def get_dashboard_snapshot(
+        self,
+        log_limit: int = 200,
+        trade_limit: int = 200,
+        *,
+        active_dry_syms: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        active_set = self._norm_active_syms(active_dry_syms)
         with self._lock:
             exec_enabled = self.get_execution_enabled()
             exec_toggled_ts = self.get_execution_toggled_ts()
@@ -1240,9 +1494,15 @@ class LiveTradeStore:
                     "SELECT * FROM trades WHERE status != 'DRY_ARCHIVED' ORDER BY opened_ts DESC, id DESC LIMIT ?", (int(trade_limit),)
                 ).fetchall()
             ]
+            epoch_ts = self.live_account_epoch_ts()
             all_rows = self._conn.execute(
-                "SELECT mode, status, setup_type, risk_usd, realized_pnl_usd, unrealized_pnl_usd, realized_r, est_cost_usd FROM trades"
+                "SELECT sym, mode, status, setup_type, risk_usd, realized_pnl_usd, unrealized_pnl_usd, realized_r, est_cost_usd "
+                "FROM trades WHERE NOT (mode='LIVE' AND opened_ts < ?)",
+                (epoch_ts,),
             ).fetchall()
+            live_prior_n = int(self._conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE mode='LIVE' AND opened_ts < ?", (epoch_ts,)
+            ).fetchone()[0])
             log_rows = [
                 dict(r) for r in self._conn.execute(
                     "SELECT * FROM trading_logs ORDER BY id DESC LIMIT ?", (int(log_limit),)
@@ -1256,6 +1516,18 @@ class LiveTradeStore:
             }
             latest_snap = self.get_kv("latest_snapshot", {}) or {}
             breaker_state = self.get_kv("breaker_state", {}) or {}
+
+        if active_set is not None:
+            def _dry_keep(sym_raw: Any, mode_raw: Any) -> bool:
+                if str(mode_raw or "") != "DRY":
+                    return True
+                su = str(sym_raw or "").upper().strip()
+                if su.endswith("USDT") and len(su) > 4:
+                    su = su[:-4]
+                return su in active_set
+
+            trade_rows = [r for r in trade_rows if _dry_keep(r.get("sym"), r.get("mode"))]
+            all_rows = [r for r in all_rows if _dry_keep(r["sym"], r["mode"])]
 
         for tr in trade_rows:
             try:
@@ -1369,6 +1641,7 @@ class LiveTradeStore:
             "live_losses": ll,
             "live_wr_pct": round(lw / len(live_closed_pnls) * 100.0, 1) if live_closed_pnls else 0.0,
             "live_pf": _safe_pf(live_closed_pnls),
+            "live_prior_account_trades": live_prior_n,
             "mt5_connected": mt5_conn,
             "mt5_open_count": mt5_open_cnt,
             "mt5_floating_pnl_usd": mt5_flt_val,
@@ -1606,6 +1879,7 @@ class LiveTradeStore:
         now_ts: int | None = None,
         inserted_keys: set[str] | None = None,
         updated_ids: set[int] | None = None,
+        dry_cost_bps_by_class: dict[str, float] | None = None,
     ) -> tuple[int, int]:
         """Re-apply Per-30m-Cluster Top-K risk cap while keeping settled DRY_CLOSED rows immutable."""
         ins_k = inserted_keys if inserted_keys is not None else set()
@@ -1708,7 +1982,14 @@ class LiveTradeStore:
                 c_entry = float(cr["entry_price"])
                 c_sl = float(cr["orig_sl_price"] or cr["sl_price"])
                 c_side = str(cr["side"]).lower()
-                new_cost = self._calc_z2_notional_cost(c_entry, c_sl, split_risk)
+                c_bps: float | None = None
+                if dry_cost_bps_by_class:
+                    try:
+                        from liquidation_terminal.engine.z2_live_executor import _symbol_asset_class
+                        c_bps = dry_cost_bps_by_class.get(_symbol_asset_class(str(cr["sym"] or "")))
+                    except Exception:
+                        c_bps = None
+                new_cost = self._calc_z2_notional_cost(c_entry, c_sl, split_risk, cost_bps=c_bps)
                 if restored_status == "DRY_CLOSED":
                     new_real_pnl = round(float(cr["realized_r"] or 0.0) * split_risk, 2)
                     new_upnl = 0.0
@@ -1750,14 +2031,23 @@ class LiveTradeStore:
 
     def archive_disallowed_z2_trades(
         self,
-        allowed_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]],
+        allowed_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]] | None,
         keep_setup: str = "30M_DUAL_Z2_SQZ",
         now_ts: int | None = None,
         profile_name: str | None = None,
         allow_sqz: bool = True,
+        blocked_classes: tuple[str, ...] | list[str] | frozenset[str] | set[str] | None = None,
     ) -> int:
-        """Archive active (DRY_OPEN / DRY_CAPPED) trades outside allowed pairs while preserving settled DRY_CLOSED P&L."""
+        """Archive active (DRY_OPEN / DRY_CAPPED) trades outside allowed pairs/classes while preserving settled DRY_CLOSED P&L."""
         now_i = int(time.time() if now_ts is None else now_ts)
+        blocked_cls_set = frozenset(str(c).upper().strip() for c in (blocked_classes or ()) if str(c).strip())
+        cls_fn = None
+        if blocked_cls_set:
+            try:
+                from liquidation_terminal.engine.z2_live_executor import _symbol_asset_class
+                cls_fn = _symbol_asset_class
+            except Exception:
+                cls_fn = None
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -1769,10 +2059,17 @@ class LiveTradeStore:
             drop_ids = [
                 int(r["id"])
                 for r in rows
-                if ((str(r["sym"] or "").upper().strip(), str(r["side"] or "").lower().strip()) not in allowed_pairs)
+                if (
+                    allowed_pairs is not None
+                    and (str(r["sym"] or "").upper().strip(), str(r["side"] or "").lower().strip()) not in allowed_pairs
+                )
                 or (
                     not allow_sqz
                     and (":SQZ:" in str(r["trade_key"] or "").upper() or float(r["liq_usd"] or 0.0) <= 0.0)
+                )
+                or (
+                    cls_fn is not None
+                    and cls_fn(str(r["sym"] or "")) in blocked_cls_set
                 )
             ]
             if not drop_ids:
@@ -1806,18 +2103,24 @@ class LiveTradeStore:
                 mode="DRY",
                 event_type="ALLOWLIST_FILTER",
                 setup_type=keep_setup,
-                message=f"Archived {moved} active disallowed DRY trade(s); filter={eff_profile} ({len(allowed_pairs)} pair(s))",
-                payload={"archived": moved, "allowlist_size": len(allowed_pairs), "profile": eff_profile},
+                message=f"Archived {moved} active disallowed DRY trade(s); filter={eff_profile} ({len(allowed_pairs) if allowed_pairs is not None else 'cls'} pair(s))",
+                payload={"archived": moved, "allowlist_size": len(allowed_pairs) if allowed_pairs is not None else None, "profile": eff_profile},
                 ts=now_i,
             )
         return moved
 
     @staticmethod
-    def _calc_z2_notional_cost(entry_px: float, sl_px: float, risk_v: float) -> float:
+    def _calc_z2_notional_cost(
+        entry_px: float,
+        sl_px: float,
+        risk_v: float,
+        cost_bps: float | None = None,
+    ) -> float:
         if risk_v <= 0.0:
             return 0.0
         sl_pct = abs(entry_px - sl_px) / max(entry_px, 1e-12)
-        return round(risk_v * (0.0010 / max(sl_pct, 1e-4)), 2)
+        rt_rate = (float(cost_bps) / 10000.0) if (cost_bps is not None and cost_bps > 0.0) else 0.0010
+        return round(risk_v * (rt_rate / max(sl_pct, 1e-4)), 2)
 
     @staticmethod
     def _gap_realized_r(sig: dict[str, Any]) -> float | None:
@@ -1837,6 +2140,25 @@ class LiveTradeStore:
             return None
         return round(v, 4) if math.isfinite(v) and v < 0.0 else None
 
+    @staticmethod
+    def _trailed_or_gap_realized_r(sig: dict[str, Any], orig_sl: float) -> float | None:
+        raw = sig.get("realizedR")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v):
+            return None
+        tr_sl = sig.get("trailSl")
+        trail_active = bool(sig.get("trailActive")) or (
+            tr_sl is not None and abs(float(tr_sl) - orig_sl) > 1e-12
+        )
+        if v < 0.0 or trail_active:
+            return round(v, 4)
+        return None
+
     def sync_z2_trades(
         self,
         signals: list[dict[str, Any]],
@@ -1847,6 +2169,7 @@ class LiveTradeStore:
         cluster_max_trades: int = 3,
         allowed_pairs: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
         now_ts: int | None = None,
+        dry_cost_bps_by_class: dict[str, float] | None = None,
     ) -> dict[str, int]:
         """Upsert & synchronize Option B F3 Z2 signals with per-30m-cluster Top-3 risk cap."""
         now_i = int(time.time() if now_ts is None else now_ts)
@@ -1924,9 +2247,25 @@ class LiveTradeStore:
                         pass
 
                 risk_v = round(max(1.0, float(sig.get("risk_usd") or cluster_cap)), 2)
-                last_cts_in = int(exit_at_in or confirmed_at)
+                raw_last_cts = sig.get("lastTfCts")
+                trail_active_in = bool(sig.get("trailActive"))
+                has_chron_trail = (
+                    trail_active_in
+                    and (sig.get("trailSl") is not None)
+                    and (raw_last_cts is not None)
+                )
+                last_cts_in = int(exit_at_in or (min(now_i, int(raw_last_cts)) if has_chron_trail else confirmed_at))
+                trail_sl_in = float(sig["trailSl"]) if (sig.get("trailSl") is not None and float(sig["trailSl"]) > 0.0) else sl_px
+                best_px_in = float(sig["bestPx"]) if (sig.get("bestPx") is not None and float(sig["bestPx"]) > 0.0) else entry_px
                 trade_key = f"DRY:{sym}:30M:{setup_type}:{sig_tag}:{side}:{confirm_bar_at}"
-                est_cost = self._calc_z2_notional_cost(entry_px, sl_px, risk_v)
+                cls_cost_bps: float | None = None
+                if dry_cost_bps_by_class:
+                    try:
+                        from liquidation_terminal.engine.z2_live_executor import _symbol_asset_class
+                        cls_cost_bps = dry_cost_bps_by_class.get(_symbol_asset_class(sym))
+                    except Exception:
+                        cls_cost_bps = None
+                est_cost = self._calc_z2_notional_cost(entry_px, sl_px, risk_v, cost_bps=cls_cost_bps)
                 d_sign = 1.0 if side == "long" else -1.0
                 default_tp_r = round(((tp_px - entry_px) * d_sign) / max(dist, 1e-9), 3)
                 if setup_type == "30M_DUAL_Z2_SQZ" and sig_tag == "Z2" and abs(default_tp_r - 2.5) < 0.05:
@@ -1946,7 +2285,8 @@ class LiveTradeStore:
                             WHERE mode = 'DRY' AND sym = ? AND setup_type = ? AND side = ?
                               AND status != 'DRY_ARCHIVED'
                               AND COALESCE(NULLIF(trail_rule, ''), 'Z2') = ?
-                              AND ABS(COALESCE(confirm_bar_at, 0) - ?) IN (1800, 3600, 5400)
+                              AND ABS(COALESCE(confirm_bar_at, 0) - ?) BETWEEN 1800 AND 50400
+                              AND (ABS(COALESCE(confirm_bar_at, 0) - ?) % 1800) = 0
                               AND ABS(COALESCE(entry_price, 0.0) - ?) <= 1e-6 * MAX(1.0, ABS(?))
                               AND ABS(COALESCE(orig_sl_price, sl_price, 0.0) - ?) <= 1e-5 * MAX(1.0, ABS(?))
                               AND COALESCE(liq_usd, 0.0) > 0.0
@@ -1954,7 +2294,7 @@ class LiveTradeStore:
                             ORDER BY confirm_bar_at ASC, id ASC
                             LIMIT 1
                             """,
-                            (sym, setup_type, side, sig_tag, confirm_bar_at, entry_px, entry_px, sl_px, sl_px, liq_v),
+                            (sym, setup_type, side, sig_tag, confirm_bar_at, confirm_bar_at, entry_px, entry_px, sl_px, sl_px, liq_v),
                         ).fetchone()
                     if clone_row is not None:
                         continue
@@ -1968,20 +2308,26 @@ class LiveTradeStore:
                         sudo_in = True
                         upnl = 0.0
                     elif t_status in ("SL", "SUDO_TP"):
-                        # Honour finite negative realizedR (gap-through-SL fill) instead of hard-coding -1.0
-                        gap_rr = self._gap_realized_r(sig)
+                        # Honour trailed-SL and gap-through-SL realizedR rather than collapsing to -1.0
+                        gap_rr = self._trailed_or_gap_realized_r(sig, sl_px)
                         real_r = gap_rr if gap_rr is not None else -1.0
                         real_pnl = round(real_r * risk_v, 2)
-                        ex_px = exit_px_in or sl_px
+                        ex_px = exit_px_in or (trail_sl_in if has_chron_trail else sl_px)
                         ex_ts = exit_at_in or now_i
                         db_status = "DRY_CLOSED"
-                        ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or sudo_in) else "SL_HIT"
+                        ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or sudo_in or real_r >= 0.0) else "SL_HIT"
                         sudo_in = ex_reason == "SUDO_TP_HIT"
                         upnl = 0.0
                     else:
                         real_r, real_pnl, ex_px, ex_ts = 0.0, 0.0, None, None
                         db_status, ex_reason = "DRY_OPEN", ""
                         upnl = 0.0
+                        if not has_chron_trail:
+                            # Prevent end-of-window future maxR from falsely triggering STEP2/STEP3 trail on bar 1
+                            max_r_in, mae_r_in = 0.0, 0.0
+                            sudo_in, sudo_ts_in = False, None
+                            trail_sl_in, best_px_in = sl_px, entry_px
+                            last_cts_in = confirmed_at
                     self._conn.execute(
                         """
                         INSERT INTO trades(
@@ -2010,7 +2356,7 @@ class LiveTradeStore:
                             entry_px, sl_px, tp_px, sl_px, risk_v, round(default_tp_r, 2),
                             db_status, confirmed_at, confirmed_at, ex_ts, ex_px, ex_px or entry_px,
                             real_pnl, real_r, upnl, round(max_r_in, 4), round(mae_r_in, 4),
-                            entry_px, sl_px, sig_tag, ex_reason or "ACTIVE", ex_reason,
+                            best_px_in, trail_sl_in, sig_tag, ex_reason or "ACTIVE", ex_reason,
                             atr_v, last_cts_in, est_cost,
                             1 if sudo_in else 0, sudo_ts_in, sudo_tp_r, spike_at, confirm_bar_at,
                             z_v, liq_v, fr_bps_v,
@@ -2046,11 +2392,11 @@ class LiveTradeStore:
                         best_sudo = True
                         best_max_r = max(best_max_r, real_r)
                     else:
-                        # Honour finite negative realizedR (gap-through-SL fill) instead of hard-coding -1.0
-                        gap_rr = self._gap_realized_r(sig)
+                        # Honour trailed-SL and gap-through-SL realizedR rather than collapsing to -1.0
+                        gap_rr = self._trailed_or_gap_realized_r(sig, float(row["orig_sl_price"] or sl_px))
                         real_r = gap_rr if gap_rr is not None else -1.0
-                        ex_px = exit_px_in or sl_px
-                        ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or best_sudo) else "SL_HIT"
+                        ex_px = exit_px_in or (trail_sl_in if has_chron_trail else sl_px)
+                        ex_reason = "SUDO_TP_HIT" if (t_status == "SUDO_TP" or best_sudo or real_r >= 0.0) else "SL_HIT"
                         best_sudo = ex_reason == "SUDO_TP_HIT"
                     real_pnl = round(real_r * cur_risk, 2)
                     ex_ts = exit_at_in or now_i
@@ -2059,7 +2405,7 @@ class LiveTradeStore:
                         UPDATE trades SET
                             status='DRY_CLOSED', closed_ts=?, exit_price=?, mark_price=?,
                             realized_pnl_usd=?, realized_r=?, unrealized_pnl_usd=0.0,
-                            max_r=?, mae_r=?, sudo_tp_hit=?, sudo_tp_ts=?,
+                            max_r=?, mae_r=?, best_px=?, trail_sl=?, sudo_tp_hit=?, sudo_tp_ts=?,
                             trail_phase=?, exit_reason=?, fr_bps=COALESCE(fr_bps, ?),
                             last_tf_cts=MAX(last_tf_cts, ?)
                         WHERE id=?
@@ -2067,6 +2413,7 @@ class LiveTradeStore:
                         (
                             ex_ts, ex_px, ex_px, real_pnl, real_r,
                             round(best_max_r, 4), round(best_mae_r, 4),
+                            best_px_in, trail_sl_in,
                             1 if best_sudo else 0, best_sudo_ts,
                             ex_reason, ex_reason, fr_bps_v, last_cts_in, tid,
                         ),
@@ -2132,6 +2479,7 @@ class LiveTradeStore:
                 now_ts=now_i,
                 inserted_keys=inserted_keys,
                 updated_ids=updated_ids,
+                dry_cost_bps_by_class=dry_cost_bps_by_class,
             )
             updated += upd_rebal
             capped_now += cap_rebal
@@ -2145,14 +2493,17 @@ class LiveTradeStore:
         self,
         limit: int = 2000,
         setup_type: str = "30M_DUAL_Z2_SQZ",
+        *,
+        active_syms: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Return persistent DRY dual-edge trades & per-asset performance breakdown."""
+        active_set = self._norm_active_syms(active_syms)
         with self._lock:
             rows = [
                 dict(r)
                 for r in self._conn.execute(
                     """
-                    SELECT id, trade_key, sym, side, status, entry_price, sl_price, tp_price,
+                    SELECT id, trade_key, sym, side, status, entry_price, sl_price, trail_sl, tp_price,
                            orig_sl_price, risk_usd, expected_r, opened_ts, closed_ts, exit_price, mark_price,
                            realized_pnl_usd, realized_r, unrealized_pnl_usd, max_r, mae_r,
                            sudo_tp_hit, sudo_tp_ts, sudo_tp_r, spike_at, confirm_bar_at,
@@ -2166,6 +2517,14 @@ class LiveTradeStore:
                     (str(setup_type), int(limit)),
                 ).fetchall()
             ]
+        if active_set is not None:
+            def _z2_keep(sym_raw: Any) -> bool:
+                su = str(sym_raw or "").upper().strip()
+                if su.endswith("USDT") and len(su) > 4:
+                    su = su[:-4]
+                return su in active_set
+
+            rows = [r for r in rows if _z2_keep(r.get("sym"))]
         by_asset: dict[str, dict[str, Any]] = {}
         for r in rows:
             st = str(r["status"])
@@ -2202,9 +2561,9 @@ class LiveTradeStore:
                 b["pnl_usd"] += float(r.get("unrealized_pnl_usd") or 0.0)
                 b["net_r"] += r_flt
             else:
-                if ex_reason == "FULL_TP_HIT" or float(r.get("realized_r") or 0.0) > 0:
+                if ex_reason in ("FULL_TP_HIT", "TP_HIT") or (ex_reason not in ("SUDO_TP_HIT", "SL_HIT", "TRAIL_LOCK_WIN") and not sudo_hit and float(r.get("realized_r") or 0.0) > 0):
                     b["full_tp"] += 1
-                elif sudo_hit or ex_reason == "SUDO_TP_HIT":
+                elif sudo_hit or ex_reason in ("SUDO_TP_HIT", "TRAIL_LOCK_WIN"):
                     b["sudo_only_sl"] += 1
                 else:
                     b["sl"] += 1
@@ -2217,7 +2576,7 @@ class LiveTradeStore:
             sudo_rate_pct = round((b["sudo_tp"] / b["trades"]) * 100.0, 1) if b["trades"] > 0 else 0.0
             avg_mfe_r = round(b["mfe_sum"] / b["trades"], 2) if b["trades"] > 0 else 0.0
             hint = (
-                "Strong 3.5R" if (closed_n >= 2 and wr_pct >= 28.0)
+                "Strong 5.0R" if (closed_n >= 2 and wr_pct >= 28.0)
                 else ("High MFE (No BE)" if (b["sudo_only_sl"] >= 2 or (sudo_rate_pct - wr_pct >= 25.0 and b["trades"] >= 3))
                       else ("Widen SL / Low MFE" if (closed_n >= 3 and wr_pct < 20.0 and avg_mfe_r < 0.85)
                             else "Collecting sample"))

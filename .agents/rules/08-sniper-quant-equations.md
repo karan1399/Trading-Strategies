@@ -1,6 +1,6 @@
 ---
 description: Permanent Institutional Sniper Quantitative Equations, Statistical Inference, Microstructure Anchoring & Factor-Decomposed Portfolio Kernel.
-trigger: always_on
+trigger: model_decision
 ---
 
 # SNIPER QUANTITATIVE EQUATIONS & PORTFOLIO KERNEL (`08-sniper-quant-equations.md`)

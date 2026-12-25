@@ -1,0 +1,1471 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CoinGlass Live 48-Asset Tri-Layout Terminal · :3058</title>
+<style>
+  /* Claude Warm Dark (Default) */
+  :root, html[data-theme="dark"] {
+    --bg: #181714;
+    --bg-subtle: #1d1b18;
+    --panel: #22201c;
+    --panel-2: #2a2722;
+    --panel-hover: #322e28;
+    --header-bg: rgba(24, 23, 20, 0.88);
+    --border: #38342d;
+    --border-hi: #4e483e;
+    --border-soft: rgba(243, 239, 230, 0.065);
+    --text: #f3efe6;
+    --text-dim: #d2cbbd;
+    --muted: #9a9385;
+    --faint: rgba(154, 147, 133, 0.50);
+
+    --accent: #d97757;          /* Claude terracotta */
+    --accent-hi: #e68c6e;
+    --accent-soft: rgba(217, 119, 87, 0.14);
+    --accent-border: rgba(217, 119, 87, 0.48);
+
+    --green: #6db38b;           /* Muted sage */
+    --green-soft: rgba(109, 179, 139, 0.14);
+    --green-border: rgba(109, 179, 139, 0.45);
+    --red: #e07a6d;             /* Warm coral */
+    --red-soft: rgba(224, 122, 109, 0.14);
+    --amber: #dfaa59;           /* Warm ochre */
+    --amber-soft: rgba(223, 170, 89, 0.14);
+    --amber-border: rgba(223, 170, 89, 0.52);
+    --blue: #7aa6c2;            /* Muted slate-blue */
+    --blue-soft: rgba(122, 166, 194, 0.14);
+    --violet: #a794c4;          /* Dusty plum */
+
+    --shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.18);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --serif: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+    --sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  /* Claude Warm Light (Parchment) */
+  html[data-theme="light"] {
+    --bg: #faf9f5;
+    --bg-subtle: #f4f2ec;
+    --panel: #ffffff;
+    --panel-2: #f4f1ea;
+    --panel-hover: #ebe7de;
+    --header-bg: rgba(250, 249, 245, 0.90);
+    --border: #e4dfd4;
+    --border-hi: #cec6b6;
+    --border-soft: rgba(20, 20, 19, 0.06);
+    --text: #181715;
+    --text-dim: #403d37;
+    --muted: #6f6a60;
+    --faint: rgba(111, 106, 96, 0.48);
+
+    --accent: #c96442;
+    --accent-hi: #b55434;
+    --accent-soft: rgba(201, 100, 66, 0.11);
+    --accent-border: rgba(201, 100, 66, 0.45);
+
+    --green: #2d7a53;
+    --green-soft: rgba(45, 122, 83, 0.11);
+    --green-border: rgba(45, 122, 83, 0.40);
+    --red: #b84237;
+    --red-soft: rgba(184, 66, 55, 0.10);
+    --amber: #a36a14;
+    --amber-soft: rgba(163, 106, 20, 0.12);
+    --amber-border: rgba(163, 106, 20, 0.42);
+    --blue: #366a8c;
+    --blue-soft: rgba(54, 106, 140, 0.10);
+    --violet: #6d5794;
+
+    --shadow: 0 8px 24px rgba(24, 23, 21, 0.06);
+    --shadow-sm: 0 2px 8px rgba(24, 23, 21, 0.04);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+  /* Sticky calm editorial header */
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    background: var(--header-bg);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .hdr-top, .hdr-sub {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand-wrap { display: flex; align-items: center; gap: 11px; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--accent); font-weight: 700; font-size: 14px; font-family: var(--serif);
+    flex-shrink: 0;
+  }
+  .live-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 0 rgba(109, 179, 139, 0.55);
+    animation: pulse 2.4s infinite;
+    flex-shrink: 0;
+  }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(109, 179, 139, 0.55); }
+    70%  { box-shadow: 0 0 0 7px rgba(109, 179, 139, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(109, 179, 139, 0); }
+  }
+  .brand {
+    font-family: var(--serif);
+    font-weight: 600;
+    font-size: 18px;
+    letter-spacing: -0.015em;
+    margin: 0;
+    color: var(--text);
+  }
+  .brand span { color: var(--accent); font-weight: 500; }
+  .brand .port-tag {
+    display: inline-block; margin-left: 8px; padding: 1px 8px;
+    border-radius: 99px; font-family: var(--mono); font-size: 10.5px;
+    color: var(--muted); background: var(--panel-2);
+    border: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .telemetry-strip { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; font-size: 11px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 99px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text-dim); font-size: 11px; font-weight: 500;
+    font-family: var(--mono);
+  }
+  button.tgl, button.theme-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border-hi);
+    background: var(--panel);
+    color: var(--text-dim);
+    padding: 6px 12px;
+    border-radius: 99px;
+    font-weight: 600;
+    font-size: 11.5px;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  button.tgl::before {
+    content: ""; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--muted); transition: all 0.15s ease;
+  }
+  button.tgl:hover, button.theme-btn:hover { border-color: var(--accent-border); color: var(--text); }
+  button.tgl.on {
+    border-color: var(--green-border);
+    color: var(--green);
+    background: var(--green-soft);
+  }
+  button.tgl.on::before { background: var(--green); box-shadow: 0 0 6px var(--green); }
+
+  /* Badges / pills */
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 9px; border-radius: 99px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+    font-family: var(--mono);
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .st-WATCH_ARMED { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-border); }
+  .st-CONFIRMED_NEW { color: var(--green); background: var(--green-soft); border-color: var(--green-border); }
+  .st-R0B_BLOCKED { color: var(--text-dim); background: var(--panel-2); border-color: var(--border-hi); }
+  .st-NARR_MIXED, .st-NARR_STALE { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-border); }
+  .st-IDLE, .st-WARMUP, .st-PENDING { color: var(--muted); background: var(--panel); border-color: var(--border); }
+
+  /* Container */
+  .wrap { max-width: 1680px; margin: 0 auto; padding: 18px 24px 36px; display: grid; gap: 18px; }
+
+  /* KPI Strip (compact Claude metric tiles) */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 11px;
+  }
+  @media (max-width: 1280px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 16px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 0.15s ease;
+  }
+  .kpi:hover { border-color: var(--border-hi); }
+  .kpi.kpi-accent { border-left: 3px solid var(--accent); }
+  .kpi.kpi-amber  { border-left: 3px solid var(--amber); }
+  .kpi.kpi-green  { border-left: 3px solid var(--green); }
+  .kpi .lbl {
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.055em;
+  }
+  .kpi .val {
+    font-size: 18px;
+    font-weight: 600;
+    margin-top: 5px;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
+
+  /* LIVE vs DRY Side-by-Side Strategy Arena */
+  .arena-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.32fr;
+    gap: 16px;
+  }
+  @media (max-width: 1180px) { .arena-grid { grid-template-columns: 1fr; } }
+
+  .arena-col {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px 16px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .arena-col.live-col { border-top: 3px solid var(--accent); }
+  .arena-col.dry-col  { border-top: 3px solid var(--blue); }
+  .arena-hdr {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  }
+  .arena-hdr h2 {
+    margin: 0; font-family: var(--serif); font-size: 16px; font-weight: 600; letter-spacing: -0.01em;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .arena-hdr .sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .pill-live { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 99px; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); }
+  .pill-dry  { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 99px; color: var(--blue); background: var(--blue-soft); border: 1px solid rgba(122, 166, 194, 0.42); }
+
+  .strat-cards {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .strat-cards.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .strat-cards.six  { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 900px) { .strat-cards, .strat-cards.four, .strat-cards.six { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  .scard {
+    text-align: left;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 11px 12px;
+    cursor: pointer;
+    color: var(--text);
+    font-family: var(--sans);
+    transition: all 0.15s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .scard:hover { background: var(--panel-hover); border-color: var(--border-hi); transform: translateY(-1px); }
+  .scard.selected {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--accent-border);
+  }
+  .scard.dry-sel {
+    border-color: var(--blue);
+    background: var(--blue-soft);
+    box-shadow: inset 0 0 0 1px rgba(122, 166, 194, 0.45);
+  }
+  .scard-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .scard-name { font-size: 11.5px; font-weight: 600; color: var(--text-dim); }
+  .scard-cnt { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .scard-main { font-family: var(--mono); font-size: 18px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .scard-usd { font-family: var(--mono); font-size: 11.5px; font-weight: 500; }
+  .scard-meta {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 2px 6px;
+    padding-top: 5px; margin-top: 2px;
+    border-top: 1px solid var(--border-soft);
+    font-family: var(--mono); font-size: 9.8px; color: var(--muted);
+    white-space: nowrap;
+  }
+  .scard-meta b { color: var(--text-dim); font-weight: 600; }
+
+  /* Cards & Sections */
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+  .card-hdr {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .card-hdr h3 {
+    margin: 0;
+    font-family: var(--serif);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .card-hdr .rule-title {
+    color: var(--muted);
+    font-family: var(--sans);
+    font-weight: 400;
+    font-size: 11.5px;
+  }
+  .card-hdr .rule-title strong {
+    color: var(--text);
+    font-family: var(--serif);
+    font-size: 14px;
+    font-weight: 600;
+    margin-right: 8px;
+  }
+
+  /* Toolbars & filter pills */
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    flex-wrap: wrap;
+  }
+  .pill-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .flt-btn {
+    padding: 4px 11px; border-radius: 99px;
+    font-size: 11px; font-weight: 500; font-family: var(--sans);
+    color: var(--muted); background: var(--bg-subtle);
+    border: 1px solid var(--border); cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .flt-btn:hover { color: var(--text); border-color: var(--border-hi); }
+  .flt-btn.active { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-border); font-weight: 600; }
+  .flt-btn.active-all { color: var(--text); background: var(--panel-hover); border-color: var(--border-hi); font-weight: 600; }
+  .flt-btn.active-dry { color: var(--blue); background: var(--blue-soft); border-color: rgba(122, 166, 194, 0.5); font-weight: 600; }
+  .flt-btn.active-amber { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-border); font-weight: 600; }
+
+  .search-inp, select.sel-inp {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    outline: none;
+  }
+  .search-inp { width: 175px; }
+  .search-inp:focus, select.sel-inp:focus { border-color: var(--accent-border); }
+
+  /* Interactive Equity Chart */
+  .chart-wrap { position: relative; padding: 14px 18px 10px; min-height: 205px; }
+  .chart-tip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 60;
+    background: var(--panel-2);
+    border: 1px solid var(--border-hi);
+    border-radius: 9px;
+    padding: 8px 11px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text);
+    box-shadow: var(--shadow);
+    display: none;
+    white-space: nowrap;
+  }
+
+  /* Tables */
+  .tbl-wrap { overflow-x: auto; max-height: 540px; overflow-y: auto; }
+  table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-family: var(--mono);
+    font-size: 11.6px;
+    font-variant-numeric: tabular-nums;
+  }
+  thead th {
+    position: sticky; top: 0; z-index: 5;
+    background: var(--panel-2);
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 10.2px;
+    text-transform: uppercase;
+    letter-spacing: 0.045em;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border-hi);
+    text-align: right;
+    white-space: nowrap;
+  }
+  thead th.sortable { cursor: pointer; user-select: none; }
+  thead th.sortable:hover { color: var(--text); }
+  thead th.sorted { color: var(--accent); }
+  tbody td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-soft);
+    text-align: right;
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child, th.l, td.l { text-align: left; }
+  tbody tr { transition: background 0.12s ease; }
+  tbody tr:hover { background: var(--panel-hover); }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr.row-armed { background: var(--amber-soft); }
+  tbody tr.row-armed td:first-child { box-shadow: inset 3px 0 0 var(--amber); }
+  tbody tr.row-live td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+  #tbTrades td { padding: 5px 6px; font-size: 10.6px; }
+  .trades-tbl thead th { padding: 8px 6px; font-size: 9.8px; }
+  tbody tr.row-detail td {
+    background: var(--bg-subtle);
+    text-align: left;
+    padding: 10px 16px;
+    white-space: normal;
+    border-bottom: 1px solid var(--border);
+  }
+  .detail-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px 16px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .detail-grid div span { display: block; color: var(--muted); font-size: 9.8px; text-transform: uppercase; letter-spacing: 0.04em; }
+
+  .mode-pill {
+    display: inline-block; padding: 1px 6px; border-radius: 5px;
+    font-size: 9.8px; font-weight: 700; letter-spacing: 0.03em;
+  }
+  .mode-LIVE { color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); }
+  .mode-DRY  { color: var(--blue); background: var(--blue-soft); border: 1px solid rgba(122, 166, 194, 0.35); }
+  .mode-SHDW { color: var(--violet); background: rgba(167, 148, 196, 0.14); border: 1px solid rgba(167, 148, 196, 0.35); }
+
+  .tab-pill { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; }
+  .tab-TX { color: var(--green); background: var(--green-soft); }
+  .tab-VJ { color: var(--blue); background: var(--blue-soft); }
+  .tab-L3 { color: var(--violet); background: rgba(167, 148, 196, 0.16); }
+
+  .n-SHORT { color: var(--red); font-weight: 600; }
+  .n-LONG  { color: var(--green); font-weight: 600; }
+  .n-MIXED, .n-STALE { color: var(--amber); font-weight: 600; }
+  .g { color: var(--green); }
+  .r { color: var(--red); }
+  .a { color: var(--amber); }
+  .ac { color: var(--accent); }
+  .m { color: var(--muted); }
+  .dim { color: var(--faint); }
+
+  .split { display: grid; grid-template-columns: 1.65fr 1fr; gap: 16px; }
+  @media (max-width: 1280px) { .split { grid-template-columns: 1fr; } }
+
+  .stats-strip {
+    display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .stats-strip b { color: var(--text); }
+
+  .logs {
+    max-height: 410px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 8px 16px;
+  }
+  .log-row {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border-soft);
+    color: var(--text-dim);
+    line-height: 1.45;
+  }
+  .log-row b { color: var(--accent); font-weight: 600; }
+  .log-row u { text-decoration: none; color: var(--amber); font-weight: 700; }
+  .log-row.lvl-WARN b, .log-row.lvl-ERROR b { color: var(--red); }
+
+  .footer-note {
+    text-align: center;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 6px 0 12px;
+    font-family: var(--serif);
+    font-style: italic;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="hdr-top">
+    <div class="brand-wrap">
+      <span class="brand-mark" aria-hidden="true">✳</span>
+      <span class="live-dot" title="Live telemetry connected"></span>
+      <h1 class="brand">CoinGlass <span>48-Asset</span> Terminal<span class="port-tag">:3058</span></h1>
+    </div>
+    <div class="controls">
+      <button id="themeBtn" class="theme-btn" onclick="toggleTheme()" title="Switch Claude Warm Dark / Warm Light theme">◐ Light</button>
+      <button id="btnDelta" class="tgl" onclick="toggleVenue('delta')" title="Delta India: target ₹60 (VolZ&lt;1.5) / ₹70 (VolZ≥1.5); live cap policy updates dynamically">Delta India: DRY</button>
+      <button id="btnMt5" class="tgl" onclick="toggleVenue('mt5')" title="MT5 GUI F9: target $20 (VolZ&lt;1.5) / $25 (VolZ≥1.5); live cap policy updates dynamically">MT5 GUI F9: DRY</button>
+    </div>
+  </div>
+  <div class="hdr-sub">
+    <div class="telemetry-strip">
+      <span id="legendHealth" class="chip">Legend: -</span>
+      <span id="trailBadge" class="badge st-IDLE" title="Live statistical Chandelier 3.25×ATR14 trailing SL manager for Delta & MT5">Trail: CHAND_3.25ATR</span>
+      <span id="ctBadge" class="badge st-IDLE" title="Counter-trend bounce shadow lane (CT_Z3_VW20_BTC_12H: Long Z>3, LOW<=-2.0SD, BTC LZ>=2.5, TP 2.0R, BE@+1R, 12h time-stop, Cap 3, Twin-dedup) — DRY-only pending forward OOS proof">CT-Long: DRY 0/3</span>
+      <span id="fzBadge" class="badge st-IDLE" title="Funding-Z crowding shadow lane (FUND_Z15_VW11_5MBOS: <4H E233, wick>=VWAP+1.1SD, VolZ>=1.0, FZ_6D>=1.50, 5m BOS, TP 6.0R CHAND_3.25ATR, Cap 6) — DRY-only (5.9Y PF 1.49, ex26 PF 1.44, DSR 0.685)">FundZ: DRY 0/6</span>
+      <span id="h4Badge" class="badge st-IDLE" title="Bidirectional 4H Continuation shadow lane (H4_DON20_MAJ_L_VOLT + H4_DON40_S_BE, narrative-independent, VOLT, Cap 6) — DRY-only (5.2Y +286.6R)">H4-Bidir: DRY 0/6</span>
+      <span id="pdBadge" class="badge st-IDLE" title="Narrative-independent Perp-Discount Absorption Top (PERPDISC_EX_OIL_5MBOS: ret48>=2%, 3h Hi, wick>=0.45, futD>0, prem<-5bp, Cap 6) — DRY-only (105d OOS +35.6R)">PerpDisc: DRY 0/6</span>
+      <span id="mktLiqBadge" class="badge st-IDLE" title="Live 48-asset Total Liquidations flow regime (MKT_IMB_24H=(S-L)/(S+L); >+0.30 vetoes new shorts per 542d exact parity P=0.996/0.999)">Liq24: -</span>
+      <span id="capBadge" class="badge st-IDLE" title="Live risk-cap override status from cg3058.db KV">Caps: -</span>
+    </div>
+    <span id="cycleInfo" class="chip">Connecting...</span>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- Compact Top KPI Row -->
+  <section class="kpis">
+    <div class="kpi kpi-accent"><div class="lbl">Live CG Assets</div><div id="kLive" class="val">-</div></div>
+    <div class="kpi kpi-amber"><div class="lbl">Armed Watches</div><div id="kWatch" class="val a">-</div></div>
+    <div class="kpi"><div class="lbl">Open (LIVE / DRY)</div><div id="kOpen" class="val">-</div></div>
+    <div class="kpi"><div class="lbl">Float (LIVE / DRY) · Clsd</div><div id="kClosedR" class="val">-</div></div>
+    <div class="kpi kpi-green"><div class="lbl" id="kBtMakerLbl">90D Live Rule (C6)</div><div id="kBtMaker" class="val g">-</div></div>
+    <div class="kpi"><div class="lbl" id="kBtOosLbl">90D Unlim / 5m C6</div><div id="kBtOos" class="val">-</div></div>
+  </section>
+
+  <!-- Separated LIVE vs DRY Strategy Performance Console -->
+  <section class="arena-grid" aria-label="Live versus Dry Strategy Performance">
+    <div class="arena-col live-col">
+      <div class="arena-hdr">
+        <h2><span class="pill-live">LIVE</span> Real-Money Strategies</h2>
+        <span id="liveSummarySub" class="sub">Click a card to filter curve &amp; trades</span>
+      </div>
+      <div id="liveCards" class="strat-cards">
+        <div class="m" style="padding:12px">Loading live metrics...</div>
+      </div>
+    </div>
+
+    <div class="arena-col dry-col">
+      <div class="arena-hdr">
+        <h2><span class="pill-dry">DRY</span> Paper &amp; Shadow Strategies</h2>
+        <span id="drySummarySub" class="sub">Isolated from real-money ledger</span>
+      </div>
+      <div id="dryCards" class="strat-cards six">
+        <div class="m" style="padding:12px">Loading DRY metrics...</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive Equity Curve Switcher -->
+  <section class="card">
+    <div class="card-hdr">
+      <h3 id="chartTitle">Equity Curve · Live vs DRY Comparison</h3>
+      <div class="pill-group" id="chartTabs">
+        <button class="flt-btn active" onclick="setChartMode('COMPARE')">Live vs DRY</button>
+        <button class="flt-btn" onclick="setChartMode('LIVE_DELTA')">LIVE · Delta</button>
+        <button class="flt-btn" onclick="setChartMode('LIVE_MT5')">LIVE · MT5</button>
+        <button class="flt-btn" onclick="setChartMode('DRY_CHAMP')">DRY · Champ C</button>
+        <button class="flt-btn" onclick="setChartMode('DRY_H4')">DRY · H4-Bidir</button>
+        <button class="flt-btn" onclick="setChartMode('DRY_PD')">DRY · PerpDisc</button>
+        <button class="flt-btn" onclick="setChartMode('DRY_CT')">DRY · CT-Long</button>
+        <button class="flt-btn" onclick="setChartMode('DRY_FZ')">DRY · FundZ</button>
+        <button class="flt-btn" onclick="setChartMode('BT90')">90D Baseline</button>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <div id="ecStats" class="stats-strip" style="margin-bottom:8px">Loading performance curves...</div>
+      <div id="ecWrap"></div>
+    </div>
+  </section>
+
+  <!-- Interactive Trades Explorer + Event Log -->
+  <section class="split">
+    <div class="card">
+      <div class="card-hdr">
+        <h3>Trades Explorer</h3>
+        <span id="sigCnt" class="stats-strip">0 trades</span>
+      </div>
+      <div class="toolbar">
+        <div class="pill-group">
+          <button id="tmALL" class="flt-btn active-all" onclick="setTradeFilter('ALL')">All</button>
+          <button id="tmLIVE" class="flt-btn" onclick="setTradeFilter('LIVE')">LIVE</button>
+          <button id="tmLIVE_DELTA" class="flt-btn" onclick="setTradeFilter('LIVE_DELTA')">LIVE·Delta</button>
+          <button id="tmLIVE_MT5" class="flt-btn" onclick="setTradeFilter('LIVE_MT5')">LIVE·MT5</button>
+          <button id="tmDRY" class="flt-btn" onclick="setTradeFilter('DRY')">DRY·All</button>
+          <button id="tmDRY_CHAMP" class="flt-btn" onclick="setTradeFilter('DRY_CHAMP')">Champ C</button>
+          <button id="tmDRY_H4" class="flt-btn" onclick="setTradeFilter('DRY_H4')">H4-Bidir</button>
+          <button id="tmDRY_PD" class="flt-btn" onclick="setTradeFilter('DRY_PD')">PerpDisc</button>
+          <button id="tmDRY_CT" class="flt-btn" onclick="setTradeFilter('DRY_CT')">CT-Long</button>
+          <button id="tmDRY_FZ" class="flt-btn" onclick="setTradeFilter('DRY_FZ')">FundZ</button>
+        </div>
+        <div class="pill-group">
+          <select id="tStatusSel" class="sel-inp" onchange="setTradeStatus(this.value)" aria-label="Filter trade status">
+            <option value="ALL">Status: All</option>
+            <option value="OPEN">Open</option>
+            <option value="CLOSED">Closed</option>
+            <option value="EXPIRED">Expired / Void</option>
+          </select>
+          <input id="tSearch" class="search-inp" style="width:130px" type="search" placeholder="Symbol..." oninput="setTradeSearch(this.value)" />
+        </div>
+      </div>
+      <div class="tbl-wrap" style="max-height:410px">
+        <table class="trades-tbl">
+          <thead>
+            <tr>
+              <th class="sortable l" onclick="sortTrades('sym')">Sym</th>
+              <th class="l">Mode / Lane</th>
+              <th class="l">Side</th>
+              <th>Entry</th>
+              <th>SL (Cur)</th>
+              <th>TP</th>
+              <th>Trail</th>
+              <th class="sortable" onclick="sortTrades('max_r')">MaxR</th>
+              <th class="sortable" onclick="sortTrades('realized_r')">R / $</th>
+              <th class="sortable l" onclick="sortTrades('opened_ts')">Status</th>
+            </tr>
+          </thead>
+          <tbody id="tbTrades"><tr><td colspan="10" class="l m">No confirmed signals yet since boot.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <h3>Event &amp; Safety Audit</h3>
+        <span class="m" style="font-size:10.5px;font-family:var(--mono)">Sole Live Delta Executor (:3057 stopped)</span>
+      </div>
+      <div class="toolbar">
+        <div class="pill-group">
+          <button id="lgALL" class="flt-btn active-all" onclick="setLogFilter('ALL')">All</button>
+          <button id="lgLIVE" class="flt-btn" onclick="setLogFilter('LIVE')">LIVE</button>
+          <button id="lgDRY" class="flt-btn" onclick="setLogFilter('DRY')">DRY / Shadow</button>
+          <button id="lgTRAIL" class="flt-btn" onclick="setLogFilter('TRAIL')">Trail / SL</button>
+          <button id="lgWARN" class="flt-btn" onclick="setLogFilter('WARN')">Warn / Err</button>
+        </div>
+      </div>
+      <div id="logBox" class="logs"></div>
+    </div>
+  </section>
+
+  <!-- 48-Asset Telemetry Table -->
+  <section class="card">
+    <div class="card-hdr">
+      <span class="rule-title"><strong>48-Asset Telemetry</strong> Champion C: Pure Z&gt;1.75 (win=288, ModZ off) · VolZ≥1.5 · Fund≥0bp · Wick≥VWAP±1.1σ · BOS 5m&lt;SpikeLow (30m fb) · TTL 6h (EQ 3h) · R0b&gt;18% · StructSL≥2.0A · TP 6.0R CHAND_3.25ATR [PreRung 1.5→-0.5 / 1.75→+0.05R] · BTC30≤+0.8% · NY 1x/0.5x</span>
+      <span id="btWin" class="m" style="font-size:11px;font-family:var(--mono)"></span>
+    </div>
+    <div class="toolbar">
+      <div class="pill-group">
+        <button id="fltAll" class="flt-btn active-all" onclick="setFilter('all')">All (48)</button>
+        <button id="fltArmed" class="flt-btn" onclick="setFilter('armed')">Watch Armed (0)</button>
+        <button id="fltFz" class="flt-btn" onclick="setFilter('fz')">FundZ Watch (0)</button>
+        <button id="fltLiveOpen" class="flt-btn" onclick="setFilter('live_open')">LIVE Open</button>
+        <button id="fltDryOpen" class="flt-btn" onclick="setFilter('dry_open')">DRY Open</button>
+        <button id="fltTX" class="flt-btn" onclick="setFilter('TX')">TX</button>
+        <button id="fltVJ" class="flt-btn" onclick="setFilter('VJ')">VJ</button>
+        <button id="fltL3" class="flt-btn" onclick="setFilter('L3')">L3</button>
+      </div>
+      <input id="symSearch" class="search-inp" type="search" placeholder="Filter symbol / tab..." oninput="setSearch(this.value)" />
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="sortable l" onclick="sortAssets('sym')">Sym</th><th class="l">Tab</th><th class="l">Venue</th><th class="l">Narr</th>
+            <th class="sortable" onclick="sortAssets('price')">Price</th>
+            <th class="sortable" onclick="sortAssets('short_liq_usd')">S-Liq $</th>
+            <th class="sortable" onclick="sortAssets('long_liq_usd')">L-Liq $</th>
+            <th class="sortable" onclick="sortAssets('short_z')">S-Z</th><th>S-ModZ</th>
+            <th class="sortable" onclick="sortAssets('long_z')">L-Z</th><th>L-ModZ</th>
+            <th class="sortable" onclick="sortAssets('vol_z')" title="Current bar Volume Z-score (NOT the armed spike bar; every WATCH_ARMED spike already passed spike_vz >= 1.5)">Cur VZ</th>
+            <th class="sortable" onclick="sortAssets('fund_z_6d')" title="Binance Futures 6D rolling Funding Rate Z-score (tooltip shows 14D Z &amp; bps; >=1.50 triggers FUND_Z_DRY shadow)">FZ</th>
+            <th class="sortable" onclick="sortAssets('d_ema233_pct')">4H E233 %</th>
+            <th class="sortable" onclick="sortAssets('cusum_up')">CUSUM</th>
+            <th class="l" title="Shows only WATCH_ARMED; hover a blank cell for underlying state">State</th><th class="l">Watch / Trigger</th><th>Bar (Live)</th><th>CG Pane</th><th>Src / Age</th>
+          </tr>
+        </thead>
+        <tbody id="tbAssets"><tr><td colspan="20" class="l m">Loading live CoinGlass feeds...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="footer-note">Calm telemetry, clear separation: real-money risk never blends with paper or shadow results. Click any trade row to inspect full order context.</div>
+</main>
+
+<div id="chartTip" class="chart-tip"></div>
+
+<script>
+const fUsd = (v) => v == null ? '-' : (Math.abs(v) >= 1e6 ? '$' + (v/1e6).toFixed(2) + 'M' : Math.abs(v) >= 1e3 ? '$' + (v/1e3).toFixed(1) + 'K' : '$' + Number(v).toFixed(2));
+const fUsd0 = (v) => v == null ? '-' : v >= 1e6 ? '$' + (v/1e6).toFixed(2) + 'M' : v >= 1e3 ? '$' + (v/1e3).toFixed(1) + 'K' : '$' + v.toFixed(0);
+const fNum = (v, d=2) => (v == null || Number.isNaN(Number(v))) ? '-' : Number(v).toFixed(d);
+const fSignR = (v) => { const n = Number(v || 0); return (n >= 0 ? '+' : '') + n.toFixed(2) + 'R'; };
+const fSignUsd = (v) => { const n = Number(v || 0); return (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2); };
+const fPx = (v) => v == null ? '-' : (v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toFixed(3) : v.toFixed(5));
+const fTs = (ts) => ts ? new Date(Number(ts) * 1000).toISOString().slice(5, 16).replace('T', ' ') + 'Z' : '-';
+const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+let lastState = {};
+let lastAssets = [];
+let lastTrades = [];
+let lastLogs = [];
+let lastPerf = { lanes: {}, order: [] };
+let lastEc90 = null;
+let pollTimer = null;
+let inFlight = false;
+let lastUiSig = '';
+
+let activeFilter = 'all';
+let searchTerm = '';
+let assetSort = { key: null, dir: -1 };
+
+let tradeFilter = 'ALL';
+let tradeStatus = 'ALL';
+let tradeSearch = '';
+let tradeSort = { key: 'opened_ts', dir: -1 };
+let expandedTradeId = null;
+
+let logFilter = 'ALL';
+let chartMode = 'COMPARE';
+
+/* Theme persistence */
+function applyTheme(t) {
+  const mode = t === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', mode);
+  const btn = document.getElementById('themeBtn');
+  if (btn) btn.textContent = mode === 'dark' ? '◐ Light' : '◑ Dark';
+  try { localStorage.setItem('cg3058_theme', mode); } catch (_) {}
+  renderChart();
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+}
+try {
+  const saved = localStorage.getItem('cg3058_theme');
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.setAttribute('data-theme', saved);
+    document.getElementById('themeBtn').textContent = saved === 'dark' ? '◐ Light' : '◑ Dark';
+  }
+} catch (_) {}
+
+/* Strategy Cards (LIVE vs DRY separated) */
+function renderPerfCards() {
+  const lanes = lastPerf.lanes || {};
+  const cardHtml = (k, shortName, isDry) => {
+    const l = lanes[k];
+    if (!l) return '';
+    const sel = (chartMode === k || tradeFilter === k || (k === 'LIVE_TOTAL' && tradeFilter === 'LIVE') || (k === 'DRY_TOTAL' && tradeFilter === 'DRY'));
+    const selCls = sel ? (isDry ? ' dry-sel' : ' selected') : '';
+    const totCls = l.total_r > 0 ? 'g' : (l.total_r < 0 ? 'r' : 'm');
+    const usdCls = l.total_usd > 0 ? 'g' : (l.total_usd < 0 ? 'r' : 'm');
+    const pfTxt = l.closed_cnt ? (l.pf >= 99 ? '∞' : fNum(l.pf, 2)) : '—';
+    const wrTxt = l.closed_cnt ? `${fNum(l.wr_pct, 1)}%` : '—';
+    return `<button class="scard${selCls}" onclick="focusLane('${k}')" title="Click to filter Equity Curve & Trades Explorer to ${escHtml(l.label)}">
+      <div class="scard-top">
+        <span class="scard-name">${escHtml(shortName)}</span>
+        <span class="scard-cnt">${l.open_cnt}O · ${l.closed_cnt}C${l.expired_cnt ? ` · ${l.expired_cnt}X` : ''}</span>
+      </div>
+      <div class="scard-main ${totCls}">${fSignR(l.total_r)}</div>
+      <div class="scard-usd ${usdCls}">${fSignUsd(l.total_usd)} <span class="m">(${fSignR(l.open_r)} op)</span></div>
+      <div class="scard-meta">
+        <span>WR <b>${wrTxt}</b></span><span>PF <b>${pfTxt}</b></span>
+        <span>Clsd <b>${fSignR(l.flat_r)}</b></span><span>Wgt <b>${fSignR(l.weighted_r)}</b></span>
+        <span>DD <b>${fNum(l.mdd_r, 1)}R</b></span><span>Avg <b>${l.closed_cnt ? fSignR(l.avg_r) : '—'}</b></span>
+      </div>
+    </button>`;
+  };
+  document.getElementById('liveCards').innerHTML =
+    cardHtml('LIVE_TOTAL', 'Total Live', false) +
+    cardHtml('LIVE_DELTA', 'Delta India', false) +
+    cardHtml('LIVE_MT5', 'MT5 GUI', false);
+  document.getElementById('dryCards').innerHTML =
+    cardHtml('DRY_TOTAL', 'Total DRY', true) +
+    cardHtml('DRY_CHAMP', 'Champion C', true) +
+    cardHtml('DRY_H4', 'H4-Bidir (L+S)', true) +
+    cardHtml('DRY_PD', 'PerpDisc (Rev)', true) +
+    cardHtml('DRY_CT', 'CT-Long', true) +
+    cardHtml('DRY_FZ', 'FundZ', true);
+  const lt = lanes.LIVE_TOTAL;
+  const dt = lanes.DRY_TOTAL;
+  if (lt) document.getElementById('liveSummarySub').textContent = `Open risk $${fNum(lt.open_risk_usd, 2)} · Closed ${lt.closed_cnt} (${lt.wins}W/${lt.losses}L) · click card to inspect`;
+  if (dt) document.getElementById('drySummarySub').textContent = `Open risk $${fNum(dt.open_risk_usd, 2)} · Closed ${dt.closed_cnt} (${dt.wins}W/${dt.losses}L) · simulated only`;
+}
+
+function focusLane(laneKey) {
+  if (laneKey === 'LIVE_TOTAL') {
+    setTradeFilter('LIVE');
+    setChartMode('COMPARE');
+  } else if (laneKey === 'DRY_TOTAL') {
+    setTradeFilter('DRY');
+    setChartMode('COMPARE');
+  } else {
+    setTradeFilter(laneKey);
+    setChartMode(laneKey);
+  }
+  renderPerfCards();
+}
+
+/* Interactive Equity Chart */
+function setChartMode(mode) {
+  chartMode = mode;
+  document.querySelectorAll('#chartTabs .flt-btn').forEach(b => b.classList.remove('active'));
+  const map = { COMPARE: 0, LIVE_DELTA: 1, LIVE_MT5: 2, DRY_CHAMP: 3, DRY_H4: 4, DRY_PD: 5, DRY_CT: 6, DRY_FZ: 7, BT90: 8 };
+  const idx = map[mode];
+  const btns = document.querySelectorAll('#chartTabs .flt-btn');
+  if (idx != null && btns[idx]) btns[idx].classList.add('active');
+  renderChart();
+}
+
+function _cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function _showChartTip(evt, html) {
+  const tip = document.getElementById('chartTip');
+  tip.innerHTML = html;
+  tip.style.display = 'block';
+  const x = Math.min(window.innerWidth - 220, evt.clientX + 14);
+  const y = Math.max(12, evt.clientY - 56);
+  tip.style.left = x + 'px';
+  tip.style.top = y + 'px';
+}
+function _hideChartTip() {
+  document.getElementById('chartTip').style.display = 'none';
+}
+
+function renderChart() {
+  const wrap = document.getElementById('ecWrap');
+  const stats = document.getElementById('ecStats');
+  const title = document.getElementById('chartTitle');
+  const cAccent = _cssVar('--accent') || '#d97757';
+  const cBlue = _cssVar('--blue') || '#7aa6c2';
+  const cGreen = _cssVar('--green') || '#6db38b';
+  const cMuted = _cssVar('--muted') || '#9a9385';
+  const cGrid = _cssVar('--border-soft') || 'rgba(154,147,133,0.12)';
+
+  if (chartMode === 'BT90') {
+    title.textContent = '90-Day Equity Curve · Legacy STEP_4R Baseline (Maker 4bp vs Taker 10bp)';
+    const ec = lastEc90;
+    const pts = ec && ((ec.points && ec.points.length) ? ec.points : (ec.dates || []).map((d, i) => ({ date: d, eq_m: ec.maker_r?.[i] ?? 0, eq_t: ec.taker_r?.[i] ?? 0 })));
+    if (!pts || !pts.length) { wrap.innerHTML = '<div class="m" style="padding:20px">Loading 90D baseline curve...</div>'; return; }
+    const mkTot = ec.all36_maker?.tot_r ?? ec.all32_maker?.tot_r ?? ec.top16_maker?.tot_r ?? ec.maker_tot_r;
+    const mkPf = ec.all36_maker?.pf ?? ec.all32_maker?.pf ?? ec.top16_maker?.pf ?? ec.pf;
+    const mkWr = ec.all36_maker?.wr ?? ec.all32_maker?.wr ?? ec.top16_maker?.wr ?? ec.wr;
+    const mkDd = ec.all36_maker?.mdd ?? ec.all32_maker?.mdd ?? ec.top16_maker?.mdd ?? ec.mdd;
+    const tkTot = ec.all36_taker?.tot_r ?? ec.all32_taker?.tot_r ?? ec.top16_taker?.tot_r ?? ec.taker_tot_r;
+    stats.innerHTML = `<span>Maker <b>+${mkTot}R</b> (PF ${mkPf}, WR ${mkWr}%, DD ${mkDd}R)</span><span>Taker <b>+${tkTot}R</b></span><span>Split <b>${escHtml(ec.split_utc ?? '2026-11-07')}</b></span>`;
+    const w = 1120, h = 172, padL = 44, padR = 18, padT = 16, padB = 26;
+    const ys = pts.flatMap(p => [p.eq_m, p.eq_t, 0]);
+    const minY = Math.min(...ys), maxY = Math.max(...ys), spanY = Math.max(1, maxY - minY);
+    const xOf = i => padL + (i / Math.max(1, pts.length - 1)) * (w - padL - padR);
+    const yOf = v => h - padB - ((v - minY) / spanY) * (h - padT - padB);
+    const pM = pts.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.eq_m).toFixed(1)}`).join(' ');
+    const pT = pts.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.eq_t).toFixed(1)}`).join(' ');
+    const y0 = yOf(0).toFixed(1);
+    const areaM = `${xOf(0).toFixed(1)},${y0} ${pM} ${xOf(pts.length-1).toFixed(1)},${y0}`;
+    wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:172px;display:block">
+      <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="${cGrid}"/>
+      <line x1="${padL}" y1="${y0}" x2="${w-padR}" y2="${y0}" stroke="${cMuted}" stroke-opacity="0.4" stroke-dasharray="3,3"/>
+      <polygon fill="${cGreen}" fill-opacity="0.14" points="${areaM}"/>
+      <polyline fill="none" stroke="${cBlue}" stroke-width="1.5" stroke-dasharray="5,4" points="${pT}"/>
+      <polyline fill="none" stroke="${cGreen}" stroke-width="2.2" stroke-linejoin="round" points="${pM}"/>
+      <text x="4" y="${padT+4}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">${maxY.toFixed(0)}R</text>
+      <text x="4" y="${Number(y0)+4}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">0R</text>
+      <text x="${padL}" y="${h-7}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">${escHtml(pts[0].date)}</text>
+      <text x="${w-padR-72}" y="${h-7}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">${escHtml(pts[pts.length-1].date)}</text>
+    </svg>`;
+    return;
+  }
+
+  const lanes = lastPerf.lanes || {};
+  const series = [];
+  if (chartMode === 'COMPARE') {
+    title.textContent = 'Equity Curve · LIVE vs DRY Cumulative Closed R (Hover dots for trade details)';
+    if (lanes.LIVE_TOTAL) series.push({ name: 'LIVE Total', color: cAccent, pts: lanes.LIVE_TOTAL.curve || [], dash: '' });
+    if (lanes.DRY_TOTAL) series.push({ name: 'DRY Total', color: cBlue, pts: lanes.DRY_TOTAL.curve || [], dash: '5,3' });
+  } else {
+    const l = lanes[chartMode];
+    if (!l) { wrap.innerHTML = '<div class="m" style="padding:20px">No closed trades yet.</div>'; return; }
+    title.textContent = `Equity Curve · ${l.label} (Closed Cumulative R)`;
+    series.push({ name: l.label, color: l.group === 'LIVE' ? cAccent : cBlue, pts: l.curve || [], dash: '' });
+  }
+
+  const allPts = series.flatMap(s => s.pts);
+  stats.innerHTML = series.map(s => {
+    const last = s.pts.length ? s.pts[s.pts.length - 1] : { r: 0, usd: 0 };
+    return `<span><i style="display:inline-block;width:10px;height:3px;border-radius:2px;background:${s.color};vertical-align:middle;margin-right:5px"></i>${escHtml(s.name)}: <b>${fSignR(last.r)}</b> (${fSignUsd(last.usd)}, ${s.pts.length} closed)</span>`;
+  }).join('');
+
+  if (!allPts.length) {
+    wrap.innerHTML = '<div class="m" style="padding:26px 4px">No closed trades in this lane yet — curves populate automatically as trades close.</div>';
+    return;
+  }
+
+  const w = 1120, h = 176, padL = 46, padR = 20, padT = 18, padB = 26;
+  const tsVals = allPts.map(p => p.ts);
+  const minT = Math.min(...tsVals), maxT = Math.max(...tsVals);
+  const spanT = Math.max(60, maxT - minT);
+  const ys = allPts.map(p => p.r).concat([0]);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const spanY = Math.max(1, maxY - minY);
+  const xOf = t => padL + ((t - minT) / spanT) * (w - padL - padR);
+  const yOf = v => h - padB - ((v - minY) / spanY) * (h - padT - padB);
+  const y0 = yOf(0).toFixed(1);
+
+  let linesSvg = '';
+  let dotsSvg = '';
+  window.__chartHover = [];
+  for (const s of series) {
+    if (!s.pts.length) continue;
+    const ptsFull = [{ ts: minT, r: 0, usd: 0, sym: 'START', dr: 0 }, ...s.pts];
+    const poly = ptsFull.map(p => `${xOf(p.ts).toFixed(1)},${yOf(p.r).toFixed(1)}`).join(' ');
+    linesSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.dash ? '2' : '2.4'}" stroke-dasharray="${s.dash}" stroke-linejoin="round" stroke-linecap="round" points="${poly}"/>`;
+    for (const p of s.pts) {
+      const idx = window.__chartHover.length;
+      window.__chartHover.push({ lane: s.name, color: s.color, ...p });
+      dotsSvg += `<circle cx="${xOf(p.ts).toFixed(1)}" cy="${yOf(p.r).toFixed(1)}" r="3.4" fill="${s.color}" stroke="var(--panel)" stroke-width="1.2" style="cursor:pointer" onmousemove="const d=window.__chartHover[${idx}];_showChartTip(event,'<b style=color:'+d.color+'>'+escHtml(d.lane)+'</b> · '+escHtml(d.sym)+'<br>Trade: <b>'+fSignR(d.dr)+'</b> · Cum: <b>'+fSignR(d.r)+'</b> ('+fSignUsd(d.usd)+')<br><span class=m>'+fTs(d.ts)+'</span>')" onmouseleave="_hideChartTip()"/>`;
+    }
+  }
+  const yMaxPx = padT + 4;
+  const yMinPx = h - padB + 4;
+  const y0Px = Number(y0) + 4;
+  const showZeroLbl = (Math.abs(y0Px - yMinPx) >= 14 && Math.abs(y0Px - yMaxPx) >= 14);
+  wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:176px;display:block" onmouseleave="_hideChartTip()">
+    <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="${cGrid}"/>
+    <line x1="${padL}" y1="${y0}" x2="${w-padR}" y2="${y0}" stroke="${cMuted}" stroke-opacity="0.42" stroke-dasharray="3,3"/>
+    <line x1="${padL}" y1="${h-padB}" x2="${w-padR}" y2="${h-padB}" stroke="${cGrid}"/>
+    ${linesSvg}${dotsSvg}
+    <text x="4" y="${yMaxPx}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">${maxY.toFixed(1)}R</text>
+    ${showZeroLbl ? `<text x="4" y="${y0Px}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">0R</text>` : ''}
+    <text x="4" y="${yMinPx}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">${minY.toFixed(1)}R</text>
+    <text x="${padL}" y="${h-7}" fill="${cMuted}" font-size="10" font-family="ui-monospace,monospace">${fTs(minT)}</text>
+    <text x="${w-padR-86}" y="${h-7}" fill="${cMuted}" font-size="10" font-family="ui-monospace,monospace">${fTs(maxT)}</text>
+  </svg>`;
+}
+
+/* Interactive Trades Explorer */
+function isTradeVoid(t) {
+  const er = String(t.exit_reason || '').toUpperCase();
+  return er.startsWith('CANCELLED') || er === 'LIMIT_EXPIRED';
+}
+const SHDW_VENUES = new Set(['CT_LONG_DRY', 'FUND_Z_DRY', 'H4_BIDIR_DRY', 'PERPDISC_DRY']);
+function setTradeFilter(m) {
+  tradeFilter = m;
+  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_CHAMP','DRY_H4','DRY_PD','DRY_CT','DRY_FZ'].forEach(k => {
+    const el = document.getElementById('tm' + k);
+    if (!el) return;
+    el.className = 'flt-btn' + (k === m ? (k.startsWith('LIVE') ? ' active' : (k === 'ALL' ? ' active-all' : ' active-dry')) : '');
+  });
+  renderTrades();
+  renderPerfCards();
+}
+function setTradeStatus(v) { tradeStatus = v; renderTrades(); }
+function setTradeSearch(v) { tradeSearch = String(v || '').trim().toUpperCase(); renderTrades(); }
+function sortTrades(key) {
+  if (tradeSort.key === key) tradeSort.dir *= -1;
+  else tradeSort = { key, dir: key === 'sym' ? 1 : -1 };
+  renderTrades();
+}
+function toggleTradeDetail(id) {
+  expandedTradeId = expandedTradeId === id ? null : id;
+  renderTrades();
+}
+function renderTrades() {
+  const list = (lastTrades || []).filter(t => {
+    if (tradeFilter === 'LIVE' && t.mode !== 'LIVE') return false;
+    if (tradeFilter === 'LIVE_DELTA' && !(t.mode === 'LIVE' && t.venue === 'DELTA')) return false;
+    if (tradeFilter === 'LIVE_MT5' && !(t.mode === 'LIVE' && t.venue === 'MT5_GUI')) return false;
+    if (tradeFilter === 'DRY' && t.mode !== 'DRY') return false;
+    if (tradeFilter === 'DRY_CHAMP' && !(t.mode === 'DRY' && !SHDW_VENUES.has(t.venue))) return false;
+    if (tradeFilter === 'DRY_H4' && t.venue !== 'H4_BIDIR_DRY') return false;
+    if (tradeFilter === 'DRY_PD' && t.venue !== 'PERPDISC_DRY') return false;
+    if (tradeFilter === 'DRY_CT' && t.venue !== 'CT_LONG_DRY') return false;
+    if (tradeFilter === 'DRY_FZ' && t.venue !== 'FUND_Z_DRY') return false;
+    const vd = isTradeVoid(t);
+    if (tradeStatus === 'OPEN' && t.status !== 'OPEN') return false;
+    if (tradeStatus === 'CLOSED' && !(t.status === 'CLOSED' && !vd)) return false;
+    if (tradeStatus === 'EXPIRED' && !vd) return false;
+    if (tradeSearch && !String(t.sym || '').toUpperCase().includes(tradeSearch)) return false;
+    return true;
+  }).sort((a, b) => {
+    const k = tradeSort.key;
+    const av = a[k] ?? '';
+    const bv = b[k] ?? '';
+    if (typeof av === 'string') return av.localeCompare(String(bv)) * tradeSort.dir;
+    return (Number(av) - Number(bv)) * tradeSort.dir;
+  });
+
+  const nonVoid = list.filter(t => !isTradeVoid(t));
+  const sumR = nonVoid.reduce((acc, t) => acc + Number(t.realized_r || 0), 0);
+  const sumUsd = nonVoid.reduce((acc, t) => acc + Number(t.realized_usd || 0), 0);
+  const cls = nonVoid.filter(t => t.status === 'CLOSED');
+  const wr = cls.length ? ((cls.filter(t => Number(t.realized_r || 0) > 0).length / cls.length) * 100).toFixed(1) + '%' : '—';
+  document.getElementById('sigCnt').innerHTML = `<span><b>${list.length}</b> trades</span><span>Sum <b>${fSignR(sumR)}</b> (${fSignUsd(sumUsd)})</span><span>Closed WR <b>${wr}</b></span>`;
+
+  const trb = document.getElementById('tbTrades');
+  if (!list.length) {
+    trb.innerHTML = '<tr><td colspan="10" class="l m" style="padding:18px">No trades match current filter.</td></tr>';
+    return;
+  }
+  trb.innerHTML = list.map(t => {
+    const isLive = t.mode === 'LIVE';
+    const isShdw = SHDW_VENUES.has(t.venue);
+    const mp = isLive ? 'mode-LIVE' : (isShdw ? 'mode-SHDW' : 'mode-DRY');
+    const ph = t.trail_phase || 'INITIAL';
+    const phCls = ph.startsWith('LOCK_') ? 'g' : ((ph === 'SL_MISSING' || ph === 'ALGO_OFF' || ph === 'CLOSED_UNRECONCILED') ? 'r' : ((ph === 'LIMIT_OPEN' || ph === 'PENDING_RECONCILE' || ph.startsWith('CUT_')) ? 'a' : 'm'));
+    const slTip = `Orig SL ${fPx(t.sl_orig)} -> Log SL ${fPx(t.sl_cur)}${t.server_sl ? ' · SrvSL(shield) '+fPx(t.server_sl) : ''}${t.sl_order_id ? ' · OID '+t.sl_order_id : ''}${t.venue_pos_id ? ' · Pos '+t.venue_pos_id : ''}`;
+    const mainRow = `<tr class="clickable${isLive && t.status === 'OPEN' ? ' row-live' : ''}" onclick="toggleTradeDetail(${t.id})">
+      <td class="l"><b>${escHtml(t.sym)}</b></td>
+      <td class="l"><span class="mode-pill ${mp}">${escHtml(t.mode)}</span> <span class="m">${escHtml(t.venue)}</span></td>
+      <td class="l ${t.side === 'short' ? 'r' : 'g'}">${escHtml(t.side)}</td>
+      <td>${fPx(t.entry_px)}</td><td title="${escHtml(slTip)}">${fPx(t.sl_cur)}</td><td>${fPx(t.tp_px)}</td>
+      <td class="${phCls}" title="${escHtml(slTip)}">${escHtml(ph)}</td>
+      <td>${fNum(t.max_r)}R</td>
+      <td class="${Number(t.realized_r) >= 0 ? 'g':'r'}">${Number(t.realized_r) >= 0 ? '+':''}${fNum(t.realized_r)}R ($${fNum(t.realized_usd)})</td>
+      <td class="l">${escHtml(t.status)} ${escHtml(t.exit_reason || '')}</td>
+    </tr>`;
+    if (expandedTradeId !== t.id) return mainRow;
+    const detRow = `<tr class="row-detail"><td colspan="10"><div class="detail-grid">
+      <div><span>Signal Key</span>${escHtml(t.signal_key || '-')}</div>
+      <div><span>Opened (UTC)</span>${fTs(t.opened_ts)}</div>
+      <div><span>Closed (UTC)</span>${fTs(t.closed_ts)}</div>
+      <div><span>Orig SL / Cur SL / Srv SL</span>${fPx(t.sl_orig)} / ${fPx(t.sl_cur)} / ${fPx(t.server_sl)}</div>
+      <div><span>Risk $ / Exit Px</span>$${fNum(t.risk_usd)} / ${fPx(t.exit_px)}</div>
+      <div><span>Pos ID / SL OID</span>${escHtml(t.venue_pos_id || '-')} / ${escHtml(t.sl_order_id || '-')}</div>
+      <div><span>Size / SOFT3 Tags</span>${t.size_mult != null ? Number(t.size_mult).toFixed(2) + 'x' : '-'} · ${escHtml(t.filter_tags || 'none')}</div>
+      <div><span>MktImb24 / BOS</span>${t.mkt_imb_24h != null ? (Number(t.mkt_imb_24h) >= 0 ? '+' : '') + Number(t.mkt_imb_24h).toFixed(3) : '-'} · ${escHtml(t.bos_tf || '-')} (${t.bos_bars != null ? Number(t.bos_bars).toFixed(0) + 'b' : '-'})</div>
+      <div><span>BTC r24h / E233</span>${t.btc_r24h != null ? (Number(t.btc_r24h) >= 0 ? '+' : '') + Number(t.btc_r24h).toFixed(2) + '%' : '-'} / ${t.btc_de233 != null ? (Number(t.btc_de233) >= 0 ? '+' : '') + Number(t.btc_de233).toFixed(2) + '%' : '-'}</div>
+      <div><span>Risk% / CostR(10bp)</span>${t.risk_pct != null ? Number(t.risk_pct).toFixed(2) + '%' : '-'} / ${t.cost_r != null ? Number(t.cost_r).toFixed(3) + 'R' : '-'}</div>
+    </div></td></tr>`;
+    return mainRow + detRow;
+  }).join('');
+}
+
+/* Interactive Event Log */
+function setLogFilter(f) {
+  logFilter = f;
+  ['ALL','LIVE','DRY','TRAIL','WARN'].forEach(k => {
+    const el = document.getElementById('lg' + k);
+    if (el) el.className = 'flt-btn' + (k === f ? ' active-all' : '');
+  });
+  renderLogs();
+}
+function renderLogs() {
+  const list = (lastLogs || []).filter(l => {
+    const et = String(l.event_type || '').toUpperCase();
+    const lv = String(l.level || '').toUpperCase();
+    if (logFilter === 'LIVE') return et.includes('DELTA_') || et.includes('MT5_') || et.includes('TOGGLE');
+    if (logFilter === 'DRY') return et.includes('DRY') || et.includes('CT_LONG') || et.includes('FUND_Z') || et.includes('H4_BIDIR') || et.includes('PERPDISC');
+    if (logFilter === 'TRAIL') return et.includes('SL') || et.includes('TRAIL') || et.includes('CHAND');
+    if (logFilter === 'WARN') return lv === 'WARN' || lv === 'ERROR' || et.includes('ERR') || et.includes('VETO') || et.includes('FAIL');
+    return true;
+  });
+  document.getElementById('logBox').innerHTML = list.length ? list.map(l =>
+    `<div class="log-row lvl-${escHtml(l.level || 'INFO')}"><span class="m">${escHtml((l.ts_iso||'').slice(11,19))}</span> <b>[${escHtml(l.event_type)}]</b> ${l.sym ? '<u>'+escHtml(l.sym)+'</u> ':''}${escHtml(l.message)}</div>`
+  ).join('') : '<div class="m" style="padding:16px">No events match filter.</div>';
+}
+
+/* 48-Asset Telemetry Table */
+function setFilter(mode) {
+  activeFilter = mode;
+  const map = { all: 'fltAll', armed: 'fltArmed', fz: 'fltFz', live_open: 'fltLiveOpen', dry_open: 'fltDryOpen', TX: 'fltTX', VJ: 'fltVJ', L3: 'fltL3' };
+  Object.entries(map).forEach(([k, id]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.className = 'flt-btn' + (k === mode ? (k === 'armed' ? ' active-amber' : (k === 'live_open' ? ' active' : (k === 'dry_open' ? ' active-dry' : ' active-all'))) : '');
+  });
+  renderAssets(lastAssets);
+}
+function setSearch(val) {
+  searchTerm = String(val || '').trim().toUpperCase();
+  renderAssets(lastAssets);
+}
+function sortAssets(key) {
+  if (assetSort.key === key) assetSort.dir *= -1;
+  else assetSort = { key, dir: key === 'sym' ? 1 : -1 };
+  renderAssets(lastAssets);
+}
+
+function renderAssets(assets) {
+  const list = assets || [];
+  const armedCnt = list.filter(a => a.state === 'WATCH_ARMED').length;
+  const fzCnt = list.filter(a => !!a.fz_watch).length;
+  const liveSyms = new Set((lastTrades || []).filter(t => t.status === 'OPEN' && t.mode === 'LIVE').map(t => t.sym));
+  const drySyms = new Set((lastTrades || []).filter(t => t.status === 'OPEN' && t.mode === 'DRY').map(t => t.sym));
+  document.getElementById('fltAll').textContent = `All (${list.length})`;
+  document.getElementById('fltArmed').textContent = `Watch Armed (${armedCnt})`;
+  document.getElementById('fltFz').textContent = `FundZ Watch (${fzCnt})`;
+  document.getElementById('fltLiveOpen').textContent = `LIVE Open (${liveSyms.size})`;
+  document.getElementById('fltDryOpen').textContent = `DRY Open (${drySyms.size})`;
+
+  let filtered = list.filter(a => {
+    if (activeFilter === 'armed' && a.state !== 'WATCH_ARMED') return false;
+    if (activeFilter === 'fz' && !a.fz_watch) return false;
+    if (activeFilter === 'live_open' && !liveSyms.has(a.sym)) return false;
+    if (activeFilter === 'dry_open' && !drySyms.has(a.sym)) return false;
+    if (['TX','VJ','L3'].includes(activeFilter) && a.layout_tag !== activeFilter) return false;
+    if (searchTerm) {
+      const hay = `${a.sym || ''} ${a.layout_tag || ''} ${a.narrative || ''}`.toUpperCase();
+      if (!hay.includes(searchTerm)) return false;
+    }
+    return true;
+  });
+  if (assetSort.key) {
+    const k = assetSort.key;
+    filtered = [...filtered].sort((a, b) => {
+      const av = a[k], bv = b[k];
+      if (av == null && bv == null) return 0;
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      if (typeof av === 'string') return av.localeCompare(String(bv)) * assetSort.dir;
+      return (Number(av) - Number(bv)) * assetSort.dir;
+    });
+  }
+
+  const tb = document.getElementById('tbAssets');
+  if (!filtered.length) {
+    tb.innerHTML = '<tr><td colspan="20" class="l m" style="padding:16px">No assets match current filter.</td></tr>';
+    return;
+  }
+  tb.innerHTML = filtered.map(a => {
+    const isArmed = a.state === 'WATCH_ARMED';
+    const hasLive = liveSyms.has(a.sym);
+    const vtag = a.dry_only ? '<span class="a">DRY</span>' : ((a.mt5_sym && a.delta_sym) ? 'BOTH' : (a.mt5_sym ? '<span style="color:var(--violet)">MT5</span>' : 'DELTA'));
+    const wTxt = a.state === 'CONFIRMED_NEW' && a.confirmed ? `<span class="g">${escHtml((a.confirmed.confirm_tf || '30m').toUpperCase())} BOS @${fPx(a.confirmed.entry_px)} → TP ${fPx(a.confirmed.tp_px)}</span>`
+      : (a.watch ? (() => {
+          const isL = a.watch.side === 'long';
+          const wtf = escHtml(a.watch.confirm_tf || a.bos_confirm_tf || '30m');
+          const op = isL ? '&gt;' : '&lt;';
+          const tip = `30m CG spike (${a.watch.spike_utc}) -> ${wtf} closed-bar BOS ${isL ? '>' : '<'} ${fPx(a.watch.trigger_px)} (bars_5m=${a.watch.bars_5m_n ?? '-'})`;
+          return `<span class="a" title="${escHtml(tip)}">${wtf}${op} ${fPx(a.watch.trigger_px)} (${a.watch.spike_utc}, ${a.watch.bars_left}b)</span>`;
+        })()
+      : (a.ct_watch ? `<span class="m" title="CT_Z3_VW20_BTC_12H shadow watch">CT&gt; ${fPx(a.ct_watch.trigger_px)} (${a.ct_watch.bars_left}b)</span>`
+      : (a.fz_watch ? `<span class="m" title="FUND_Z15_VW11_5MBOS shadow watch (FZ6=${fNum(a.fz_watch.fz6)})">${escHtml(a.fz_watch.confirm_tf || '30m')} FZ&lt; ${fPx(a.fz_watch.trigger_px)} (${a.fz_watch.bars_left}b)</span>`
+      : (a.pd_watch ? `<span class="m" title="PERPDISC_EX_OIL_5MBOS shadow watch (prem=${fNum(a.pd_watch.prem_bp)}bp)">${escHtml(a.pd_watch.confirm_tf || '30m')} PD&lt; ${fPx(a.pd_watch.trigger_px)} (${a.pd_watch.bars_left}b)</span>`
+      : (a.state === 'R0B_BLOCKED' && a.r0b_blocked ? `<span class="m">${escHtml(a.r0b_blocked)}</span>` : '<span class="dim">—</span>')))));
+    const szCls = (a.short_z != null && a.short_z > 1.75) ? 'g' : '';
+    const lzCls = (a.long_z != null && a.long_z > 1.75) ? 'r' : '';
+    const vzCls = a.vol_z == null ? 'm' : (a.vol_z >= 1.5 ? 'g' : (a.vol_z >= 1.0 ? 'a' : 'm'));
+    const vzTip = a.vol_z == null ? 'No volume Z' : (a.vol_z >= 1.5 ? 'VolZ >= 1.5: passes fresh-watch gate (high-conviction tier)' : (a.vol_z >= 0.0 ? 'VolZ < 1.5: blocks fresh watch (allows rearm >= 0.0)' : 'VolZ < 0.0: blocks watch & rearm'));
+    const fz6 = a.fund_z_6d;
+    const fzCls = fz6 == null ? 'm' : (fz6 >= 1.5 ? 'g' : (fz6 >= 0.5 ? 'a' : (fz6 < 0 ? 'r' : 'm')));
+    const fzTip = fz6 == null ? 'No Binance funding Z yet' : `fund_bp=${a.fund_bp != null ? Number(a.fund_bp).toFixed(2) : '-'}bp · FZ6=${fNum(fz6)} · FZ14=${fNum(a.fund_z_14d)} · age=${a.fund_age_s != null ? Math.round(a.fund_age_s / 60) + 'm' : '-'}`;
+    const dCls = (a.d_ema233_pct != null && a.d_ema233_pct < -18) ? 'a' : (a.d_ema233_pct > 0 ? 'm' : '');
+    const lp = a.legend_pane;
+    const lpTxt = lp ? (lp.status === 'LIVE' ? `<span class="g">Z ${fNum(lp.short_z)} / M ${fNum(lp.short_modz)}</span>` : (lp.status === 'PAUSED' ? `<span class="m" title="CoinGlass pane legend temporarily redrawing or background-throttled — main :3058 Z-scores stay LIVE">TAB BG</span>` : `<span class="a">${escHtml(lp.status)}</span>`)) : '<span class="dim">—</span>';
+    const barTxt = a.is_forming && a.forming_bar_utc ? `<span class="a">${a.forming_bar_utc.slice(6)}●</span>` : (a.last_bar_utc ? a.last_bar_utc.slice(5) : '-');
+    const nLbl = a.narrative_stale ? 'STALE' : (a.narrative || '-');
+    const nCls = a.narrative_stale ? 'n-STALE' : (`n-${a.narrative || 'MIXED'}`);
+    const nTitle = escHtml(a.narrative_reason || '');
+    const tabBadge = a.layout_tag === 'TX' ? '<span class="tab-pill tab-TX">TX</span>' : (a.layout_tag === 'VJ' ? '<span class="tab-pill tab-VJ">VJ</span>' : (a.layout_tag === 'L3' ? '<span class="tab-pill tab-L3">L3</span>' : '<span class="dim">—</span>'));
+    const wfTip = (a.wfib_tag && a.wfib_tag.startsWith('REJ:')) ? ` · WF:${a.wfib_tag.slice(4)} @ ${fPx(a.wfib_px)}` : '';
+    const stateCell = isArmed
+      ? `<span class="badge st-WATCH_ARMED" title="WATCH_ARMED${escHtml(wfTip)}">WATCH_ARMED</span>`
+      : `<span class="dim" title="${escHtml((a.state || '-') + wfTip)}">—</span>`;
+    return `<tr class="${isArmed ? 'row-armed' : (hasLive ? 'row-live' : '')}">
+      <td><b>${escHtml(a.sym)}</b>${hasLive ? ' <span class="mode-pill mode-LIVE" style="font-size:8.5px;padding:0 4px" title="Open LIVE position on this asset">LIVE</span>' : ''}</td>
+      <td class="l">${tabBadge}</td><td class="l m">${vtag}</td><td class="l ${nCls}" title="${nTitle}">${escHtml(nLbl)}${a.narrative_age_h != null ? ` <span class="m">${Number(a.narrative_age_h).toFixed(1)}h</span>`:''}</td><td>${fPx(a.price)}</td>
+      <td>${fUsd0(a.short_liq_usd)}</td><td>${fUsd0(a.long_liq_usd)}</td>
+      <td class="${szCls}">${fNum(a.short_z)}</td><td class="m" title="Informational only (ModZ gate disabled: zero-inflated MAD<=0.15 collapse)">${fNum(a.short_modz)}</td>
+      <td class="${lzCls}">${fNum(a.long_z)}</td><td class="m" title="Informational only (ModZ gate disabled: zero-inflated MAD<=0.15 collapse)">${fNum(a.long_modz)}</td><td class="${vzCls}" title="${escHtml(vzTip)}">${fNum(a.vol_z)}</td><td class="${fzCls}" title="${escHtml(fzTip)}">${fNum(fz6)}</td>
+      <td class="${dCls}">${a.d_ema233_pct != null ? a.d_ema233_pct.toFixed(2)+'%' : '-'}</td>
+      <td>${fNum(a.cusum_up)}</td>
+      <td class="l">${stateCell}</td>
+      <td class="l">${wTxt}</td><td class="m">${barTxt}</td><td>${lpTxt}</td>
+      <td class="m">${a.source === 'COINGLASS_LIVE' ? '<span class="g">LIVE</span>' : escHtml(a.source || '-')} ${a.age_sec != null ? a.age_sec+'s' : ''}${a.gap_count ? ' <span class="r">GAP:'+a.gap_count+'</span>' : ''}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function fetchJson(url, ms = 6000) {
+  const ctl = new AbortController();
+  const tid = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+async function toggleVenue(venue) {
+  const cur = venue === 'delta' ? !!lastState.delta_exec_enabled : !!lastState.mt5_exec_enabled;
+  const next = !cur;
+  if (next && !confirm(`Enable LIVE ${venue.toUpperCase()} execution from :3058? (Verify :3057 won't double-trade.)`)) return;
+  const r = await fetch('/api/toggle', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ venue, enabled: next, confirm: next }) });
+  if (r.ok) refresh(true);
+}
+
+function scheduleNext(delayMs = 1800) {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => refresh(false), delayMs);
+}
+
+async function refresh(force = false) {
+  if (inFlight && !force) return;
+  inFlight = true;
+  let ok = false;
+  try {
+    const [st, sg, lg, pf] = await Promise.all([
+      fetchJson('/api/status'),
+      fetchJson('/api/signals?limit=500'),
+      fetchJson('/api/logs'),
+      fetchJson('/api/performance'),
+    ]);
+    ok = true;
+    lastState = st;
+    lastPerf = pf || { lanes: {}, order: [] };
+    lastTrades = sg.trades || [];
+    lastLogs = lg.logs || [];
+
+    const uiSig = `${st.cycle_count}|${st.last_cycle_utc}|${st.summary?.open_r}|${st.summary?.live_open_r}|${st.summary?.live_remaining_risk_usd}|${st.summary?.closed_r}|${st.summary?.ct_long_open_r}|${st.summary?.fund_z_open_r}|${st.summary?.fund_z_open_count}|${st.summary?.h4_bidir_open_r}|${st.summary?.h4_bidir_open_count}|${st.summary?.perpdisc_open_r}|${st.summary?.perpdisc_open_count}|${st.perpdisc_status?.watches_active ?? 0}|${st.fund_z_status?.watches_active ?? 0}|${st.fund_z_status?.assets_with_fz ?? 0}|${lastTrades.length}|${lastLogs[0]?.id ?? 0}|${st.delta_exec_enabled}|${st.mt5_exec_enabled}|${st.ct_long_status?.live_enabled}|${st.fund_z_status?.live_enabled}|${st.h4_bidir_status?.live_enabled}|${st.perpdisc_status?.live_enabled}|${st.rules_status?.enforce_risk_caps}|${st.rules_status?.mt5_enforce_equity_cap}|${st.rules_status?.bos_confirm_tf ?? ''}|${st.rules_status?.short_min_z ?? ''}|${st.rules_status?.fapi_5m_breaker_active ?? ''}|${st.live_ledger?.weighted_r}|${st.live_ledger?.unrec}|${st.legend_health?.updated_ts ?? 0}|${st.trail_status?.delta_last_sync_ts ?? 0}|${st.trail_status?.delta_last_err ?? ''}|${st.trail_status?.mt5_last_sync_ts ?? 0}|${pf?.total_rows ?? 0}`;
+    if (!force && uiSig === lastUiSig) {
+      document.getElementById('cycleInfo').textContent = st.cycle_count > 0
+        ? `Cycle #${st.cycle_count} · ${st.last_cycle_ms}ms · ${st.last_cycle_utc.slice(11,19)} UTC · Gaps ${st.gap_total ?? 0}${st.last_poll_err_count ? ' · Err '+st.last_poll_err_count : ''} · ${st.http_pool_mode === 'KEEP_ALIVE' ? 'Pool ON' : ''}`
+        : `Warming ${st.assets_live}/${st.assets_total}...`;
+      const lhs = st.legend_health;
+      if (lhs && lhs.tabs && lhs.tabs.length) {
+        const sAge = Math.max(0, Math.floor(Date.now() / 1000) - Number(lhs.updated_ts || 0));
+        if (!lhs.updated_ts || sAge > 180) {
+          const tP = lhs.unique_pairs_total ?? 48;
+          const tZ = lhs.live_z_total ?? 0;
+          document.getElementById('legendHealth').innerHTML = `Legend ${tP}p: <span class="r">${tZ}/${tP} liveZ STALE ${Math.floor(sAge/60)}m</span> · retry ${lhs.total_auto_retries || 0}`;
+        }
+      }
+      return;
+    }
+    lastUiSig = uiSig;
+    document.getElementById('cycleInfo').textContent = st.cycle_count > 0
+      ? `Cycle #${st.cycle_count} · ${st.last_cycle_ms}ms · ${st.last_cycle_utc.slice(11,19)} UTC · Gaps ${st.gap_total ?? 0}${st.last_poll_err_count ? ' · Err '+st.last_poll_err_count : ''} · ${st.http_pool_mode === 'KEEP_ALIVE' ? 'Pool ON' : ''}`
+      : `Warming ${st.assets_live}/${st.assets_total}...`;
+
+    const lh = st.legend_health;
+    if (lh && lh.tabs && lh.tabs.length) {
+      const tTx = lh.tabs.find(t => (t.url || '').includes('txUEEkvT'));
+      const tVj = lh.tabs.find(t => (t.url || '').includes('vJPv8Gt3'));
+      const tL3 = lh.tabs.find(t => (t.url || '').includes('IOrW8ObS'));
+      const zTx = Number(tTx?.live_z ?? 0);
+      const zVj = Number(tVj?.live_z ?? 0);
+      const zL3 = Number(tL3?.live_z ?? 0);
+      const totZ = zTx + zVj + zL3;
+      const totP = lh.unique_pairs_total ?? ((tTx?.unique_pairs || 0) + (tVj?.unique_pairs || 0) + (tL3?.unique_pairs || 0));
+      const totErr = ((tTx?.stopped || 0) + (tTx?.script_err || 0) + (tVj?.stopped || 0) + (tVj?.script_err || 0) + (tL3?.stopped || 0) + (tL3?.script_err || 0));
+      const lhAgeS = Math.max(0, Math.floor(Date.now() / 1000) - Number(lh.updated_ts || 0));
+      const lhStale = !lh.updated_ts || lhAgeS > 180;
+      const lhCls = lhStale ? 'r' : (totErr ? 'a' : 'g');
+      const lhAgeTag = lhStale ? ` STALE ${Math.floor(lhAgeS/60)}m` : '';
+      const lhEl = document.getElementById('legendHealth');
+      lhEl.innerHTML = `Legend ${totP}p: <span class="${lhCls}">${totZ}/${totP} liveZ${lhAgeTag} (TX ${zTx} + VJ ${zVj} + L3 ${zL3}) · err ${totErr}</span> · retry ${lh.total_auto_retries || 0}`;
+      lhEl.title = `Per-pane Legend readout count (TX ${zTx} + VJ ${zVj} + L3 ${zL3} = ${totZ}). When panes momentarily redraw (<${totP}), main :3058 win=288 Z-scores remain LIVE internally.`;
+    }
+
+    const ts = st.trail_status || {};
+    const tbEl = document.getElementById('trailBadge');
+    if (tbEl) {
+      const dMiss = (ts.delta_sl_missing || []).length;
+      const dLiq = (ts.delta_liq_risk || []).length;
+      const dOk = ts.delta_ok;
+      const mOk = ts.mt5_ok;
+      const dErr = ts.delta_last_err || '';
+      const dErrTag = dErr.includes('ip_not_whitelisted') ? '401-IP' : (dErr.startsWith('401') ? '401' : 'ERR');
+      const dPart = dOk === true ? `D:${ts.delta_managed ?? 0}✓` : (dOk === false ? `D:${dErrTag}` : 'D:-');
+      const mPart = mOk === true ? `M:${ts.mt5_managed ?? 0}${ts.mt5_trade_allowed === false ? '⚠' : '✓'}` : (mOk === false ? 'M:ERR' : 'M:-');
+      tbEl.textContent = `${ts.rule || 'CHAND_3.25ATR'} BidSL ${dPart} ${mPart}${dMiss ? ' SL!' + dMiss : ''}${dLiq ? ' LIQ!' + dLiq : ''}`;
+      tbEl.className = 'badge ' + (dMiss || dLiq || dOk === false || mOk === false ? 'st-NARR_STALE' : (dOk === true || mOk === true ? 'st-CONFIRMED_NEW' : 'st-IDLE'));
+      tbEl.title = `SL Mode: ${ts.sl_mode || 'BID_LOGICAL+MARK_PRICE'} · Delta trigger: ${ts.delta_trigger_method || 'mark_price'}${dErr ? ' · DELTA ERR: ' + dErr : ''} · Liq risk: ${(ts.delta_liq_risk || []).join(', ') || 'none'} · MT5 BidSL closes: ${ts.mt5_bidsl_closes ?? 0} · Rule: ${ts.rungs || 'start 2.0R · 3.25xATR14 · minStep 0.15R · floor +0.35R'}${ts.benchmark ? ' · Bench: ' + ts.benchmark : ''} · Unmanaged Delta: ${(ts.delta_unmanaged || []).join(', ') || 'none'}`;
+    }
+
+    const ct = st.ct_long_status || {};
+    const ctEl = document.getElementById('ctBadge');
+    if (ctEl) {
+      const ctOpen = st.summary?.ct_long_open_count ?? 0;
+      const ctR = Number((st.summary?.ct_long_open_r ?? 0) + (st.summary?.ct_long_closed_r ?? 0));
+      ctEl.textContent = `CT-Long(${ct.live_enabled ? 'LIVE' : 'DRY'}): ${ctOpen}/${ct.max_conc ?? 3} · ${ctR >= 0 ? '+' : ''}${ctR.toFixed(1)}R${ct.btc_flush_active ? ' · BTC!' : ''}`;
+      ctEl.className = 'badge ' + (ct.btc_flush_active ? 'st-WATCH_ARMED' : (ct.live_enabled ? 'st-CONFIRMED_NEW' : 'st-IDLE'));
+    }
+
+    const fz = st.fund_z_status || {};
+    const fzEl = document.getElementById('fzBadge');
+    if (fzEl) {
+      const fzOpen = st.summary?.fund_z_open_count ?? 0;
+      const fzR = Number((st.summary?.fund_z_open_r ?? 0) + (st.summary?.fund_z_closed_r ?? 0));
+      const fzW = fz.watches_active ?? 0;
+      fzEl.textContent = `FundZ(${fz.live_enabled ? 'LIVE' : 'DRY'}): ${fzOpen}/${fz.max_conc ?? 6} · ${fzR >= 0 ? '+' : ''}${fzR.toFixed(1)}R${fzW ? ' · ' + fzW + 'W' : ''}`;
+      fzEl.className = 'badge ' + (fzW ? 'st-WATCH_ARMED' : (fz.assets_with_fz > 0 ? 'st-IDLE' : 'st-NARR_STALE'));
+      fzEl.title = `Model: ${fz.model || 'FUND_Z15_VW11_5MBOS'} (SHADOW_DRY_ONLY) · Coverage: ${fz.assets_with_fz ?? 0}/${st.assets_total ?? 48} · Polls: ${fz.polls ?? 0} · Watches: ${fzW} · Min FZ6: ${fz.min_fz ?? 1.5}${fz.last_err ? ' · Err: ' + fz.last_err : ''} · 5.9Y PF 1.49 (ex26 PF 1.44, DSR 0.685)`;
+    }
+
+    const h4s = st.h4_bidir_status || {};
+    const h4El = document.getElementById('h4Badge');
+    if (h4El) {
+      const h4Open = st.summary?.h4_bidir_open_count ?? 0;
+      const h4R = Number((st.summary?.h4_bidir_open_r ?? 0) + (st.summary?.h4_bidir_closed_r ?? 0));
+      h4El.textContent = `H4-Bidir(${h4s.live_enabled ? 'LIVE' : 'DRY'}): ${h4Open}/${h4s.max_conc ?? 6} · ${h4R >= 0 ? '+' : ''}${h4R.toFixed(1)}R${h4s.btc_h4_bull ? ' · BULL' : ''}`;
+      h4El.className = 'badge ' + (h4Open > 0 ? 'st-CONFIRMED_NEW' : ((h4s.assets_ready ?? 0) > 0 ? 'st-IDLE' : 'st-NARR_STALE'));
+      h4El.title = `Model: ${h4s.model || 'H4_DON20_MAJ_L_VOLT+DON40_S_BE'} (SHADOW_DRY_ONLY, narrative-independent) · Ready: ${h4s.assets_ready ?? 0}/${st.assets_total ?? 48} · BTC_H4_BULL: ${!!h4s.btc_h4_bull}`;
+    }
+
+    const pds = st.perpdisc_status || {};
+    const pdEl = document.getElementById('pdBadge');
+    if (pdEl) {
+      const pdOpen = st.summary?.perpdisc_open_count ?? 0;
+      const pdR = Number((st.summary?.perpdisc_open_r ?? 0) + (st.summary?.perpdisc_closed_r ?? 0));
+      const pdW = pds.watches_active ?? 0;
+      pdEl.textContent = `PerpDisc(${pds.live_enabled ? 'LIVE' : 'DRY'}): ${pdOpen}/${pds.max_conc ?? 6} · ${pdR >= 0 ? '+' : ''}${pdR.toFixed(1)}R${pdW ? ' · ' + pdW + 'W' : ''}`;
+      pdEl.className = 'badge ' + (pdW ? 'st-WATCH_ARMED' : (pdOpen > 0 ? 'st-CONFIRMED_NEW' : 'st-IDLE'));
+      pdEl.title = `Model: ${pds.model || 'PERPDISC_EX_OIL_5MBOS'} (SHADOW_DRY_ONLY, narrative-independent) · Polls: ${pds.polls ?? 0} · Watches: ${pdW}${pds.last_err ? ' · Err: ' + pds.last_err : ''}`;
+    }
+
+    const rs = st.rules_status || {};
+    const ll = st.live_ledger || {};
+    const ml = st.market_liq_regime || {};
+    const mlEl = document.getElementById('mktLiqBadge');
+    if (mlEl) {
+      const fI = v => (v == null || Number.isNaN(Number(v))) ? '-' : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}`;
+      const reg = ml.regime || 'WARMUP';
+      const tag = reg === 'SHORT_SQZ_VETO' ? 'SQZ VETO' : (reg === 'LONG_LIQ_BEAR' ? 'BEAR FLOW' : reg);
+      mlEl.textContent = `Liq24: ${fI(ml.imb_24h)} ${tag} · 12h:${fI(ml.imb_12h)} 4h:${fI(ml.imb_4h)} 1h:${fI(ml.imb_1h)}`;
+      mlEl.className = 'badge ' + (reg === 'SHORT_SQZ_VETO' ? 'st-NARR_STALE' : (reg === 'LONG_LIQ_BEAR' ? 'st-CONFIRMED_NEW' : 'st-IDLE'));
+      mlEl.title = `48-asset Total Liquidations Regime (${ml.assets_with_liq_24h ?? 0} active) · Veto shorts when imb_24h > +${ml.veto_thr ?? 0.30} · 24h S=$${Math.round((ml.usd_s_24h || 0) / 1e6)}M / L=$${Math.round((ml.usd_l_24h || 0) / 1e6)}M · BTC=${fI(ml.btc_imb_24h)} · ALT(exB/E)=${fI(ml.alt_imb_24h)} · Breadth sdom24=${ml.sdom_24h != null ? Math.round(ml.sdom_24h * 100) + '%' : '-'} sdom12=${ml.sdom_12h != null ? Math.round(ml.sdom_12h * 100) + '%' : '-'} · TopS=${ml.top_short_sym || '-'} (${ml.top_short_share != null ? Math.round(ml.top_short_share * 100) + '%' : '-'})`;
+    }
+    const cbEl = document.getElementById('capBadge');
+    if (cbEl) {
+      const fm = (rs.mt5_enforce_equity_cap === false || rs.enforce_risk_caps === false);
+      cbEl.textContent = fm ? 'Caps: FREE_M' : 'Caps: STRICT';
+      cbEl.className = 'badge ' + (fm ? 'st-WATCH_ARMED' : 'st-CONFIRMED_NEW');
+      cbEl.title = `mt5_enforce_equity_cap=${rs.mt5_enforce_equity_cap} · enforce_risk_caps=${rs.enforce_risk_caps} · Z>${rs.short_min_z ?? 2.0} (ModZ=${rs.short_min_modz ?? -99}) · BOS=${rs.bos_confirm_tf ?? '30m'} (fb=${rs.bos_fallback_tf ?? '30m'}, polls=${rs.fapi_5m_polls ?? 0}, brk=${!!rs.fapi_5m_breaker_active}) · VolZ>=${rs.vol_z_new_min ?? 1.0} (rearm ${rs.vol_z_rearm_min ?? 0.0}, hi-size >=${rs.spk_vz_hi_thr ?? 1.5}) · BTC30<=${rs.btc_max_ret30_pct ?? 0.8}% · Live closed: n=${ll.n_funded ?? 0}, flat=${ll.flat_r ?? 0}R, weighted=${ll.weighted_r ?? 0}R, $${ll.usd ?? 0}, unrec=${ll.unrec ?? 0}`;
+    }
+
+    const bd = document.getElementById('btnDelta');
+    bd.textContent = `Delta India: ${st.delta_exec_enabled ? 'LIVE ON' : 'DRY'}`;
+    bd.title = `Delta India: target ₹60 (VolZ<${rs.spk_vz_hi_thr ?? 1.5}) / ₹70 (VolZ>=${rs.spk_vz_hi_thr ?? 1.5}) · enforce_risk_caps=${rs.enforce_risk_caps} (min 1ct if free margin covers collateral when false)`;
+    bd.classList.toggle('on', !!st.delta_exec_enabled);
+    const bm = document.getElementById('btnMt5');
+    bm.textContent = `MT5 GUI F9: ${st.mt5_exec_enabled ? 'LIVE ON' : 'DRY'}`;
+    bm.title = `MT5 GUI F9: target $20 (VolZ<${rs.spk_vz_hi_thr ?? 1.5}) / $25 (VolZ>=${rs.spk_vz_hi_thr ?? 1.5}) · mt5_enforce_equity_cap=${rs.mt5_enforce_equity_cap} · enforce_risk_caps=${rs.enforce_risk_caps}`;
+    bm.classList.toggle('on', !!st.mt5_exec_enabled);
+
+    document.getElementById('kLive').textContent = `${st.assets_live}/${st.assets_total}`;
+    document.getElementById('kWatch').textContent = `${st.watches_active}`;
+    const liveCnt = st.summary.live_open_count ?? 0;
+    const dryCnt = st.summary.dry_open_count ?? st.summary.open_count;
+    const remUsd = st.summary.live_remaining_risk_usd ?? st.summary.live_open_risk_usd ?? 0;
+    document.getElementById('kOpen').textContent = `${liveCnt}L / ${dryCnt}D (rem $${remUsd})`;
+    document.getElementById('kOpen').title = `Initial LIVE SL risk: $${st.summary.live_open_risk_usd ?? 0} · Remaining downside to trailed sl_cur: $${remUsd} · Unique DRY syms: ${st.summary.dry_open_unique_syms ?? dryCnt}`;
+    const liveR = Number(st.summary.live_open_r ?? 0);
+    const dryR = Number(st.summary.dry_open_r ?? st.summary.open_r ?? 0);
+    const closedR = Number(st.summary.closed_r ?? 0);
+    const totR = Number(st.summary.total_r ?? (liveR + dryR + closedR));
+    const kcr = document.getElementById('kClosedR');
+    kcr.textContent = `${liveR >= 0 ? '+' : ''}${liveR.toFixed(1)}/${dryR >= 0 ? '+' : ''}${dryR.toFixed(1)}·${closedR >= 0 ? '+' : ''}${closedR.toFixed(1)}R`;
+    kcr.title = `Live closed ledger (n=${ll.n_funded ?? 0}): flatR=${ll.flat_r ?? 0}R vs risk-weightedR=${ll.weighted_r ?? 0}R ($${ll.usd ?? 0} on $${ll.risk_usd ?? 0} risk, unrec=${ll.unrec ?? 0}).`;
+    kcr.className = 'val ' + (totR >= 0 ? 'g' : 'r');
+
+    const bh = st.backtest_headline || {};
+    const p542 = bh.parity_542d || null;
+    const lvC6 = bh.all48_live_z175_cap6;
+    const lvUn = bh.all48_live_z175_unlim;
+    const lv5mC6 = bh.all22_5m_z175_cap6;
+    const bm0 = lvC6 || bh.all48_maker_chand_z3 || bh.all48_maker_chand || bh.all36_maker || bh.all32_maker || bh.top16_maker;
+    const bi0 = bh.all48_is_chand_z3 || bh.all48_is_chand || bh.all36_is || bh.all32_is || bh.top16_is;
+    const bo0 = bh.all48_oos_chand_z3 || bh.all48_oos_chand || bh.all36_oos || bh.all32_oos || bh.top16_oos;
+    if (p542 && p542.c6_10bp) {
+      const c10 = p542.c6_10bp, c20 = p542.c6_20bp, c90 = p542.c6_90d_10bp, bs = p542.base_10bp;
+      document.getElementById('kBtMakerLbl').textContent = '542D Live Rule (C6)';
+      document.getElementById('kBtOosLbl').textContent = '542D 20bp / 90D C6';
+      document.getElementById('kBtMaker').textContent = `+${c10.tot_r}R (PF ${c10.pf})`;
+      document.getElementById('kBtOos').textContent = `+${c20.tot_r}R / +${c90.tot_r}R`;
+      document.getElementById('kBtMaker').title = `LIVE RULE (${p542.rule}, ${p542.window}): 10bp+0.10R slip n=${c10.n}, WR ${c10.wr}%, +${c10.tot_r}R, PF ${c10.pf}, MDD ${c10.mdd}R, DSR ${c10.dsr}, M+ ${c10.m_pos} (IS ${c10.is_r}/VAL ${c10.val_r}/OOS ${c10.oos_r}) vs BASE +${bs.tot_r}R (PF ${bs.pf}, MDD ${bs.mdd}R, DSR ${bs.dsr}).`;
+      document.getElementById('kBtOos').title = `542D 20bp+0.10R slip: n=${c20.n}, WR ${c20.wr}%, +${c20.tot_r}R, PF ${c20.pf}, MDD ${c20.mdd}R, DSR ${c20.dsr} · 90D Match (2026-09-14..12-22) 10bp: n=${c90.n}, WR ${c90.wr}%, +${c90.tot_r}R, PF ${c90.pf}, MDD ${c90.mdd}R, DSR ${c90.dsr}.`;
+      document.getElementById('btWin').textContent = `${p542.window} · ${p542.rule} · WR ${c10.wr}% · MDD ${c10.mdd}R · DSR ${c10.dsr}`;
+    } else if (lvC6) {
+      document.getElementById('kBtMakerLbl').textContent = '90D Live Rule (C6)';
+      document.getElementById('kBtOosLbl').textContent = '90D Unlim / 5m C6';
+      document.getElementById('kBtMaker').textContent = `+${lvC6.tot_r}R (PF ${lvC6.pf})`;
+      document.getElementById('kBtOos').textContent = `+${lvUn?.tot_r ?? 0}R / +${lv5mC6?.tot_r ?? 0}R`;
+      document.getElementById('kBtMaker').title = `LIVE RULE (${bh.live_rule_label || 'Pure Z>1.75 win=288 · VolZ≥1.5 · Fund≥0bp · 10bp+0.10R'}): CAP=6 n=${lvC6.n}, WR ${lvC6.wr}%, +${lvC6.tot_r}R, PF ${lvC6.pf}, MDD ${lvC6.mdd}R, Sh ${lvC6.sharpe}.`
+        + (lvUn ? ` 48a 30m UNLIM: n=${lvUn.n}, WR ${lvUn.wr}%, +${lvUn.tot_r}R, PF ${lvUn.pf}, MDD ${lvUn.mdd}R, Sh ${lvUn.sharpe}.` : '')
+        + (lv5mC6 ? ` 22a 5m-exact CAP=6: n=${lv5mC6.n}, WR ${lv5mC6.wr}%, +${lv5mC6.tot_r}R, PF ${lv5mC6.pf}, MDD ${lv5mC6.mdd}R, Sh ${lv5mC6.sharpe}.` : '')
+        + (bh.all48_maker_chand_z3 ? ` Legacy Pure Z>3 4bp maker: +${bh.all48_maker_chand_z3.tot_r}R (PF ${bh.all48_maker_chand_z3.pf}, IS ${bh.all48_is_chand_z3?.tot_r ?? '?'} / OOS ${bh.all48_oos_chand_z3?.tot_r ?? '?'}).` : '');
+      document.getElementById('btWin').textContent = `${bh.window} · C6 WR ${lvC6.wr}% · MDD ${lvC6.mdd}R · Sh ${lvC6.sharpe}`;
+    } else if (bm0) {
+      document.getElementById('kBtMakerLbl').textContent = '90D Core Maker';
+      document.getElementById('kBtOosLbl').textContent = '90D IS / OOS R';
+      document.getElementById('kBtMaker').textContent = `+${bm0.tot_r}R (PF ${bm0.pf})`;
+      document.getElementById('kBtOos').textContent = `${bi0?.tot_r ?? 0} / ${bo0?.tot_r ?? 0}`;
+      document.getElementById('btWin').textContent = `${bh.window} · WR ${bm0.wr}% · MaxDD ${bm0.mdd}R`;
+    }
+
+    lastAssets = st.assets || [];
+    renderPerfCards();
+    renderChart();
+    renderAssets(lastAssets);
+    renderTrades();
+    renderLogs();
+  } catch (err) {
+    document.getElementById('cycleInfo').textContent = 'Reconnecting :3058...';
+  } finally {
+    inFlight = false;
+    scheduleNext(ok ? 1800 : 2800);
+  }
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
+window.addEventListener('focus', () => refresh(true));
+
+async function loadEquityCurve() {
+  try {
+    lastEc90 = await fetch('/api/equity-curve').then(r => r.json());
+    if (chartMode === 'BT90') renderChart();
+  } catch (_) {}
+}
+
+refresh(true);
+loadEquityCurve();
+</script>
+</body>
+</html>

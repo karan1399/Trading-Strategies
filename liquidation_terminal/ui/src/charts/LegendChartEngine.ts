@@ -25,6 +25,12 @@ import {
   Z2_ALLOWLIST_ENABLED,
   Z2_SETUP_TYPE,
 } from "../utils/liquidationSpikeSignal";
+import {
+  buildChartTradeBubbles,
+  BubbleWallRef,
+  ChartTradeBubble,
+  normalizeRawBubblePrints,
+} from "../utils/tradeBubbles";
 
 import * as chartLibrary from "lightweight-charts";
 
@@ -66,19 +72,19 @@ const THEME_PALETTES: Record<ChartThemeKey, ThemePalette> = {
     footBg: "rgba(11, 14, 20, 0.96)",
   },
   legend: {
-    bg: "#000000",
-    subBg: "#000000",
-    border: "rgba(255, 255, 255, 0.14)",
-    grid: "rgba(255, 255, 255, 0.022)",
-    text: "#a1a1aa",
-    crosshair: "#71717c",
-    crosshairBg: "#1c1c21",
+    bg: "#020307",
+    subBg: "#020307",
+    border: "rgba(255, 255, 255, 0.12)",
+    grid: "rgba(139, 61, 255, 0.045)",
+    text: "#9ca3af",
+    crosshair: "#8ab4f8",
+    crosshairBg: "#1a2030",
     up: "#7cfc00",
-    down: "#0000ff",
+    down: "#ff2a6d",
     upRgb: "124, 252, 0",
-    downRgb: "0, 0, 255",
-    poc: "#ffffff",
-    footBg: "rgba(0, 0, 0, 0.96)",
+    downRgb: "255, 42, 109",
+    poc: "#00f5d4",
+    footBg: "rgba(2, 3, 7, 0.96)",
   },
   emerald: {
     bg: "#10141c",
@@ -112,8 +118,29 @@ function askHeatFill(t: number, th: ThemePalette): string {
   return `rgba(${th.upRgb}, ${(0.18 + c * 0.56).toFixed(2)})`;
 }
 
-function thermalRgba(t: number, alpha: number, palette: "deepcharts" | "neon" | "classic"): string {
+type HeatPaletteMode = "legend" | "deepcharts" | "neon" | "classic";
+
+function thermalRgba(t: number, alpha: number, palette: HeatPaletteMode): string {
   const c = Math.max(0, Math.min(1, t));
+  if (palette === "legend") {
+    // CoinGlass Legend Model 1 magma gradient sampled from live txUEEkvT:
+    // #2f113d deep plum -> #903a6b magenta -> #b05a70 rose -> #e59280 coral -> #faf1be cream peak
+    let r: number, g: number, b: number;
+    if (c < 0.30) {
+      const k = c / 0.30;
+      r = 47 + k * 97; g = 17 + k * 41; b = 61 + k * 46;
+    } else if (c < 0.58) {
+      const k = (c - 0.30) / 0.28;
+      r = 144 + k * 32; g = 58 + k * 32; b = 107 + k * 5;
+    } else if (c < 0.80) {
+      const k = (c - 0.58) / 0.22;
+      r = 176 + k * 53; g = 90 + k * 56; b = 112 + k * 16;
+    } else {
+      const k = (c - 0.80) / 0.20;
+      r = 229 + k * 21; g = 146 + k * 95; b = 128 + k * 62;
+    }
+    return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${alpha})`;
+  }
   if (palette === "classic") {
     let r: number, g: number, b: number;
     if (c < 0.35) { const k = c / 0.35; r = 45 + k * 75; g = 16 + k * 14; b = 72 + k * 48; }
@@ -151,20 +178,40 @@ function thermalRgba(t: number, alpha: number, palette: "deepcharts" | "neon" | 
   return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${alpha})`;
 }
 
+const THERMAL_LUT_CACHE = new Map<string, string[]>();
+function getThermalLut(palette: HeatPaletteMode, alpha: number): string[] {
+  const aKey = alpha.toFixed(2);
+  const key = `${palette}:${aKey}`;
+  const hit = THERMAL_LUT_CACHE.get(key);
+  if (hit) return hit;
+  const arr: string[] = new Array(65);
+  for (let i = 0; i <= 64; i++) {
+    arr[i] = thermalRgba(i / 64, Number(aKey), palette);
+  }
+  THERMAL_LUT_CACHE.set(key, arr);
+  return arr;
+}
+function thermalRgbaFast(t: number, alpha: number, palette: HeatPaletteMode): string {
+  const lut = getThermalLut(palette, alpha);
+  const idx = Math.max(0, Math.min(64, Math.round(t * 64)));
+  return lut[idx];
+}
+
 const PILL_META: Record<string, { buyBg: string; sellBg: string; buyTxt: string; sellTxt: string; stroke: string; fill: string }> = {
-  fin:  { buyBg: "rgba(34, 211, 238, 0.90)", sellBg: "rgba(168, 85, 247, 0.92)", buyTxt: "0× Bot",     sellTxt: "0× Top",     stroke: "#22d3ee", fill: "rgba(34, 211, 238, 0.14)" },
-  abs:  { buyBg: "rgba(0, 229, 168, 0.92)",  sellBg: "rgba(255, 59, 107, 0.92)", buyTxt: "Absorption", sellTxt: "Absorption", stroke: "#00e5a8", fill: "rgba(0, 229, 168, 0.14)" },
-  trap: { buyBg: "rgba(245, 158, 11, 0.95)", sellBg: "rgba(249, 115, 22, 0.95)", buyTxt: "Bear Trap",  sellTxt: "Bull Trap",  stroke: "#f59e0b", fill: "rgba(245, 158, 11, 0.16)" },
-  exh:  { buyBg: "rgba(124, 58, 237, 0.94)", sellBg: "rgba(124, 58, 237, 0.94)", buyTxt: "Exhaustion", sellTxt: "Exhaustion", stroke: "#8b5cf6", fill: "rgba(139, 92, 246, 0.16)" },
-  div:  { buyBg: "rgba(59, 130, 246, 0.92)", sellBg: "rgba(232, 121, 249, 0.92)", buyTxt: "Div",       sellTxt: "Div",        stroke: "#60a5fa", fill: "rgba(96, 165, 250, 0.14)" },
-  sdiv: { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(255, 59, 107, 0.95)", buyTxt: "Bull SDiv",  sellTxt: "Bear SDiv",  stroke: "#e879f9", fill: "rgba(232, 121, 249, 0.14)" },
-  lqr:  { buyBg: "rgba(34, 211, 238, 0.92)", sellBg: "rgba(244, 114, 182, 0.92)", buyTxt: "LQR",       sellTxt: "LQR",        stroke: "#22d3ee", fill: "rgba(34, 211, 238, 0.14)" },
-  krj:  { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(245, 158, 11, 0.95)",  buyTxt: "KRJ",       sellTxt: "KRJ",        stroke: "#00e5a8", fill: "rgba(0, 229, 168, 0.14)" },
-  ofb:  { buyBg: "rgba(16, 185, 129, 0.95)", sellBg: "rgba(239, 68, 68, 0.95)",   buyTxt: "OFB",       sellTxt: "OFB",        stroke: "#10b981", fill: "rgba(16, 185, 129, 0.14)" },
+  fin:  { buyBg: "rgba(34, 211, 238, 0.90)", sellBg: "rgba(168, 85, 247, 0.92)", buyTxt: "0× Bot",          sellTxt: "0× Top",          stroke: "#22d3ee", fill: "rgba(34, 211, 238, 0.14)" },
+  abs:  { buyBg: "rgba(16, 185, 129, 0.94)", sellBg: "rgba(239, 68, 68, 0.94)",   buyTxt: "Absorption",      sellTxt: "Absorption",      stroke: "#10b981", fill: "rgba(16, 185, 129, 0.14)" },
+  trap: { buyBg: "rgba(16, 185, 129, 0.94)", sellBg: "rgba(239, 68, 68, 0.94)",   buyTxt: "Trapped shorts",  sellTxt: "Trapped longs",   stroke: "#10b981", fill: "rgba(245, 158, 11, 0.14)" },
+  exh:  { buyBg: "rgba(16, 185, 129, 0.94)", sellBg: "rgba(239, 68, 68, 0.94)",   buyTxt: "Exhaustion",      sellTxt: "Exhaustion",      stroke: "#8b5cf6", fill: "rgba(139, 92, 246, 0.14)" },
+  div:  { buyBg: "rgba(16, 185, 129, 0.94)", sellBg: "rgba(239, 68, 68, 0.94)",   buyTxt: "Bar divergence",  sellTxt: "Bar divergence",  stroke: "#60a5fa", fill: "rgba(96, 165, 250, 0.14)" },
+  sdiv: { buyBg: "rgba(16, 185, 129, 0.94)", sellBg: "rgba(239, 68, 68, 0.94)",   buyTxt: "Bull divergence", sellTxt: "Bear divergence", stroke: "#e879f9", fill: "rgba(232, 121, 249, 0.14)" },
+  lqr:  { buyBg: "rgba(34, 211, 238, 0.92)", sellBg: "rgba(244, 114, 182, 0.92)", buyTxt: "LQR",             sellTxt: "LQR",             stroke: "#22d3ee", fill: "rgba(34, 211, 238, 0.14)" },
+  krj:  { buyBg: "rgba(0, 229, 168, 0.95)",  sellBg: "rgba(245, 158, 11, 0.95)",  buyTxt: "KRJ",             sellTxt: "KRJ",             stroke: "#00e5a8", fill: "rgba(0, 229, 168, 0.14)" },
+  ofb:  { buyBg: "rgba(16, 185, 129, 0.95)", sellBg: "rgba(239, 68, 68, 0.95)",   buyTxt: "OFB",             sellTxt: "OFB",             stroke: "#10b981", fill: "rgba(16, 185, 129, 0.14)" },
 };
 
 export interface HoverWallState {
   wall: WallRow | null;
+  bubble?: ChartTradeBubble | null;
   x: number;
   y: number;
   atr?: number | null;
@@ -295,9 +342,40 @@ export function mountLegendCharts(
   let tsToIdx = new Map<number, number>();
   let lastBarOuterTop = new Map<number, number>();
   let lastBarOuterBot = new Map<number, number>();
+  let renderedBubbles: Array<{ b: ChartTradeBubble; cx: number; cy: number; r: number }> = [];
   const enginePriceLines: any[] = [];
   let syncingRange = false;
   let fpPanTimer = 0;
+  let overlayRafId = 0;
+  let lastFpLiveRedrawMs = 0;
+  const scheduleOverlayRedraw = () => {
+    if (overlayRafId) return;
+    overlayRafId = requestAnimationFrame(() => {
+      overlayRafId = 0;
+      mainChart.applyOptions({});
+    });
+  };
+
+  // Cached computed Footprint bar analytics & grouped rows (avoids recomputing 60fps on pan/hover)
+  let cachedFpDataRef: any = null;
+  let cachedFpVisTick = -1;
+  let cachedFpImbRatio = -1;
+  const fpBarCache = new Map<number, { mRows: [number, number, number][]; metrics: ComputedLadderMetrics }>();
+
+  // Cached Trade Bubbles clustering (avoids O(N log N) clustering on mousemove/pan)
+  let cachedBubblesDeps: {
+    bmRef: any;
+    dtRef: any;
+    candlesRef: any;
+    sym: string;
+    chartType: string;
+    scaleMode: string;
+    bubbleMinUsd: number;
+    globalMinUsd: number;
+    bmEx: string;
+    barWKey: number;
+  } | null = null;
+  let cachedChartBubbles: ChartTradeBubble[] = [];
 
   // Zoom-gesture fast path: while the user is actively zooming/panning the overlay
   // renders a lightweight pass (no heatmap cells, no label pills, dot chevrons) and
@@ -310,9 +388,44 @@ export function mountLegendCharts(
     if (!overlaySettleTimer) {
       overlaySettleTimer = window.setTimeout(() => {
         overlaySettleTimer = 0;
-        mainChart.applyOptions({});
+        scheduleOverlayRedraw();
       }, 170);
     }
+  };
+
+  const mapTsToChartX = (
+    tsSec: number,
+    candles: ReadonlyArray<{ time: number }>,
+    tsApi: any,
+    barW: number,
+    fallbackRightX: number,
+  ): number => {
+    if (!candles.length) return 0;
+    if (tsSec <= candles[0].time) {
+      const x0 = tsApi.timeToCoordinate(candles[0].time);
+      if (x0 === null) return 0;
+      const stepS = candles.length > 1 ? Math.max(60, candles[1].time - candles[0].time) : 900;
+      return x0 - ((candles[0].time - tsSec) / stepS) * barW;
+    }
+    const lastC = candles[candles.length - 1];
+    if (tsSec >= lastC.time) {
+      const xl = tsApi.timeToCoordinate(lastC.time);
+      if (xl === null) return fallbackRightX;
+      const stepS = candles.length > 1 ? Math.max(60, lastC.time - candles[candles.length - 2].time) : 900;
+      return xl + ((tsSec - lastC.time) / stepS) * barW;
+    }
+    let lo = 0, hi = candles.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (candles[mid].time <= tsSec) lo = mid;
+      else hi = mid;
+    }
+    const xA = tsApi.timeToCoordinate(candles[lo].time);
+    const xB = tsApi.timeToCoordinate(candles[hi].time);
+    if (xA === null) return 0;
+    if (xB === null) return xA;
+    const dt = Math.max(1, candles[hi].time - candles[lo].time);
+    return xA + ((tsSec - candles[lo].time) / dt) * (xB - xA);
   };
 
   class DeepChartsOverlayPrimitive {
@@ -344,22 +457,43 @@ export function mountLegendCharts(
                 const showFootprint = s.chartType === "footprint" || s.chartType === "fp_liq";
                 const interacting = performance.now() - lastUserRangeTs < 150;
 
-                // 1. 2D Thermal VolBook Heatmap (deferred during zoom gesture)
+                // 1. 2D High-Certainty Liquidation Heatmap (Legend magma sparsity + gamma lift)
                 if (showHeat && d.heatCells?.length && !(interacting && barW < 8)) {
-                  const baseAlpha = s.lens === "both" ? 0.44 : 0.85;
+                  const isLegendPal = s.heatPalette === "legend";
+                  const baseAlpha = s.lens === "both" ? (isLegendPal ? 0.82 : 0.48) : 0.92;
+                  // Suppress low-certainty murky wash; only high-density zones glow cleanly
+                  const heatFloor = isLegendPal
+                    ? (s.sensitivity === "low" ? 0.44 : s.sensitivity === "high" ? 0.18 : 0.30)
+                    : (s.sensitivity === "low" ? 0.36 : s.sensitivity === "high" ? 0.16 : 0.22);
+                  const floorSpan = Math.max(0.15, 1.0 - heatFloor);
                   const candles = d.candles;
                   const yArr = d.yPrices;
                   const firstY = p2y(yArr[0]), secondY = p2y(yArr[1] ?? yArr[0] + step);
-                  const cellH = Math.max(1.8, Math.abs((firstY ?? 0) - (secondY ?? 0)) + (s.lens === "bands" ? 1.6 : 0.5));
-                  const xs = candles.map((c: any) => tsApi.timeToCoordinate(c.time));
+                  const cellH = isLegendPal
+                    ? Math.max(2.0, Math.abs((firstY ?? 0) - (secondY ?? 0)) * 0.94 + 0.35)
+                    : Math.max(1.8, Math.abs((firstY ?? 0) - (secondY ?? 0)) + (s.lens === "bands" ? 1.6 : 0.5));
+                  const iLo = Math.max(0, Math.floor((vis?.from ?? 0) - 2));
+                  const iHi = Math.min(candles.length - 1, Math.ceil((vis?.to ?? candles.length - 1) + 2));
+                  const xs: (number | null)[] = new Array(candles.length).fill(null);
+                  for (let i = iLo; i <= iHi; i++) xs[i] = tsApi.timeToCoordinate(candles[i].time);
+                  const yRowCache: (number | null | undefined)[] = new Array(yArr.length);
                   ctx.save();
                   for (let k = 0; k < d.heatCells.length; k++) {
                     const [ci, ri, t] = d.heatCells[k];
+                    if (t < heatFloor) continue;
+                    if (ci < iLo || ci > iHi) continue;
                     const cx = xs[ci];
                     if (cx === null || cx < -barW || cx > W + barW) continue;
-                    const yt = p2y(yArr[ri] + step);
+                    let yt = yRowCache[ri];
+                    if (yt === undefined) {
+                      yt = p2y(yArr[ri] + step);
+                      yRowCache[ri] = yt;
+                    }
                     if (yt === null || yt < -20 || yt > H + 20) continue;
-                    ctx.fillStyle = thermalRgba(t, baseAlpha * Math.min(1, 0.36 + 0.78 * t), s.heatPalette);
+                    const tNorm = Math.min(1, Math.max(0, (t - heatFloor) / floorSpan));
+                    const tEff = isLegendPal ? Math.pow(tNorm, 0.42) : t;
+                    const aQ = Math.round(baseAlpha * Math.min(1, (isLegendPal ? 0.50 + 0.55 * tEff : 0.36 + 0.78 * tEff)) * 20) / 20;
+                    ctx.fillStyle = thermalRgbaFast(tEff, aQ, s.heatPalette);
                     ctx.fillRect(cx - barW * 0.52, yt, barW * 1.06, cellH);
                   }
                   ctx.restore();
@@ -384,35 +518,6 @@ export function mountLegendCharts(
                 const bmData = s.whaleBookmapData;
                 const bmActive = s.chartType === "bookmap" || (s.chartType === "candles" && s.showWhaleOrders && Boolean(bmData?.supported));
                 const bmWallMaxX = s.showProfile ? W - 110 : W - 12;
-                const bmMapTsToX = (tsSec: number): number => {
-                  const cs = d.candles;
-                  if (!cs.length) return 0;
-                  if (tsSec <= cs[0].time) {
-                    const x0 = tsApi.timeToCoordinate(cs[0].time);
-                    if (x0 === null) return 0;
-                    const stepS = cs.length > 1 ? Math.max(60, cs[1].time - cs[0].time) : 900;
-                    return x0 - ((cs[0].time - tsSec) / stepS) * barW;
-                  }
-                  const lastC = cs[cs.length - 1];
-                  if (tsSec >= lastC.time) {
-                    const xl = tsApi.timeToCoordinate(lastC.time);
-                    if (xl === null) return bmWallMaxX;
-                    const stepS = cs.length > 1 ? Math.max(60, lastC.time - cs[cs.length - 2].time) : 900;
-                    return xl + ((tsSec - lastC.time) / stepS) * barW;
-                  }
-                  let lo = 0, hi = cs.length - 1;
-                  while (lo + 1 < hi) {
-                    const mid = (lo + hi) >> 1;
-                    if (cs[mid].time <= tsSec) lo = mid;
-                    else hi = mid;
-                  }
-                  const xA = tsApi.timeToCoordinate(cs[lo].time);
-                  const xB = tsApi.timeToCoordinate(cs[hi].time);
-                  if (xA === null) return 0;
-                  if (xB === null) return xA;
-                  const dt = Math.max(1, cs[hi].time - cs[lo].time);
-                  return xA + ((tsSec - cs[lo].time) / dt) * (xB - xA);
-                };
 
                 let bmVisOpen: typeof bmData extends { openWalls: infer T } ? T : any[] = [];
                 if (bmActive && bmData?.supported && bmData.bookmapBands?.length) {
@@ -434,8 +539,8 @@ export function mountLegendCharts(
                       const wy = p2y(w.price);
                       if (wy === null || wy < 4 || wy > H - 14) continue;
                       const isSel = s.selectedBookmapWallId === w.id;
-                      const x0 = Math.max(0, bmMapTsToX(w.startAt));
-                      const x1 = w.isOpen ? bmWallMaxX : Math.min(bmWallMaxX, bmMapTsToX(w.endAt || w.updatedAt));
+                      const x0 = Math.max(0, mapTsToChartX(w.startAt, d.candles, tsApi, barW, bmWallMaxX));
+                      const x1 = w.isOpen ? bmWallMaxX : Math.min(bmWallMaxX, mapTsToChartX(w.endAt || w.updatedAt, d.candles, tsApi, barW, bmWallMaxX));
                       if (x1 <= x0 + 1 && !w.isOpen) continue;
                       const bx0 = Math.min(x0, bmWallMaxX - 4);
                       const bx1 = w.isOpen ? bmWallMaxX : Math.max(bx0 + 3, x1);
@@ -476,9 +581,10 @@ export function mountLegendCharts(
                     return true;
                   });
                 }
-                // 2. Liquidation Walls (Clean Forward Liquidity Magnets in Compact Mode, Full Span in Detailed Mode)
-                const profW = s.showProfile ? Math.min(64, W * 0.075) : 0;
-                const wallMaxX = s.showProfile ? W - profW - 44 : W - 12;
+                // 2. Liquidation Walls (Clean Forward High-Certainty Magnets in Compact Mode, Full Span in Detailed Mode)
+                const isLegendPalW = s.heatPalette === "legend";
+                const profW = s.showProfile ? Math.min(isLegendPalW ? 112 : 64, W * (isLegendPalW ? 0.105 : 0.075)) : 0;
+                const wallMaxX = s.showProfile ? W - profW - 14 : W - 12;
                 const detailed = s.chartLabels === "detailed";
                 const labelYs: number[] = [];
                 if (showWalls && d.walls?.length && s.replayBarIdx < 0) {
@@ -486,18 +592,18 @@ export function mountLegendCharts(
                   const lastC = candles[candles.length - 1];
                   const rawLastX = (tsApi.timeToCoordinate(lastC.time) ?? W * 0.78) + barW * 0.5;
                   const rightPlotX = Math.min(wallMaxX, rawLastX);
-                  const sensMin = s.sensitivity === "low" ? 0.58 : s.sensitivity === "high" ? 0.28 : 0.42;
+                  const sensMin = s.sensitivity === "low" ? 0.62 : s.sensitivity === "high" ? 0.30 : 0.48;
                   const compactAllowed = new Set<number>();
                   if (!detailed) {
                     const rankedActive: { idx: number; norm: number }[] = [];
                     for (let idx = 0; idx < d.walls.length; idx++) {
                       const w: WallRow = d.walls[idx];
                       if (idx === s.selectedWallIdx) { compactAllowed.add(idx); continue; }
-                      if (w.status !== "ACTIVE" || w.norm < Math.max(sensMin, 0.46)) continue;
+                      if (w.status !== "ACTIVE" || w.norm < Math.max(sensMin, 0.48)) continue;
                       rankedActive.push({ idx, norm: w.norm });
                     }
                     rankedActive.sort((a, b) => b.norm - a.norm);
-                    for (const item of rankedActive.slice(0, 8)) compactAllowed.add(item.idx);
+                    for (const item of rankedActive.slice(0, isLegendPalW ? 6 : 8)) compactAllowed.add(item.idx);
                   }
                   ctx.save();
                   ctx.font = "600 11px ui-monospace, Menlo, Consolas, monospace";
@@ -525,11 +631,17 @@ export function mountLegendCharts(
                     const aliveAtReplay = s.replayBarIdx >= 0 && w.c0 <= s.replayBarIdx && (w.hit_bar === null || w.hit_bar >= s.replayBarIdx);
                     const h = isSel ? 3.2 : detailed ? (w.norm >= 0.72 ? 2.6 : 1.6) : (w.norm >= 0.72 ? 2.2 : 1.3);
                     const isShortWall = w.side === "short";
-                    const rgb = w.norm >= 0.72
-                      ? "251, 191, 36"
-                      : isShortWall
-                        ? "56, 189, 248"
-                        : "244, 63, 94";
+                    const rgb = isLegendPalW
+                      ? (w.norm >= 0.72
+                          ? "250, 241, 190"
+                          : w.norm >= 0.56
+                            ? "229, 146, 128"
+                            : isShortWall ? "5, 173, 9" : "75, 123, 214")
+                      : (w.norm >= 0.72
+                          ? "251, 191, 36"
+                          : isShortWall
+                            ? "56, 189, 248"
+                            : "244, 63, 94");
                     const col = `rgba(${rgb}, 0.90)`;
                     if (!detailed && !isSel && x1 - x0 > 18) {
                       const grad = ctx.createLinearGradient(x0, 0, x1, 0);
@@ -565,7 +677,11 @@ export function mountLegendCharts(
                     if (isSel) { ctx.globalAlpha = 1.0; ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.6; ctx.stroke(); }
 
                     const inView = x1 >= 18 && x0 <= wallMaxX - 18;
-                    const showWallPill = isSel || (detailed && s.chartType === "candles" && ((w.is_major && w.status === "ACTIVE") || (s.replayBarIdx >= 0 && aliveAtReplay)));
+                    const nearMaxRay = Boolean(s.showKeyLevels && d.overview && (
+                      (d.overview.maxShortPrice && Math.abs((p2y(d.overview.maxShortPrice) ?? -999) - yc) < 16) ||
+                      (d.overview.maxLongPrice && Math.abs((p2y(d.overview.maxLongPrice) ?? -999) - yc) < 16)
+                    ));
+                    const showWallPill = isSel || (!nearMaxRay && detailed && s.chartType === "candles" && ((w.is_major && w.status === "ACTIVE") || (s.replayBarIdx >= 0 && aliveAtReplay)));
                     if (inView && showWallPill) {
                       const overlap = labelYs.some((py) => Math.abs(py - yc) < 18);
                       if (!overlap || isSel) {
@@ -674,25 +790,42 @@ export function mountLegendCharts(
                   }
                   let runningCum = prevCumFromRest;
 
+                  if (s.fpData !== cachedFpDataRef || visTick !== cachedFpVisTick || imbRatio !== cachedFpImbRatio) {
+                    cachedFpDataRef = s.fpData;
+                    cachedFpVisTick = visTick;
+                    cachedFpImbRatio = imbRatio;
+                    fpBarCache.clear();
+                  }
                   for (const rb of rawBars) {
-                    let mRows = rb.rows;
-                    if (visualGroupMult > 1 && rb.rows.length > 0) {
-                      const bMap = new Map<number, [number, number]>();
-                      for (const [px, b, a] of rb.rows) {
-                        const gp = binPriceHalfUp(px, visTick, 6);
-                        const cur = bMap.get(gp) || [0, 0];
-                        cur[0] += b;
-                        cur[1] += a;
-                        bMap.set(gp, cur);
+                    let mRows: [number, number, number][];
+                    let metrics: ComputedLadderMetrics;
+                    const cachedBar = !rb.isLiveForming ? fpBarCache.get(rb.c.time) : undefined;
+                    if (cachedBar) {
+                      mRows = cachedBar.mRows;
+                      metrics = cachedBar.metrics;
+                    } else {
+                      mRows = rb.rows;
+                      if (visualGroupMult > 1 && rb.rows.length > 0) {
+                        const bMap = new Map<number, [number, number]>();
+                        for (const [px, b, a] of rb.rows) {
+                          const gp = binPriceHalfUp(px, visTick, 6);
+                          const cur = bMap.get(gp) || [0, 0];
+                          cur[0] += b;
+                          cur[1] += a;
+                          bMap.set(gp, cur);
+                        }
+                        mRows = [...bMap.entries()].sort((a, b) => a[0] - b[0]).map(([px, [b, a]]) => [px, b, a]);
                       }
-                      mRows = [...bMap.entries()].sort((a, b) => a[0] - b[0]).map(([px, [b, a]]) => [px, b, a]);
+                      const intraPair: [number, number] | null = rb.isLiveForming
+                        ? [liveLadderStats.minDelta, liveLadderStats.maxDelta]
+                        : rb.entry?.minDelta !== undefined && rb.entry?.maxDelta !== undefined
+                        ? [rb.entry.minDelta, rb.entry.maxDelta]
+                        : null;
+                      metrics = computeLadderAnalytics(mRows, visTick, rb.c.close, imbRatio, 3, 0.70, intraPair);
+                      if (!rb.isLiveForming && rb.entry) {
+                        fpBarCache.set(rb.c.time, { mRows, metrics });
+                      }
                     }
-                    const intraPair: [number, number] | null = rb.isLiveForming
-                      ? [liveLadderStats.minDelta, liveLadderStats.maxDelta]
-                      : rb.entry?.minDelta !== undefined && rb.entry?.maxDelta !== undefined
-                      ? [rb.entry.minDelta, rb.entry.maxDelta]
-                      : null;
-                    const metrics = computeLadderAnalytics(mRows, visTick, rb.c.close, imbRatio, 3, 0.70, intraPair);
                     const cumD =
                       !rb.isLiveForming && rb.entry?.cumDelta !== undefined
                         ? rb.entry.cumDelta
@@ -917,7 +1050,7 @@ export function mountLegendCharts(
                           ctx.font = `${isBuyImb ? "800" : "600"} ${fs}px "JetBrains Mono", ui-monospace, monospace`;
                           ctx.textAlign = "left";
                           ctx.fillStyle = ask === 0 ? (isTopBot ? "#fbbf24" : "rgba(255,255,255,0.28)") : isBuyImb ? "#0b0d12" : "rgba(255,255,255,0.78)";
-                          if (isBuyImb && (th.up === "#7cfc00" || th.up === "#00ff06")) ctx.fillStyle = "#000000";
+                          if (isBuyImb && (th.up === "#22e58a" || th.up === "#7cfc00" || th.up === "#00ff06")) ctx.fillStyle = "#02060c";
                           else if (isBuyImb) ctx.fillStyle = "#ffffff";
                           ctx.fillText(ask === 0 ? (isTopBot ? "0" : "·") : fmtFpCell(ask, tight), rightX + 2, midRowY, maxCellW);
                         }
@@ -1172,25 +1305,36 @@ export function mountLegendCharts(
                   }
                   if (pMax > 0 && visibleBins.length) {
                     ctx.save();
+                    const isLegendProf = s.heatPalette === "legend";
                     for (const b of visibleBins) {
-                      const bw = Math.max(2, (b.val / pMax) * profW);
-                      const grad = ctx.createLinearGradient(W, 0, W - bw, 0);
-                      if (b.isShort) {
-                        grad.addColorStop(0, `rgba(${th.upRgb}, 0.08)`);
-                        grad.addColorStop(1, `rgba(${th.upRgb}, 0.56)`);
+                      if (isLegendProf && b.val / pMax < 0.04) continue;
+                      const bw = Math.max(1.5, (b.val / pMax) * profW);
+                      if (isLegendProf) {
+                        const bh = Math.min(2.6, Math.max(1.2, b.h));
+                        const by = b.top + (b.h - bh) / 2;
+                        ctx.fillStyle = b.isShort ? "rgba(5, 173, 9, 0.88)" : "rgba(66, 112, 199, 0.88)";
+                        ctx.fillRect(W - bw - 1, by, bw, bh);
+                        ctx.fillStyle = b.isShort ? "#22e628" : "#6c9bf2";
+                        ctx.fillRect(W - bw - 1, by, 1.5, bh);
                       } else {
-                        grad.addColorStop(0, `rgba(${th.downRgb}, 0.08)`);
-                        grad.addColorStop(1, `rgba(${th.downRgb}, 0.56)`);
+                        const grad = ctx.createLinearGradient(W, 0, W - bw, 0);
+                        if (b.isShort) {
+                          grad.addColorStop(0, `rgba(${th.upRgb}, 0.08)`);
+                          grad.addColorStop(1, `rgba(${th.upRgb}, 0.56)`);
+                        } else {
+                          grad.addColorStop(0, `rgba(${th.downRgb}, 0.08)`);
+                          grad.addColorStop(1, `rgba(${th.downRgb}, 0.56)`);
+                        }
+                        ctx.fillStyle = grad;
+                        ctx.fillRect(W - bw - 2, b.top, bw, b.h);
+                        ctx.fillStyle = b.isShort ? th.up : th.down;
+                        ctx.fillRect(W - bw - 2, b.top, 1.5, b.h);
                       }
-                      ctx.fillStyle = grad;
-                      ctx.fillRect(W - bw - 2, b.top, bw, b.h);
-                      ctx.fillStyle = b.isShort ? th.up : th.down;
-                      ctx.fillRect(W - bw - 2, b.top, 1.5, b.h);
                     }
                     ctx.font = "600 10.5px ui-monospace, Menlo, Consolas, monospace";
                     ctx.textAlign = "right"; ctx.textBaseline = "middle";
                     const usedY: number[] = [];
-                    for (const b of [...visibleBins].sort((a, b) => b.val - a.val).slice(0, detailed ? 6 : 4)) {
+                    for (const b of [...visibleBins].sort((a, b) => b.val - a.val).slice(0, isLegendProf ? 4 : (detailed ? 6 : 4))) {
                       const cy = b.top + b.h / 2;
                       if (cy < 28 || cy > overlayMaxY - 12 || usedY.some((py) => Math.abs(py - cy) < 18)) continue;
                       usedY.push(cy);
@@ -1199,35 +1343,61 @@ export function mountLegendCharts(
                       const tw = ctx.measureText(lbl).width;
                       ctx.fillStyle = "rgba(11, 14, 20, 0.86)";
                       ctx.beginPath(); ctx.roundRect(W - bw - tw - 11, cy - 6.5, tw + 7, 13, 3); ctx.fill();
-                      ctx.fillStyle = "#e2e8f0";
+                      ctx.fillStyle = isLegendProf ? (b.isShort ? "#22e628" : "#8ab0f7") : "#e2e8f0";
                       ctx.fillText(lbl, W - bw - 7, cy + 0.5);
                     }
                     ctx.restore();
                   }
                 }
 
-                // 5. Key Max Short / Long Levels
+                // 5. Key Max Short / Long Liquidation Rays + Solid Right-Axis Price Pills (CoinGlass Legend Style)
                 if (s.showKeyLevels && d.overview) {
-                  const drawKeyLine = (px: number, usd: number, color: string, lblPrefix: string, aboveLine: boolean) => {
+                  const isLegendKey = s.heatPalette === "legend";
+                  const shortCol = isLegendKey ? "#05ad09" : "#00e5a8";
+                  const shortTxtCol = isLegendKey ? "#22e628" : "#00e5a8";
+                  const longCol = isLegendKey ? "#4270c7" : "#ff3b6b";
+                  const longTxtCol = isLegendKey ? "#6f9ef5" : "#ff3b6b";
+                  const drawKeyLine = (px: number, usd: number, lineColor: string, txtColor: string, lblPrefix: string, aboveLine: boolean) => {
                     if (!px || !usd) return;
                     const yk = p2y(px);
                     if (yk === null || yk < 6 || yk > overlayMaxY - 6) return;
-                    ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = color; ctx.lineWidth = 1.0;
-                    ctx.beginPath(); ctx.moveTo(0, yk); ctx.lineTo(wallMaxX, yk); ctx.stroke(); ctx.setLineDash([]);
-                    if (!detailed) { ctx.restore(); return; }
+                    ctx.save();
+                    ctx.setLineDash([5, 4]);
+                    ctx.strokeStyle = lineColor;
+                    ctx.lineWidth = isLegendKey ? 1.2 : 1.0;
+                    ctx.beginPath(); ctx.moveTo(0, yk); ctx.lineTo(W, yk); ctx.stroke();
+                    ctx.setLineDash([]);
+                    // Crisp right-edge Y-axis price pill matching CoinGlass Legend
+                    const pxTxt = fmtPx(px, step);
+                    ctx.font = "700 10.5px ui-monospace, Menlo, Consolas, monospace";
+                    const ptw = ctx.measureText(pxTxt).width;
+                    const pw = ptw + 10;
+                    const pxBoxX = Math.max(0, W - pw - 2);
+                    const pxBoxY = Math.max(4, Math.min(overlayMaxY - 17, yk - 8.5));
+                    ctx.fillStyle = lineColor;
+                    ctx.beginPath(); ctx.roundRect(pxBoxX, pxBoxY, pw, 17, 2); ctx.fill();
+                    ctx.fillStyle = "#08100c";
+                    if (!aboveLine && isLegendKey) ctx.fillStyle = "#f8fafc";
+                    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+                    ctx.fillText(pxTxt, pxBoxX + pw / 2, pxBoxY + 9);
+                    // Left-aligned full label ray tag
                     const tag = `${lblPrefix} · ${fmtUsd(usd)}`;
                     ctx.font = "600 11px Inter, ui-monospace, monospace";
                     const tw = ctx.measureText(tag).width;
-                    const boxY = aboveLine ? Math.max(6, yk - 15) : Math.min(overlayMaxY - 16, yk + 3);
-                    const tx = boxY < 86 ? Math.max(280, Math.min(wallMaxX - tw - 10, wallMaxX * 0.62)) : 12;
-                    usedBeamBoxes.push({ x0: tx - 3, x1: tx + tw + 3, y: boxY + 7, halfH: 7.5 });
-                    ctx.fillStyle = "rgba(6, 9, 19, 0.82)"; ctx.fillRect(tx - 3, boxY, tw + 6, 14);
-                    ctx.fillStyle = color; ctx.textAlign = "left"; ctx.textBaseline = "middle";
-                    ctx.fillText(tag, tx, boxY + 7);
+                    let boxY = aboveLine ? Math.max(6, yk - 17) : Math.min(overlayMaxY - 18, yk + 3);
+                    const tx = boxY < 86 ? Math.max(280, Math.min(wallMaxX - tw - 10, wallMaxX * 0.52)) : 12;
+                    if (usedBeamBoxes.some((b) => Math.abs(b.y - (boxY + 7.5)) < 16 && !(tx + tw < b.x0 || tx > b.x1))) {
+                      boxY = aboveLine ? Math.min(overlayMaxY - 18, yk + 3) : Math.max(6, yk - 17);
+                    }
+                    usedBeamBoxes.push({ x0: tx - 4, x1: tx + tw + 4, y: boxY + 7.5, halfH: 8 });
+                    ctx.fillStyle = "rgba(8, 11, 18, 0.92)";
+                    ctx.beginPath(); ctx.roundRect(tx - 4, boxY, tw + 8, 15, 3); ctx.fill();
+                    ctx.fillStyle = txtColor; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+                    ctx.fillText(tag, tx, boxY + 7.5);
                     ctx.restore();
                   };
-                  drawKeyLine(d.overview.maxShortPrice, d.overview.maxShortUsd, "#00e5a8", "Max short liq", true);
-                  drawKeyLine(d.overview.maxLongPrice, d.overview.maxLongUsd, "#ff3b6b", "Max long liq", false);
+                  drawKeyLine(d.overview.maxShortPrice, d.overview.maxShortUsd, shortCol, shortTxtCol, "Max short liquidation", true);
+                  drawKeyLine(d.overview.maxLongPrice, d.overview.maxLongUsd, longCol, longTxtCol, "Max long liquidation", false);
                 }
 
                 // 6. Pinned & Live-Hit Beams
@@ -1385,39 +1555,8 @@ export function mountLegendCharts(
                   }
                 }
 
-                // 7b. Bookmap Large Executed Taker Trade Bubbles + Open Wall Badges
+                // 7c. Open Bookmap Liquidity Wall Badges
                 if (bmActive && bmData?.supported) {
-                  if (s.bookmapShowTrades && bmData.largeTrades?.length && !interacting) {
-                    const lastC = d.candles[d.candles.length - 1];
-                    const firstT = d.candles[0]?.time ?? 0;
-                    const maxTrUsd = Math.max(25_000, ...bmData.largeTrades.map((t) => t.usd));
-                    ctx.save();
-                    ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
-                    ctx.textAlign = "center";
-                    ctx.textBaseline = "middle";
-                    for (const tr of bmData.largeTrades) {
-                      if (tr.ts < firstT || tr.ts > (lastC?.time ?? 0) + 1800) continue;
-                      if (s.bookmapExchange !== "all" && tr.exchange.toLowerCase() !== s.bookmapExchange.toLowerCase()) continue;
-                      const cx = bmMapTsToX(tr.ts);
-                      const cy = p2y(tr.price);
-                      if (cy === null || cx < -20 || cx > wallMaxX + 10 || cy < 12 || cy > overlayMaxY - 12) continue;
-                      const isBuy = tr.side === "buy";
-                      const rad = 3.5 + 9.5 * Math.sqrt(Math.min(1, tr.usd / maxTrUsd));
-                      ctx.fillStyle = isBuy ? "rgba(0, 229, 168, 0.34)" : "rgba(255, 77, 109, 0.34)";
-                      ctx.strokeStyle = isBuy ? "#00e5a8" : "#ff4d6d";
-                      ctx.lineWidth = 1.3;
-                      ctx.beginPath();
-                      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-                      ctx.fill();
-                      ctx.stroke();
-                      if (s.chartType === "bookmap" && tr.usd >= maxTrUsd * 0.45 && rad >= 8.5) {
-                        ctx.fillStyle = "#ffffff";
-                        ctx.fillText(fmtUsd(tr.usd), cx, cy - rad - 7);
-                      }
-                    }
-                    ctx.restore();
-                  }
-
                   if (bmVisOpen.length && !interacting) {
                     const lastPx = bmData.lastPrice || 0;
                     const nearAsks = bmVisOpen
@@ -1664,6 +1803,308 @@ export function mountLegendCharts(
     }
   }
 
+  // Foreground overlay for DeepCharts clustered trade bubbles so orbs stay cleanly in front of candles
+  class TradeBubblesPrimitive {
+    _chart: any = null;
+    _series: any = null;
+    attached({ chart, series }: any) { this._chart = chart; this._series = series; }
+    paneViews() {
+      const self = this;
+      return [{
+        zOrder() { return "top"; },
+        renderer() {
+          return {
+            draw(target: any) {
+              const s = useTerminalStore.getState();
+              const d = s.data;
+              renderedBubbles = [];
+              if (!self._chart || !self._series || !d?.candles?.length || !s.showTradeBubbles) {
+                return;
+              }
+              target.useMediaCoordinateSpace((scope: any) => {
+                const ctx: CanvasRenderingContext2D = scope.context;
+                const W: number = scope.mediaSize.width;
+                const H: number = scope.mediaSize.height;
+                const tsApi = self._chart.timeScale();
+                const p2y = (p: number) => self._series.priceToCoordinate(p);
+                const vis = tsApi.getVisibleLogicalRange();
+                const visCount = Math.max(6, vis ? vis.to - vis.from : 140);
+                const barW = Math.max(2, tsApi.width() / visCount);
+                const bubblesAllowed =
+                  s.chartType === "candles" ||
+                  s.chartType === "fp_liq" ||
+                  s.chartType === "bookmap" ||
+                  (s.chartType === "footprint" && barW < 11);
+                if (!bubblesAllowed) return;
+
+                const showFootprint = s.chartType === "footprint" || s.chartType === "fp_liq";
+                const overlayMaxY = showFootprint && s.fpShowFooterStats && H > 260 ? H - 84 : H;
+                const profW = s.showProfile ? Math.min(64, W * 0.075) : 0;
+                const wallMaxX = s.showProfile ? W - profW - 44 : W - 12;
+                const interacting = performance.now() - lastUserRangeTs < 150;
+
+                const firstT = d.candles[0]?.time ?? 0;
+                const lastC = d.candles[d.candles.length - 1];
+                const lastT = lastC?.time ?? firstT;
+                const tfSec =
+                  d.candles.length > 1
+                    ? Math.max(60, Number(lastC.time) - Number(d.candles[d.candles.length - 2].time))
+                    : 900;
+                const curAtr = atr14Arr.length ? atr14Arr[atr14Arr.length - 1] : null;
+                const bmData = s.whaleBookmapData;
+
+                const barWKey = Math.round(barW);
+                const depsMatch = cachedBubblesDeps &&
+                  cachedBubblesDeps.bmRef === bmData &&
+                  cachedBubblesDeps.dtRef === s.deepTrades &&
+                  cachedBubblesDeps.candlesRef === d.candles &&
+                  cachedBubblesDeps.sym === s.sym &&
+                  cachedBubblesDeps.chartType === s.chartType &&
+                  cachedBubblesDeps.scaleMode === s.bubbleScaleMode &&
+                  cachedBubblesDeps.bubbleMinUsd === s.bubbleMinUsd &&
+                  cachedBubblesDeps.globalMinUsd === s.globalMinUsd &&
+                  cachedBubblesDeps.bmEx === s.bookmapExchange &&
+                  Math.abs(cachedBubblesDeps.barWKey - barWKey) <= 2;
+
+                let chartBubbles: ChartTradeBubble[];
+                if (depsMatch) {
+                  chartBubbles = cachedChartBubbles;
+                } else {
+                  const rawPrints = normalizeRawBubblePrints(
+                    bmData?.supported ? bmData.largeTrades : null,
+                    s.deepTrades,
+                    s.sym,
+                  );
+                  if (!rawPrints.length) {
+                    cachedChartBubbles = [];
+                    cachedBubblesDeps = null;
+                    return;
+                  }
+                  const wallRefs: BubbleWallRef[] = [];
+                  if (bmData?.supported && bmData.bookmapBands?.length) {
+                    for (const bw of bmData.bookmapBands) {
+                      wallRefs.push({
+                        price: bw.price,
+                        side: bw.side,
+                        usd: bw.usd,
+                        remainingUsd: bw.remainingUsd,
+                        isOpen: bw.isOpen,
+                      });
+                    }
+                  }
+                  if (d.walls?.length) {
+                    for (const lw of d.walls as WallRow[]) {
+                      wallRefs.push({ price: lw.price, side: lw.side, usd: lw.peak_usd });
+                    }
+                  }
+                  const bubbleFloor =
+                    s.bubbleMinUsd > 0
+                      ? s.bubbleMinUsd
+                      : s.globalMinUsd > 0
+                        ? Math.max(10_000, Math.round(s.globalMinUsd * 0.5))
+                        : Math.max(12_000, Math.min(Number(s.deepTradesMinUsd || 25_000), 25_000));
+                  chartBubbles = buildChartTradeBubbles(rawPrints, wallRefs, {
+                    tfSec,
+                    firstBarSec: firstT,
+                    lastBarSec: lastT,
+                    minUsd: bubbleFloor,
+                    exchangeFilter: s.chartType === "bookmap" ? s.bookmapExchange : "all",
+                    priceStep: d.priceStep,
+                    curAtr,
+                    barW,
+                    scaleMode: s.bubbleScaleMode,
+                    maxBubbles: 220,
+                  });
+                  cachedChartBubbles = chartBubbles;
+                  cachedBubblesDeps = {
+                    bmRef: bmData,
+                    dtRef: s.deepTrades,
+                    candlesRef: d.candles,
+                    sym: s.sym,
+                    chartType: s.chartType,
+                    scaleMode: s.bubbleScaleMode,
+                    bubbleMinUsd: s.bubbleMinUsd,
+                    globalMinUsd: s.globalMinUsd,
+                    bmEx: s.bookmapExchange,
+                    barWKey,
+                  };
+                }
+                if (!chartBubbles.length) return;
+
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(0, 0, W, overlayMaxY);
+                ctx.clip();
+
+                ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                const usedLabelBoxes: { x0: number; x1: number; y: number; halfH: number }[] = [];
+                const bubbleLabelOverlap = (x0: number, x1: number, y: number, halfH: number) =>
+                  usedLabelBoxes.some(
+                    (u) => !(x1 + 3 < u.x0 || x0 - 3 > u.x1) && Math.abs(u.y - y) < halfH + u.halfH + 2,
+                  );
+
+                for (const b of chartBubbles) {
+                  const cx = mapTsToChartX(b.tsSec, d.candles, tsApi, barW, wallMaxX);
+                  const cy = p2y(b.price);
+                  const rad = b.radiusPx;
+                  if (
+                    cy === null ||
+                    cx < -rad - 12 ||
+                    cx > wallMaxX + rad + 8 ||
+                    cy < -rad + 6 ||
+                    cy > overlayMaxY + rad - 6
+                  ) {
+                    continue;
+                  }
+                  renderedBubbles.push({ b, cx, cy, r: rad });
+
+                  const isBuyDom = b.side === "buy";
+                  const minorShare = Math.min(b.buyShare, 1 - b.buyShare);
+                  const isSplit = minorShare >= 0.12 && rad >= 6.0;
+                  const isAbs = b.tag === "ABSORBED";
+                  const isBattle = b.tag === "BATTLE";
+                  const isSweep = b.tag === "SWEEP";
+
+                  // Subtle dark contrast collar so foreground bubbles pop cleanly over bright candles
+                  ctx.beginPath();
+                  ctx.arc(cx, cy, rad + 0.8, 0, Math.PI * 2);
+                  ctx.strokeStyle = "rgba(3, 7, 16, 0.72)";
+                  ctx.lineWidth = rad >= 12 ? 2.0 : 1.3;
+                  ctx.stroke();
+
+                  // Outer Absorption / Battle Warning Halo
+                  if (isAbs) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.arc(cx, cy, rad + 2.8, 0, Math.PI * 2);
+                    ctx.strokeStyle = "rgba(251, 191, 36, 0.92)";
+                    ctx.lineWidth = rad >= 14 ? 2.1 : 1.4;
+                    ctx.setLineDash([4, 2]);
+                    ctx.stroke();
+                    ctx.restore();
+                  } else if (isBattle && rad >= 9) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.arc(cx, cy, rad + 2.2, 0, Math.PI * 2);
+                    ctx.strokeStyle = "rgba(192, 132, 252, 0.78)";
+                    ctx.lineWidth = 1.3;
+                    ctx.stroke();
+                    ctx.restore();
+                  }
+
+                  // Glassy 3D Foreground Orb Fill (keeps underlying candlestick wicks/bodies readable)
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+                  ctx.clip();
+
+                  const gx = cx - rad * 0.28;
+                  const gy = cy - rad * 0.28;
+                  const convAlpha = isSweep ? 0.62 : 0.50;
+
+                  if (isSplit) {
+                    const startAng = -Math.PI * 0.5;
+                    const splitAng = startAng + Math.PI * 2 * b.buyShare;
+
+                    const buyGrad = ctx.createRadialGradient(gx, gy, rad * 0.08, cx, cy, rad);
+                    buyGrad.addColorStop(0, `rgba(110, 255, 224, ${Math.min(0.78, convAlpha + 0.16)})`);
+                    buyGrad.addColorStop(0.6, `rgba(0, 229, 168, ${convAlpha})`);
+                    buyGrad.addColorStop(1, "rgba(0, 148, 108, 0.26)");
+                    ctx.fillStyle = buyGrad;
+                    ctx.beginPath();
+                    ctx.moveTo(cx, cy);
+                    ctx.arc(cx, cy, rad + 1, startAng, splitAng);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    const sellGrad = ctx.createRadialGradient(gx, gy, rad * 0.08, cx, cy, rad);
+                    sellGrad.addColorStop(0, `rgba(255, 148, 184, ${Math.min(0.78, convAlpha + 0.16)})`);
+                    sellGrad.addColorStop(0.6, `rgba(255, 59, 107, ${convAlpha})`);
+                    sellGrad.addColorStop(1, "rgba(176, 18, 62, 0.26)");
+                    ctx.fillStyle = sellGrad;
+                    ctx.beginPath();
+                    ctx.moveTo(cx, cy);
+                    ctx.arc(cx, cy, rad + 1, splitAng, startAng + Math.PI * 2);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    ctx.strokeStyle = "rgba(6, 9, 19, 0.80)";
+                    ctx.lineWidth = 1.05;
+                    ctx.beginPath();
+                    ctx.moveTo(cx + Math.cos(startAng) * rad, cy + Math.sin(startAng) * rad);
+                    ctx.lineTo(cx, cy);
+                    ctx.lineTo(cx + Math.cos(splitAng) * rad, cy + Math.sin(splitAng) * rad);
+                    ctx.stroke();
+                  } else {
+                    const orbGrad = ctx.createRadialGradient(gx, gy, rad * 0.08, cx, cy, rad);
+                    if (isBuyDom) {
+                      orbGrad.addColorStop(0, `rgba(130, 255, 232, ${Math.min(0.80, convAlpha + 0.18)})`);
+                      orbGrad.addColorStop(0.55, `rgba(0, 229, 168, ${convAlpha})`);
+                      orbGrad.addColorStop(1, "rgba(0, 148, 108, 0.22)");
+                    } else {
+                      orbGrad.addColorStop(0, `rgba(255, 152, 188, ${Math.min(0.80, convAlpha + 0.18)})`);
+                      orbGrad.addColorStop(0.55, `rgba(255, 59, 107, ${convAlpha})`);
+                      orbGrad.addColorStop(1, "rgba(176, 18, 62, 0.22)");
+                    }
+                    ctx.fillStyle = orbGrad;
+                    ctx.fillRect(cx - rad - 1, cy - rad - 1, rad * 2 + 2, rad * 2 + 2);
+                  }
+                  ctx.restore();
+
+                  // Luminous Specular Orb Rim
+                  ctx.beginPath();
+                  ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+                  ctx.strokeStyle = isAbs
+                    ? "#fbbf24"
+                    : isBuyDom
+                      ? (isSweep && b.zScore >= 2.2 ? "#5efce0" : "#00e5a8")
+                      : (isSweep && b.zScore >= 2.2 ? "#ff85aa" : "#ff4d6d");
+                  ctx.lineWidth = isAbs || (isSweep && b.zScore >= 2.4) ? 1.9 : rad >= 12 ? 1.5 : 1.15;
+                  ctx.stroke();
+
+                  // Crisp Non-Overlapping Labels inside large orbs (>=16px) or above high-Z clusters (>=10.5px)
+                  if (!interacting) {
+                    const showInterior = rad >= 16;
+                    const showExterior = !showInterior && rad >= 10.5 && (b.zScore >= 1.75 || isAbs || s.chartType === "bookmap");
+                    if (showInterior || showExterior) {
+                      const usdTxt = fmtUsd(b.totalUsd);
+                      const lblY = showInterior ? cy - (rad >= 22 ? 4.5 : 0) : Math.max(12, cy - rad - 8);
+                      const tw = Math.max(24, ctx.measureText(usdTxt).width + 6);
+                      if (showInterior || !bubbleLabelOverlap(cx - tw / 2, cx + tw / 2, lblY, 7)) {
+                        usedLabelBoxes.push({ x0: cx - tw / 2, x1: cx + tw / 2, y: lblY, halfH: 7 });
+                        ctx.save();
+                        ctx.shadowColor = "rgba(0, 0, 0, 0.94)";
+                        ctx.shadowBlur = 4;
+                        ctx.fillStyle = "#ffffff";
+                        ctx.font = `800 ${rad >= 21 ? "10.5px" : "9.5px"} ui-monospace, Menlo, Consolas, monospace`;
+                        ctx.fillText(usdTxt, cx, lblY);
+                        if (showInterior && rad >= 22) {
+                          const pctBuy = Math.round(b.buyShare * 100);
+                          const subTxt = isAbs
+                            ? `ABS ${pctBuy}%B`
+                            : b.netDeltaUsd >= 0
+                              ? `+${fmtUsd(Math.abs(b.netDeltaUsd))}`
+                              : `-${fmtUsd(Math.abs(b.netDeltaUsd))}`;
+                          ctx.font = "700 8.5px ui-monospace, Menlo, Consolas, monospace";
+                          ctx.fillStyle = isAbs ? "#fde68a" : (isBuyDom ? "#a7f3d0" : "#fecdd3");
+                          ctx.fillText(subTxt, cx, cy + 7.5);
+                        }
+                        ctx.restore();
+                      }
+                    }
+                  }
+                }
+                ctx.restore();
+              });
+            },
+          };
+        },
+      }];
+    }
+  }
+
   class SignalCalloutPrimitive {
     _chart: any = null;
     _series: any = null;
@@ -1704,13 +2145,14 @@ export function mountLegendCharts(
                 const isF3Sym = Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(s.sym) : isZ2EligibleCryptoSym(s.sym);
                 const regSym = s.tradeSpikeRegime?.[s.sym];
                 const narrModeChart = s.macroNarrativeConfig?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY";
+                const markovBidirChart = Boolean(s.macroNarrativeConfig?.markov_bidir);
                 const chartLivePx = Number(s.livePrice ?? d.candles[d.candles.length - 1]?.close ?? 0);
                 const cleanChartSym = (s.sym || "").toUpperCase().replace(/\.[A-Z]+$/, "").replace(/USDT$/, "");
                 const narrEntryChart = s.macroNarrativeConfig?.assets?.[cleanChartSym];
                 const chartSymEnabled = narrEntryChart?.enabled !== false;
                 const chartAllowedSide = !chartSymEnabled
                   ? null
-                  : narrModeChart
+                  : (narrModeChart && !markovBidirChart)
                     ? (regSym?.narrative === "SHORT" ? "short" : regSym?.narrative === "LONG" ? "long" : null)
                     : (isF3Sym && regSym?.ema233 > 0 && chartLivePx > 0
                         ? (chartLivePx < regSym.ema233 ? "short" : chartLivePx > regSym.ema233 ? "long" : null)
@@ -1726,7 +2168,7 @@ export function mountLegendCharts(
                           row.sym === s.sym &&
                           (row.side === "short" || row.side === "long") &&
                           row.confirmBarAt <= cutoff &&
-                          (cutoff - row.confirmBarAt) <= 16 * 1800))
+                          (row.tradeStatus === "RUNNING" || (cutoff - row.confirmBarAt) <= 16 * 1800)))
                   : null;
 
                 let projStartTs: number | null = null;
@@ -1740,7 +2182,7 @@ export function mountLegendCharts(
                 if (selectedSpike && selectedSpike.confirmClose > 0) {
                   projStartTs = selectedSpike.confirmBarAt;
                   projEntry = selectedSpike.confirmClose;
-                  projSl = selectedSpike.sl ?? null;
+                  projSl = selectedSpike.trailSl && selectedSpike.trailSl > 0 ? selectedSpike.trailSl : (selectedSpike.sl ?? null);
                   projSudoTp = selectedSpike.sudoTpPrice ?? null;
                   projTp = selectedSpike.tp2r ?? null;
                   projIsLong = selectedSpike.side === "long";
@@ -1891,10 +2333,57 @@ export function mountLegendCharts(
                   }
                 }
 
+                // Visual-only muted grey markers for Z>2 spikes suppressed by R0b stretch-rescue (never traded)
+                const blockedList = isF3Sym && s.tf === "30m"
+                  ? (s.tradeSpikeBlockedWatches ?? []).filter((bw) =>
+                      bw.sym === s.sym &&
+                      (!chartAllowedSide || bw.side === chartAllowedSide) &&
+                      (!watch || bw.spikeAt !== watch.spikeAt))
+                  : [];
+                if (blockedList.length > 0) {
+                  ctx.save();
+                  ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+                  const usedBlockedY: { x: number; y: number; w: number }[] = [];
+                  for (const bw of blockedList.slice(0, 4)) {
+                    const bx = tsApi.timeToCoordinate(bw.spikeAt);
+                    const bPrice = bw.side === "long" ? bw.spikeHigh : bw.spikeLow;
+                    const by = p2y(bPrice);
+                    if (bx == null || by == null || bx < 4 || bx > wallMaxX - 18) continue;
+                    // Subtle grey dot on the spike candle
+                    ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
+                    ctx.beginPath(); ctx.arc(bx, by, 3, 0, Math.PI * 2); ctx.fill();
+                    // Short muted stub line on the newest blocked bar only
+                    if (bw === blockedList[0]) {
+                      ctx.strokeStyle = "rgba(148, 163, 184, 0.50)";
+                      ctx.lineWidth = 1.0;
+                      ctx.setLineDash([3, 4]);
+                      ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(Math.min(wallMaxX, bx + 110), by); ctx.stroke();
+                      ctx.setLineDash([]);
+                    }
+                    const bTag = `⊘ ${bw.side === "long" ? "L" : "S"}-Z+${Number(bw.zScore).toFixed(1)} · ${bw.reason}`;
+                    const btw = ctx.measureText(bTag).width;
+                    const bwx = Math.max(8, Math.min(wallMaxX - btw - 14, bx + 6));
+                    let bwy = Math.max(14, Math.min(overlayMaxY - 14, by + (bw.side === "long" ? -14 : 14)));
+                    for (const prevB of usedBlockedY) {
+                      if (Math.abs(prevB.x - bwx) < Math.max(prevB.w, btw) + 8 && Math.abs(prevB.y - bwy) < 17) {
+                        bwy = Math.max(14, Math.min(overlayMaxY - 14, prevB.y + (bw.side === "long" ? -17 : 17)));
+                      }
+                    }
+                    usedBlockedY.push({ x: bwx, y: bwy, w: btw });
+                    ctx.fillStyle = "rgba(30, 36, 46, 0.86)";
+                    ctx.beginPath(); ctx.roundRect(bwx, bwy - 7.5, btw + 10, 15, 3); ctx.fill();
+                    ctx.strokeStyle = "rgba(148, 163, 184, 0.45)"; ctx.lineWidth = 0.8; ctx.stroke();
+                    ctx.fillStyle = "#cbd5e1"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+                    ctx.fillText(bTag, bwx + 5, bwy + 0.5);
+                  }
+                  ctx.restore();
+                }
+
                 // 2. Modern Institutional Trading Signal Callout Signs at Candles
                 if (s.showSignals) {
                   interface CalloutItem {
                     ts: number;
+                    atTs?: number;
                     isBuy: boolean;
                     isPrimaryTrade: boolean;
                     isSpikeRef?: boolean;
@@ -1904,6 +2393,8 @@ export function mountLegendCharts(
                     prevTs?: number;
                     prevPrice?: number;
                     sigPrice?: number;
+                    zoneLow?: number;
+                    zoneHigh?: number;
                   }
                   const callouts: CalloutItem[] = [];
                   const seenSlot = new Set<string>();
@@ -1940,6 +2431,39 @@ export function mountLegendCharts(
                         isPrimaryTrade: true,
                         tag,
                         selected: spk.id === s.selectedTradeSpikeId,
+                      });
+                    }
+                  }
+
+                  // CoinGlass Legend Footprint Badges (Exhaustion / Trapped longs & shorts / Absorption / Bar divergence / Bull & Bear divergence / 0x)
+                  if (s.enabledSigTypes?.length && s.sigData?.signals?.length) {
+                    const fpSet = new Set(s.enabledSigTypes);
+                    for (const sig of s.sigData.signals) {
+                      if (!fpSet.has(sig.t)) continue;
+                      const cfmTs = sig.confirmTs ?? sig.causalConfirmTs ?? sig.ts;
+                      if (sig.ts > cutoff || cfmTs > cutoff) continue;
+                      const pillTargetTs = sig.t === "trap" ? (snapPriorCandleTime(d.candles, cfmTs, tsToIdx) ?? cfmTs) : (snapPriorCandleTime(d.candles, sig.ts, tsToIdx) ?? sig.ts);
+                      const atTargetTs = snapPriorCandleTime(d.candles, sig.ts, tsToIdx) ?? sig.ts;
+                      if (!tsToIdx.has(pillTargetTs)) continue;
+                      const isBuy = sig.side === "buy";
+                      const slotKey = `fp:${pillTargetTs}:${sig.t}:${isBuy ? "B" : "S"}`;
+                      if (seenSlot.has(slotKey)) continue;
+                      seenSlot.add(slotKey);
+                      const pm = PILL_META[sig.t];
+                      const tag = pm ? (isBuy ? pm.buyTxt : pm.sellTxt) : (sig.title || sig.short || sig.t.toUpperCase());
+                      callouts.push({
+                        ts: pillTargetTs,
+                        atTs: atTargetTs,
+                        isBuy,
+                        isPrimaryTrade: false,
+                        sigType: sig.t,
+                        tag,
+                        selected: s.selectedSigIdx === sig.i,
+                        prevTs: sig.prevTs,
+                        prevPrice: sig.prevPrice,
+                        sigPrice: sig.price,
+                        zoneLow: sig.zoneLow,
+                        zoneHigh: sig.zoneHigh,
                       });
                     }
                   }
@@ -2024,21 +2548,38 @@ export function mountLegendCharts(
                       const pillBg = pm ? (item.isBuy ? pm.buyBg : pm.sellBg) : (item.isBuy ? "#0f766e" : "#7c3aed");
 
                       ctx.save();
-                      // 1) Extremum Footprint Row Highlight Rectangle directly around the candle top/bottom trigger level
-                      const cellHalfW = Math.max(8, (showFootprint ? barW * 0.90 : barW * 0.78) * 0.5);
-                      const rowBandH = showFootprint ? Math.max(12, Math.min(20, Math.round(barW * 0.24))) : 9;
+                      // 1) CoinGlass Legend Extremum Footprint Row Highlight Rectangle / Ellipse at `atTs`
+                      const cellHalfW = Math.max(6, (showFootprint ? barW * 0.90 : barW * 0.78) * 0.5);
+                      const atSx = item.atTs !== undefined ? (tsApi.timeToCoordinate(item.atTs) ?? sx) : sx;
+                      const hasZone = item.zoneLow !== undefined && item.zoneHigh !== undefined;
+                      const zTopPx = hasZone ? p2y(item.zoneHigh!) : null;
+                      const zBotPx = hasZone ? p2y(item.zoneLow!) : null;
+                      const rowBandH = (zTopPx !== null && zBotPx !== null)
+                        ? Math.max(4, Math.abs(zBotPx - zTopPx) + 2)
+                        : (showFootprint ? Math.max(12, Math.min(20, Math.round(barW * 0.24))) : 9);
                       const anchorPxY = item.sigPrice ? (p2y(item.sigPrice) ?? wickY) : wickY;
-                      const boxTopY = item.isBuy
-                        ? Math.max(4, Math.min(overlayMaxY - rowBandH - 4, anchorPxY - rowBandH + 2))
-                        : Math.max(4, Math.min(overlayMaxY - rowBandH - 4, anchorPxY - 2));
-                      const fpBoxX = Math.round(sx - cellHalfW);
+                      const boxTopY = (zTopPx !== null && zBotPx !== null)
+                        ? Math.max(4, Math.min(overlayMaxY - rowBandH - 4, Math.min(zTopPx, zBotPx) - 1))
+                        : (item.isBuy
+                          ? Math.max(4, Math.min(overlayMaxY - rowBandH - 4, anchorPxY - rowBandH + 2))
+                          : Math.max(4, Math.min(overlayMaxY - rowBandH - 4, anchorPxY - 2)));
+                      const fpBoxX = Math.round(atSx - cellHalfW);
                       const fpBoxW = Math.round(cellHalfW * 2);
 
                       ctx.fillStyle = boxFill;
-                      ctx.fillRect(fpBoxX, boxTopY, fpBoxW, rowBandH);
-                      ctx.strokeStyle = boxStroke;
-                      ctx.lineWidth = item.selected ? 1.8 : 1.25;
-                      ctx.strokeRect(fpBoxX + 0.5, boxTopY + 0.5, fpBoxW - 1, rowBandH - 1);
+                      if (item.sigType === "abs") {
+                        ctx.beginPath();
+                        ctx.ellipse(atSx, boxTopY + rowBandH / 2, cellHalfW + 2, Math.max(5, rowBandH / 2 + 2), 0, 0, Math.PI * 2);
+                        ctx.fill();
+                        ctx.strokeStyle = boxStroke;
+                        ctx.lineWidth = item.selected ? 1.8 : 1.25;
+                        ctx.stroke();
+                      } else {
+                        ctx.fillRect(fpBoxX, boxTopY, fpBoxW, rowBandH);
+                        ctx.strokeStyle = boxStroke;
+                        ctx.lineWidth = item.selected ? 1.8 : 1.25;
+                        ctx.strokeRect(fpBoxX + 0.5, boxTopY + 0.5, fpBoxW - 1, rowBandH - 1);
+                      }
 
                       // Subtle left price tick dot/stub matching Legend extremum cue when zoomed in
                       if (showFootprint && barW >= 36 && item.sigPrice) {
@@ -2051,19 +2592,27 @@ export function mountLegendCharts(
                         ctx.stroke();
                       }
 
-                      // 2) Crisp Signal Badge attached to the candle's top/bottom highlight frame
+                      // 2) Crisp Signal Badge (decluttered in footprint mode + strict non-overlap)
+                      if (showFootprint && barW < 18 && !item.selected) {
+                        ctx.restore();
+                        continue;
+                      }
                       ctx.font = '700 10px "Inter", system-ui, -apple-system, sans-serif';
                       const pw = Math.round(ctx.measureText(item.tag).width + 13);
                       const ph = 16;
                       const x0 = Math.max(6, Math.min(wallMaxX - pw - 4, Math.round(sx - pw / 2)));
                       const x1 = x0 + pw;
                       const boxes = item.isBuy ? botCalloutBoxes : topCalloutBoxes;
-                      let py = item.isBuy ? (boxTopY + rowBandH + ph / 2 + 2) : (boxTopY - ph / 2 - 2);
-                      for (let st = 0; st < 4; st++) {
-                        if (!boxes.some((b) => !(x1 + 4 < b.x0 || x0 - 4 > b.x1) && Math.abs(b.y - py) < ph / 2 + b.halfH + 3)) break;
+                      let py = item.isBuy ? (wickY + ph / 2 + 6) : (wickY - ph / 2 - 6);
+                      let fitFound = false;
+                      for (let st = 0; st < 2; st++) {
+                        if (!boxes.some((b) => !(x1 + 5 < b.x0 || x0 - 5 > b.x1) && Math.abs(b.y - py) < ph / 2 + b.halfH + 4)) {
+                          fitFound = true;
+                          break;
+                        }
                         py += item.isBuy ? ph + 4 : -(ph + 4);
                       }
-                      if (py - ph / 2 >= 4 && py + ph / 2 <= overlayMaxY - 4) {
+                      if (fitFound && py - ph / 2 >= 4 && py + ph / 2 <= overlayMaxY - 4) {
                         boxes.push({ x0, x1, y: py, halfH: ph / 2 });
                         ctx.fillStyle = pillBg;
                         ctx.beginPath(); ctx.roundRect(x0, py - ph / 2, pw, ph, 3.5); ctx.fill();
@@ -2126,16 +2675,14 @@ export function mountLegendCharts(
                     ctx.lineTo(ptrX, pillEdgeY + (item.isBuy ? -3.5 : 3.5));
                     ctx.stroke();
 
-                    // 3) Dark-Glass Callout Card + Drop Shadow
-                    ctx.save();
-                    ctx.shadowColor = item.selected ? "rgba(56, 189, 248, 0.35)" : "rgba(2, 6, 18, 0.78)";
-                    ctx.shadowBlur = item.selected ? 12 : 9;
-                    ctx.shadowOffsetY = 2;
-                    ctx.fillStyle = item.isBuy ? "rgba(7, 20, 22, 0.95)" : "rgba(24, 10, 18, 0.95)";
+                    // 3) Dark-Glass Callout Card (zero GPU shadowBlur cost)
+                    ctx.fillStyle = item.isBuy ? "rgba(7, 20, 22, 0.96)" : "rgba(24, 10, 18, 0.96)";
                     ctx.beginPath();
                     ctx.roundRect(x0, py - ph / 2, pw, ph, 5);
                     ctx.fill();
-                    ctx.restore();
+                    ctx.strokeStyle = "rgba(0, 0, 0, 0.65)";
+                    ctx.lineWidth = 2.0;
+                    ctx.stroke();
 
                     // Pointer triangle attached to card edge
                     ctx.fillStyle = accentHex;
@@ -2203,6 +2750,7 @@ export function mountLegendCharts(
   }
 
   candleSeries.attachPrimitive(new DeepChartsOverlayPrimitive());
+  candleSeries.attachPrimitive(new TradeBubblesPrimitive());
   candleSeries.attachPrimitive(new SignalCalloutPrimitive());
 
   function resetAllScales(fitTime = false) {
@@ -2322,7 +2870,7 @@ export function mountLegendCharts(
     }
     for (const [k, hit] of Object.entries(s.hitLevels)) {
       if (!detailed || seenKeys.has(k) || hit.sym !== s.sym) continue;
-      enginePriceLines.push(candleSeries.createPriceLine({ price: hit.price, color: "#fbbf24", lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `HIT ${hit.label}` }));
+      enginePriceLines.push(candleSeries.createPriceLine({ price: hit.price, color: "rgba(251, 191, 36, 0.55)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: `HIT ${hit.label}` }));
     }
 
     // 30m Liq Z > 2 Entry/SL/TP Price Lines (Long > 4H E233 & Short < 4H E233)
@@ -2354,6 +2902,9 @@ export function mountLegendCharts(
         const edgeTag = drawSig.setupTag === "SQZ" ? " · SQZ" : "";
         addLine(drawSig.confirmClose, "#38bdf8", 0, `${isLongSig ? "BUY" : "SELL"}${edgeTag}${drawSig.tradeStatus === "RUNNING" ? " · LIVE" : ""}`);
         if (drawSig.sl > 0) addLine(drawSig.sl, "#ff3b6b", 2, `SL (${isLongSig ? "-" : "+"}${dSlMult.toFixed(2)} ATR)`);
+        if (drawSig.trailSl && drawSig.trailSl > 0 && Math.abs(drawSig.trailSl - drawSig.sl) > 1e-8) {
+          addLine(drawSig.trailSl, "#fb923c", 2, "STEP3 TRAIL SL");
+        }
         if (drawSig.sudoTpPrice && drawSig.sudoTpPrice > 0) addLine(drawSig.sudoTpPrice, "#fbbf24", 3, "SUDO TP (1.25R)");
         if (drawSig.tp2r > 0) addLine(drawSig.tp2r, "#00e5a8", 2, `FULL TP (${dTpMult.toFixed(1)}R)`);
       } else if (activeWatch) {
@@ -2618,10 +3169,16 @@ export function mountLegendCharts(
         updateChartMarkers();
         renderEnginePriceLines();
       }
-      if (state.chartType !== "candles") mainChart.applyOptions({});
+      if (state.chartType !== "candles") {
+        const nowMs = performance.now();
+        if (rolledOver || nowMs - lastFpLiveRedrawMs >= 180) {
+          lastFpLiveRedrawMs = nowMs;
+          scheduleOverlayRedraw();
+        }
+      }
     },
-    onEngineOrPinChanged: () => { updateChartMarkers(); renderEnginePriceLines(); mainChart.applyOptions({}); },
-    onRedrawOverlay: () => { mainChart.applyOptions({}); },
+    onEngineOrPinChanged: () => { updateChartMarkers(); renderEnginePriceLines(); scheduleOverlayRedraw(); },
+    onRedrawOverlay: () => { scheduleOverlayRedraw(); },
   });
 
   // Subscribe to relevant Zustand store state updates to trigger fast chart repaints
@@ -2629,6 +3186,9 @@ export function mountLegendCharts(
     if (st.sym !== prev.sym || (st.data === null && prev.data !== null)) {
       colHeatMap.clear();
       tsToIdx.clear();
+      fpBarCache.clear();
+      cachedChartBubbles = [];
+      cachedBubblesDeps = null;
       atr14Arr = [];
       lastRenderedBarTime = null;
       candleSeries.setData([]);
@@ -2714,6 +3274,7 @@ export function mountLegendCharts(
       st.liveEngine !== prev.liveEngine ||
       st.tradeSpikeSignals !== prev.tradeSpikeSignals ||
       st.tradeSpikeWatches !== prev.tradeSpikeWatches ||
+      st.tradeSpikeBlockedWatches !== prev.tradeSpikeBlockedWatches ||
       st.tradeSpikeRegime !== prev.tradeSpikeRegime ||
       st.selectedTradeSpikeId !== prev.selectedTradeSpikeId ||
       st.selectedTradeWatch !== prev.selectedTradeWatch;
@@ -2726,6 +3287,7 @@ export function mountLegendCharts(
       st.selectedSigIdx !== prev.selectedSigIdx ||
       st.tradeSpikeSignals !== prev.tradeSpikeSignals ||
       st.tradeSpikeWatches !== prev.tradeSpikeWatches ||
+      st.tradeSpikeBlockedWatches !== prev.tradeSpikeBlockedWatches ||
       st.tradeSpikeRegime !== prev.tradeSpikeRegime ||
       st.selectedTradeSpikeId !== prev.selectedTradeSpikeId ||
       st.selectedTradeWatch !== prev.selectedTradeWatch ||
@@ -2757,6 +3319,10 @@ export function mountLegendCharts(
       st.whalesFilter !== prev.whalesFilter ||
       st.whalesMinUsd !== prev.whalesMinUsd ||
       st.whaleBookmapData !== prev.whaleBookmapData ||
+      st.deepTrades !== prev.deepTrades ||
+      st.showTradeBubbles !== prev.showTradeBubbles ||
+      st.bubbleScaleMode !== prev.bubbleScaleMode ||
+      st.bubbleMinUsd !== prev.bubbleMinUsd ||
       st.bookmapMinUsd !== prev.bookmapMinUsd ||
       st.bookmapShowBids !== prev.bookmapShowBids ||
       st.bookmapShowAsks !== prev.bookmapShowAsks ||
@@ -2814,6 +3380,8 @@ export function mountLegendCharts(
 
   let hoverRafId = 0;
   let pendingHoverParam: any = null;
+  let lastEmittedWallEmpty = true;
+  let lastHudSig = "";
   mainChart.subscribeCrosshairMove((param: any) => {
     pendingHoverParam = param;
     if (hoverRafId) return;
@@ -2824,8 +3392,14 @@ export function mountLegendCharts(
       const d = s.data;
       if (!d || !p?.point) {
         if (s.hoverIdx !== -1) useTerminalStore.setState({ hoverIdx: -1 });
-        onHoverWall({ wall: null, x: 0, y: 0 });
-        onCrosshairHud(null);
+        if (!lastEmittedWallEmpty) {
+          lastEmittedWallEmpty = true;
+          onHoverWall({ wall: null, bubble: null, x: 0, y: 0 });
+        }
+        if (lastHudSig !== "") {
+          lastHudSig = "";
+          onCrosshairHud(null);
+        }
         return;
       }
       const price = candleSeries.coordinateToPrice(p.point.y);
@@ -2847,7 +3421,32 @@ export function mountLegendCharts(
           if (dist < minD && (!time || (time >= w.start_ts && time <= (w.hit_ts ?? 9e12)))) { minD = dist; near = w; }
         }
       }
-      onHoverWall({ wall: near, x: p.point.x, y: p.point.y, atr: curAtr, hoverPrice: price });
+      let nearBubble: ChartTradeBubble | null = null;
+      if (renderedBubbles.length) {
+        let bestDistSq = Infinity;
+        for (let bi = renderedBubbles.length - 1; bi >= 0; bi--) {
+          const rb = renderedBubbles[bi];
+          const dx = p.point.x - rb.cx;
+          const dy = p.point.y - rb.cy;
+          const dSq = dx * dx + dy * dy;
+          const hitR = rb.r + 5;
+          if (dSq <= hitR * hitR && dSq < bestDistSq) {
+            bestDistSq = dSq;
+            nearBubble = rb.b;
+          }
+        }
+      }
+      if (near !== null || nearBubble !== null) {
+        lastEmittedWallEmpty = false;
+        onHoverWall({ wall: near, bubble: nearBubble, x: p.point.x, y: p.point.y, atr: curAtr, hoverPrice: price });
+      } else if (!lastEmittedWallEmpty) {
+        lastEmittedWallEmpty = true;
+        onHoverWall({ wall: null, bubble: null, x: 0, y: 0 });
+      }
+
+      const hudSig = `${time ?? ""}:${hoverIdx}:${price.toFixed(d.priceDecimals ?? 2)}`;
+      if (hudSig === lastHudSig) return;
+      lastHudSig = hudSig;
 
       let ohlcHtml: string | undefined;
       let subLiqText: string | undefined;
@@ -2992,11 +3591,12 @@ export function mountLegendCharts(
       }
     },
     resize,
-    redraw: () => mainChart.applyOptions({}),
+    redraw: () => scheduleOverlayRedraw(),
     destroy: () => {
       unsub();
       ro.disconnect();
       if (hoverRafId) { cancelAnimationFrame(hoverRafId); hoverRafId = 0; }
+      if (overlayRafId) { cancelAnimationFrame(overlayRafId); overlayRafId = 0; }
       if (overlaySettleTimer) { window.clearTimeout(overlaySettleTimer); overlaySettleTimer = 0; }
       if (fpPanTimer) { window.clearTimeout(fpPanTimer); fpPanTimer = 0; }
       registerChartHooks(null);

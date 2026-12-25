@@ -4,13 +4,26 @@ from decimal import Decimal
 from math import isfinite
 
 STRESS = Decimal("1.20")
-HARD_CAP_USD = Decimal("30.00")  # Per-trade MT5 SL risk cap authorized on Blueberry #5132026 ($25-$30 target band).
-ACCOUNT_LOGIN = 5132026
+HARD_CAP_USD = Decimal("20.00")  # Per-trade MT5 SL risk cap authorized on active MT5 #12198074 ($15-$20 target band).
+ACCOUNT_LOGIN = 12198074
 
 
-def validate_bracket(entry, stop, target, buy, bid, ask):
+def _on_tick_grid(price, tick_size):
+    tick = Decimal(str(tick_size))
+    steps = Decimal(str(price)) / tick
+    return abs(steps - steps.to_integral_value()) <= Decimal("1e-6")
+
+
+def validate_bracket(entry, stop, target, buy, bid, ask, tick_size=None):
     if not all(isfinite(x) and x > 0 for x in (entry, stop, bid, ask)) or ask < bid:
         raise ValueError("Entry, stop and broker bid/ask must be valid")
+    if tick_size is not None:
+        if not isfinite(tick_size) or tick_size <= 0:
+            raise ValueError("Broker tick size must be positive and finite")
+        off_grid = [name for name, px in (("entry", entry), ("stop", stop), ("target", target))
+                    if px and isfinite(px) and not _on_tick_grid(px, tick_size)]
+        if off_grid:
+            raise ValueError(f"Off-grid broker price ({', '.join(off_grid)}) for tick size {tick_size}")
     e, sl, b, a = map(lambda x: Decimal(str(x)), (entry, stop, bid, ask))
     direction = 1 if buy else -1
     distance = direction * (e - sl)
@@ -34,10 +47,12 @@ def size_order(
     stress=None,
     min_target_usd=None,
     hard_cap_usd=None,
+    allow_min_lot_fallback=False,
+    min_lot_cap_usd=None,
 ):
     account = mt5.account_info()
     if account is None or account.login != ACCOUNT_LOGIN or account.currency != "USD":
-        raise ValueError("Configured Blueberry USD account unavailable")
+        raise ValueError(f"Configured MT5 #{ACCOUNT_LOGIN} USD account unavailable")
     if not all(isfinite(x) and x > 0 for x in (entry, stop, target_usd, cap_usd)):
         raise ValueError("Entry, stop and risk budgets must be positive and finite")
     stress_mult = STRESS if stress is None else Decimal(str(stress))
@@ -59,11 +74,30 @@ def size_order(
         raise ValueError("MT5 volume bounds are invalid")
     side = mt5.ORDER_TYPE_BUY if buy else mt5.ORDER_TYPE_SELL
 
+    def _on_grid(vol_dec):
+        if vol_dec < minimum or vol_dec > maximum:
+            return False
+        steps = (vol_dec - minimum) / step
+        nearest = steps.to_integral_value()
+        return abs(steps - nearest) <= Decimal("1e-7")
+
     def loss(volume):
         pnl = mt5.order_calc_profit(side, info.name, float(volume), entry, float(stressed_exit))
-        if pnl is None or not isfinite(pnl) or pnl >= 0:
+        if pnl is None or not isfinite(pnl) or pnl > 0:
             raise ValueError("MT5 could not value the stressed loss in account currency")
-        return Decimal(str(-pnl))
+        if pnl < 0:
+            return Decimal(str(-pnl))
+        # Handle 2-decimal MT5 rounding (e.g. XLMUSD/ADAUSD 0.01 lot -> -0.00) by probing larger aligned lots.
+        max_k = int((maximum - minimum) // step)
+        for mult in (100, 1000, max_k):
+            k = min(max_k, max(1, mult))
+            probe_vol = minimum + step * k
+            if probe_vol <= volume:
+                continue
+            probe_pnl = mt5.order_calc_profit(side, info.name, float(probe_vol), entry, float(stressed_exit))
+            if probe_pnl is not None and isfinite(probe_pnl) and probe_pnl < 0:
+                return Decimal(str(-probe_pnl)) * volume / probe_vol
+        raise ValueError("MT5 could not value the stressed loss in account currency")
 
     def checked(volume, ceiling):
         estimated = loss(volume)
@@ -74,19 +108,40 @@ def size_order(
     if lots is not None:
         if not isfinite(lots):
             raise ValueError("Lot size must be finite")
-        volume = Decimal(str(lots))
-        if volume < minimum or volume > maximum or (volume - minimum) % step:
+        volume = Decimal(str(round(float(lots), 8)))
+        if not _on_grid(volume):
             raise ValueError("Lot size is outside the MT5 volume grid")
-        vol_f, est_f = checked(volume, cap)
+        explicit_cap = cap
+        if allow_min_lot_fallback and abs(volume - minimum) <= step * Decimal("1e-6") and min_lot_cap_usd is not None:
+            ml_cap = Decimal(str(min_lot_cap_usd))
+            if ml_cap.is_finite() and ml_cap > 0:
+                explicit_cap = ml_cap
+        vol_f, est_f = checked(volume, explicit_cap)
         if min_target_usd is not None:
-            min_target = min(Decimal(str(min_target_usd)), cap)
+            min_target = min(Decimal(str(min_target_usd)), explicit_cap)
             if Decimal(str(est_f)) < min_target:
                 raise ValueError(
                     f"Gate 11 veto: {volume} lots risks ${est_f:.2f} below ${min_target:.2f} floor"
                 )
         return vol_f, est_f
 
-    best = checked(minimum, cap)
+    est_min = loss(minimum)
+    if est_min > cap:
+        if allow_min_lot_fallback:
+            fallback_cap = cap
+            if min_lot_cap_usd is not None:
+                ml_cap = Decimal(str(min_lot_cap_usd))
+                if not ml_cap.is_finite() or ml_cap <= 0:
+                    raise ValueError("Minimum-lot risk cap must be positive and finite")
+                fallback_cap = ml_cap
+            if est_min <= fallback_cap:
+                return float(minimum), float(est_min)
+            raise ValueError(
+                f"Gate 11 veto: {minimum} lots risks ${est_min:.2f} against the ${fallback_cap:.2f} cap"
+            )
+        raise ValueError(f"Gate 11 veto: {minimum} lots risks ${est_min:.2f} against the ${cap:.2f} cap")
+
+    best = float(minimum), float(est_min)
     low, high = 1, int((maximum - minimum) // step)
     while low <= high:
         middle = (low + high) // 2

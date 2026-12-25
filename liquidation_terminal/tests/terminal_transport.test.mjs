@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchTerminal, sameChartQuery } from "../ui/src/services/terminalApi.ts";
+import { fetchTerminal, isEngineSnapshotFresh, sameChartQuery, shouldSyncBrowserZ2 } from "../ui/src/services/terminalApi.ts";
 import { RealtimeBook, isNewAggregateTrade, scaleDepthLevels, spotFallbackPriceScale, visionWsSymbol } from "../ui/src/utils/realtimeBook.ts";
 import { resolveLayoutDefault, sanitizeLayoutSnapshot } from "../ui/src/utils/layoutSanitizer.ts";
 
@@ -10,6 +10,20 @@ test("chart response identity includes timeframe, range, model and mode", () => 
   for (const [key, value] of Object.entries({ sym: "ETH", tf: "1h", win: "30d", model: 2, mode: "pair" })) {
     assert.equal(sameChartQuery(query, { ...query, [key]: value }), false);
   }
+});
+
+test("a fresh HTTP response cannot make an old engine snapshot current", () => {
+  const now = Date.parse("2026-12-17T12:01:01Z");
+  assert.equal(isEngineSnapshotFresh("2026-12-17T12:00:00Z", now), false);
+  assert.equal(isEngineSnapshotFresh("2026-12-17T17:31:00+05:30", now), true);
+  assert.equal(isEngineSnapshotFresh("2026-12-17T12:02:00Z", now), false);
+  assert.equal(isEngineSnapshotFresh(null, now), false);
+});
+
+test("browser Z2 posts are only needed for the legacy writer", () => {
+  assert.equal(shouldSyncBrowserZ2("backend", 25), false);
+  assert.equal(shouldSyncBrowserZ2("legacy", 25), true);
+  assert.equal(shouldSyncBrowserZ2(undefined, 0), false);
 });
 
 test("book deltas replace exact levels without erasing neighbours in the same bin", () => {
@@ -197,6 +211,13 @@ test("transient GET TypeError retries once silently without tripping degraded ba
   );
   assert.equal(postCalls, 1);
   assert.equal(getApiIssues().find((i) => i.endpoint === "/api/liq/live-engine/toggle")?.message, "Failed to fetch");
+
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ ok: true, stale: true, degraded: true, reason: "No live kline venue available for CHINA50" }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
+  await fetchTerminal("/api/liq/spike-feed?sym=CHINA50", {}, 22_000, false);
+  assert.equal(getApiIssues().some((i) => i.endpoint === "/api/liq/spike-feed"), false);
 });
 
 

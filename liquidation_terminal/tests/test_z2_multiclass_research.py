@@ -118,16 +118,24 @@ def test_sl_wins_on_same_bar_tie():
 
 
 def test_tp_hit_gives_full_3r():
-    bars = [{"time": 1_700_001_800, "high": 95.0, "low": 93.0, "close": 94.0}]
-    r = H.resolve_trade(_sig("short", 100.0, 102.0, 95.0), bars, 1_700_003_600)
+    tp_full = 100.0 - 2.0 * H.Z2_TP_R
+    bars = [{"time": 1_700_001_800, "high": 95.0, "low": tp_full - 1.0, "close": tp_full}]
+    r = H.resolve_trade(_sig("short", 100.0, 102.0, tp_full), bars, 1_700_003_600)
     assert r["reason"] == "TP"
     assert r["realized_r"] == pytest.approx(H.Z2_TP_R)
+    # Explicit signal tp2r (e.g. 2.5R) must be honored rather than hardcoded
+    r_custom = H.resolve_trade(_sig("short", 100.0, 102.0, 95.0), bars, 1_700_003_600)
+    assert r_custom["reason"] == "TP"
+    assert r_custom["realized_r"] == pytest.approx(2.5)
 
 
 def test_long_side_tp_and_sl():
-    bars_tp = [{"time": 1_700_001_800, "high": 107.0, "low": 101.0, "close": 106.0}]
-    r = H.resolve_trade(_sig("long", 100.0, 98.0, 105.0), bars_tp, 1_700_003_600)
+    tp_full = 100.0 + 2.0 * H.Z2_TP_R
+    bars_tp = [{"time": 1_700_001_800, "high": tp_full + 1.0, "low": 101.0, "close": tp_full}]
+    r = H.resolve_trade(_sig("long", 100.0, 98.0, tp_full), bars_tp, 1_700_003_600)
     assert r["reason"] == "TP" and r["realized_r"] == pytest.approx(H.Z2_TP_R)
+    r_custom = H.resolve_trade(_sig("long", 100.0, 98.0, 105.0), bars_tp, 1_700_003_600)
+    assert r_custom["reason"] == "TP" and r_custom["realized_r"] == pytest.approx(2.5)
     bars_sl = [{"time": 1_700_001_800, "high": 101.0, "low": 97.0, "close": 98.0}]
     r2 = H.resolve_trade(_sig("long", 100.0, 98.0, 104.0), bars_sl, 1_700_003_600)
     assert r2["reason"] == "SL" and r2["realized_r"] == -1.0

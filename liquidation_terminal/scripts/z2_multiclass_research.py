@@ -566,24 +566,12 @@ def generate_signals(series: AssetSeries, cutoff: int) -> list[dict[str, Any]]:
         if liq_src in _SPIKE_SOURCES and qvol > 0.0:
             earliest = b_time - z_win * bar_sec
             r96_earliest = b_time - lookback * bar_sec
-            all_hist = [p for p in candles[max(0, idx - z_win):idx]
-                        if int(p["time"]) >= earliest
-                        and str(p.get("liqSource") or "") in _SPIKE_SOURCES
-                        and float(p.get("qvol") or 0.0) > 0.0]
-            # Production prefers a same-source history when the lookback
-            # window carries enough same-source observations; otherwise it
-            # falls back to the pooled history.  Mirrored here exactly.
-            same_hist = [p for p in all_hist
-                         if str(p.get("liqSource") or "") == liq_src]
-            same_r96 = [p for p in same_hist
-                        if int(p["time"]) >= r96_earliest]
-            if len(same_r96) >= min_samples:
-                hist_bars = same_hist
-                recent96 = same_r96
-            else:
-                hist_bars = all_hist
-                recent96 = [p for p in all_hist
-                            if int(p["time"]) >= r96_earliest]
+            source_key = bar.get("liqSourceKey") or liq_src
+            hist_bars = [p for p in candles[max(0, idx - z_win):idx]
+                         if earliest <= int(p["time"]) < b_time and p.get("isClosed") is not False
+                         and p.get("liqSource") == liq_src and (p.get("liqSourceKey") or liq_src) == source_key
+                         and float(p.get("qvol") or 0.0) > 0.0]
+            recent96 = [p for p in hist_bars if int(p["time"]) >= r96_earliest]
 
             if len(recent96) >= min_samples:
                 turns = sorted(float(p.get("qvol") or 0.0) for p in recent96)
@@ -641,7 +629,8 @@ def generate_signals(series: AssetSeries, cutoff: int) -> list[dict[str, Any]]:
 # bracket resolution (pessimistic SL-before-TP, production semantics)
 # --------------------------------------------------------------------------- #
 def resolve_trade(sig: dict[str, Any], candles: list[dict[str, Any]],
-                  cutoff: int, bar_sec: int = BAR_SEC_30M) -> dict[str, Any]:
+                  cutoff: int, bar_sec: int = BAR_SEC_30M, *,
+                  require_contiguous: bool = False) -> dict[str, Any]:
     side = sig["side"]
     entry = float(sig["confirmClose"])
     sl = float(sig["sl"])
@@ -657,6 +646,7 @@ def resolve_trade(sig: dict[str, Any], candles: list[dict[str, Any]],
 
     realized = 0.0
     start = int(sig["confirmBarAt"])
+    expected_open = start + bar_sec
     for c in candles:
         ts = int(c["time"])
         if ts <= start:
@@ -666,6 +656,11 @@ def resolve_trade(sig: dict[str, Any], candles: list[dict[str, Any]],
             break
         hi = float(c["high"])
         lo = float(c["low"])
+        if require_contiguous and (ts != expected_open or c.get("isClosed") is False or not (
+            math.isfinite(lo) and math.isfinite(hi) and 0 < lo <= hi
+        )):
+            break
+        expected_open += bar_sec
         if hi <= 0 or lo <= 0:
             continue
         adv = lo if is_long else hi
@@ -687,8 +682,8 @@ def resolve_trade(sig: dict[str, Any], candles: list[dict[str, Any]],
         if hit_tp:
             reason = "TP"
             exit_ts, exit_px = cts, tp
-            realized = Z2_TP_R
-            max_r = max(max_r, float(Z2_TP_R))
+            realized = abs(tp - entry) / dist
+            max_r = max(max_r, realized)
             break
 
     return {
@@ -1025,6 +1020,12 @@ def build_series(sym: str, cls: str, window: str = "3m") -> AssetSeries | None:
     trend = list(feed.get("trendCandles") or [])
     if not candles:
         return AssetSeries(sym, cls, [], [], "empty", "no candles")
+    if feed.get("stale"):
+        # Offline replays serve the disk archive, which the live feed correctly
+        # flags stale and therefore non-final.  Archived bars before the last
+        # row are historical closed bars; only the tail may be partial.
+        last_open = int(candles[-1]["time"])
+        candles = [{**c, "isClosed": int(c["time"]) < last_open} for c in candles]
     src = str(feed.get("klineVenue") or "?")
     return AssetSeries(sym, cls, candles, trend, src, str(feed.get("reason") or ""))
 
@@ -1104,11 +1105,6 @@ def build_series_delta(sym: str, cls: str) -> AssetSeries | None:
         contract_value = float(meta.get("contract_value") or 1.0)
     except (TypeError, ValueError):
         contract_value = 1.0
-    try:
-        oi_usd_spot = float(meta.get("oi_usd") or 0.0)
-    except (TypeError, ValueError):
-        oi_usd_spot = 0.0
-
     path = ROOT / "historical_data" / "delta_exchange" / "ohlc" / "4H" / f"{dsym}.parquet"
     try:
         import duckdb
@@ -1138,12 +1134,8 @@ def build_series_delta(sym: str, cls: str) -> AssetSeries | None:
     if not kl:
         return AssetSeries(sym, cls, [], [], "empty", "no delta bars", bar_sec=BAR_SEC_4H)
 
-    # OI: Delta archives carry no per-bar OI.  Passing the venue's current
-    # spot OI as a flat series keeps the predictor on its production path;
-    # where spot OI is unavailable the predictor applies its own documented
-    # qvol fallback.
-    oi_series = [oi_usd_spot] * len(kl) if oi_usd_spot > 0.0 else []
-    synth = predict_tf_direct_liquidations(kl, oi_series, tf_sec=BAR_SEC_4H, oi_is_coin=True)
+    # Delta archives lack per-bar OI. Use the predictor's volume fallback.
+    synth = predict_tf_direct_liquidations(kl, [], tf_sec=BAR_SEC_4H, oi_is_coin=True)
     clv_arr, atr_arr, vwz_arr, zero_top, zero_bot = engine._enrich_orderflow_features(kl)
 
     candles: list[dict[str, Any]] = []
@@ -1194,18 +1186,45 @@ def truncate_to(series: AssetSeries, end_ts: int) -> AssetSeries:
 # --------------------------------------------------------------------------- #
 # panel construction
 # --------------------------------------------------------------------------- #
+def _asof_liquidation_bars(series: AssetSeries) -> list[dict[str, Any]]:
+    """Only feed the scanner inputs whose point-in-time availability is recorded."""
+    bars = []
+    for source in series.bars:
+        row = dict(source)
+        row.pop("strategyZ", None)  # A vendor score may include unverified prior observations.
+        close_at = int(row["time"]) + series.bar_sec
+        available_at = row.get("liqAvailableAt")
+        if (not isinstance(available_at, (int, float)) or isinstance(available_at, bool)
+                or not (close_at - series.bar_sec <= available_at <= close_at)):
+            row["liqSource"] = "unverified_historical_availability"
+        bars.append(row)
+    return bars
+
+
 def replay(series: AssetSeries, cutoff: int) -> list[Trade]:
-    """Generate + resolve every signal on `series` up to `cutoff`."""
-    sigs = generate_signals(series, cutoff)
+    """Replay point-in-time signals with fills at the next available scheduled open."""
+    from dataclasses import replace
+
+    bars = _asof_liquidation_bars(series)
+    sigs = generate_signals(replace(series, bars=bars), cutoff)
     prof = build_session_profile(series)
     cbps = venue_cost_bps(series.sym, series.cls, series.source)
     trades: list[Trade] = []
+    by_open = {int(bar["time"]): bar for bar in bars}
     for s in sigs:
-        res = resolve_trade(s, series.bars, cutoff, series.bar_sec)
-        entry = float(s["confirmClose"])
-        sl = float(s["sl"])
-        sl_pct = abs(entry - sl) / max(abs(entry), 1e-12)
         entry_ts = int(s["confirmBarAt"]) + series.bar_sec
+        fill_bar = by_open.get(entry_ts)
+        if fill_bar is None or entry_ts >= cutoff or fill_bar.get("isClosed") is False:
+            continue
+        entry = float(fill_bar.get("open") or 0.0)
+        signal_close = float(s["confirmClose"])
+        if not math.isfinite(entry) or entry <= 0.0 or abs(entry - signal_close) > 0.75 * abs(signal_close - float(s["sl"])):
+            continue
+        sl = entry + float(s["sl"]) - signal_close
+        tp = entry + float(s["tp2r"]) - signal_close
+        res = resolve_trade({**s, "confirmClose": entry, "sl": sl, "tp2r": tp},
+                            bars, cutoff, series.bar_sec, require_contiguous=True)
+        sl_pct = abs(entry - sl) / entry
         exit_ts = res["exit_ts"]
         # An overnight hold is one that crosses a REAL venue closure, plus --
         # for cash-market underlyings -- a hold across a weekend, because the
@@ -1219,7 +1238,7 @@ def replay(series: AssetSeries, cutoff: int) -> list[Trade]:
         net = realized - cost if res["reason"] != "OPEN" else -cost
         trades.append(Trade(
             sym=series.sym, cls=series.cls, side=s["side"], entry=entry, sl=sl,
-            tp=float(s["tp2r"]), entry_ts=entry_ts,
+            tp=tp, entry_ts=entry_ts,
             exit_ts=exit_ts, exit_reason=res["reason"], realized_r=realized,
             gross_r=gross, cost_r=cost, net_r=net, mfe_r=float(res["mfe_r"]),
             mae_r=float(res["mae_r"]), z_score=float(s["zScore"]), sl_pct=sl_pct,
@@ -1581,6 +1600,8 @@ def fragility_ratio(trades: list[Trade]) -> float | None:
 def run_panel(tf: str, syms: list[str], args: argparse.Namespace,
               rng: np.random.Generator) -> dict[str, Any]:
     """Run one signal-timeframe panel over the catalog and grade every cell."""
+    from liquidation_terminal.engine import liq_z2_tracker as live_tracker
+
     is_4h = tf == "4h"
     print(f"[z2] ===== panel {tf} =====", flush=True)
 
@@ -1636,6 +1657,9 @@ def run_panel(tf: str, syms: list[str], args: argparse.Namespace,
             "cls": ser.cls,
             "coverage": series_coverage(ser),
             "n_trades": len(tr),
+            "unverified_availability_bars": sum(
+                b["liqSource"] == "unverified_historical_availability" for b in _asof_liquidation_bars(ser)
+            ),
             "source": ser.source,
             "venue": venue_for(s, ser.source),
             "cost_bps": venue_cost_bps(s, ser.cls, ser.source),
@@ -1790,9 +1814,11 @@ def run_panel(tf: str, syms: list[str], args: argparse.Namespace,
             "z_window": z_win,
             "z_estimator": "E0_POSMED (positive-median scaled log1p, sd floor 0.15)",
             "z_threshold": 2.0,
-            "trend": f"4H EMA{Z2_TREND_EMA_PERIOD} causal",
-            "sl": f"spike extreme +- {Z2_SL_ATR_MULT} * ATR14({tf})",
-            "tp": f"{Z2_TP_R}R",
+            "trend": f"4H EMA{Z2_TREND_EMA_PERIOD if is_4h else live_tracker.Z2_TREND_EMA_PERIOD} causal",
+            "sl": f"entry +/- {Z2_SL_ATR_MULT if is_4h else live_tracker.Z2_SL_ATR_MULT} * ATR14({tf})",
+            "tp": f"{Z2_TP_R if is_4h else live_tracker.Z2_TP_R}R",
+            "entry": "Next scheduled bar open after confirmation, subject to the 0.75R price-drift gate",
+            "publication": "Signals require liquidation input availability recorded at or before the decision close",
             "sudo_mfe": f"{Z2_SUDO_TP_R}R (telemetry MFE milestone)",
             "tie_break": "SL before TP (pessimistic)",
             "signal_tf": tf,

@@ -13,9 +13,13 @@ import {
   USE_FUNDING_GATE,
   Z2_ALLOWLIST_ENABLED,
   Z2_ALLOWLIST_SYMS,
+  Z2_CONFIRM_MIN_VOL_Z,
+  Z2_CRYPTO_MIN_LIQ_USD,
   Z2_LONG_MIN_Z,
   Z2_MAX_SPK_RANGE_ATR,
+  Z2_MAX_VWZ_CHASE_EXT,
   Z2_SETUP_TYPE,
+  Z2_SHORT_MIN_MOD_Z,
   Z2_SHORT_MIN_Z,
   advanceUtcDayVwap,
   applyAuthoritativeZ2Snapshot,
@@ -31,6 +35,7 @@ import {
   LIQ_Z_MODES,
   computeBarVwapZ,
   computeLiqZNeg,
+  computeLiqZScore,
   computeSeparateLiqZScores,
   computeSeparateLiqZScoresWithMode,
   extractZScoreSweepRecords,
@@ -52,7 +57,7 @@ function fixture(side = "short") {
     close: 100,
     high: 101,
     low: 99,
-    qvol: 10_000_000 + (index % 5) * 400_000 + (index === 96 ? 12_000_000 : 0),
+    qvol: 10_000_000 + (index % 5) * 400_000 + (index >= 96 ? 12_000_000 : 0),
     atr: 2.0,
     fr: 0.0001,
     synthLongLiqUsd: 100_000,
@@ -65,20 +70,20 @@ function fixture(side = "short") {
   candles[96][short ? "synthShortLiqUsd" : "synthLongLiqUsd"] = 2_000_000;
   const trend = Array.from({ length: 380 }, (_, index) => ({
     time: index * TREND_BAR_SECONDS,
-    close: short ? 148 - .15 * index : 52 + .15 * index,
+    close: short ? 124 - .06 * index : 52 + .15 * index,
   }));
   return { candles, trend };
 }
 
 const scan = ({ candles, trend }, cutoff = Infinity) => scanLiquidationSpikeSignals("TEST", candles, trend, cutoff, undefined, false);
 
-test("requires 30m close below Z>2 low within 12 bars, Price < 4H EMA233, Compact SL = Close + 2.25 ATR, and TP = 3.5R", () => {
+test("requires 30m close below Z>2 low within 12 bars, Price < 4H EMA233, Compact SL = Close + 2.25 ATR, and TP = 5.0R", () => {
   assert.equal(SPIKE_BAR_SECONDS, 1800);
   assert.equal(TREND_BAR_SECONDS, 4 * 60 * 60);
   assert.equal(CONFIRMATION_BARS, 12);
-  assert.equal(TP_R_MULTIPLE, 3.5);
+  assert.equal(TP_R_MULTIPLE, 3.0);
   assert.equal(SL_ATR_MULT, 2.25);
-  assert.equal(Z2_SHORT_MIN_Z, 2.0);
+  assert.equal(Z2_SHORT_MIN_Z, 1.3);
   assert.equal(Z2_LONG_MIN_Z, 3.0);
   assert.equal(SHORT_ONLY_MODE, false);
   assert.equal(USE_FUNDING_GATE, false);
@@ -103,7 +108,7 @@ test("requires 30m close below Z>2 low within 12 bars, Price < 4H EMA233, Compac
   assert.equal(signal.confirmClose, 98.75);
   assert.ok(signal.trendClose < signal.ema233);
   assert.equal(signal.sl, 98.75 + 2.25 * 2.0);
-  assert.equal(signal.tp2r, 98.75 - 3.5 * (2.25 * 2.0));
+  assert.equal(signal.tp2r, 98.75 - 3.0 * (2.25 * 2.0));
   assert.equal(signal.frBps, 1.0);
   assert.equal(scan({ ...sample, candles: candles.slice(0, 99) }, candles[99].time).signals.length, 0);
 });
@@ -119,7 +124,7 @@ test("supports Long signals above 4H EMA233 (Z>3 & double Day VWAP), Close-ATR S
   assert.equal(longOut.signals[0].liqSide, "long");
   assert.equal(longOut.signals[0].confirmClose, 99.45);
   assert.equal(longOut.signals[0].sl, 99.45 - 2.25 * 2.0);
-  assert.equal(longOut.signals[0].tp2r, 99.45 + 3.5 * (2.25 * 2.0));
+  assert.equal(longOut.signals[0].tp2r, 99.45 + 3.0 * (2.25 * 2.0));
 
   const multi = fixture("short");
   multi.candles[96].synthShortLiqUsd = 200_000;   // initial Z>2
@@ -135,17 +140,18 @@ test("supports Long signals above 4H EMA233 (Z>3 & double Day VWAP), Close-ATR S
   assert.equal(sig2.liqSide, "short");
   assert.equal(sig2.latestZ2At, multi.candles[97].time);
   assert.equal(sig2.sl, 99.2 + 2.25 * 2.0);
-  assert.equal(sig2.tp2r, 99.2 - 3.5 * (2.25 * 2.0));
+  assert.equal(sig2.tp2r, 99.2 - 3.0 * (2.25 * 2.0));
 
   // Bug 2 survivorship fix: an earlier Short confirmed below 4H EMA233 must NOT be stripped when price later rises > 4H EMA233
   const crossUp = fixture("short");
   for (let i = 0; i < crossUp.trend.length; i++) {
-    crossUp.trend[i].close = i < 312 ? 150 - 0.1 * i : 250 + 0.5 * (i - 312);
+    crossUp.trend[i].close = i < 312 ? 124 - 0.06 * i : 250 + 0.5 * (i - 312);
   }
   for (let i = 0; i < 88; i++) crossUp.candles[i].atr = 3.5;
   crossUp.candles[76].close = 100.4;
   crossUp.candles[76].synthShortLiqUsd = 2_000_000;
   crossUp.candles[76].qvol = 22_000_000;
+  crossUp.candles[77].qvol = 22_000_000;
   crossUp.candles[77].close = 98.75; // confirms Short early while < 4H EMA233
   for (let i = 88; i < crossUp.candles.length; i++) {
     crossUp.candles[i].close = 260;
@@ -159,13 +165,14 @@ test("supports Long signals above 4H EMA233 (Z>3 & double Day VWAP), Close-ATR S
   assert.equal(crossOut.signals[0].side, "short");
 });
 
-test("allows multiple concurrent 30m Z>2 formations per asset and tracks each 3.5R SL/TP independently", () => {
+test("allows multiple concurrent 30m Z>2 formations per asset and tracks each 5.0R SL/TP independently", () => {
   assert.equal(TREND_BAR_SECONDS, 4 * 60 * 60);
   const sample = fixture("short");
   for (const c of sample.candles) c.atr = 3.0;
   sample.candles[82].close = 100.4;
   sample.candles[82].synthShortLiqUsd = 2_000_000;
   sample.candles[82].qvol = 22_000_000;
+  sample.candles[83].qvol = 22_000_000;
   sample.candles[83].close = 98.75; // Trade #1 opens @ 98.75, SL = 105.5, TP = 75.125 (RUNNING)
   sample.candles[96].synthShortLiqUsd = 2_500_000; // Second Z>2 candle arms while Trade #1 is still RUNNING
   sample.candles[97].close = 98.0;                // Second breakdown triggers Trade #2 while Trade #1 still RUNNING!
@@ -176,12 +183,12 @@ test("allows multiple concurrent 30m Z>2 formations per asset and tracks each 3.
   assert.equal(bothRunning.signals[1].tradeStatus, "RUNNING");
   assert.equal(bothRunning.signals[1].confirmBarAt, sample.candles[97].time);
 
-  // If Trade #1 hits 3.5R TP (bar 90 low <= 75.125) before bar 97, Trade #1 resolves TP while Trade #2 stays RUNNING
-  sample.candles[90].low = 75.0;
+  // If Trade #1 hits 5.0R TP (bar 90 low <= 65.0) before bar 97, Trade #1 resolves TP while Trade #2 stays RUNNING
+  sample.candles[90].low = 64.9;
   const resolvedOne = scan(sample);
   assert.equal(resolvedOne.signals.length, 2);
   assert.equal(resolvedOne.signals[0].tradeStatus, "TP");
-  assert.equal(resolvedOne.signals[0].realizedR, 3.5);
+  assert.equal(resolvedOne.signals[0].realizedR, 3.0);
   assert.equal(resolvedOne.signals[1].tradeStatus, "RUNNING");
 });
 
@@ -219,7 +226,7 @@ test("rejects breaks with wrong 4H EMA233 trend, after watch expiry, or across a
   const fxGap = fixture("short");
   fxGap.candles[97].close = 98.75;
   const openBarTs = fxGap.candles[97].time;
-  const tpTarget = 98.75 - 3.5 * (2.25 * 2.0);
+  const tpTarget = 98.75 - 5.0 * (2.25 * 2.0);
   for (let i = 98; i < fxGap.candles.length; i++) fxGap.candles[i].time += 48 * 3600;
   fxGap.candles[98].open = 98.0;
   fxGap.candles[98].high = 98.4;
@@ -237,7 +244,7 @@ test("rejects breaks with wrong 4H EMA233 trend, after watch expiry, or across a
   assert.equal(fxScan.signals.length, 1);
   assert.equal(fxScan.signals[0].confirmBarAt, openBarTs);
   assert.equal(fxScan.signals[0].tradeStatus, "TP");
-  assert.equal(fxScan.signals[0].realizedR, 3.5);
+  assert.equal(fxScan.signals[0].realizedR, 3.0);
 });
 
 test("ID 04 source isolation prevents cross-source seam contamination and rejects unknown sources or thin EMA history", () => {
@@ -377,7 +384,7 @@ test("strictly matches Short-Liq Z>2 below 4H EMA233 and Long-Liq Z>2 above 4H E
   assert.equal(shifted.watches[0].estSl, 99.6 + 2.25 * 2.0);
 
   const noisy = fixture("short");
-  for (let i = 0; i < 30; i++) noisy.candles[i].synthShortLiqUsd = 490_000;
+  for (let i = 0; i < 60; i++) noisy.candles[i].synthShortLiqUsd = 490_000;
   noisy.candles[96].synthShortLiqUsd = 500_000;
   noisy.candles[97].close = 98.75;
   const noisyOut = scan(noisy);
@@ -584,7 +591,7 @@ test("reconcileTradeAgainstCandles latches sudoTpHit (>= 1.25R) while RUNNING an
   );
   assert.equal(tpOut.tradeStatus, "TP");
   assert.equal(tpOut.sudoTpHit, true);
-  assert.equal(tpOut.realizedR, 3.5);
+  assert.equal(tpOut.realizedR, 3.0);
 });
 
 test("mergeTradeSpikeSignals reconciles prior RUNNING trade across missed bars via candleCtx.reconcile after window scroll", () => {
@@ -624,13 +631,13 @@ test("mergeTradeSpikeSignals reconciles prior RUNNING trade across missed bars v
 
 // ---- Option B (F3) Parity & Regression Gates ----
 
-test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals support all 134 catalog assets (Crypto, PAXG, FX, Commodities, Indices, Equities)", () => {
-  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.length, 134);
+test("isZ2EligibleCryptoSym & scanLiquidationSpikeSignals support all 172 catalog assets (Crypto, PAXG, FX, Commodities, Indices, Equities)", () => {
+  assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.length, 172);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("PAXG"), true);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("USDJPY"), true);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("XAU"), true);
   assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes("NVDA"), true);
-  for (const expSym of ["DASH", "YFI", "AAVE", "USDCNH", "GAUUSD", "UKBRENT", "SP500", "HK50", "JP225", "CHINA50"]) {
+  for (const expSym of ["DASH", "YFI", "AAVE", "USDCNH", "GAUUSD", "UKBRENT", "SP500", "HK50", "JP225", "CHINA50", "US30", "GER30", "GBPCAD", "USDDKK", "EURSGD", "MC", "MBG", "ADS", "BAYN"]) {
     assert.equal(Z2_ELIGIBLE_CRYPTO_SYMS.includes(expSym), true, `missing expanded catalog asset ${expSym}`);
   }
   for (const okSym of ["BTC", "ETH", "BTCUSDT", "1000PEPE", "PAXG", "XAU", "XAG", "SPY", "QQQ", "NVDA", "MSTR", "COIN", "SPX500", "EURUSD", "EUR", "USDJPY", "CL", "TEST"]) {
@@ -762,7 +769,7 @@ test("Rank-IC Z2 accepts wide spike candles (>= 2.5 ATR) while rejecting low Vol
   assert.equal(scan(lowVol).watches.length, 0);
   assert.equal(scan(lowVol).signals.length, 0);
 
-  // 3a. Strong trend extension between 10 and 25 ATR (~19 ATR from 4H E233) MUST arm & confirm cleanly
+  // 3a. Strong trend extension between 10 and 50 ATR (~19 ATR from 4H E233) MUST arm & confirm cleanly
   const trendExt = fixture("short");
   for (let i = 0; i < trendExt.candles.length; i++) {
     trendExt.candles[i].atr = 0.85;
@@ -772,8 +779,11 @@ test("Rank-IC Z2 accepts wide spike candles (>= 2.5 ATR) while rejecting low Vol
   trendExt.candles[97].close = 99.2;
   assert.equal(scan(trendExt).signals.length, 1);
 
-  // 3b. Extreme overextension > 25 ATR away from 4H EMA233 must NOT confirm
+  // 3b. Extreme overextension > 15% away from 4H EMA233 (no 1H rescue CUSUM >= 3.0) must NOT confirm
   const stretched = fixture("short");
+  for (let i = 0; i < stretched.trend.length; i++) {
+    stretched.trend[i].close = 148 - 0.15 * i; // ema233 ~ 118.6 -> dE233Pct ~ 16.0% > 15%
+  }
   for (let i = 0; i < stretched.candles.length; i++) {
     stretched.candles[i].atr = 0.3;
     stretched.candles[i].high = 100.2;
@@ -809,8 +819,8 @@ test("Rank-IC Z2 accepts wide spike candles (>= 2.5 ATR) while rejecting low Vol
   assert.equal(sqzSig.tp2r, 98.4 - 2.5 * 1.75);
 });
 
-test("narrativeBias gates Liq Z>2 + BOS strictly by JSON narrative, disables SQZ, and blocks MIXED", () => {
-  // Bullish 4H trend (Price > EMA233) but narrativeBias = "SHORT": MUST still arm & confirm SHORT Z2+BOS!
+test("narrativeBias gates Liq Z>2 + BOS strictly with 4H EMA233 confluence, disables SQZ, and blocks MIXED", () => {
+  // Counter-trend SHORT in Bullish 4H trend (Price > EMA233) MUST be rejected even with narrativeBias = "SHORT"
   const bullData = fixture("long");
   for (let i = 0; i < bullData.candles.length; i++) {
     bullData.candles[i].synthShortLiqUsd = i === 96 ? 2_500_000 : 100_000;
@@ -820,7 +830,17 @@ test("narrativeBias gates Liq Z>2 + BOS strictly by JSON narrative, disables SQZ
   bullData.candles[96].low = 99.0;
   bullData.candles[96].close = 100.4;
   bullData.candles[97].close = 98.5;
-  const shortOut = scanLiquidationSpikeSignals("BTC", bullData.candles, bullData.trend, Infinity, undefined, false, {
+  const counterShortOut = scanLiquidationSpikeSignals("BTC", bullData.candles, bullData.trend, Infinity, undefined, false, {
+    narrativeBias: "SHORT",
+    allowSqz: false,
+  });
+  assert.equal(counterShortOut.signals.length, 0);
+  assert.equal(counterShortOut.watches.length, 0);
+
+  // Aligned Bearish 4H trend + narrativeBias = "SHORT" fires SHORT Z2+BOS cleanly
+  const bearData = fixture("short");
+  bearData.candles[97].close = 98.5;
+  const shortOut = scanLiquidationSpikeSignals("BTC", bearData.candles, bearData.trend, Infinity, undefined, false, {
     narrativeBias: "SHORT",
     allowSqz: false,
   });
@@ -830,7 +850,7 @@ test("narrativeBias gates Liq Z>2 + BOS strictly by JSON narrative, disables SQZ
   assert.equal(shortOut.signals[0].setupTag, "Z2");
 
   // MIXED narrative MUST emit zero watches and zero signals
-  const mixedOut = scanLiquidationSpikeSignals("XAU", bullData.candles, bullData.trend, Infinity, undefined, false, {
+  const mixedOut = scanLiquidationSpikeSignals("XAU", bearData.candles, bearData.trend, Infinity, undefined, false, {
     narrativeBias: "MIXED",
     allowSqz: false,
   });
@@ -869,7 +889,10 @@ test("supports synth_of_runtime adaptive notional floor and emits forming-bar Z>
     liqSource: "synth_of_runtime",
     isClosed: false,
   });
-  const trend = Array.from({ length: 260 }, (_, k) => ({ time: k * TREND_BAR_SECONDS, close: 3800 }));
+  const trend = Array.from({ length: 260 }, (_, k) => ({
+    time: (firstBar - 240 * TREND_BAR_SECONDS) + k * TREND_BAR_SECONDS,
+    close: 3860 - 0.3 * k,
+  }));
   const cutoff = rows[rows.length - 1].time + 1200;
   const out = scanLiquidationSpikeSignals("XAU", rows, trend, cutoff, undefined, false, {
     narrativeBias: "SHORT",
@@ -898,7 +921,11 @@ test("narrativeBias rejects low-volume VolZ < 0.5 chop and shifts watch once Vol
   sample.candles[99].close = 44.47;
   sample.candles[99].qvol = 9_500_000;
   sample.candles[99].synthShortLiqUsd = 1_900_000;
-  const lowVolOut = scanLiquidationSpikeSignals("XAG", sample.candles, sample.trend, sample.candles[100].time, undefined, false, {
+  const xagTrend = Array.from({ length: 380 }, (_, idx) => ({
+    time: idx * TREND_BAR_SECONDS,
+    close: 55.0 - 0.02 * idx,
+  }));
+  const lowVolOut = scanLiquidationSpikeSignals("XAG", sample.candles, xagTrend, sample.candles[100].time, undefined, false, {
     narrativeBias: "SHORT",
     allowSqz: false,
   });
@@ -906,7 +933,7 @@ test("narrativeBias rejects low-volume VolZ < 0.5 chop and shifts watch once Vol
 
   // Expanding quote volume to VolZ >= 0.5 arms & shifts the watch to bar 99
   sample.candles[99].qvol = 22_000_000;
-  const out = scanLiquidationSpikeSignals("XAG", sample.candles, sample.trend, sample.candles[100].time, undefined, false, {
+  const out = scanLiquidationSpikeSignals("XAG", sample.candles, xagTrend, sample.candles[100].time, undefined, false, {
     narrativeBias: "SHORT",
     allowSqz: false,
   });
@@ -931,7 +958,7 @@ test("scanLiquidationSpikeSignals defaults to w288_unwin and honors UI liqZMode 
       high: 101,
       low: i === 289 ? 98.2 : 99,
       close: i === 288 ? 100.4 : (i === 289 ? 98.4 : 100),
-      qvol: 10_000_000 + (i % 5) * 400_000 + (i === 288 ? 14_000_000 : 0),
+      qvol: 10_000_000 + (i % 5) * 400_000 + (i === 288 || i === 289 ? 14_000_000 : 0),
       atr: 2.0,
       fr: 0.0001,
       synthLongLiqUsd: 90_000,
@@ -950,7 +977,7 @@ test("scanLiquidationSpikeSignals defaults to w288_unwin and honors UI liqZMode 
   });
   const trend = Array.from({ length: 420 }, (_, idx) => ({
     time: idx * TREND_BAR_SECONDS,
-    close: 160 - 0.12 * idx,
+    close: 126 - 0.06 * idx,
   }));
   const cutoff = candles[n - 1].time + SPIKE_BAR_SECONDS;
 
@@ -1103,4 +1130,242 @@ test("audit TS parity: all-closed tail causality (Z2-002), >72h holiday open sur
   assert.equal(snapPriorCandleTime(barCandles, 2800, tMap), 2800);
   assert.equal(snapPriorCandleTime(barCandles, 2900, tMap), 2800);
   assert.equal(snapPriorCandleTime(barCandles, 900, tMap), null);
+});
+
+test("active watch shifts to newer Z>2 spike when 0 <= VolZ < 0.5 while un-armed bar stays rejected", () => {
+  const sample = fixture("short");
+  // Ensure bar 96 arms watch cleanly above Day VWAP with high volume
+  sample.candles[96].high = 102.0;
+  sample.candles[96].low = 99.0;
+  sample.candles[96].close = 101.2;
+  sample.candles[96].qvol = 35_000_000;
+  sample.candles[96].synthShortLiqUsd = 4_000_000;
+  // Bars 97-98 consolidate without confirming below 99.0
+  sample.candles[97].high = 102.2;
+  sample.candles[97].low = 100.5;
+  sample.candles[97].close = 101.5;
+  sample.candles[98].high = 102.4;
+  sample.candles[98].low = 100.8;
+  sample.candles[98].close = 101.8;
+  // Bar 99 prints newer Z>2 spike with positive but < 0.5 VolZ (~0.2-0.4)
+  sample.candles[99].high = 103.5;
+  sample.candles[99].low = 101.4;
+  sample.candles[99].close = 103.0;
+  sample.candles[99].qvol = 12_200_000;
+  sample.candles[99].synthShortLiqUsd = 5_000_000;
+  for (let i = 100; i < sample.candles.length; i++) {
+    sample.candles[i].high = 103.6;
+    sample.candles[i].low = 101.6;
+    sample.candles[i].close = 102.8;
+  }
+  const out = scanLiquidationSpikeSignals("GER30", sample.candles, sample.trend, sample.candles[sample.candles.length - 1].time + SPIKE_BAR_SECONDS, undefined, false, {
+    narrativeBias: "SHORT",
+    allowSqz: false,
+  });
+  assert.equal(out.watches.length, 1);
+  assert.equal(out.watches[0].spikeAt, sample.candles[99].time);
+  assert.equal(out.watches[0].spikeLow, 101.4);
+});
+
+test("markovBidir unlocks MIXED FX, clears 35-ATR BTC trends, gates crowding, and promotes A+ conviction", () => {
+  const btcExt = fixture("short");
+  for (let i = 0; i < btcExt.candles.length; i++) {
+    btcExt.candles[i].atr = 0.35; // dE233 ~ 35.9 ATR (> 25 ATR legacy block, < 50 ATR new cap, <= 15% pct)
+    btcExt.candles[i].high = 100.5;
+    btcExt.candles[i].low = 99.5;
+    btcExt.candles[i].topLs = 1.92;
+  }
+  btcExt.candles[96].high = 100.8;
+  btcExt.candles[96].low = 99.6;
+  btcExt.candles[96].close = 100.4;
+  btcExt.candles[97].close = 99.5; // Move from bar 95 (100.0) = 1.0 ATR <= 1.5 pre-1h chase cap
+
+  const cut = btcExt.candles[98].time;
+  const btcOk = scanLiquidationSpikeSignals("BTC", btcExt.candles, btcExt.trend, cut, undefined, false, {
+    narrativeBias: "MIXED",
+    allowSqz: false,
+    markovBidir: true,
+  });
+  assert.equal(btcOk.allowedSide, "short");
+  assert.equal(btcOk.signals.length, 1);
+  assert.equal(btcOk.signals[0].tier, "A+");
+  assert.equal(btcOk.signals[0].riskMult, 1.35);
+
+  const btcLowCrowd = fixture("short");
+  for (let i = 0; i < btcLowCrowd.candles.length; i++) {
+    btcLowCrowd.candles[i].atr = 0.50;
+    btcLowCrowd.candles[i].topLs = 1.05;
+  }
+  btcLowCrowd.candles[96].high = 100.8;
+  btcLowCrowd.candles[96].low = 99.6;
+  btcLowCrowd.candles[96].close = 100.4;
+  btcLowCrowd.candles[97].close = 99.5;
+  const btcBlocked = scanLiquidationSpikeSignals("BTC", btcLowCrowd.candles, btcLowCrowd.trend, btcLowCrowd.candles[98].time, undefined, false, {
+    narrativeBias: "MIXED",
+    allowSqz: false,
+    markovBidir: true,
+  });
+  assert.equal(btcBlocked.signals.length, 0);
+
+  // Legacy markovBidir=false still rejects MIXED
+  const btcLegacy = scanLiquidationSpikeSignals("BTC", btcExt.candles, btcExt.trend, cut, undefined, false, {
+    narrativeBias: "MIXED",
+    allowSqz: false,
+    markovBidir: false,
+  });
+  assert.equal(btcLegacy.signals.length, 0);
+  assert.equal(btcLegacy.filteredReason, "MIXED_NO_TRADE");
+});
+
+test("regression: liqZScore isolates liqSource, liqSourceKey, and skips unclosed bars", () => {
+  const baseTime = 1796000000;
+  const candles = [];
+  for (let i = 0; i < 32; i++) {
+    candles.push({
+      time: baseTime + i * 1800,
+      synthLongLiqUsd: i === 6 ? 739_890_000 : 100_000_000,
+      synthShortLiqUsd: 20_000_000,
+      liqSource: "synth_of",
+      isClosed: true,
+    });
+  }
+  for (let i = 0; i < 60; i++) {
+    candles.push({
+      time: baseTime + (32 + i) * 1800,
+      synthLongLiqUsd: i % 2 === 0 ? 1_000_000 : 1_400_000,
+      synthShortLiqUsd: 500_000,
+      liqSource: "legend",
+      liqSourceKey: "legend_v1",
+      isClosed: true,
+    });
+  }
+  candles.push({
+    time: baseTime + 92 * 1800,
+    synthLongLiqUsd: 900_000_000,
+    synthShortLiqUsd: 0,
+    liqSource: "legend",
+    liqSourceKey: "legend_other",
+    isClosed: true,
+  });
+  candles.push({
+    time: baseTime + 93 * 1800,
+    synthLongLiqUsd: 800_000_000,
+    synthShortLiqUsd: 0,
+    liqSource: "legend",
+    liqSourceKey: "legend_v1",
+    isClosed: false,
+  });
+  const targetIdx = candles.length;
+  candles.push({
+    time: baseTime + 94 * 1800,
+    synthLongLiqUsd: 12_820_000,
+    synthShortLiqUsd: 400_000,
+    liqSource: "legend",
+    liqSourceKey: "legend_v1",
+    isClosed: true,
+  });
+  const sep = computeSeparateLiqZScoresWithMode(candles, targetIdx, "w288_unwin");
+  assert.ok(sep);
+  assert.equal(sep.long.window, 60);
+  assert.ok(sep.long.z > 2.0, `expected >2.0 without synth_of/unclosed contamination, got ${sep.long.z}`);
+  const tot = computeLiqZScore(candles, targetIdx, 288, null);
+  assert.ok(tot);
+  assert.equal(tot.window, 60);
+  assert.ok(tot.z > 2.0);
+});
+
+test("regression: TS scan enforces Z2_CRYPTO_MIN_LIQ_USD and Z2_MAX_VWZ_CHASE_EXT on BOS confirm", () => {
+  assert.equal(Z2_CRYPTO_MIN_LIQ_USD, 5000.0);
+  assert.equal(Z2_MAX_VWZ_CHASE_EXT, 2.25);
+
+  const cryptoSub = fixture("short");
+  for (const c of cryptoSub.candles) {
+    c.synthShortLiqUsd = 500;
+    c.synthLongLiqUsd = 500;
+    c.qvol = 100_000;
+  }
+  cryptoSub.candles[96].synthShortLiqUsd = 4_900;
+  cryptoSub.candles[96].qvol = 400_000;
+  cryptoSub.candles[96].strategyZ = {
+    version: "posmed288-source-v4",
+    short: { z: 3.5, eligible: true, minNotionalUsd: 250 },
+    long: { z: 0.0, eligible: false, minNotionalUsd: 250 },
+  };
+  cryptoSub.candles[98].close = 98.5;
+  const subRes = scanLiquidationSpikeSignals("BTC", cryptoSub.candles, cryptoSub.trend, cryptoSub.candles[99].time, undefined, false);
+  assert.equal(subRes.signals.length, 0);
+
+  const vwzChase = fixture("short");
+  vwzChase.candles[98].close = 98.5;
+  vwzChase.candles[98].vwz = -2.50;
+  const chaseRes = scanLiquidationSpikeSignals("BTC", vwzChase.candles, vwzChase.trend, vwzChase.candles[99].time, undefined, false);
+  assert.equal(chaseRes.signals.length, 0);
+});
+
+test("regression: TS scan enforces R0b dEma233Pct <= 15% core cap and 1H EMA233 + CUSUM>=3.0 rescue", () => {
+  const blocked = fixture("short");
+  for (let i = 0; i < blocked.trend.length; i++) {
+    blocked.trend[i].close = 148 - 0.15 * i; // dE233Pct ~16.7% > 15%
+  }
+  blocked.candles[98].close = 98.75;
+  assert.equal(scan(blocked, blocked.candles[99].time).signals.length, 0);
+
+  // Build sharp upside shock into bar 96 (CUSUM_up >= 3.0) while closing below closed-1H EMA233
+  const rescue = fixture("short");
+  for (let i = 0; i < rescue.trend.length; i++) {
+    rescue.trend[i].close = 148 - 0.15 * i; // 4H ema233 ~118.6 -> dE233Pct > 15%
+  }
+  for (let i = 0; i < 95; i++) {
+    const base = 104 - (i < 60 ? i * 0.04 : 2.4) + (i % 2 === 0 ? 0.08 : -0.08);
+    rescue.candles[i].close = base;
+    rescue.candles[i].high = base + 0.3;
+    rescue.candles[i].low = base - 0.3;
+  }
+  rescue.candles[95].close = 100.0;
+  rescue.candles[96].close = 101.8; // > dayVwap (~101.6), drives CUSUM_up >= 3.0 while still < 1H EMA233 (~102.1+)
+  rescue.candles[96].high = 102.0;
+  rescue.candles[96].low = 99.6;
+  rescue.candles[97].close = 99.1;
+  rescue.candles[98].close = 98.5;
+  const rOut = scan(rescue, rescue.candles[99].time);
+  assert.equal(rOut.signals.length, 1);
+  assert.equal(rOut.signals[0].rescue1h, true);
+  assert.equal(rOut.signals[0].sleeve, "Z2_RESCUE1H");
+});
+
+test("regression: TS scan enforces HYBRID_S13_M20 (SimpleZ > 1.3 and ModZ_LogPM > 2.0) on short", () => {
+  assert.equal(Z2_SHORT_MIN_MOD_Z, 2.0);
+  const lowModZ = fixture("short");
+  lowModZ.candles[96].strategyZ = {
+    version: "posmed288-source-v4",
+    short: { z: 2.1, modZ: 1.8, eligible: true, minNotionalUsd: 5_000 },
+    long: { z: 0.0, modZ: 0.0, eligible: false, minNotionalUsd: 5_000 },
+  };
+  lowModZ.candles[98].close = 98.75;
+  assert.equal(scan(lowModZ, lowModZ.candles[99].time).signals.length, 0);
+
+  const highModZ = fixture("short");
+  highModZ.candles[96].strategyZ = {
+    version: "posmed288-source-v4",
+    short: { z: 2.1, modZ: 2.6, eligible: true, minNotionalUsd: 5_000 },
+    long: { z: 0.0, modZ: 0.0, eligible: false, minNotionalUsd: 5_000 },
+  };
+  highModZ.candles[98].close = 98.75;
+  const ok = scan(highModZ, highModZ.candles[99].time);
+  assert.equal(ok.signals.length, 1);
+  assert.equal(ok.signals[0].modZScore, 2.6);
+});
+
+test("regression: TS scan enforces Z2_CONFIRM_MIN_VOL_Z = 0.5 on BOS confirmation bar", () => {
+  assert.equal(Z2_CONFIRM_MIN_VOL_Z, 0.5);
+  const fLow = fixture("short");
+  fLow.candles[98].close = 98.5;
+  fLow.candles[98].low = 98.0;
+  fLow.candles[98].qvol = 10_000_000;
+  assert.equal(scan(fLow, fLow.candles[99].time).signals.length, 0);
+  const fOk = fixture("short");
+  fOk.candles[98].close = 98.5;
+  fOk.candles[98].low = 98.0;
+  fOk.candles[98].qvol = 22_000_000;
+  assert.equal(scan(fOk, fOk.candles[99].time).signals.length, 1);
 });

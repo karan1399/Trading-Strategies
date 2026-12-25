@@ -1,17 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, ArrowDownRight, ArrowUpRight, CandlestickChart, ChevronDown, Layers,
-  Maximize2, PanelRight, Radio, RefreshCw, Search, SlidersHorizontal, ZoomIn,
+  Activity, ArrowDownRight, ArrowUpRight, ChevronDown, Layers,
+  Maximize2, PanelRight, RefreshCw, Search, SlidersHorizontal, ZoomIn,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { isEngineSnapshotFresh } from "../services/terminalApi";
 import { ChartController } from "../charts/LegendChartEngine";
 import {
-  loadAll, loadDeepTrades, loadFootprintBars, loadIcebergs, loadLiqTape, loadWhaleBookmap, loadWhales, toggleExecutionSwitch,
+  loadAll, loadDeepTrades, loadFootprintBars, loadIcebergs, loadLiqTape, loadWhaleBookmap, loadWhales, toggleDeltaExecutionSwitch, toggleExecutionSwitch,
 } from "../services/wsManager";
 import { TerminalState, useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym } from "../types/terminal";
 import { fmtPx, fmtQtyCompact, fmtUsd, formatCandleCountdown } from "../utils/formatters";
 import { computeSeparateLiqZScoresWithMode, resolveLiqZConfig } from "../utils/liqZScore";
+import { ExecutionHud, useTelemetryClock } from "./ExecutionHud";
+import type { BubbleScaleMode } from "../utils/tradeBubbles";
 
 interface Props {
   chartCtrl: React.MutableRefObject<ChartController | null>;
@@ -28,7 +31,7 @@ const PANES = [
 const OVERLAYS = [
   ["showEmaRibbon", "EMA ribbon"], ["showVwap", "VWAP bands"],
   ["showKeyLevels", "Key levels"], ["showProfile", "Liq profile"], ["showSignals", "Signals"],
-  ["showSweepTimers", "Sweep timers"],
+  ["showSweepTimers", "Sweep timers"], ["showTradeBubbles", "Trade bubbles"],
 ] as const satisfies ReadonlyArray<readonly [keyof TerminalState, string]>;
 
 function Segmented<T extends string | number>({ label, options, value, onChange, id }: {
@@ -54,31 +57,95 @@ function Metric({ label, value, detail, tone }: {
   return (
     <div className="market-metric">
       <span className="metric-label">{label}</span>
-      <strong className={tone}>{value}</strong>
+      <strong className={tone}>{value ?? "—"}</strong>
       {detail && <span className="metric-detail">{detail}</span>}
     </div>
   );
 }
 
+export function ChromeDisclosure({ className, label, panelClassName, children }: {
+  className?: string;
+  label: React.ReactNode;
+  panelClassName?: string;
+  children: () => React.ReactNode;
+}) {
+  const ref = useRef<HTMLDetailsElement>(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (ref.current && !ref.current.contains(event.target as Node)) ref.current.open = false;
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [open]);
+  return <details ref={ref} className={`chrome-disclosure ${className ?? ""}`}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !event.currentTarget.open) return;
+        event.stopPropagation();
+        event.currentTarget.open = false;
+        event.currentTarget.querySelector("summary")?.focus();
+      }}>
+    <summary className="shell-button">{label}<ChevronDown size={12} aria-hidden="true" /></summary>
+    {open && <div className={`chrome-popover ${panelClassName ?? ""}`}>{children()}</div>}
+  </details>;
+}
+
+const MarketQuote = React.memo(function MarketQuote() {
+  const { sym, price, step, decimals, change } = useTerminalStore(useShallow((state) => ({
+    sym: state.sym, price: state.livePrice, step: state.data?.priceStep,
+    decimals: state.data?.priceDecimals, change: state.liveStats?.pct24h,
+  })));
+  const fx = isFxSym(sym);
+  return <div className="workspace-market">
+    <button id="symSelect" className="market-picker shell-button" onClick={() => useTerminalStore.getState().setCommandOpen(true)}
+      aria-label={`Change market, current market ${sym}`} title={`${ASSET_META[sym]?.label ?? sym} · ${fx ? "Spot FX" : "Perpetual"}`}>
+      <strong>{sym}</strong><ChevronDown size={12} aria-hidden="true" />
+    </button>
+    <div className="market-quote" aria-label={fx ? "Spot quote" : "Last trade"}>
+      <strong id="livePrice">{price == null ? "" : `${fx ? "" : "$"}${fmtPx(price, step, decimals)}`}</strong>
+      {Number.isFinite(change) && <span id="livePct24" className={`quote-change ${change < 0 ? "tone-down" : "tone-up"}`}>
+        {change >= 0 ? "+" : ""}{change.toFixed(2)}%
+      </span>}
+    </div>
+  </div>;
+});
+
 export function WorkspaceHeader() {
+  const sym = useTerminalStore((state) => state.sym);
   const { liveEngine, syncing, wsStatus, engineError, engineLastReceivedAt, dryPnlTick } = useTerminalStore(useShallow((s) => ({
     liveEngine: s.liveEngine, syncing: s.syncing, wsStatus: s.wsStatus,
     engineError: s.engineError, engineLastReceivedAt: s.engineLastReceivedAt, dryPnlTick: s.dryPnlTick,
   })));
   const [toggling, setToggling] = useState(false);
+  const [deltaToggling, setDeltaToggling] = useState(false);
   const [executionError, setExecutionError] = useState("");
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const now = useTelemetryClock();
   const engineStale = Boolean(
+    (liveEngine && !isEngineSnapshotFresh(liveEngine.updated_at, now)) ||
     (engineError && (!engineLastReceivedAt || now - engineLastReceivedAt > 45_000)) ||
     (engineLastReceivedAt > 0 && now - engineLastReceivedAt > 60_000),
   );
   const enabled = Boolean(liveEngine?.execution_enabled);
+  const deltaEnabled = Boolean(liveEngine?.delta_execution_enabled);
+  const deltaEq = Number(liveEngine?.delta_last_status?.wallet_equity_usd ?? 0);
+  const deltaTitle = `Delta Exchange India API · Risk ₹50–₹60/trade (~$0.59–$0.71) · 11 mapped symbols (BTC/ETH/SOL/XRP/XAU/XAG/LINK/AAVE/UNI/LTC/BCH)${deltaEq > 0 ? ` · Wallet $${deltaEq.toFixed(2)}` : ""}`;
+  async function changeDeltaMode() {
+    if (!deltaEnabled && !window.confirm("Enable LIVE Delta Exchange India API execution (₹50–₹60 risk per trade, 1:3R STEP3)? Choose Cancel to keep Delta in DRY/OFF.")) return;
+    setDeltaToggling(true);
+    setExecutionError("");
+    try {
+      await toggleDeltaExecutionSwitch();
+    } catch (error) {
+      setExecutionError(error instanceof Error ? error.message : "Delta mode update failed");
+    } finally {
+      setDeltaToggling(false);
+    }
+  }
   const mt5 = liveEngine?.mt5_status;
-  const ready = Boolean(mt5?.account_match && mt5?.trade_allowed);
+  const ready = Boolean(mt5?.account_match && (mt5?.trade_allowed || mt5?.gui_fallback));
   const pnl = liveEngine?.pnl_summary;
   const dryFresh = Boolean(dryPnlTick?.summary && now - Number(dryPnlTick?.ts || 0) < 5_000);
   const drySum = dryFresh ? dryPnlTick!.summary : pnl;
@@ -103,11 +170,12 @@ export function WorkspaceHeader() {
   const headerLiveVal = mt5Connected
     ? (mt5OpenCount > 0 ? mt5FloatVal : mt5ClosedVal)
     : Number(pnl?.live_total_pnl_usd ?? 0);
-  const headerLiveDot = mt5Connected && mt5OpenCount > 0;
+  const brokerFresh = !engineStale && mt5?.connected === true && mt5?.account_match === true && liveEngine?.equity_verified === true;
+  const headerLiveDot = brokerFresh && mt5Connected && mt5OpenCount > 0;
   const fmtS = (v: number) => `${v < 0 ? "-$" : "+$"}${Math.abs(v).toFixed(2)}`;
   const headerLiveTitle = pnl
     ? (mt5Connected
-      ? `Blueberry MT5 #${mt5?.login ?? 5132026} · Open Float ${fmtS(mt5FloatVal)} (${mt5OpenCount} running: Auto ${fmtS(engFltVal)} · Manual ${fmtS(manFltVal)}) · Closed Realized ${fmtS(mt5ClosedVal)} · Account Net ${fmtS(mt5ClosedVal + mt5FloatVal)}\nBalance $${mt5BalVal.toFixed(2)} · Equity $${mt5EqVal.toFixed(2)}`
+      ? `${mt5?.company || mt5?.server || "MT5"}${mt5?.login ? ` #${mt5.login}` : ""} · Open Float ${fmtS(mt5FloatVal)} (${mt5OpenCount} running: Auto ${fmtS(engFltVal)} · Manual ${fmtS(manFltVal)}) · Closed Realized ${fmtS(mt5ClosedVal)} · Account Net ${fmtS(mt5ClosedVal + mt5FloatVal)}\nBalance $${mt5BalVal.toFixed(2)} · Equity $${mt5EqVal.toFixed(2)}`
       : `Engine LIVE P&L · Closed $${Number(pnl.live_closed_pnl_usd ?? 0).toFixed(2)} · Floating $${Number(pnl.live_floating_pnl_usd ?? 0).toFixed(2)}`)
     : "Live P&L waiting for engine payload";
   // Dry PnL rides the 1s dry-tick heartbeat so the number is always moving;
@@ -119,8 +187,8 @@ export function WorkspaceHeader() {
     : "Dry run PnL waiting for engine payload";
   const slMon = liveEngine?.sl_monitor;
   const readOnly = liveEngine?.execution_control_available === false;
-  const engineLabel = readOnly ? "Read-only" : engineStale ? (enabled ? "Armed · status stale" : "Engine offline") : !liveEngine ? "Engine status pending" : enabled ? (ready ? (slMon?.active ? "MT5 execution on · Bid-SL" : "MT5 execution on") : "MT5 armed") : "Dry run";
-  const engineTone = !liveEngine ? "" : enabled && ready ? "tone-up" : "tone-warm";
+  const engineLabel = readOnly ? "Read-only" : engineStale ? (enabled ? "Armed · status stale" : "Engine offline") : !liveEngine ? "Engine status pending" : enabled ? (ready ? (slMon?.active ? "MT5 execution on · Bid-SL" : mt5?.gui_fallback ? "MT5 execution on · GUI F9" : "MT5 execution on") : "MT5 armed") : "Dry run";
+  const engineTone = !liveEngine ? "" : enabled && ready && !engineStale ? "tone-up" : "tone-warm";
   const engineBtnTitle = enabled
     ? `${mt5?.reason || engineLabel} · Bid-SL Watcher: ${slMon?.active ? `${slMon?.interval_ms ?? 500}ms continuous (${slMon?.tracked_positions ?? 0} tracked, ${slMon?.hits_closed ?? 0} closed)` : "standby"}`
     : "Dry run · log only";
@@ -141,42 +209,64 @@ export function WorkspaceHeader() {
 
   return (
     <header className="workspace-header">
-      <div className="workspace-brand">
-        <div className="brand-mark"><Activity size={20} aria-hidden="true" /></div>
-        <div><strong>DeepCharts</strong><span>Liquidation Terminal</span></div>
+      <div className="workspace-context">
+        <div className="workspace-brand">
+          <i className="brand-mark"><Activity size={16} aria-hidden="true" /></i>
+          <div><strong>DeepCharts</strong><span className="brand-sub">Liquidation Terminal</span></div>
+        </div>
+        <MarketQuote />
       </div>
-      <button id="cmdKBtn" className="workspace-search" onClick={() => useTerminalStore.getState().setCommandOpen(true)}>
-        <Search size={15} aria-hidden="true" /><span>Search markets or commands</span><kbd>Ctrl K</kbd>
+      <button id="cmdKBtn" className="workspace-search shell-button" aria-label="Search markets or commands" title="Search (Ctrl+K)" onClick={() => useTerminalStore.getState().setCommandOpen(true)}>
+        <Search size={14} aria-hidden="true" /><span>Search markets or commands</span><kbd>Ctrl K</kbd>
       </button>
       <div className="workspace-actions">
         <span id="wsBadge" className={`connection-badge ${connected ? "tone-up" : "tone-warm"}`}>
           <i aria-hidden="true" />{wsStatus}
         </span>
-        <button id="topPnlBadge" className="shell-button pnl-button" onClick={() => useTerminalStore.getState().setDrawer(true, "live")}>
-          <span>{headerLiveLabel}</span>
-          <strong className={pnl ? (headerLiveVal < 0 ? "tone-down" : "tone-up") : ""} title={headerLiveTitle}>
+        <button id="topPnlBadge" className="shell-button pnl-button" title={brokerFresh ? headerLiveTitle : "Verified MT5 snapshot unavailable"} onClick={() => useTerminalStore.getState().setDrawer(true, "live")}>
+          <span>{pnl && brokerFresh ? headerLiveLabel : "MT5"}</span>
+          {pnl && brokerFresh && <strong className={headerLiveVal < 0 ? "tone-down" : "tone-up"}>
             {headerLiveDot && <i className="pnl-live-dot" aria-hidden="true" />}
-            {pnl ? `$${headerLiveVal.toFixed(2)}`.replace("$-", "-$") : "—"}
-          </strong>
-          <span>{dryFresh ? "Dry · LIVE" : "Dry"}</span>
-          <strong className={drySum ? (dryVal < 0 ? "tone-down" : "tone-up") : ""} title={dryTitle}>
-            {dryFresh && <i className="pnl-live-dot" aria-hidden="true" />}
-            {drySum ? `$${dryVal.toFixed(2)}`.replace("$-", "-$") : "—"}
-          </strong>
+            {fmtS(headerLiveVal)}
+          </strong>}
+          {drySum && <>
+            <span className="pnl-sep" aria-hidden="true">|</span>
+            <span>{dryFresh ? "Dry · LIVE" : "Dry"}</span>
+            <strong className={dryVal < 0 ? "tone-down" : "tone-up"} title={dryTitle}>
+              {dryFresh && <i className="pnl-live-dot" aria-hidden="true" />}
+              {fmtS(dryVal)}
+            </strong>
+          </>}
         </button>
         <button id="engineSwitchBtn" className={`shell-button execution-button ${engineTone}`} role="switch"
           aria-checked={enabled} aria-label={`MT5 auto execution · ${engineLabel}`} disabled={readOnly || !liveEngine || toggling || (engineStale && !enabled)}
           title={engineBtnTitle} onClick={changeExecutionMode}>
-          <i aria-hidden="true" />{toggling ? "Updating…" : engineLabel}
+          <i aria-hidden="true" />{toggling ? "Updating" : readOnly ? "Read-only" : engineStale ? (enabled ? "Armed · stale" : "Offline") : !liveEngine ? "Pending" : enabled ? (ready ? "Exec On" : "Armed") : "Dry"}
+        </button>
+        <button id="deltaSwitchBtn" className={`shell-button execution-button ${deltaEnabled ? "tone-up" : ""}`} role="switch"
+          aria-checked={deltaEnabled} aria-label={`Delta Exchange India API · ${deltaEnabled ? "ON" : "OFF"} · Rs 50-60 risk`}
+          disabled={readOnly || !liveEngine || deltaToggling} title={deltaTitle} onClick={changeDeltaMode}>
+          <i aria-hidden="true" />{deltaToggling ? "Delta…" : deltaEnabled ? "Delta ON" : "Delta ₹50-60"}
         </button>
         <button id="refreshBtn" className="shell-button icon-button" title="Sync workspace" aria-label="Sync workspace"
           disabled={syncing} onClick={() => void loadAll(true)}>
-          <RefreshCw size={15} className={syncing ? "animate-spin" : ""} />
+          <RefreshCw size={14} aria-hidden="true" className={syncing ? "animate-spin" : ""} />
         </button>
-        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 60 seconds"}>Engine status unavailable · last values retained</span>}
+        {engineStale && <span className="execution-error" role="status" title={engineError || "Engine status has not refreshed in 60 seconds"}>Engine status stale</span>}
         {executionError && <span className="execution-error" role="alert">{executionError}</span>}
       </div>
     </header>
+  );
+}
+
+export function TopCardsDock() {
+  const sym = useTerminalStore((state) => state.sym);
+  const liveEngine = useTerminalStore((state) => state.liveEngine);
+  return (
+    <div className="top-cards-dock" aria-label="Top status and market metric cards">
+      <ExecutionHud engine={liveEngine} sym={sym} />
+      <MarketOverview />
+    </div>
   );
 }
 
@@ -184,7 +274,7 @@ export function MarketOverview() {
   const s = useTerminalStore(useShallow((state) => ({
     sym: state.sym, tf: state.tf, data: state.data, livePrice: state.livePrice, liveStats: state.liveStats,
     liveDelta: state.liveDelta, domSnapshot: state.domSnapshot, lastFundingRatePct: state.lastFundingRatePct,
-    nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro, setCommandOpen: state.setCommandOpen,
+    nextFundingMs: state.nextFundingMs, fxMacro: state.quantData?.fxMacro,
     hoverIdx: state.hoverIdx, replayBarIdx: state.replayBarIdx, liqZMode: state.liqZMode,
     selectedTradeWatch: state.selectedTradeWatch, selectedTradeSpikeId: state.selectedTradeSpikeId,
     tradeSpikeSignals: state.tradeSpikeSignals,
@@ -206,7 +296,7 @@ export function MarketOverview() {
     .map((part) => String(part).padStart(2, "0")).join(":") : null;
   const overview = s.data?.overview;
   const stats = s.data?.behaviorStats;
-  const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : "—";
+  const showUsd = (value: number | null | undefined) => Number.isFinite(value) ? fmtUsd(value as number) : null;
 
   // Separate Long and Short Liquidation Z-Scores against each side's own trailing
   // history using the active per-asset Z-score mode (default 3d un-winsorized W=288).
@@ -250,15 +340,15 @@ export function MarketOverview() {
   return (
     <section className="market-overview" aria-label="Market overview">
       <div className="market-identity">
-        <button id="symSelect" className="market-picker" onClick={() => s.setCommandOpen(true)} aria-label={`Change market, current market ${s.sym}`}>
+        <button className="market-picker" onClick={() => useTerminalStore.getState().setCommandOpen(true)} aria-label={`Switch market from ${s.sym}`}>
           <span className="market-monogram" aria-hidden="true">{s.sym.slice(0, 1)}</span>
           <span><strong>{s.sym}{fx ? "" : "/USDT"}</strong><small>{meta?.label || s.sym} · {fx ? "Spot FX" : "Perpetual"}</small></span>
-          <ChevronDown size={15} className="muted" />
+          <ChevronDown size={14} className="muted" />
         </button>
-        <div className="market-quote">
-          <strong id="livePrice">{s.livePrice == null ? "—" : `${fx ? "" : "$"}${fmtPx(s.livePrice, s.data?.priceStep, s.data?.priceDecimals)}`}</strong>
-          <span id="livePct24" className={`quote-change ${hasChange ? change < 0 ? "tone-down" : "tone-up" : "muted"}`}>
-            {hasChange ? <><ChangeIcon size={13} />{change >= 0 ? "+" : ""}{change.toFixed(2)}%</> : "—"}
+        <div className="market-identity-quote">
+          <strong>{s.livePrice == null ? "—" : `${fx ? "" : "$"}${fmtPx(s.livePrice, s.data?.priceStep, s.data?.priceDecimals)}`}</strong>
+          <span className={`quote-change ${hasChange ? change < 0 ? "tone-down" : "tone-up" : "muted"}`}>
+            {hasChange ? <><ChangeIcon size={12} />{change >= 0 ? "+" : ""}{change.toFixed(2)}%</> : "—"}
           </span>
         </div>
       </div>
@@ -269,7 +359,7 @@ export function MarketOverview() {
         <Metric label="Short Liq Est" value={showUsd(overview?.shorts)} tone="tone-up" detail={sepLiqZ ? `Z ${fmtZ(sepLiqZ.short.z)}${stats ? ` · ${stats.by_side?.short?.active ?? 0} lvls` : ""}` : stats ? `${stats.by_side?.short?.active ?? 0} lvls` : undefined} />
         <Metric
           label="Liq Z (L/S)"
-          value={sepLiqZ == null ? "—" : (
+          value={sepLiqZ == null ? null : (
             <span style={{ fontSize: "0.84em" }}>
               <span className={zSideTone(sepLiqZ.long.z, "long")}>L {fmtZ(sepLiqZ.long.z)}</span>
               <span className="muted"> / </span>
@@ -278,9 +368,9 @@ export function MarketOverview() {
           )}
           detail={sepLiqMeta == null ? undefined : `${sepLiqMeta.srcTag}${sepLiqMeta.hhmm ? ` ${sepLiqMeta.hhmm}` : ""} ${zModeSpec.badgeLabel === `L${sepLiqMeta.long.window}` ? zModeSpec.badgeLabel : `${zModeSpec.badgeLabel}(${sepLiqMeta.long.window})`} · ${fmtUsd(sepLiqMeta.long.cur)} / ${fmtUsd(sepLiqMeta.short.cur)}`}
         />
-        <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? "—" : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
+        <Metric label={fx ? "FX Carry" : "Funding"} value={funding == null ? null : `${funding >= 0 ? "+" : ""}${Number(funding).toFixed(fx ? 2 : 4)}%`}
           detail={fx ? (s.fxMacro?.carryToVol == null ? undefined : `${s.fxMacro.carryToVol.toFixed(2)}σ carry`) : fundingClock ? `In ${fundingClock}` : undefined} />
-        <Metric label="Live Delta" value={s.livePrice == null ? "—" : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
+        <Metric label={s.livePrice == null ? "Candle" : "Live Delta"} value={s.livePrice == null ? null : `${s.liveDelta >= 0 ? "+" : ""}${fmtQtyCompact(s.liveDelta)}`}
           tone={s.liveDelta < 0 ? "tone-down" : "tone-up"} detail={<span id="headerCandleCountdown">Close {formatCandleCountdown(s.tf, now)}</span>} />
       </div>
     </section>
@@ -308,9 +398,8 @@ function ChartStatistics() {
   );
 }
 
-export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShowFlow, onShowTradeSignals }: Props & {
+export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShowFlow }: Props & {
   onShowFlow: () => void;
-  onShowTradeSignals: () => void;
 }) {
   const s = useTerminalStore(useShallow((state) => ({
     tf: state.tf, win: state.win, model: state.model, mode: state.mode, lens: state.lens, sensitivity: state.sensitivity,
@@ -321,10 +410,8 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
     showEmaRibbon: state.showEmaRibbon, showVwap: state.showVwap, showGex: state.showGex,
     showKeyLevels: state.showKeyLevels, showProfile: state.showProfile, showSignals: state.showSignals,
     showIcebergs: state.showIcebergs, showWhaleOrders: state.showWhaleOrders, showSweepTimers: state.showSweepTimers,
+    showTradeBubbles: state.showTradeBubbles, bubbleScaleMode: state.bubbleScaleMode, bubbleMinUsd: state.bubbleMinUsd,
     bookmapMinUsd: state.bookmapMinUsd,
-    enabledSigTypes: state.enabledSigTypes,
-    tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
-    tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
   })));
   const settingsRef = useRef<HTMLDetailsElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -353,96 +440,22 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
   return (
     <div className="chart-toolbar">
       <div className="chart-toolbar-main">
-        <div className="chart-title"><CandlestickChart size={17} /><h1>Market chart</h1></div>
         <div className="chart-primary-controls">
           <Segmented id="tfGrp" label="Timeframe" options={TFS.map((tf) => [tf, tf] as const)} value={s.tf} onChange={chart.setTf} />
           <Segmented id="chartTypeGrp" label="Chart type" options={[[ "candles", "Candles" ], [ "footprint", "Footprint" ], [ "fp_liq", "FP + Liq" ], [ "bookmap", "Bookmap" ]]}
             value={s.chartType} onChange={setChartType} />
-          {(s.chartType === "bookmap" || s.showWhaleOrders) && (
-            <div className="inline-flex items-center gap-1 ml-1 px-1.5 py-0.5 rounded-md bg-[#090d16]/90 border border-sky-400/20 text-[10px] font-mono">
-              <span className="text-[#8b94a8] font-sans">Walls</span>
-              <select
-                id="toolbarWallMinSel"
-                aria-label="Minimum whale wall size"
-                value={s.bookmapMinUsd}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  try { localStorage.setItem("bookmapMinUsd", String(val)); } catch {}
-                  chart.setFilterState({ bookmapMinUsd: val, ...(chart.linkThresholds ? { whalesMinUsd: val } : {}) });
-                  window.setTimeout(() => void loadWhaleBookmap(true), 10);
-                }}
-                className="h-5 px-1 rounded bg-[#060913] border border-teal-400/35 text-[#eef4ff]"
-              >
-                {[25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000].map((v) => (
-                  <option key={v} value={v}>&ge; {fmtUsd(v)}</option>
-                ))}
-              </select>
-              {([500_000, 1_000_000, 2_000_000] as const).map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => {
-                    try { localStorage.setItem("bookmapMinUsd", String(preset)); } catch {}
-                    chart.setFilterState({ bookmapMinUsd: preset, ...(chart.linkThresholds ? { whalesMinUsd: preset } : {}) });
-                    window.setTimeout(() => void loadWhaleBookmap(true), 10);
-                  }}
-                  className={`px-1.5 py-0.5 rounded border text-[9.5px] transition ${
-                    s.bookmapMinUsd === preset
-                      ? "bg-teal-400/25 text-teal-200 border-teal-400/50 font-bold"
-                      : "bg-white/[0.04] text-[#8b94a8] border-white/10 hover:text-white"
-                  }`}
-                >
-                  {fmtUsd(preset)}+
-                </button>
-              ))}
-            </div>
-          )}
         </div>
       </div>
       <div className="chart-actions">
-        <button id="tradeSignalsBtn" className="shell-button chart-trade-button" onClick={onShowTradeSignals}>
-          <Radio size={14} aria-hidden="true" /><span>Trade Signals</span>
-          {(s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount) > 0 && (
-            <span className="trade-btn-count">{s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount}</span>
-          )}
-        </button>
-        <button className="shell-button mobile-flow-button" onClick={onShowFlow}><PanelRight size={15} /> Order flow</button>
+        <button className="shell-button mobile-flow-button" onClick={onShowFlow}><PanelRight size={15} aria-hidden="true" /><span>Order flow</span></button>
         <button id="zenBtn" className="shell-button icon-button" title={s.zenMode ? "Exit focus mode (Z)" : "Focus chart (Z)"}
           aria-label={s.zenMode ? "Exit focus mode" : "Focus chart"} aria-pressed={s.zenMode} onClick={() => chart.toggleFlag("zenMode")}>
           <Maximize2 size={15} />
         </button>
-        <details ref={settingsRef} className="chart-settings" onToggle={(event) => setSettingsOpen(event.currentTarget.open)} onBlur={(event) => {
-          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
-        }} onKeyDown={(event) => {
-          if (event.key !== "Escape" || !event.currentTarget.open) return;
-          event.stopPropagation();
-          event.currentTarget.open = false;
-          event.currentTarget.querySelector("summary")?.focus();
-        }}>
-          <summary className="shell-button"><SlidersHorizontal size={15} /><span>Settings</span></summary>
-          <div className="settings-popover">
-            <div className="settings-heading">Chart settings</div>
-            <div className="settings-grid">
-              <label>History<select id="winGrp" value={s.win} onChange={(e) => chart.setWin(e.target.value)}>{WINS.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-              <label>Liquidation model<select id="modGrp" value={s.model} onChange={(e) => chart.setModel(Number(e.target.value))}>{[1, 2, 3].map((model) => <option value={model} key={model}>Model {model}</option>)}</select></label>
-              <label>Market scope<select id="modeGrp" value={s.mode} onChange={(e) => chart.setMode(e.target.value as TerminalState["mode"])}><option value="coin">Coin · all venues</option><option value="pair">Pair</option></select></label>
-              <label>Liquidation view<select id="lensGrp" value={s.lens} onChange={(e) => chart.setLens(e.target.value as TerminalState["lens"])}><option value="both">Walls + heatmap</option><option value="walls">Walls</option><option value="heat">Heatmap</option><option value="bands">Bands</option></select></label>
-              <label>Sensitivity<select id="sensGrp" value={s.sensitivity} onChange={(e) => chart.setSens(e.target.value as TerminalState["sensitivity"])}><option value="low">Low</option><option value="med">Medium</option><option value="high">High</option></select></label>
-              <label>Heatmap palette<select id="heatPaletteBtn" value={s.heatPalette} onChange={(e) => chart.setHeatPalette(e.target.value as TerminalState["heatPalette"])}><option value="deepcharts">DeepCharts</option><option value="neon">Neon</option><option value="classic">Classic</option></select></label>
-              <label>Color theme<select id="chartThemeGrp" value={s.chartTheme} onChange={(e) => chart.setChartTheme(e.target.value as TerminalState["chartTheme"])}><option value="obsidian">Obsidian Pro</option><option value="legend">Legend Electric</option><option value="emerald">Emerald Slate</option></select></label>
-              <label>Chart labels<select value={s.chartLabels} onChange={(e) => chart.setChartLabels(e.target.value as TerminalState["chartLabels"])}><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>
-              <label>Indicator panes<select id="subBtn" value={s.subMode} onChange={(e) => chart.setSubMode(e.target.value as TerminalState["subMode"])}>{PANES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-              <label>Global minimum<select id="globalThreshSel" value={s.globalMinUsd} onChange={(e) => { chart.setUnifiedThreshold(Number(e.target.value), "global"); refreshFilters(); }}>
-                <option value={0}>All notionals</option>{[10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2000000, 5000000].map((usd) => <option key={usd} value={usd}>{fmtUsd(usd)}+</option>)}
-              </select></label>
-              {(s.chartType === "footprint" || s.chartType === "fp_liq") && <>
-                <label>Footprint cluster<select id="fpClusterModeGrp" value={s.fpClusterMode} onChange={(e) => chart.setFpClusterMode(e.target.value as TerminalState["fpClusterMode"])}><option value="bid_ask">Bid × ask</option><option value="delta_profile">Delta profile</option><option value="vol_delta">Volume + delta</option><option value="heat_ladder">Heat ladder</option></select></label>
-                <label>Footprint tick<select id="fpTickMultGrp" value={s.fpTickMult} onChange={(e) => { chart.setFpTickMult(Number(e.target.value) as TerminalState["fpTickMult"]); void loadFootprintBars(); }}>{[0, 0.5, 1, 2, 5, 10].map((tick) => <option key={tick} value={tick}>{tick ? `${tick}×` : "Auto"}</option>)}</select></label>
-              </>}
-            </div>
+        <ChromeDisclosure className="overlay-disclosure" label={<><Layers size={13} aria-hidden="true" /><span>Overlays</span></>}>{() => <>
             <div className="settings-heading">Overlays</div>
             <div className="settings-toggles">
-              {OVERLAYS.map(([key, title]) => <label key={key}><input type="checkbox" checked={s[key]} onChange={() => chart.toggleFlag(key)} />{title}</label>)}
+              {OVERLAYS.map(([key, title]) => <label key={key}><input type="checkbox" id={key === "showTradeBubbles" ? "tradeBubblesBtn" : undefined} checked={s[key]} onChange={() => chart.toggleFlag(key)} />{title}</label>)}
               <label><input id="gexToggleBtn" type="checkbox" checked={s.showGex} onChange={() => chart.toggleFlag("showGex")} />GEX levels</label>
               <label><input id="iceBtn" type="checkbox" checked={s.showIcebergs} onChange={() => chart.toggleFlag("showIcebergs")} />Icebergs</label>
               <label><input id="whalesToggleBtn" type="checkbox" checked={s.showWhaleOrders} onChange={() => chart.toggleFlag("showWhaleOrders")} />Whale orders</label>
@@ -459,9 +472,69 @@ export const ChartToolbar = React.memo(function ChartToolbar({ chartCtrl, onShow
                 <label><input type="checkbox" checked={s.fpShowFooterStats} onChange={() => chart.toggleFlag("fpShowFooterStats")} />Footprint matrix</label>
               </>}
             </div>
+          {(s.chartType === "bookmap" || s.showWhaleOrders) && (
+            <div className="inline-flex shrink-0 items-center gap-1 ml-1 px-1.5 py-0.5 rounded-md bg-[#090d16]/90 border border-sky-400/20 text-[10.5px] font-mono whitespace-nowrap">
+              <span className="text-[#8b94a8] font-sans">Walls</span>
+              <select
+                id="toolbarWallMinSel"
+                aria-label="Minimum whale wall size"
+                value={s.bookmapMinUsd}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  try { localStorage.setItem("bookmapMinUsd", String(val)); } catch {}
+                  chart.setFilterState({ bookmapMinUsd: val, ...(chart.linkThresholds ? { whalesMinUsd: val } : {}) });
+                  window.setTimeout(() => void loadWhaleBookmap(true), 10);
+                }}
+                className="h-6 px-1.5 rounded bg-[#060913] border border-teal-400/35 text-[#eef4ff] leading-none"
+              >
+                {[25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000].map((v) => (
+                  <option key={v} value={v}>&ge; {fmtUsd(v)}</option>
+                ))}
+              </select>
+            </div>
+          )}
+        </>}</ChromeDisclosure>
+        <label className="chart-window shell-button"><span>Win</span><select aria-label="History window" id="winGrp" value={s.win} onChange={(e) => chart.setWin(e.target.value)}>{WINS.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+        <button id="autoScaleBtn" className="shell-button chart-fit" onClick={() => chartCtrl.current?.resetAllScales(true)} aria-label="Fit chart"><Layers size={14} aria-hidden="true" /><span>Fit</span></button>
+        <details ref={settingsRef} className="chart-settings" onToggle={(event) => setSettingsOpen(event.currentTarget.open)} onBlur={(event) => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+        }} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !event.currentTarget.open) return;
+          event.stopPropagation();
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary className="shell-button"><SlidersHorizontal size={15} /><span>Settings</span></summary>
+          <div className="settings-popover">
+            <div className="settings-heading">Chart settings</div>
+            <div className="settings-grid">
+              <label>Liquidation model<select id="modGrp" value={s.model} onChange={(e) => chart.setModel(Number(e.target.value))}>{[1, 2, 3].map((model) => <option value={model} key={model}>Model {model}</option>)}</select></label>
+              <label>Market scope<select id="modeGrp" value={s.mode} onChange={(e) => chart.setMode(e.target.value as TerminalState["mode"])}><option value="coin">Coin · all venues</option><option value="pair">Pair</option></select></label>
+              <label>Liquidation view<select id="lensGrp" value={s.lens} onChange={(e) => chart.setLens(e.target.value as TerminalState["lens"])}><option value="both">Walls + heatmap</option><option value="walls">Walls</option><option value="heat">Heatmap</option><option value="bands">Bands</option></select></label>
+              <label>Sensitivity<select id="sensGrp" value={s.sensitivity} onChange={(e) => chart.setSens(e.target.value as TerminalState["sensitivity"])}><option value="low">Low</option><option value="med">Medium</option><option value="high">High</option></select></label>
+              <label>Heatmap palette<select id="heatPaletteBtn" value={s.heatPalette} onChange={(e) => chart.setHeatPalette(e.target.value as TerminalState["heatPalette"])}><option value="legend">CoinGlass Legend</option><option value="deepcharts">DeepCharts</option><option value="neon">Neon</option><option value="classic">Classic</option></select></label>
+              <label>Color theme<select id="chartThemeGrp" value={s.chartTheme} onChange={(e) => chart.setChartTheme(e.target.value as TerminalState["chartTheme"])}><option value="obsidian">Obsidian Pro</option><option value="legend">Legend Electric</option><option value="emerald">Emerald Slate</option></select></label>
+              <label>Chart labels<select value={s.chartLabels} onChange={(e) => chart.setChartLabels(e.target.value as TerminalState["chartLabels"])}><option value="compact">Compact</option><option value="detailed">Detailed</option></select></label>
+              <label>Indicator panes<select id="subBtn" value={s.subMode} onChange={(e) => chart.setSubMode(e.target.value as TerminalState["subMode"])}>{PANES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+              <label>Global minimum<select id="globalThreshSel" value={s.globalMinUsd} onChange={(e) => { chart.setUnifiedThreshold(Number(e.target.value), "global"); refreshFilters(); }}>
+                <option value={0}>All notionals</option>{[10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2000000, 5000000].map((usd) => <option key={usd} value={usd}>{fmtUsd(usd)}+</option>)}
+              </select></label>
+              <label>Bubble scaling<select id="bubbleScaleSel" value={s.bubbleScaleMode} onChange={(e) => chart.setFilterState({ bubbleScaleMode: e.target.value as BubbleScaleMode })}>
+                <option value="sqrt">Area ~ USD (√)</option>
+                <option value="linear">High contrast (Linear)</option>
+                <option value="log">Balanced (Log)</option>
+              </select></label>
+              <label>Bubble filter<select id="bubbleMinSel" value={s.bubbleMinUsd} onChange={(e) => { chart.setFilterState({ bubbleMinUsd: Number(e.target.value) }); void loadDeepTrades(); }}>
+                <option value={0}>Auto (adaptive)</option>
+                {[15000, 25000, 50000, 100000, 250000, 500000, 1000000, 2000000].map((usd) => <option key={usd} value={usd}>&ge; {fmtUsd(usd)}</option>)}
+              </select></label>
+              {(s.chartType === "footprint" || s.chartType === "fp_liq") && <>
+                <label>Footprint cluster<select id="fpClusterModeGrp" value={s.fpClusterMode} onChange={(e) => chart.setFpClusterMode(e.target.value as TerminalState["fpClusterMode"])}><option value="bid_ask">Bid × ask</option><option value="delta_profile">Delta profile</option><option value="vol_delta">Volume + delta</option><option value="heat_ladder">Heat ladder</option></select></label>
+                <label>Footprint tick<select id="fpTickMultGrp" value={s.fpTickMult} onChange={(e) => { chart.setFpTickMult(Number(e.target.value) as TerminalState["fpTickMult"]); void loadFootprintBars(); }}>{[0, 0.5, 1, 2, 5, 10].map((tick) => <option key={tick} value={tick}>{tick ? `${tick}×` : "Auto"}</option>)}</select></label>
+              </>}
+            </div>
             {settingsOpen && <ChartStatistics />}
             <div className="settings-footer">
-              <button id="autoScaleBtn" className="shell-button" onClick={() => chartCtrl.current?.resetAllScales(true)}><Layers size={14} /> Fit chart</button>
               <button id="saveLayoutBtn" className="shell-button" onClick={(event) => {
                 useTerminalStore.getState().saveLayout();
                 const btn = event.currentTarget as HTMLButtonElement;

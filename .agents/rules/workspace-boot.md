@@ -2,7 +2,7 @@
 description: >-
   Trading-Strategies workspace bootstrap — activates all trading, quant, and
   order-desk skills immediately on context load. Supplements global GEMINI.md.
-trigger: always_on
+trigger: model_decision
 ---
 
 # TRADING-STRATEGIES WORKSPACE — BOOT LAYER

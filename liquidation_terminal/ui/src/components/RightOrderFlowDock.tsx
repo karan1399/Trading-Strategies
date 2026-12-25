@@ -20,7 +20,9 @@ import { useShallow } from "zustand/react/shallow";
 import { ChartController } from "../charts/LegendChartEngine";
 import { getApiIssues, subscribeApiHealth } from "../services/terminalApi";
 import { playBigLiqChime } from "../services/audioAlerts";
-import { loadDeepTrades, loadIcebergs, loadLadders, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhaleBookmap, loadWhales } from "../services/wsManager";
+import { loadDeepTrades, loadEntityFlow, loadIcebergs, loadLadders, loadLiqTape, loadSweepRadar, loadSweepTiming, loadWhaleBookmap, loadWhales } from "../services/wsManager";
+import { EntityFlowSection } from "./EntityFlowSection";
+import { ChromeDisclosure } from "./WorkspaceHeader";
 import { WhaleBookmapSection } from "./WhaleBookmapSection";
 import { useTerminalStore, VenueFilter } from "../store/terminalStore";
 import { ActiveBosWatch, FpSignal, isFxSym } from "../types/terminal";
@@ -94,10 +96,10 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
     setSym: state.setSym, setUnifiedThreshold: state.setUnifiedThreshold, showFpDrawer: state.showFpDrawer, showWhaleOrders: state.showWhaleOrders,
     sideTab: state.sideTab, soundAlertsOn: state.soundAlertsOn, sweepRadar: state.sweepRadar, sweepTiming: state.sweepTiming,
     sym: state.sym, toggleFlag: state.toggleFlag, tradeSpikeAlertsCount: state.tradeSpikeAlerts.length,
-    tradeSpikeCoverage: state.tradeSpikeCoverage, tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
+    tradeSpikeWatchesCount: state.tradeSpikeWatches.length,
     whalesData: state.whalesData, whalesFilter: state.whalesFilter,
     whalesLoading: state.whalesLoading, whalesMinUsd: state.whalesMinUsd, whalesScope: state.whalesScope, whalesView: state.whalesView,
-    whaleBookmapData: state.whaleBookmapData, bookmapMinUsd: state.bookmapMinUsd,
+    whaleBookmapData: state.whaleBookmapData, entityFlowData: state.entityFlowData, bookmapMinUsd: state.bookmapMinUsd,
     laddersData: state.laddersData,
   })));
   const fxActive = isFxSym(s.sym);
@@ -258,17 +260,6 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
 
   return (
     <aside className="orderflow-panel" aria-label="Order flow">
-      <div className="orderflow-heading">
-        <div><Activity size={17} aria-hidden="true" /><h2>{s.sideTab === "trade" ? "Trade Signals" : "Order flow"}</h2></div>
-        <span className="orderflow-market">
-          {s.sideTab === "trade"
-            ? s.tradeSpikeCoverage.total > 0 ? `${s.tradeSpikeCoverage.ready}/${s.tradeSpikeCoverage.total} ready` : "All markets"
-            : s.sym}
-        </span>
-        <button className="shell-button icon-button mobile-flow-button" onClick={onCloseMobile} aria-label="Back to chart">
-          <X size={16} />
-        </button>
-      </div>
       {activeIssue && <div className="flow-api-warning" role="status">
         <strong>Feed incomplete or unavailable</strong>
         <span>{activeIssue.message}</span>
@@ -394,26 +385,25 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           aria-pressed={s.sideTab === "trade"}
           aria-label="Trade Signals"
           onClick={() => s.setSideTab("trade")}
-          className={`orderflow-tab-btn ${
-            s.sideTab === "trade"
-              ? "bg-white/[0.10] text-white border-white/[0.16]"
-              : "text-[#8b94a8]"
-          }`}
+          className={`orderflow-tab-btn ${s.sideTab === "trade" ? "text-white" : "text-[#8b94a8]"}`}
         >
           <span>Signals</span>
           {(s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount) > 0 && (
             <span className="trade-btn-count">{s.tradeSpikeAlertsCount + s.tradeSpikeWatchesCount}</span>
           )}
         </button>
+        <ChromeDisclosure className={`flow-views-menu${s.sideTab !== "trade" ? " is-current" : ""}`} label={<>
+          <span>Order Flow</span>{s.sideTab !== "trade" && <strong>{{ liq: "Tape", ice: "Ice", dom: "DOM", whales: "Whales", stops: "Stops", sweep: "Sweep", risk: "Risk", institutions: "Inst." }[s.sideTab]}</strong>}
+        </>}>{() => <div className="flow-views-list" onClick={(event) => {
+          if (!(event.target instanceof Element) || !event.target.closest("button")) return;
+          const disclosure = event.currentTarget.closest("details");
+          if (disclosure) { disclosure.open = false; disclosure.querySelector("summary")?.focus(); }
+        }}>
         <button
           id="sideTabLiqBtn"
           aria-pressed={s.sideTab === "liq"}
           onClick={() => s.setSideTab("liq")}
-          className={`orderflow-tab-btn ${
-            s.sideTab === "liq"
-              ? "bg-white/[0.10] text-white border-white/[0.16]"
-              : "text-[#8b94a8]"
-          }`}
+          className={`orderflow-tab-btn ${s.sideTab === "liq" ? "text-white" : "text-[#8b94a8]"}`}
         >
           <span>Tape</span>
         </button>
@@ -422,11 +412,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           id="sideTabIceBtn"
           aria-pressed={s.sideTab === "ice"}
           onClick={() => s.setSideTab("ice")}
-          className={`orderflow-tab-btn ${
-            s.sideTab === "ice"
-              ? "bg-white/[0.10] text-white border-white/[0.16]"
-              : "text-[#8b94a8]"
-          }`}
+          className={`orderflow-tab-btn ${s.sideTab === "ice" ? "text-white" : "text-[#8b94a8]"}`}
         >
           <span>Ice</span>
         </button>
@@ -435,11 +421,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           id="sideTabDomBtn"
           aria-pressed={s.sideTab === "dom"}
           onClick={() => s.setSideTab("dom")}
-          className={`orderflow-tab-btn ${
-            s.sideTab === "dom"
-              ? "bg-white/[0.10] text-white border-white/[0.16]"
-              : "text-[#8b94a8]"
-          }`}
+          className={`orderflow-tab-btn ${s.sideTab === "dom" ? "text-white" : "text-[#8b94a8]"}`}
         >
           <span>DOM</span>
         </button>
@@ -451,12 +433,9 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             s.setSideTab("whales");
             if (!s.whaleBookmapData) void loadWhaleBookmap();
             if (!s.whalesData) void loadWhales();
+            if (s.whalesView === "entity_flow" && !s.entityFlowData) void loadEntityFlow();
           }}
-          className={`orderflow-tab-btn ${
-            s.sideTab === "whales"
-              ? "bg-white/[0.10] text-white border-white/[0.16]"
-              : "text-[#8b94a8]"
-          }`}
+          className={`orderflow-tab-btn ${s.sideTab === "whales" ? "text-white" : "text-[#8b94a8]"}`}
         >
           <span>Whales</span>
         </button>
@@ -465,7 +444,7 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           id="sideTabInstitutionsBtn"
           aria-pressed={s.sideTab === "institutions"}
           onClick={() => s.setSideTab("institutions")}
-          className={`orderflow-tab-btn ${s.sideTab === "institutions" ? "bg-white/[0.10] text-white border-white/[0.16]" : "text-[#8b94a8]"}`}
+          className={`orderflow-tab-btn ${s.sideTab === "institutions" ? "text-white" : "text-[#8b94a8]"}`}
           title="Evidence-backed public institutional addresses; transfers are not trades"
         >Inst.</button>
 
@@ -518,6 +497,8 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
         >
           <span>Risk</span>
         </button>
+        </div>}</ChromeDisclosure>
+        <button className="shell-button icon-button mobile-flow-button" onClick={onCloseMobile} aria-label="Back to chart"><X size={16} aria-hidden="true" /></button>
       </div>
 
       {/* PANEL 1: LIVE FORCED LIQUIDATIONS (kept mounted for selector contracts) */}
@@ -1103,7 +1084,9 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
           <div className="min-w-0 flex items-center gap-1.5">
             <span className="text-[11px] font-bold text-[#eef4ff] truncate">Whale Book</span>
             <span className="text-[9px] font-mono px-1.5 py-[1px] rounded bg-teal-400/15 text-teal-200 border border-teal-400/30">
-              {s.whaleBookmapData?.supported
+              {s.whalesView === "entity_flow"
+                ? (s.entityFlowData?.supported ? `${s.entityFlowData.stopConfidenceScore}%` : "--")
+                : s.whaleBookmapData?.supported
                 ? `${s.whaleBookmapData.openWalls.filter((w) => (w.remainingUsd || w.usd || 0) >= s.bookmapMinUsd).length}`
                 : (s.whalesData ? `${s.whalesData.activeWalletsWithOrders}w` : "--")}
             </span>
@@ -1146,10 +1129,21 @@ export const RightOrderFlowDock = React.memo(function RightOrderFlowDock(props: 
             >
               HL Wal
             </button>
+            <button
+              onClick={() => {
+                s.setFilterState({ whalesView: "entity_flow" });
+                if (!s.entityFlowData) void loadEntityFlow();
+              }}
+              className={`px-1.5 py-0.5 rounded ${s.whalesView === "entity_flow" ? "bg-sky-500/25 text-sky-200" : "text-[#64789c] hover:text-[#eef4ff]"}`}
+            >
+              Entity
+            </button>
           </div>
         </div>
 
-        {(s.whalesView === "cg_book" || s.whalesView === "cg_history") ? (
+        {s.whalesView === "entity_flow" ? (
+          <EntityFlowSection />
+        ) : (s.whalesView === "cg_book" || s.whalesView === "cg_history") ? (
           <WhaleBookmapSection chartCtrl={chartCtrl} view={s.whalesView} />
         ) : (
         <>

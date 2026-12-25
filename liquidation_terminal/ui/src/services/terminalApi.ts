@@ -34,7 +34,7 @@ function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
 
 // Every poll has a deadline covering BOTH headers and JSON decoding. A stalled
 // request must not permanently occupy a loader's single-flight slot.
-export async function fetchTerminal(input: string, init: RequestInit = {}, timeoutMs = 22_000) {
+export async function fetchTerminal(input: string, init: RequestInit = {}, timeoutMs = 22_000, reportHealth = true) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (init.signal?.aborted) abort();
@@ -66,11 +66,11 @@ export async function fetchTerminal(input: string, init: RequestInit = {}, timeo
       const status = Number(payload?.upstreamStatus || response.status || 500);
       throw new Error(payload?.error || payload?.reason || `Terminal request failed (HTTP ${status})`);
     }
-    reportApiHealth(input, payload.stale ? "Cached response — upstream refresh unavailable" : payload.degraded ? (payload.reason || "Partial upstream coverage") : undefined);
+    if (reportHealth) reportApiHealth(input, payload.stale ? "Cached response — upstream refresh unavailable" : payload.degraded ? (payload.reason || "Partial upstream coverage") : undefined);
     return { ok: response.ok, status: response.status, json: async () => payload };
   } catch (error: any) {
     // Selection changes cancel requests intentionally. Timeouts are failures.
-    if (!init.signal?.aborted) reportApiHealth(input, error?.name === "AbortError" ? "API request timed out" : String(error?.message || error));
+    if (reportHealth && !init.signal?.aborted) reportApiHealth(input, error?.name === "AbortError" ? "API request timed out" : String(error?.message || error));
     throw error;
   } finally {
     clearTimeout(timer);
@@ -88,4 +88,13 @@ export interface ChartQuery {
 
 export function sameChartQuery(a: ChartQuery, b: ChartQuery): boolean {
   return a.sym === b.sym && a.tf === b.tf && a.win === b.win && a.model === b.model && a.mode === b.mode;
+}
+
+export function isEngineSnapshotFresh(updatedAt: unknown, now: number): boolean {
+  const timestamp = typeof updatedAt === "string" ? Date.parse(updatedAt) : NaN;
+  return Number.isFinite(timestamp) && timestamp <= now + 5_000 && now - timestamp <= 60_000;
+}
+
+export function shouldSyncBrowserZ2(writer: unknown, signalCount: number): boolean {
+  return writer !== "backend" && signalCount > 0;
 }

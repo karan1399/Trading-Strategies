@@ -5,6 +5,7 @@ Only external market/ledger boundaries are replaced with deterministic fixtures.
 No execution engine is constructed. All outbound urllib requests fail closed.
 """
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import tempfile
@@ -71,6 +72,7 @@ server.fetch_binance_klines = klines
 server.fetch_binance_live_stats = live
 server.build_light_bos_candles = lambda sym, tf, win: [dict(time=c["ts"], open=c["o"], high=c["h"], low=c["l"], close=c["c"]) for c in klines(sym, tf)]
 server.build_live_engine_payload = lambda: {"ok": True, "mode": "TEST FIXTURE", "execution_enabled": False,
+    "updated_at": datetime.now(timezone.utc).isoformat(),
     "active_setups": [], "recent_actions": [], "positions": [], "pnl_summary": {}, "mt5_status": {"connected": False}}
 TAPE_TS = int(time.time() * 1000)
 server.fetch_live_liq_tape = lambda sym, limit, min_usd: {"ok": True, "events": [

@@ -10,6 +10,9 @@ from liquidation_terminal.engine import macro_narrative as narr_mod
 from liquidation_terminal.engine.live_trade_store import LiveTradeStore
 from scripts.ff_news_narrative_cron import evaluate_narrative_updates
 
+# Captured at import, before the autouse isolation fixture repoints the module path.
+LIVE_MACRO_NARRATIVE_PATH = narr_mod.MACRO_NARRATIVE_PATH
+
 
 def _candles_z2_fixture(*, side: str = "short", px: float = 100.0) -> list[dict]:
     t0 = 1_760_000_000 - (1_760_000_000 % 1800)
@@ -43,15 +46,16 @@ def _candles_z2_fixture(*, side: str = "short", px: float = 100.0) -> list[dict]
         "high": px + (0.5 if is_short else -0.5),
         "low": px - (4.0 if is_short else 3.5),
         "close": px - 3.0 if is_short else px - 1.0,
+        "qvol": 28_000_000.0,
     })
     return rows
 
 
-# Deterministic fallback mirroring the operator's live data/macro_narrative.json
-# for clean clones / CI where the gitignored file is absent. Whenever the real
-# file IS present it is loaded and validated directly instead (see the
-# `narrative_cfg_path` fixture below) — this fixture only reproduces the
-# narrative state the assertions below depend on:
+# Deterministic narrative state for every unit test in this module.  The operator's
+# live data/macro_narrative.json is rewritten by the 4h cron (narratives, toggles and
+# `markov_bidir` all move), so unit tests must never read it: code correctness would
+# then depend on today's macro regime.  The live file gets its own schema/health
+# check in `test_live_macro_narrative_file_schema_health`.
 #   BTC/ETH/XAU/XAG SHORT tradeable · USDCHF LONG · USDJPY MIXED blocked.
 DETERMINISTIC_NARRATIVE_FIXTURE: dict = {
     "version": 1,
@@ -78,17 +82,40 @@ DETERMINISTIC_NARRATIVE_FIXTURE: dict = {
 
 @pytest.fixture
 def narrative_cfg_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Validate the real data/macro_narrative.json whenever present; deterministic fixture otherwise."""
-    if narr_mod.MACRO_NARRATIVE_PATH.is_file():
-        narr_mod.invalidate_macro_narrative_cache()
-        yield narr_mod.MACRO_NARRATIVE_PATH
-        narr_mod.invalidate_macro_narrative_cache()
-        return
+    """Isolated deterministic narrative file; never the operator's live data/macro_narrative.json."""
     fixture_path = tmp_path / "macro_narrative_fixture.json"
     fixture_path.write_text(json.dumps(DETERMINISTIC_NARRATIVE_FIXTURE, indent=2), encoding="utf-8")
     monkeypatch.setattr(narr_mod, "MACRO_NARRATIVE_PATH", fixture_path)
+    narr_mod.invalidate_macro_narrative_cache()
     yield fixture_path
     narr_mod.invalidate_macro_narrative_cache()
+
+
+def test_live_macro_narrative_file_schema_health() -> None:
+    """Schema/health check of the operator's live file: structure only, never today's narratives."""
+    live_path = LIVE_MACRO_NARRATIVE_PATH
+    if not live_path.is_file():
+        pytest.skip("live data/macro_narrative.json absent (clean clone / CI)")
+    raw = json.loads(live_path.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    assert raw.get("mode") == "NARRATIVE_JSON_Z2_BOS_ONLY"
+    assert isinstance(raw.get("markov_bidir", False), bool)
+    assert isinstance(raw.get("allow_sqz", False), bool)
+    assets = raw.get("assets")
+    assert isinstance(assets, dict) and assets
+    for sym, entry in assets.items():
+        assert narr_mod.clean_narrative_symbol(sym) == sym, sym
+        assert isinstance(entry, dict), sym
+        assert entry.get("narrative") in narr_mod.VALID_NARRATIVES, sym
+        assert isinstance(entry.get("enabled", True), bool), sym
+        assert isinstance(entry.get("tradeable", True), bool), sym
+    cfg = narr_mod.load_macro_narrative(live_path)
+    assert cfg["ok"] is True and narr_mod.is_narrative_json_mode(cfg)
+    # The heartbeat must parse; its age is an operational alarm, not a code defect.
+    assert narr_mod.narrative_age_sec(cfg, live_path) is not None
+    freshness = (raw.get("macro_state") or {}).get("quotes_freshness")
+    if freshness is not None:
+        assert isinstance(freshness.get("stale"), bool)
 
 
 def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch, narrative_cfg_path: Path) -> None:
@@ -106,24 +133,36 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch,
     assert narr_mod.get_asset_narrative("USDJPY", cfg)["narrative"] == "MIXED"
     assert narr_mod.get_asset_narrative("UNLISTED_FOO", cfg)["tradeable"] is False
 
-    # Build a BULLISH 4H trend (Price > EMA233) and verify SHORT JSON narrative STILL fires Z2 + BOS!
-    trend_bull = [{"time": 1_750_000_000 + k * 14400, "close": 50.0 + k * 0.1} for k in range(260)]
+    # Enforce strict 4H EMA233 confluence even when JSON narrative_bias is directional:
+    # counter-trend setups (SHORT in bullish 4H, LONG in bearish 4H) MUST be rejected; aligned setups fire.
+    t0_4h = 1_760_000_000 - (1_760_000_000 % 1800) - 240 * 14400
+    trend_bull = [{"time": t0_4h + k * 14400, "close": 75.0 + k * 0.08} for k in range(260)]
+    trend_bear = [{"time": t0_4h + k * 14400, "close": 118.0 - k * 0.06} for k in range(260)]
     c30_short = _candles_z2_fixture(side="short", px=100.0)
     cutoff = c30_short[-1]["time"] + 1800
 
-    res_short = z2_mod.scan_candles_z2_state(
+    res_counter_short = z2_mod.scan_candles_z2_state(
         "BTC", c30_short, trend_bull, cutoff, narrative_bias="SHORT", allow_sqz=False
+    )
+    assert res_counter_short["signals"] == []
+    assert res_counter_short["watches"] == []
+
+    res_short = z2_mod.scan_candles_z2_state(
+        "BTC", c30_short, trend_bear, cutoff, narrative_bias="SHORT", allow_sqz=False
     )
     assert res_short["allowedSide"] == "short"
     assert len(res_short["signals"]) == 1
     assert res_short["signals"][0]["side"] == "short"
     assert res_short["signals"][0]["setupTag"] == "Z2"
 
-    # Opposite case: BEARISH 4H trend + LONG JSON narrative still fires LONG Z2 + BOS
-    trend_bear = [{"time": 1_750_000_000 + k * 14400, "close": 200.0 - k * 0.1} for k in range(260)]
     c30_long = _candles_z2_fixture(side="long", px=100.0)
-    res_long = z2_mod.scan_candles_z2_state(
+    res_counter_long = z2_mod.scan_candles_z2_state(
         "USDCHF", c30_long, trend_bear, c30_long[-1]["time"] + 1800, narrative_bias="LONG", allow_sqz=False
+    )
+    assert res_counter_long["signals"] == []
+
+    res_long = z2_mod.scan_candles_z2_state(
+        "USDCHF", c30_long, trend_bull, c30_long[-1]["time"] + 1800, narrative_bias="LONG", allow_sqz=False
     )
     assert res_long["allowedSide"] == "long"
     assert len(res_long["signals"]) == 1
@@ -137,7 +176,16 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch,
     assert res_mixed["watches"] == []
     assert res_mixed["filteredReason"] == "MIXED_NO_TRADE"
 
-    # Tracker with narrative_only=True only scans tradeable JSON symbols and archives MIXED/non-JSON rows
+    # Tracker with legacy static narrative_only (markov_bidir=False) archives MIXED/non-JSON rows
+    legacy_path = tmp_path / "macro_narrative_legacy.json"
+    legacy_cfg = {**cfg, "markov_bidir": False, "skip_mixed": True}
+    for _k, _v in (legacy_cfg.get("assets") or {}).items():
+        if isinstance(_v, dict) and str(_v.get("narrative") or "MIXED").upper() == "MIXED":
+            legacy_cfg["assets"] = dict(legacy_cfg["assets"])
+            legacy_cfg["assets"][_k] = {**_v, "tradeable": False}
+    legacy_path.write_text(json.dumps(legacy_cfg, indent=2), encoding="utf-8")
+    monkeypatch.setattr(narr_mod, "MACRO_NARRATIVE_PATH", legacy_path)
+    narr_mod.invalidate_macro_narrative_cache()
     store = LiveTradeStore(tmp_path / "narr.db")
     try:
         t_bar = c30_short[97]["time"]
@@ -158,21 +206,22 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch,
                 "candles": c30_long if sym == "USDCHF" else c30_short,
                 "trendCandles": trend_bull,
                 "narrativeOnly": True,
-                "narrative": narr_mod.get_asset_narrative(sym, cfg)["narrative"],
+                "narrative": narr_mod.get_asset_narrative(sym, legacy_cfg)["narrative"],
                 "allowSqz": False,
             },
         )
-        tr = z2_mod.LiqZ2DryTracker(store, narrative_only=True)
+        tr = z2_mod.LiqZ2DryTracker(store, narrative_only=True, markov_bidir=False)
         snap = tr.step_once(now_ts=cutoff)
         assert "MIXED Blocked" in snap["strategy_profile"]
         kept_syms = {r["sym"] for r in store.get_z2_state_snapshot()["z2_trades"]}
         assert "USDJPY" not in kept_syms
         assert "USDCAD" not in kept_syms
         assert "BTC" in kept_syms
-        if narr_mod.get_asset_narrative("XAU", cfg)["tradeable"]:
-            assert "XAU" in kept_syms
-        else:
-            assert "XAU" not in kept_syms
+        # XAU carries a tradeable SHORT narrative, but the 4H trend fed here is bullish:
+        # the EMA233 gate must still refuse the counter-trend entry.  USDCHF (LONG, aligned) fires.
+        assert narr_mod.get_asset_narrative("XAU", cfg)["tradeable"] is True
+        assert "XAU" not in kept_syms
+        assert "USDCHF" in kept_syms
         assert all(r.get("setup_tag") == "Z2" for r in store.get_z2_state_snapshot()["z2_trades"])
     finally:
         store.close()
@@ -180,6 +229,7 @@ def test_macro_narrative_json_gates_and_mixed_block(tmp_path: Path, monkeypatch,
 
 def test_ff_cron_evaluator_flips_narratives_on_macro_shift(narrative_cfg_path: Path) -> None:
     cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
+    cfg["markov_bidir"] = False
     for ent in (cfg.get("assets") or {}).values():
         if isinstance(ent, dict):
             ent["enabled"] = True
@@ -232,7 +282,7 @@ def test_synth_of_runtime_adaptive_floor_and_forming_short_watch() -> None:
         "liqSource": "synth_of_runtime",
         "isClosed": False,
     })
-    trend = [{"time": 1_750_000_000 + k * 14400, "close": 3800.0} for k in range(260)]
+    trend = [{"time": (t0 - 240 * 14400) + k * 14400, "close": 3860.0 - 0.3 * k} for k in range(260)]
     cutoff = rows[-1]["time"] + 1200  # 20m into the forming 30m candle
 
     res = z2_mod.scan_candles_z2_state(
@@ -264,7 +314,7 @@ def test_narrative_mode_rejects_sub_05_volz_and_shifts_on_qualified_volz() -> No
     # Keep trailing bars 100..104 above bar 99's low (44.17) so watch stays active on Wait list
     for k in range(100, len(c30)):
         c30[k].update({"high": 44.60, "low": 44.20, "close": 44.40})
-    trend = [{"time": 1_750_000_000 + k * 14400, "close": 47.0} for k in range(260)]
+    trend = [{"time": (c30[0]["time"] - 240 * 14400) + k * 14400, "close": 52.0 - 0.03 * k} for k in range(260)]
     low_vol_res = z2_mod.scan_candles_z2_state(
         "XAG", c30, trend, c30[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False
     )
@@ -283,6 +333,7 @@ def test_ff_deep_detail_and_full_article_reader_detects_conflicts(narrative_cfg_
     from datetime import datetime, timezone
 
     cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
+    cfg["markov_bidir"] = False
     for ent in (cfg.get("assets") or {}).values():
         if isinstance(ent, dict):
             ent["enabled"] = True
@@ -382,7 +433,7 @@ def test_asset_liq_bos_toggle_persistence_and_cron_preservation(tmp_path: Path) 
     assert btc_info["allowedSides"] == ()
 
     c30 = _candles_z2_fixture(side="short", px=100.0)
-    trend = [{"time": 1_750_000_000 + k * 14400, "close": 50.0 + k * 0.1} for k in range(260)]
+    trend = [{"time": (c30[0]["time"] - 240 * 14400) + k * 14400, "close": 118.0 - 0.06 * k} for k in range(260)]
     cutoff = c30[-1]["time"] + 1800
     enabled_scan = z2_mod.scan_candles_z2_state(
         "BTC", c30, trend, cutoff, narrative_bias="SHORT", allow_sqz=False, enabled=True
@@ -461,6 +512,51 @@ def test_run_once_preserves_narratives_when_ff_cdp_fails(tmp_path: Path, monkeyp
     assert saved["assets"]["GBPUSD"]["conviction_score"] == -0.2
     assert saved["assets"]["BTC"]["narrative"] == "SHORT"
     assert saved["macro_state"]["last_ff_poll"]["ok"] is False
+
+
+def test_cron_uses_operator_toggle_made_during_scrape(tmp_path: Path, monkeypatch) -> None:
+    from liquidation_terminal.engine.macro_narrative import set_asset_enabled
+    from scripts import ff_news_narrative_cron as cron
+
+    path = tmp_path / "narrative.json"
+    path.write_text(json.dumps({
+        "mode": "NARRATIVE_JSON_Z2_BOS_ONLY", "assets": {
+            "BTC": {"narrative": "SHORT", "enabled": True, "tradeable": True},
+        },
+    }), encoding="utf-8")
+
+    def scrape(*args, **kwargs):
+        set_asset_enabled("BTC", False, path)
+        return {"ok": False, "reason": "fixture scrape failure"}
+
+    monkeypatch.setattr(cron, "fetch_ff_live_via_cdp", scrape)
+    monkeypatch.setattr(cron, "fetch_macro_quotes", lambda: {})
+    monkeypatch.setattr(cron, "LOG_PATH", tmp_path / "cron.log")
+    cron.run_once(json_path=path)
+    asset = json.loads(path.read_text(encoding="utf-8"))["assets"]["BTC"]
+    assert asset["enabled"] is False
+    assert asset["tradeable"] is False
+    assert asset["toggle_updated_at_utc"]
+
+
+def test_invalid_evaluation_heartbeat_cannot_use_fresh_file_mtime(tmp_path: Path, monkeypatch) -> None:
+    from liquidation_terminal.engine import macro_narrative as narrative
+    from liquidation_terminal.engine.liq_z2_tracker import LiqZ2DryTracker
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    path = tmp_path / "narrative.json"
+    monkeypatch.setattr(narrative, "MACRO_NARRATIVE_PATH", path)
+    store = LiveTradeStore(tmp_path / "tracker.db")
+    try:
+        tracker = LiqZ2DryTracker(store, narrative_only=True)
+        for timestamp in ("corrupt timestamp", "2099-01-01T00:00:00+00:00"):
+            path.write_text(json.dumps({
+                "mode": "NARRATIVE_JSON_Z2_BOS_ONLY", "last_check_utc": timestamp,
+                "assets": {"BTC": {"narrative": "SHORT", "enabled": True, "tradeable": True}},
+            }), encoding="utf-8")
+            assert tracker._active_narrative_gate()[3] is True
+    finally:
+        store.close()
 
 
 def test_coinglass_etf_parsers_and_conflict_scoring(narrative_cfg_path: Path) -> None:
@@ -937,6 +1033,567 @@ def test_warm_file_fails_closed_on_empty_live_quotes_and_tracker_halts(tmp_path:
         assert tradeable == []
     finally:
         store.close()
+
+
+def test_dec15_ppi_rba_gold_sale_themes_and_last_evaluated_stamp() -> None:
+    from datetime import datetime, timezone
+    from scripts.ff_news_narrative_cron import evaluate_narrative_updates
+
+    now_ts = int(datetime(2026, 12, 15, 17, 50, tzinfo=timezone.utc).timestamp())
+    cfg = json.loads(json.dumps(DETERMINISTIC_NARRATIVE_FIXTURE))
+    cfg["last_check_utc"] = "2026-12-15T12:54:49+00:00"
+    cfg["macro_state"] = {
+        "policy_rates": {"USD": 4.25, "CHF": 0.0, "AUD": 4.85, "EUR": 2.65, "GBP": 4.0, "JPY": 1.25, "CAD": 2.75, "NZD": 3.0},
+    }
+    arts = {
+        "a1": {
+            "id": "a1",
+            "ts": now_ts - 3600,
+            "title": "US PPI falls, but sticky core will do little to placate the hawks",
+            "ff_copy": "US November Core PPI jumped 0.4% vs 0.2% forecast, keeping inflation sticky core and Federal Reserve hike rhetoric firm.",
+        },
+        "a2": {
+            "id": "a2",
+            "ts": now_ts - 7200,
+            "title": "Gold loses its shine: Odds of a $3,700 finish in 2026 fall as Australia reveals massive sale",
+            "ff_copy": "The RBA chipped away at its gold stash through a reserve portfolio sale of 36 metric tons.",
+        },
+    }
+    nxt, _ = evaluate_narrative_updates(
+        cfg,
+        events=[{"id": "e1", "dateline": now_ts - 7200, "ccy": "USD", "impact": "high", "name": "Core PPI m/m", "actual": "0.4%", "forecast": "0.2%", "actualBetterWorse": 1}],
+        headlines=["US PPI falls, but sticky core will do little to placate the hawks"],
+        quotes={"dxy": 105.75, "us10y": 4.84, "vix": 25.3, "btc": 45026.0, "gld_5d_pct": -1.43},
+        now_iso="2026-12-15T17:55:00+00:00",
+        event_details={"e1": {"id": "e1"}},
+        news_articles=arts,
+    )
+    assert nxt["assets"]["XAU"]["narrative"] == "SHORT"
+    assert "Core PPI (+0.4% vs 0.2% fc)" in nxt["assets"]["XAU"]["reason"]
+    assert "RBA 36t gold sale" in nxt["assets"]["XAU"]["reason"]
+    for sym in ("BTC", "XAU", "USDCHF", "USDJPY"):
+        assert nxt["assets"][sym]["last_evaluated_utc"] == "2026-12-15T17:55:00+00:00"
+
+
+def test_macro_narrative_aliases_and_missing_corrupt_empty_edge_cases(tmp_path: Path) -> None:
+    from liquidation_terminal.engine import macro_narrative as narr_mod
+
+    missing_p = tmp_path / "does_not_exist.json"
+    narr_mod.invalidate_macro_narrative_cache()
+    try:
+        # Missing file -> non-narrative mode (allows scanning unless strict JSON present)
+        r_missing = narr_mod.get_asset_narrative("SPY", path=missing_p)
+        assert r_missing["narrativeOnly"] is False and r_missing["tradeable"] is True and r_missing["narrative"] == "NONE"
+
+        # Empty assets under strict JSON mode -> fail CLOSED (never tradeable!)
+        empty_p = tmp_path / "empty_narr.json"
+        empty_p.write_text(json.dumps({"mode": "NARRATIVE_JSON_Z2_BOS_ONLY", "assets": {}}), encoding="utf-8")
+        narr_mod.invalidate_macro_narrative_cache()
+        r_empty = narr_mod.get_asset_narrative("BTC", path=empty_p)
+        assert r_empty["tradeable"] is False and r_empty["narrative"] == "NONE" and r_empty["allowedSides"] == ()
+
+        # Corrupt JSON -> fail CLOSED (never fail open!)
+        corrupt_p = tmp_path / "corrupt_narr.json"
+        corrupt_p.write_text("{bad json", encoding="utf-8")
+        narr_mod.invalidate_macro_narrative_cache()
+        r_corrupt = narr_mod.get_asset_narrative("BTC", path=corrupt_p)
+        assert r_corrupt["tradeable"] is False and r_corrupt["narrative"] == "NONE"
+
+        # Alias inheritance + stale enforcement
+        alias_p = tmp_path / "alias_narr.json"
+        alias_p.write_text(
+            json.dumps({
+                "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+                "last_check_utc": "2020-01-01T00:00:00+00:00",
+                "assets": {
+                    "SPY": {"enabled": True, "narrative": "SHORT", "confidence": "HIGH", "reason": "Test SPX alias"},
+                    "QQQ": {"enabled": True, "narrative": "LONG", "confidence": "MED", "reason": "Test NDX alias"},
+                    "USDCHF": {"enabled": True, "narrative": "LONG", "confidence": "HIGH", "reason": "Test Long"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        narr_mod.invalidate_macro_narrative_cache()
+        for sym_spx in ("SPX", "SP500", "SPX500", "SPY"):
+            r_spx = narr_mod.get_asset_narrative(sym_spx, path=alias_p, enforce_fresh=False)
+            assert r_spx["tradeable"] is True
+            assert r_spx["narrative"] == "SHORT"
+            assert r_spx["allowedSides"] == ("short",)
+            assert r_spx["resolvedFrom"] == "SPY"
+        for sym_ndx in ("NDX", "NDX100", "NAS100"):
+            r_ndx = narr_mod.get_asset_narrative(sym_ndx, path=alias_p, enforce_fresh=False)
+            assert r_ndx["tradeable"] is True
+            assert r_ndx["allowedSides"] == ("long",)
+            assert r_ndx["resolvedFrom"] == "QQQ"
+
+        r_stale = narr_mod.get_asset_narrative("SPX500", path=alias_p, enforce_fresh=True)
+        assert r_stale["narrativeStale"] is True and r_stale["tradeable"] is False and r_stale["allowedSides"] == ()
+    finally:
+        narr_mod.invalidate_macro_narrative_cache()
+
+
+def test_evaluate_narrative_g8_crosses_and_fundednext_indices() -> None:
+    from datetime import datetime, timezone
+    from scripts.ff_news_narrative_cron import evaluate_narrative_updates
+
+    now_ts = int(datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc).timestamp())
+    cfg = json.loads(json.dumps(DETERMINISTIC_NARRATIVE_FIXTURE))
+    cfg["macro_state"] = {
+        "policy_rates": {"USD": 4.25, "CHF": 0.0, "AUD": 4.85, "EUR": 2.65, "GBP": 4.0, "JPY": 1.25, "CAD": 2.75, "NZD": 3.0},
+    }
+    cfg["assets"]["EURCHF"] = {"narrative": "MIXED", "enabled": True, "tradeable": False}
+    cfg["assets"]["AUDCAD"] = {"narrative": "MIXED", "enabled": True, "tradeable": False}
+    cfg["assets"]["CHFJPY"] = {"narrative": "MIXED", "enabled": True, "tradeable": False}
+    cfg["assets"]["US30"] = {"narrative": "MIXED", "enabled": True, "tradeable": False}
+    cfg["assets"]["GER30"] = {"narrative": "MIXED", "enabled": True, "tradeable": False}
+
+    arts = {
+        "a1": {
+            "id": "a1",
+            "ts": now_ts - 3600,
+            "title": "ECB 25bp hike expected; SNB zero-rate hold on negative CPI",
+            "ff_copy": "ECB signals 25bp hike ahead while SNB stays at 0.00% on Swiss CPI decline and Katayama warns on JPY intervention.",
+        }
+    }
+    nxt, _ = evaluate_narrative_updates(
+        cfg,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 106.0, "us10y": 4.86, "vix": 24.6, "btc": 44300.0, "spy_5d_pct": -3.2},
+        now_iso="2026-12-16T08:05:00+00:00",
+        event_details={"e1": {"id": "e1"}},
+        news_articles=arts,
+    )
+    assert nxt["assets"]["EURCHF"]["narrative"] == "LONG"
+    assert nxt["assets"]["CHFJPY"]["narrative"] == "MIXED"
+    assert nxt["assets"]["US30"]["narrative"] == "SHORT"
+    assert nxt["assets"]["GER30"]["narrative"] == "SHORT"
+
+
+def test_evaluate_narrative_energy_em_sgd_and_equities() -> None:
+    from datetime import datetime, timezone
+    from scripts.ff_news_narrative_cron import evaluate_narrative_updates
+
+    now_ts = int(datetime(2026, 12, 16, 9, 30, tzinfo=timezone.utc).timestamp())
+    cfg = json.loads(json.dumps(DETERMINISTIC_NARRATIVE_FIXTURE))
+    cfg["macro_state"] = {
+        "policy_rates": {"USD": 4.25, "CHF": 0.0, "AUD": 4.85, "EUR": 2.65, "GBP": 4.0, "JPY": 1.25, "CAD": 2.75, "NZD": 3.0},
+    }
+    for sym in ("CL", "BZ", "USDCNH", "USDMXN", "AUDSGD", "NVDA", "MC", "AMZN", "BAYN"):
+        cfg["assets"][sym] = {"narrative": "MIXED", "enabled": True, "tradeable": False}
+
+    arts = {
+        "e_oil": {
+            "id": "e_oil",
+            "ts": now_ts - 1800,
+            "title": "Saudi output cuts and Hormuz mines clash with IEA oil surplus forecast",
+            "ff_copy": "Brent and WTI crude swing as Strait of Hormuz mines and Saudi output cuts battle IEA supply surplus.",
+        },
+        "e_oil_2": {
+            "id": "e_oil_2",
+            "ts": now_ts - 2400,
+            "title": "Oil tankers face Hormuz blockade risk after Saudi output cut exceeds 10%",
+            "ff_copy": "Crude oil supply disruption worsens near Strait of Hormuz as tanker attacks persist.",
+        },
+        "e_cnh": {
+            "id": "e_cnh",
+            "ts": now_ts - 1800,
+            "title": "Xi and Trump reach consensus while China retail weakens and Eurozone slump deepens",
+            "ff_copy": "China retail weakness and PBOC fixing weaker offset Xi-Trump consensus; Euro zone inflation eases and french output fell.",
+        },
+    }
+    nxt, _ = evaluate_narrative_updates(
+        cfg,
+        events=[],
+        headlines=[],
+        quotes={
+            "dxy": 106.2,
+            "us10y": 4.86,
+            "vix": 24.2,
+            "btc": 43800.0,
+            "wti": 76.2,
+            "wti_1d_pct": 0.18,
+            "wti_5d_pct": -7.06,
+            "bz": 82.0,
+            "bz_1d_pct": -1.39,
+            "bz_5d_pct": -8.57,
+            "qqq_5d_pct": -1.92,
+            "usdcnh": 6.7177,
+            "usdcnh_5d_pct": 0.0,
+            "usdsgd": 1.3031,
+            "usdmxn": 19.887,
+            "usdmxn_5d_pct": 0.09,
+            "nvda": 123.62,
+            "nvda_1d_pct": -3.07,
+            "nvda_5d_pct": -5.54,
+            "mc": 363.8,
+            "mc_1d_pct": -1.78,
+            "mc_5d_pct": -8.10,
+            "amzn": 253.28,
+            "amzn_1d_pct": 0.35,
+            "amzn_5d_pct": -0.78,
+            "bayn": 55.82,
+            "bayn_1d_pct": -1.17,
+            "bayn_5d_pct": 1.68,
+        },
+        now_iso="2026-12-16T09:35:00+00:00",
+        event_details={"e1": {"id": "e1"}},
+        news_articles=arts,
+    )
+    assert nxt["assets"]["CL"]["narrative"] == "MIXED"
+    assert nxt["assets"]["BZ"]["narrative"] == "MIXED"
+    assert nxt["assets"]["USDCNH"]["narrative"] == "MIXED"
+    assert nxt["assets"]["USDMXN"]["narrative"] == "MIXED"
+    assert nxt["assets"]["AUDSGD"]["narrative"] == "SHORT"
+    assert abs(float(nxt["assets"]["AUDSGD"]["conviction_score"])) <= 15.0
+    assert nxt["assets"]["NVDA"]["narrative"] == "SHORT"
+    assert nxt["assets"]["MC"]["narrative"] == "SHORT"
+    assert nxt["assets"]["AMZN"]["narrative"] == "MIXED"
+    assert nxt["assets"]["BAYN"]["narrative"] == "MIXED"
+
+
+def test_gate3_fresh_observation_and_independent_evidence_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from datetime import datetime, timezone
+    from scripts.ff_news_narrative_cron import _fresh_observation
+
+    as_of = time.time()
+    assert _fresh_observation(as_of - 30.0, as_of, 300) is True
+    assert _fresh_observation(as_of + 45.0, as_of, 300) is True   # minor negative clock skew tolerated
+    assert _fresh_observation(as_of + 120.0, as_of, 300) is False  # future timestamps beyond skew rejected
+    assert _fresh_observation(as_of - 301.0, as_of, 300) is False  # stale timestamps rejected
+
+    # Independent asset evidence_valid_until expiry must close BTC without blocking fresh XAU/USDCHF
+    p = tmp_path / "macro_narr_exp.json"
+    fresh_iso = datetime.fromtimestamp(as_of, timezone.utc).isoformat(timespec="seconds")
+    monkeypatch.setattr(narr_mod, "MACRO_NARRATIVE_PATH", p)
+    cfg = {
+        "version": 1,
+        "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+        "last_evaluated_at": fresh_iso,
+        "assets": {
+            "BTC": {"narrative": "SHORT", "tradeable": True, "enabled": True, "evidence_valid_until": as_of - 60.0},
+            "XAU": {"narrative": "SHORT", "tradeable": True, "enabled": True, "evidence_valid_until": as_of + 3600.0},
+            "USDCHF": {"narrative": "LONG", "tradeable": True, "enabled": True},
+        },
+    }
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+    narr_mod.invalidate_macro_narrative_cache()
+    try:
+        btc_gate = narr_mod.get_asset_narrative("BTC")
+        xau_gate = narr_mod.get_asset_narrative("XAU")
+        chf_gate = narr_mod.get_asset_narrative("USDCHF")
+        assert btc_gate["tradeable"] is False and btc_gate["allowedSides"] == () and btc_gate["narrativeStale"] is True
+        assert xau_gate["tradeable"] is True and xau_gate["narrative"] == "SHORT" and xau_gate["narrativeStale"] is False
+        assert chf_gate["tradeable"] is True and chf_gate["narrative"] == "LONG" and chf_gate["narrativeStale"] is False
+    finally:
+        narr_mod.invalidate_macro_narrative_cache()
+
+
+def test_active_watch_shifts_to_newer_z2_with_positive_sub05_volz() -> None:
+    """GER30 regression: when an earlier short watch is already armed, a newer Z>2 spike with 0 <= volZ < 0.5 shifts the watch."""
+    c30 = _candles_z2_fixture(side="short", px=100.0)
+    # Bar 96 arms an initial SHORT watch above Day VWAP (VolZ >= 0.5, low=99.0, high=102.0)
+    c30[96].update({"high": 102.0, "low": 99.0, "close": 101.2, "qvol": 35_000_000.0, "synthShortLiqUsd": 15_000_000.0})
+    # Bars 97-98 consolidate above bar 96 low without breaking
+    c30[97].update({"high": 102.2, "low": 100.5, "close": 101.5, "qvol": 14_000_000.0})
+    c30[98].update({"high": 102.4, "low": 100.8, "close": 101.8, "qvol": 14_000_000.0})
+    # Bar 99 prints a newer Z>2 short-liq spike above VWAP with positive-but-<0.5 VolZ (~0.2-0.4)
+    c30[99].update({"high": 103.5, "low": 101.4, "close": 103.0, "qvol": 11_400_000.0, "synthShortLiqUsd": 18_000_000.0})
+    for k in range(100, len(c30)):
+        c30[k].update({"high": 103.6, "low": 101.6, "close": 102.8})
+    trend = [{"time": (c30[0]["time"] - 240 * 14400) + k * 14400, "close": 118.0 - 0.06 * k} for k in range(260)]
+    vol_z_99 = z2_mod._bar_log_vol_z(c30, 99)
+    assert vol_z_99 is not None and 0.0 <= vol_z_99 < z2_mod.Z2_MIN_VOL_Z
+    res = z2_mod.scan_candles_z2_state(
+        "GER30", c30, trend, c30[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False
+    )
+    assert len(res["watches"]) == 1
+    assert res["watches"][0]["spikeAt"] == c30[99]["time"]
+    assert res["watches"][0]["triggerPrice"] == 101.4
+
+
+def test_x_feed_parser_and_narrative_theme_integration(narrative_cfg_path: Path) -> None:
+    from scripts.ff_news_narrative_cron import X_NARRATIVE_HANDLES, _parse_x_feed_payload
+
+    assert len(X_NARRATIVE_HANDLES) == 27
+    assert "DeItaone" in X_NARRATIVE_HANDLES and "KobeissiLetter" in X_NARRATIVE_HANDLES
+    assert "coinglass_com" in X_NARRATIVE_HANDLES and "robin_j_brooks" in X_NARRATIVE_HANDLES
+    blocked = _parse_x_feed_payload({"blocked": True, "posts": [{"handle": "DeItaone", "iso": "2026-12-16T18:00:00Z", "text": "test tweet"}]})
+    assert blocked["ok"] is False and blocked["reason"] == "x_challenge_or_login_required"
+
+    now_i = 1_797_446_400
+    parsed = _parse_x_feed_payload(
+        {
+            "blocked": False,
+            "posts": [
+                {"id": "101", "handle": "deitaone", "iso": "2026-12-16T18:30:00Z", "text": "Fed Warsh warns more hikes possible if core inflation stays sticky"},
+                {"id": "102", "handle": "KobeissiLetter", "iso": "2026-12-16T18:10:00Z", "text": "Oil tankers face Hormuz blockade escalation risks"},
+                {"id": "103", "handle": "staleuser", "iso": "2026-11-01T00:00:00Z", "text": "Too old post should be filtered"},
+                {"id": "104", "handle": "futureuser", "iso": "2027-01-01T00:00:00Z", "text": "Future timestamp must be rejected"},
+            ],
+        },
+        now_ts=now_i,
+    )
+    assert parsed["ok"] is True
+    assert len(parsed["posts"]) == 2
+    assert parsed["handles_seen"] == ["DeItaone", "KobeissiLetter"]
+    assert parsed["posts"][0]["curated"] is True
+
+    cfg = json.loads(narrative_cfg_path.read_text(encoding="utf-8"))
+    nxt, _ = evaluate_narrative_updates(
+        cfg,
+        events=[],
+        headlines=[],
+        quotes={"dxy": 104.8, "us10y": 4.80, "vix": 23.0, "btc": 45000.0},
+        now_iso="2026-12-16T18:40:00+00:00",
+        x_data=parsed,
+    )
+    ms = nxt["macro_state"]
+    assert ms["detail_reading_coverage"]["x_posts_scored"] == 2
+    assert float(ms["currency_evidence"]["USD"]["bull"]) >= 2.0
+    assert float(ms["currency_evidence"]["ENERGY"]["bull"]) >= 2.0
+    assert len(nxt["latest_x_posts"]) == 2 and nxt["latest_x_posts"][0]["handle"] == "DeItaone"
+
+    bulk = _parse_x_feed_payload(
+        {
+            "blocked": False,
+            "posts": [
+                {"id": str(i), "handle": "DeItaone", "iso": "2026-12-16T18:00:00Z", "text": f"Macro post number {i} on Fed yields"}
+                for i in range(110)
+            ],
+        },
+        now_ts=now_i,
+    )
+    assert len(bulk["posts"]) == 110
+    nxt_bulk, _ = evaluate_narrative_updates(
+        cfg, events=[], headlines=[], quotes={"dxy": 104.8, "us10y": 4.80, "vix": 23.0, "btc": 45000.0},
+        now_iso="2026-12-16T18:40:00+00:00", x_data=bulk,
+    )
+    assert nxt_bulk["macro_state"]["detail_reading_coverage"]["x_posts_scored"] == 110
+    assert len(nxt_bulk["latest_x_posts"]) == 110
+
+
+def test_markov_bidir_enforces_short_only_and_respects_tradeable_false(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    p = tmp_path / "narr_markov_short_only.json"
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    p.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mode": "NARRATIVE_JSON_Z2_BOS_ONLY",
+                "markov_bidir": True,
+                "skip_mixed": False,
+                "allow_sqz": False,
+                "updated_at_utc": now_iso,
+                "assets": {
+                    "BTC": {"narrative": "MIXED", "enabled": True, "tradeable": True},
+                    "USDCHF": {"narrative": "LONG", "enabled": True, "tradeable": True},
+                    "SOL": {"narrative": "SHORT", "enabled": True, "tradeable": False},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = narr_mod.load_macro_narrative(p)
+    btc = narr_mod.get_asset_narrative("BTC", cfg)
+    usdchf = narr_mod.get_asset_narrative("USDCHF", cfg)
+    sol = narr_mod.get_asset_narrative("SOL", cfg)
+    assert btc["tradeable"] is True and btc["allowedSides"] == ("short",)
+    assert usdchf["tradeable"] is True and usdchf["allowedSides"] == ("short",)
+    assert sol["tradeable"] is False and sol["allowedSides"] == ()
+
+    pairs = narr_mod.narrative_allowed_pairs(cfg)
+    assert ("BTC", "short") in pairs and ("BTC", "long") not in pairs
+    assert ("USDCHF", "short") in pairs and ("USDCHF", "long") not in pairs
+    assert ("SOL", "short") not in pairs and ("SOL", "long") not in pairs
+
+
+def test_cdp_etf_tab_lookup_does_not_hijack_inflow_tab_and_btc_has_fallback(monkeypatch) -> None:
+    import io
+    import scripts.ff_news_narrative_cron as cron_mod
+
+    seen_calls: list[tuple[str, str]] = []
+
+    def fake_open(cdp_url: str, host_substr: str, create_url: str, **kwargs):
+        seen_calls.append((host_substr, create_url))
+        return None, "mock_stop"
+
+    monkeypatch.setattr(cron_mod, "_open_or_find_cdp_tab", fake_open)
+    cron_mod.fetch_coinglass_etf_via_cdp("http://127.0.0.1:9222")
+    cron_mod.fetch_coinglass_inflow_outflow_via_cdp("http://127.0.0.1:9222")
+    assert seen_calls[0][0] == "coinglass.com/etf"
+    assert seen_calls[1][0] == "inflow-outflow-history"
+
+    # BTC quote falls back to Binance spot/3057/Yahoo if fapi.binance.com fails
+    def fake_urlopen(req, timeout=8):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "fapi.binance.com" in url:
+            raise OSError("fapi dns hiccup")
+        if "api.binance.com" in url:
+            return io.BytesIO(b'{"symbol":"BTCUSDT","price":"44500.25"}')
+        raise OSError("skip others")
+
+    monkeypatch.setattr(cron_mod.urllib.request, "urlopen", fake_urlopen)
+    q = cron_mod.fetch_macro_quotes()
+    assert q["btc"] == pytest.approx(44500.25)
+
+
+def test_post_boe_hold_post_boj_hike_and_expired_catalyst_refresh() -> None:
+    import datetime as dt
+    import scripts.ff_news_narrative_cron as cron_mod
+
+    now_iso = "2026-12-18T15:00:00+00:00"
+    now_ts = int(dt.datetime.fromisoformat(now_iso).timestamp())
+    future_ts = int(dt.datetime(2026, 12, 23, 13, 30, tzinfo=dt.timezone.utc).timestamp())
+    boe_ts = int(dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.timezone.utc).timestamp())
+    boj_ts = int(dt.datetime(2026, 12, 18, 2, 53, tzinfo=dt.timezone.utc).timestamp())
+
+    cfg = {
+        "assets": {
+            "GBPUSD": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+            "GBPCAD": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+            "CHFJPY": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+            "NZDJPY": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+            "EURJPY": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+            "AUDNZD": {
+                "narrative": "MIXED",
+                "enabled": True,
+                "tradeable": False,
+                "reason": "stale",
+                "next_catalyst": "AUD Employment Change (fc 23.0K) [Dec 17 00:30Z]",
+            },
+            "USDCHF": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+            "BTC": {"narrative": "MIXED", "enabled": True, "tradeable": False, "reason": "stale"},
+        },
+        "macro_state": {
+            "policy_rates": {
+                "USD": 4.25,
+                "EUR": 2.90,
+                "GBP": 4.00,
+                "JPY": 1.50,
+                "CHF": 0.00,
+                "AUD": 4.85,
+                "CAD": 2.75,
+                "NZD": 3.00,
+            }
+        },
+    }
+    events = [
+        {"id": "150728", "ccy": "GBP", "name": "Official Bank Rate", "impact": "high", "actual": "4.00%", "forecast": "4.25%", "previous": "4.00%", "dateline": boe_ts},
+        {"id": "148566", "ccy": "JPY", "name": "BOJ Policy Rate", "impact": "high", "actual": "<1.50%", "forecast": "<1.50%", "previous": "<1.25%", "dateline": boj_ts},
+    ]
+    news_articles = {
+        "a1": {
+            "id": "a1",
+            "ts": boe_ts - 86400 * 5,
+            "title": "Standard Chartered says Bank of England to raise interest rates next week",
+            "preview": "Consensus 25-basis-point hike next week",
+        },
+        "a2": {
+            "id": "a2",
+            "ts": boe_ts + 3600,
+            "title": "Hold now, hike later? BoE holds 4.00% on 4-0-5 vote",
+            "preview": "The Bank of England surprised markets by holding rates at 4.00%; Sterling fell 1%.",
+        },
+        "a2b": {
+            "id": "a2b",
+            "ts": boe_ts + 7200,
+            "title": "GfK: UK consumer morale unchanged at -22 & UK economy flatlines",
+            "preview": "UK economy unexpectedly flatlines with zero growth while GfK morale stays -22.",
+        },
+        "a2c": {
+            "id": "a2c",
+            "ts": boj_ts + 5400,
+            "title": "Oil-Supported Canadian Dollar after BoC raises key interest rate second time in a row",
+            "preview": "Oil-Supported Canadian Dollar benefits as BoC raises key interest rate for second time in a row.",
+        },
+        "a3": {
+            "id": "a3",
+            "ts": boj_ts + 3600,
+            "title": "Bank of Japan hikes interest rates to 31-year high",
+            "preview": "The Bank of Japan raised interest rates to 1.50% by a 7-2 majority vote while MoF Katayama warned yen undervalued.",
+        },
+        "a3c": {
+            "id": "a3c",
+            "ts": boj_ts + 5400,
+            "title": "Japan officials not hesitate intervention on undervalued yen",
+            "preview": "Katayama MoF verbal intervention threat and BoJ 7-2 hike to 1.50%.",
+        },
+        "a3d": {
+            "id": "a3d",
+            "ts": boj_ts + 7200,
+            "title": "BoJ Statement on Monetary Policy: 31-year high",
+            "preview": "BoJ raised interest rates to 1.50% pushing up borrowing costs after katayama warning.",
+        },
+        "a3b": {
+            "id": "a3b",
+            "ts": boj_ts,
+            "title": "RBNZ's Conway: Not starting an aggressive rate hike cycle, a measured rise as jobless rate rises to 5.7",
+            "preview": "Conway measured rise pushback atop 5.7% unemployment.",
+        },
+        "a4": {
+            "id": "a4",
+            "ts": boj_ts + 7200,
+            "title": "ECB's Wunsch: More tightening may be needed & German PPI +8.5%",
+            "preview": "German producer prices 8.5% compared to prior year as ECB hiked 2.90%.",
+        },
+        "a4b": {
+            "id": "a4b",
+            "ts": boj_ts + 7500,
+            "title": "ECB's Simkus says inflation is falling far more slowly than expected",
+            "preview": "ECB 2.90% rate hike backed by Simkus & Kaasik as more tightening may be needed.",
+        },
+        "a5": {
+            "id": "a5",
+            "ts": boj_ts,
+            "title": "SNB leaves policy rate unchanged at 0% with CPI negative",
+            "preview": "Swiss National Bank leaves policy rate unchanged at 0%.",
+        },
+    }
+    up_evs = [
+        {"ccy": "USD", "name": "Core PCE Price Index m/m", "impact": "high", "forecast": "0.2%", "dateline": future_ts},
+    ]
+    quotes = {"dxy": 106.38, "us10y": 4.99, "vix": 19.94, "btc": 44623.8, "observed_at": now_ts}
+
+    nxt, _ = cron_mod.evaluate_narrative_updates(
+        cfg,
+        events=events,
+        headlines=[],
+        quotes=quotes,
+        now_iso=now_iso,
+        upcoming_events=up_evs,
+        event_details={"150728": events[0], "148566": events[1]},
+        news_articles=news_articles,
+    )
+
+    # 1. BoE Dec 17 4.00% hold suppresses pre-Dec-17 hike bull points and reports hold surprise accurately
+    assert nxt["macro_state"]["currency_evidence"]["GBP"]["bull"] == 0.0
+    assert nxt["assets"]["GBPUSD"]["narrative"] == "SHORT"
+    assert "4.00% hold surprise" in nxt["assets"]["GBPUSD"]["reason"]
+    assert "BoE Dec 17 hike pricing" not in nxt["assets"]["GBPUSD"]["reason"]
+    assert nxt["assets"]["GBPCAD"]["narrative"] == "SHORT"
+    assert "BoE Dec 17 hike consensus" not in nxt["assets"]["GBPCAD"]["reason"]
+
+    # 2. Post-Dec-18 BoJ 1.50% unlocks CHFJPY/NZDJPY SHORT, while hawkish EUR vs JPY stays MIXED
+    assert nxt["assets"]["CHFJPY"]["narrative"] == "SHORT"
+    assert nxt["assets"]["NZDJPY"]["narrative"] == "SHORT"
+    assert nxt["assets"]["EURJPY"]["narrative"] == "MIXED"
+    assert "hawkish drivers" in nxt["assets"]["EURJPY"]["reason"]
+
+    # 3. Stale Dec 17 next_catalyst on AUDNZD replaced & VIX 19.94 (<21.0) omits false risk-off tag
+    assert "Dec 17 00:30Z" not in nxt["assets"]["AUDNZD"]["next_catalyst"]
+    assert "Dec 23 13:30Z" in nxt["assets"]["AUDNZD"]["next_catalyst"]
+    assert "VIX 19.94 risk-off" not in nxt["assets"]["BTC"]["reason"]
+
+
+
+
+
+
 
 
 

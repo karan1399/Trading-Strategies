@@ -616,6 +616,7 @@ def test_score_z2_batch_exact_parity_edge_cases():
                 assert (ref[i][side] is None) == (batch[i][side] is None)
                 if ref[i][side] is not None:
                     assert abs(ref[i][side]["z"] - batch[i][side]["z"]) < 1e-12
+                    assert abs(ref[i][side]["modZ"] - batch[i][side]["modZ"]) < 1e-12
                     assert ref[i][side]["eligible"] == batch[i][side]["eligible"]
                     assert abs(ref[i][side]["minNotionalUsd"] - batch[i][side]["minNotionalUsd"]) < 1e-9
 
@@ -625,6 +626,27 @@ def test_score_z2_batch_exact_parity_edge_cases():
     ref_u = [score_z2_bar(unsorted_rows, i) for i in range(len(unsorted_rows))]
     batch_u = score_z2_batch(unsorted_rows)
     assert batch_u == ref_u
+
+    # Verify HYBRID_S13_M20 short gate in scan_candles_z2_state (SimpleZ > 1.3 & ModZ_LogPM > 2.0)
+    from liquidation_terminal.engine import liq_z2_tracker as z2_mod
+    from liquidation_terminal.tests.test_macro_narrative import _candles_z2_fixture
+    c_blk = _candles_z2_fixture(side="short", px=100.0)
+    t0_4h = c_blk[0]["time"] - 240 * 14400
+    tr = [{"time": t0_4h + k * 14400, "close": 118.0 - 0.06 * k} for k in range(260)]
+    c_blk[96]["strategyZ"] = {
+        "version": z2_mod.Z2_SCORE_VERSION,
+        "short": {"z": 2.1, "modZ": 1.8, "eligible": True, "minNotionalUsd": 5000.0},
+        "long": {"z": 0.0, "modZ": 0.0, "eligible": False, "minNotionalUsd": 5000.0},
+    }
+    assert z2_mod.scan_candles_z2_state("BTC", c_blk, tr, c_blk[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False)["signals"] == []
+    c_blk[96]["strategyZ"]["short"]["modZ"] = 2.6
+    ok_res = z2_mod.scan_candles_z2_state("BTC", c_blk, tr, c_blk[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False)["signals"]
+    assert len(ok_res) == 1 and ok_res[0]["modZScore"] == 2.6
+
+    # Verify Z2_CONFIRM_MIN_VOL_Z = 0.5 blocks low-volume BOS confirmation bar
+    assert z2_mod.Z2_CONFIRM_MIN_VOL_Z == 0.5
+    c_blk[97]["qvol"] = 10_000_000.0
+    assert z2_mod.scan_candles_z2_state("BTC", c_blk, tr, c_blk[-1]["time"] + 1800, narrative_bias="SHORT", allow_sqz=False)["signals"] == []
 
 
 def test_orderflow_liq_db_m30_pairing_and_z288_schema(tmp_path, monkeypatch):

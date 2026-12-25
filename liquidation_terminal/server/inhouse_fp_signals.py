@@ -46,27 +46,27 @@ SIGNAL_META: Dict[str, Dict[str, Any]] = {
     "trap": {
         "name": "Trapped Traders",
         "short": "TRAP",
-        "desc": "5-bar extreme breakout with >=30% aggression & >1.5x imbalance that snaps back 75%+ within <=3 bars.",
+        "desc": "CoinGlass Legend exact: 10-bar extreme with opposing delta (+delta at high / -delta at low) followed within 1-3 bars by close through the opposite extreme.",
     },
     "abs": {
         "name": "Absorption",
         "short": "ABS",
-        "desc": "Passive limit wall absorbs >=30% of side flow (>1.2x opposing) in outer 20% rows and closes strong back inside.",
+        "desc": "CoinGlass Legend exact: passive wall >=1.5x opposing flow & >=1.2x bar mean row volume in top/bottom 25% rows (max 3), closing back inside.",
     },
     "exh": {
         "name": "Exhaustion",
         "short": "EXH",
-        "desc": "10-bar high/low probe where outer 10% rows hold <=2% of bar volume (dried-up participation) and closes inside.",
+        "desc": "CoinGlass Legend exact: 10-bar extreme probe where outer single row volume is <=12% of bar average row volume across >=4 rows.",
     },
     "div": {
         "name": "Bar Divergence",
         "short": "DIV",
-        "desc": "Single-bar price vs delta conflict: bullish candle on <=-15% delta or bearish candle on >=+15% delta.",
+        "desc": "CoinGlass Legend exact: candle body >=30% of range with opposing taker delta >=8% of bar volume.",
     },
     "sdiv": {
         "name": "Swing CVD Div",
         "short": "SDIV",
-        "desc": "3-bar pivot HH/LL price divergence against Cumulative Volume Delta (>25% median vol gap within 40 bars).",
+        "desc": "CoinGlass Legend exact: 2-bar pivot HH/LL within <=40 bars against inverse Cumulative Volume Delta extreme.",
     },
     "lqb": {
         "name": "Dual-TF 1H EMA89/233 Liq BOS",
@@ -2804,6 +2804,431 @@ def scan_bos_only(
     }
 
 
+def _build_fp_bar_arrays(
+    candles: List[Dict[str, Any]],
+    fp_buckets: Dict[int, Dict[float, Tuple[float, float]]],
+    fp_tick: float,
+) -> Tuple[
+    List[float],
+    List[float],
+    List[float],
+    List[float],
+    List[int],
+    np.ndarray,
+    np.ndarray,
+    List[Optional[Tuple[List[float], List[float], List[float]]]],
+]:
+    """Build OHLCV + volume/delta arrays and dense tick ladders shared by UI & Z2 Legend gating."""
+    n = len(candles)
+    closes = [float(c["close"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    opens = [float(c["open"]) for c in candles]
+    times = [int(c["time"]) for c in candles]
+    vol = np.zeros(n, dtype=float)
+    delta_tot = np.zeros(n, dtype=float)
+    bar_ladders: List[Optional[Tuple[List[float], List[float], List[float]]]] = [None] * n
+
+    for i, c in enumerate(candles):
+        ts = times[i]
+        b_map = fp_buckets.get(ts)
+        if b_map and len(b_map) >= 2 and fp_tick > 0:
+            k_min = min(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
+            k_max = max(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
+            if (k_max - k_min + 1) > 260:
+                k_cl = tick_idx_half_up(closes[i], fp_tick)
+                k_min = max(k_min, k_cl - 130)
+                k_max = min(k_max, k_min + 259)
+            idx_lookup: Dict[int, Tuple[float, float]] = {}
+            for px_k, (bq_v, sq_v) in b_map.items():
+                ki = tick_idx_half_up(px_k, fp_tick)
+                pb, ps = idx_lookup.get(ki, (0.0, 0.0))
+                idx_lookup[ki] = (pb + float(bq_v), ps + float(sq_v))
+            r_pxs: List[float] = []
+            b_arr: List[float] = []
+            s_arr: List[float] = []
+            for ki in range(k_min, k_max + 1):
+                rp = round(ki * fp_tick, 8)
+                val = idx_lookup.get(ki, (0.0, 0.0))
+                r_pxs.append(rp)
+                b_arr.append(float(val[0]))
+                s_arr.append(float(val[1]))
+            nz_idx = [idx for idx, (bq, sq) in enumerate(zip(b_arr, s_arr)) if (bq + sq) > 0]
+            if nz_idx:
+                u, p = nz_idx[0], nz_idx[-1]
+                r_pxs = r_pxs[u : p + 1]
+                b_arr = b_arr[u : p + 1]
+                s_arr = s_arr[u : p + 1]
+                bar_ladders[i] = (r_pxs, b_arr, s_arr)
+                sb = sum(b_arr)
+                ss = sum(s_arr)
+                vol[i] = sb + ss
+                delta_tot[i] = sb - ss
+                continue
+
+        qv = float(c.get("qvol", 0.0))
+        mid = max(closes[i], 1e-12)
+        vb = qv / mid
+        if "taker_buy_qvol" in c:
+            sb = float(c.get("taker_buy_qvol", 0.0)) / mid
+            ss = max(0.0, vb - sb)
+        else:
+            prev_cvd = float(candles[i - 1]["cvd"]) if i > 0 and "cvd" in candles[i - 1] else 0.0
+            d_usd = float(c.get("cvd", 0.0)) - prev_cvd
+            sb = max(0.0, 0.5 * (qv + d_usd) / mid)
+            ss = max(0.0, 0.5 * (qv - d_usd) / mid)
+        vol[i] = sb + ss
+        delta_tot[i] = sb - ss
+    return opens, highs, lows, closes, times, vol, delta_tot, bar_ladders
+
+
+def _legend_sig_rows_for_ladder(
+    lad_i: Optional[Tuple[List[float], List[float], List[float]]],
+    fp_tick: float,
+    rng_i: float,
+) -> List[Tuple[float, float, float, float]]:
+    """Group active ladder rows identically to CoinGlass Legend `sigAt`/`tT` (~20 non-zero rows/bar)."""
+    if not lad_i:
+        return []
+    r_p, b_v, s_v = lad_i
+    if not r_p or not (fp_tick > 0):
+        return []
+    active = [
+        (float(px_k), float(bq_k), float(sq_k))
+        for px_k, bq_k, sq_k in zip(r_p, b_v, s_v)
+        if (float(bq_k) + float(sq_k)) > 0.0
+    ]
+    if not active:
+        return []
+    mult = 1
+    if rng_i > 0:
+        tgt = rng_i / fp_tick / 20.0
+        for m_step in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000):
+            if m_step >= tgt:
+                mult = m_step
+                break
+        else:
+            mult = 5000
+    if mult <= 1:
+        return [(px_k, round(px_k + fp_tick, 8), bq_k, sq_k) for px_k, bq_k, sq_k in active]
+    step_sz = fp_tick * mult
+    bmap: Dict[int, List[float]] = {}
+    for px_k, bq_k, sq_k in active:
+        k_i = int(math.floor(px_k / step_sz + 1e-9))
+        cur = bmap.get(k_i)
+        if cur is None:
+            bmap[k_i] = [round(k_i * step_sz, 8), round((k_i + 1) * step_sz, 8), bq_k, sq_k]
+        else:
+            cur[2] += bq_k
+            cur[3] += sq_k
+    return [(bmap[k][0], bmap[k][1], bmap[k][2], bmap[k][3]) for k in sorted(bmap.keys())]
+
+
+def _detect_legend_badges(
+    opens: List[float],
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    times: List[int],
+    vol: np.ndarray,
+    delta_tot: np.ndarray,
+    bar_ladders: List[Optional[Tuple[List[float], List[float], List[float]]]],
+    fp_tick: float,
+    *,
+    bar_end_exclusive: int,
+    pivot_end_exclusive: int,
+    emit_fn: Any,
+    near_wall_fn: Any = None,
+) -> None:
+    """Single source of truth for CoinGlass Legend footprint badges (`div`, `fin`, `abs`, `exh`, `trap`, `sdiv`)."""
+    sig_rows_cache: Dict[int, List[Tuple[float, float, float, float]]] = {}
+
+    def _get_sig_rows(bar_idx: int) -> List[Tuple[float, float, float, float]]:
+        res_r = sig_rows_cache.get(bar_idx)
+        if res_r is None:
+            res_r = _legend_sig_rows_for_ladder(bar_ladders[bar_idx], fp_tick, highs[bar_idx] - lows[bar_idx])
+            sig_rows_cache[bar_idx] = res_r
+        return res_r
+
+    for l in range(5, bar_end_exclusive):
+        v_tot = float(vol[l])
+        if v_tot <= 0:
+            continue
+        prior_v = [float(vol[e]) for e in range(max(0, l - 20), l) if vol[e] > 0]
+        med_v = statistics.median(prior_v) if prior_v else v_tot
+
+        o_px, h_px, l_px, c_px = opens[l], highs[l], lows[l], closes[l]
+        rng = h_px - l_px
+        p_denom = rng if rng > 0 else 1.0
+        x_pos = (c_px - l_px) / p_denom
+        d_bar = float(delta_tot[l])
+
+        dp = d_bar / v_tot
+        body_pct = abs(c_px - o_px) / p_denom
+        if c_px > o_px and dp <= -0.08 and body_pct >= 0.30:
+            emit_fn(l, "div", "sell", h_px, "Bar divergence",
+                    f"Bullish candle (+{(c_px/max(o_px,1e-9)-1)*100:.2f}%, body {body_pct*100:.0f}%) with negative delta ({dp*100:.1f}%).")
+        elif c_px < o_px and dp >= 0.08 and body_pct >= 0.30:
+            emit_fn(l, "div", "buy", l_px, "Bar divergence",
+                    f"Bearish candle ({(c_px/max(o_px,1e-9)-1)*100:.2f}%, body {body_pct*100:.0f}%) with positive delta (+{dp*100:.1f}%).")
+
+        lad = bar_ladders[l]
+        if lad and rng > 0 and near_wall_fn is not None:
+            r_pxs, b_arr, s_arr = lad
+            w_rows = len(b_arr)
+            if w_rows >= 3 and v_tot >= 0.5 * med_v:
+                top_bid = s_arr[-1]
+                top_ask = b_arr[-1]
+                bot_bid = s_arr[0]
+                bot_ask = b_arr[0]
+                prior3_hi = max(highs[max(0, l - 3) : l])
+                prior3_lo = min(lows[max(0, l - 3) : l])
+                top_wick = (h_px - max(o_px, c_px)) / rng
+                bot_wick = (min(o_px, c_px) - l_px) / rng
+
+                if (top_bid == 0 and top_ask > 0) or (top_ask == 0 and top_bid > 0):
+                    if h_px >= prior3_hi or top_wick >= 0.18 or x_pos <= 0.72 or near_wall_fn(h_px, times[l]) is not None:
+                        zero_kind = "0 x Ask" if top_bid == 0 else "Bid x 0"
+                        emit_fn(
+                            l, "fin", "sell", h_px,
+                            f"Finished Auction TOP ({zero_kind})",
+                            f"Top row @ {r_pxs[-1]} printed Bid {top_bid:.1f} x Ask {top_ask:.1f} ({zero_kind}). Upper wick {top_wick*100:.0f}%.",
+                            extra={"printStr": f"{top_bid:.0f} x {top_ask:.0f}", "zeroSide": "bid" if top_bid == 0 else "ask"},
+                        )
+
+                if (bot_ask == 0 and bot_bid > 0) or (bot_bid == 0 and bot_ask > 0):
+                    if l_px <= prior3_lo or bot_wick >= 0.18 or x_pos >= 0.28 or near_wall_fn(l_px, times[l]) is not None:
+                        zero_kind = "Bid x 0" if bot_ask == 0 else "0 x Ask"
+                        emit_fn(
+                            l, "fin", "buy", l_px,
+                            f"Finished Auction BOT ({zero_kind})",
+                            f"Bottom row @ {r_pxs[0]} printed Bid {bot_bid:.1f} x Ask {bot_ask:.1f} ({zero_kind}). Lower wick {bot_wick*100:.0f}%.",
+                            extra={"printStr": f"{bot_bid:.0f} x {bot_ask:.0f}", "zeroSide": "ask" if bot_ask == 0 else "bid"},
+                        )
+
+        s_rows = _get_sig_rows(l)
+        o_cnt = len(s_rows)
+        if o_cnt >= 3 and l >= 11:
+            g_avg = v_tot / o_cnt
+            h_zone = min(3, max(1, round(0.25 * o_cnt)))
+            x_bot_buy = sum(s_rows[k][2] for k in range(h_zone))
+            y_bot_sell = sum(s_rows[k][3] for k in range(h_zone))
+            w_top_buy = sum(s_rows[o_cnt - 1 - k][2] for k in range(h_zone))
+            b_top_sell = sum(s_rows[o_cnt - 1 - k][3] for k in range(h_zone))
+
+            if y_bot_sell >= 1.5 * x_bot_buy and (y_bot_sell + x_bot_buy) / h_zone >= 1.2 * g_avg and x_pos >= 0.55 and c_px > s_rows[h_zone - 1][1]:
+                emit_fn(l, "abs", "buy", l_px, "Absorption",
+                        f"Bottom {h_zone} rows absorbed {y_bot_sell:.1f} sell vs {x_bot_buy:.1f} buy (>={1.2*g_avg:.1f}/row), closed top {(1-x_pos)*100:.0f}%.",
+                        extra={"zoneLow": round(s_rows[0][0], 5), "zoneHigh": round(s_rows[h_zone - 1][1], 5)})
+            if w_top_buy >= 1.5 * b_top_sell and (w_top_buy + b_top_sell) / h_zone >= 1.2 * g_avg and x_pos <= 0.45 and c_px < s_rows[o_cnt - h_zone][0]:
+                emit_fn(l, "abs", "sell", h_px, "Absorption",
+                        f"Top {h_zone} rows absorbed {w_top_buy:.1f} buy vs {b_top_sell:.1f} sell (>={1.2*g_avg:.1f}/row), closed bottom {x_pos*100:.0f}%.",
+                        extra={"zoneLow": round(s_rows[o_cnt - h_zone][0], 5), "zoneHigh": round(s_rows[o_cnt - 1][1], 5)})
+
+            if o_cnt >= 4:
+                hi10 = max(highs[max(0, l - 10) : l])
+                lo10 = min(lows[max(0, l - 10) : l])
+                top_row_v = s_rows[-1][2] + s_rows[-1][3]
+                bot_row_v = s_rows[0][2] + s_rows[0][3]
+                if h_px > hi10 and top_row_v <= 0.12 * g_avg:
+                    emit_fn(l, "exh", "sell", h_px, "Exhaustion",
+                            f"New 10-bar high @ {h_px}; top row volume {top_row_v:.1f} <= 12% avg row ({0.12*g_avg:.1f}).",
+                            extra={"zoneLow": round(s_rows[-1][0], 5), "zoneHigh": round(s_rows[-1][1], 5)})
+                if l_px < lo10 and bot_row_v <= 0.12 * g_avg:
+                    emit_fn(l, "exh", "buy", l_px, "Exhaustion",
+                            f"New 10-bar low @ {l_px}; bottom row volume {bot_row_v:.1f} <= 12% avg row ({0.12*g_avg:.1f}).",
+                            extra={"zoneLow": round(s_rows[0][0], 5), "zoneHigh": round(s_rows[0][1], 5)})
+
+        if l >= 12:
+            for r_back in (1, 2, 3):
+                ni = l - r_back
+                if ni < 11:
+                    continue
+                n_rows = _get_sig_rows(ni)
+                if not n_rows:
+                    continue
+                n_len = len(n_rows)
+                u_n = min(3, max(1, round(0.25 * n_len)))
+                hi10_ni = max(highs[max(0, ni - 10) : ni])
+                lo10_ni = min(lows[max(0, ni - 10) : ni])
+                cn, dn = highs[ni], lows[ni]
+                if cn > hi10_ni and delta_tot[ni] > 0 and c_px < dn:
+                    if not any(closes[e] < dn for e in range(ni + 1, l)):
+                        emit_fn(ni, "trap", "sell", cn, "Trapped longs",
+                                f"Broke 10-bar high @ {cn} on +{delta_tot[ni]:.1f} delta; closed below low {dn} after {r_back} bar(s).",
+                                extra={"confirmBar": l, "confirmBars": r_back, "confirmTs": times[l],
+                                       "zoneLow": round(n_rows[n_len - u_n][0], 5), "zoneHigh": round(n_rows[n_len - 1][1], 5)})
+                        break
+                elif dn < lo10_ni and delta_tot[ni] < 0 and c_px >= cn:
+                    if not any(closes[e] >= cn for e in range(ni + 1, l)):
+                        emit_fn(ni, "trap", "buy", dn, "Trapped shorts",
+                                f"Broke 10-bar low @ {dn} on {delta_tot[ni]:.1f} delta; closed above high {cn} after {r_back} bar(s).",
+                                extra={"confirmBar": l, "confirmBars": r_back, "confirmTs": times[l],
+                                       "zoneLow": round(n_rows[0][0], 5), "zoneHigh": round(n_rows[u_n - 1][1], 5)})
+                        break
+
+    cvd = np.cumsum(delta_tot)
+    last_hi = -1
+    last_lo = -1
+    for a in range(2, pivot_end_exclusive):
+        hi_a = highs[a]
+        lo_a = lows[a]
+        is_hi = hi_a >= highs[a - 1] and hi_a >= highs[a - 2] and hi_a > highs[a + 1] and hi_a > highs[a + 2]
+        is_lo = lo_a <= lows[a - 1] and lo_a <= lows[a - 2] and lo_a < lows[a + 1] and lo_a < lows[a + 2]
+        if is_hi:
+            if last_hi >= 0 and (a - last_hi) <= 40 and hi_a > highs[last_hi] and cvd[a] < cvd[last_hi]:
+                emit_fn(a, "sdiv", "sell", hi_a, "Bear divergence",
+                        f"Higher price high ({hi_a} > {highs[last_hi]}) while CVD made lower high ({cvd[a]:,.0f} < {cvd[last_hi]:,.0f}).",
+                        extra={"confirmBar": a + 2, "confirmTs": times[a + 2], "prevTs": times[last_hi], "prevPrice": round(highs[last_hi], 5)})
+            last_hi = a
+        if is_lo:
+            if last_lo >= 0 and (a - last_lo) <= 40 and lo_a < lows[last_lo] and cvd[a] > cvd[last_lo]:
+                emit_fn(a, "sdiv", "buy", lo_a, "Bull divergence",
+                        f"Lower price low ({lo_a} < {lows[last_lo]}) while CVD made higher low ({cvd[a]:,.0f} > {cvd[last_lo]:,.0f}).",
+                        extra={"confirmBar": a + 2, "confirmTs": times[a + 2], "prevTs": times[last_lo], "prevPrice": round(lows[last_lo], 5)})
+            last_lo = a
+
+
+def load_fp_buckets_for_window(
+    sym: str,
+    candles: List[Dict[str, Any]],
+    bar_minutes: int = 30,
+) -> Tuple[Dict[int, Dict[float, Tuple[float, float]]], float, bool]:
+    """Load footprint buckets once for a candidate symbol (cached in `_PQ_FP_CACHE`/`_LIVE_FP_CACHE`)."""
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+    if not candles or is_fx_symbol(sym):
+        return {}, 0.0, False
+    bsym = sym.upper().strip()
+    if not bsym.endswith("USDT"):
+        bsym += "USDT"
+    closes = [float(c["close"]) for c in candles if float(c.get("close") or 0.0) > 0.0]
+    if not closes:
+        return {}, 0.0, False
+    med_px = float(np.median(closes))
+    fp_tick = round_thr(max(1e-6, 0.00035 * med_px * math.sqrt(bar_minutes / 15.0)))
+    t0 = int(candles[0].get("time") or candles[0].get("ts") or 0)
+    t1 = int(candles[-1].get("time") or candles[-1].get("ts") or 0)
+    fp_buckets, _ = _load_parquet_fp_buckets(bsym, bar_minutes * 60, t0, t1, fp_tick)
+    return fp_buckets, fp_tick, bool(fp_buckets)
+
+
+def evaluate_legend_z2_confluence(
+    sym: str,
+    candles: List[Dict[str, Any]],
+    spike_idx: int,
+    confirm_idx: int,
+    side: str,
+    *,
+    bar_minutes: int = 30,
+    fp_buckets: Optional[Dict[int, Dict[float, Tuple[float, float]]]] = None,
+    fp_tick: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Strictly causal CoinGlass Legend sequence check over `[spike_idx .. confirm_idx]`.
+    Never touches any candle or ladder bar with `ts > candles[confirm_idx].time`.
+    Fail-open (`available=False, veto=False, boost_a_plus=False`) when real orderflow
+    ladders are absent (< 3 ladder bars in the watch span or FX proxy feed).
+    """
+    neutral: Dict[str, Any] = {
+        "available": False,
+        "veto": False,
+        "boost_a_plus": False,
+        "watch_trap_op": False,
+        "watch_trap_al": False,
+        "bos0_sdiv_al": False,
+        "aligned_badges": [],
+        "opposing_badges": [],
+        "status": "UNAVAILABLE",
+    }
+    from liquidation_terminal.server.inhouse_fx_engine import is_fx_symbol
+    if is_fx_symbol(sym) or not candles or confirm_idx < 12 or spike_idx < 0 or confirm_idx < spike_idx or confirm_idx >= len(candles):
+        return neutral
+
+    start_idx = max(0, spike_idx - 45)
+    win_candles = candles[start_idx : confirm_idx + 1]
+    if len(win_candles) < 13:
+        return neutral
+    spike_rel = spike_idx - start_idx
+    confirm_rel = confirm_idx - start_idx
+    confirm_ts = int(win_candles[-1].get("time") or win_candles[-1].get("ts") or 0)
+
+    if fp_buckets is None or fp_tick is None or not (fp_tick > 0):
+        fp_buckets, fp_tick, has_b = load_fp_buckets_for_window(sym, win_candles, bar_minutes=bar_minutes)
+        if not has_b:
+            return neutral
+
+    # Enforce strict point-in-time truncation of buckets at confirm_ts
+    causal_buckets = {int(ts_k): b for ts_k, b in fp_buckets.items() if int(ts_k) <= confirm_ts}
+    norm_candles = [
+        {
+            "time": int(c.get("time") or c.get("ts") or 0),
+            "open": float(c.get("open") or c.get("o") or 0.0),
+            "high": float(c.get("high") or c.get("h") or 0.0),
+            "low": float(c.get("low") or c.get("l") or 0.0),
+            "close": float(c.get("close") or c.get("c") or 0.0),
+            "qvol": float(c.get("qvol") or c.get("volUsd") or 0.0),
+            **(
+                {"taker_buy_qvol": float(c["taker_buy_qvol"])}
+                if "taker_buy_qvol" in c and c["taker_buy_qvol"] is not None
+                else {"cvd": float(c.get("cvd") or 0.0)}
+            ),
+        }
+        for c in win_candles
+    ]
+    opens, highs, lows, closes, times, vol, delta_tot, bar_ladders = _build_fp_bar_arrays(
+        norm_candles, causal_buckets, float(fp_tick),
+    )
+    watch_ladders = sum(1 for k in range(max(0, spike_rel - 2), confirm_rel + 1) if bar_ladders[k] is not None)
+    if watch_ladders < 3:
+        return neutral
+
+    trade_sig_side = "buy" if str(side).lower().strip() == "long" else "sell"
+    opp_sig_side = "sell" if trade_sig_side == "buy" else "buy"
+
+    events: List[Tuple[str, str, int, str]] = []
+
+    def _collect(
+        idx_bar: int,
+        typ: str,
+        sig_side: str,
+        price: float,
+        title: str,
+        detail: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        emit_idx = int(extra["confirmBar"]) if (extra and "confirmBar" in extra) else (idx_bar + 2 if typ == "sdiv" else idx_bar)
+        if spike_rel <= emit_idx <= confirm_rel:
+            events.append((typ, sig_side, emit_idx, title))
+
+    _detect_legend_badges(
+        opens, highs, lows, closes, times, vol, delta_tot, bar_ladders, float(fp_tick),
+        bar_end_exclusive=len(norm_candles),
+        pivot_end_exclusive=max(2, len(norm_candles) - 2),
+        emit_fn=_collect,
+        near_wall_fn=None,
+    )
+
+    watch_trap_op = any(t == "trap" and sd == opp_sig_side for t, sd, _, _ in events)
+    watch_trap_al = any(t == "trap" and sd == trade_sig_side for t, sd, _, _ in events)
+    bos0_sdiv_al = any(t == "sdiv" and sd == trade_sig_side and ei == confirm_rel for t, sd, ei, _ in events)
+
+    aligned_badges = sorted({title for _, sd, _, title in events if sd == trade_sig_side})
+    opposing_badges = sorted({title for _, sd, _, title in events if sd == opp_sig_side})
+    boost_a_plus = bool((not watch_trap_op) and (watch_trap_al or bos0_sdiv_al))
+    status = "VETO_OPPOSING_TRAP" if watch_trap_op else ("BOOST_A_PLUS" if boost_a_plus else "PASSED")
+    return {
+        "available": True,
+        "veto": watch_trap_op,
+        "boost_a_plus": boost_a_plus,
+        "watch_trap_op": watch_trap_op,
+        "watch_trap_al": watch_trap_al,
+        "bos0_sdiv_al": bos0_sdiv_al,
+        "aligned_badges": aligned_badges,
+        "opposing_badges": opposing_badges,
+        "status": status,
+    }
+
+
 def compute_signals_and_study(
     sym: str,
     candles: List[Dict[str, Any]],
@@ -2849,72 +3274,9 @@ def compute_signals_and_study(
         fp_tick = round_thr(max(1e-6, 0.00035 * med_px * math.sqrt(bar_minutes / 15.0)))
         fp_buckets, fp_src = _load_parquet_fp_buckets(bsym, bar_sec, times[0], times[-1], fp_tick)
 
-    # Build per-bar base volume array (use footprint sum if available else qvol / close)
-    vol = np.zeros(n, dtype=float)
-    buy_tot = np.zeros(n, dtype=float)
-    sell_tot = np.zeros(n, dtype=float)
-    delta_tot = np.zeros(n, dtype=float)
-    bar_ladders: List[Optional[Tuple[List[float], List[float], List[float]]]] = [None] * n
-
-    for i, c in enumerate(candles):
-        ts = int(c["time"])
-        b_map = fp_buckets.get(ts)
-        if b_map and len(b_map) >= 2:
-            # Build contiguous integer-tick dense grid from min row to max row so interior/edge zero rows are explicit!
-            k_min = min(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
-            k_max = max(tick_idx_half_up(px, fp_tick) for px in b_map.keys())
-            if (k_max - k_min + 1) > 260:
-                k_cl = tick_idx_half_up(closes[i], fp_tick)
-                k_min = max(k_min, k_cl - 130)
-                k_max = min(k_max, k_min + 259)
-            idx_lookup: Dict[int, Tuple[float, float]] = {}
-            for px_k, (bq_v, sq_v) in b_map.items():
-                ki = tick_idx_half_up(px_k, fp_tick)
-                pb, ps = idx_lookup.get(ki, (0.0, 0.0))
-                idx_lookup[ki] = (pb + float(bq_v), ps + float(sq_v))
-            r_pxs: List[float] = []
-            b_arr: List[float] = []
-            s_arr: List[float] = []
-            for ki in range(k_min, k_max + 1):
-                rp = round(ki * fp_tick, 8)
-                val = idx_lookup.get(ki, (0.0, 0.0))
-                r_pxs.append(rp)
-                b_arr.append(float(val[0]))
-                s_arr.append(float(val[1]))
-            # Trim outer completely-empty rows if any
-            nz_idx = [idx for idx, (bq, sq) in enumerate(zip(b_arr, s_arr)) if (bq + sq) > 0]
-            if nz_idx:
-                u, p = nz_idx[0], nz_idx[-1]
-                r_pxs = r_pxs[u : p + 1]
-                b_arr = b_arr[u : p + 1]
-                s_arr = s_arr[u : p + 1]
-                bar_ladders[i] = (r_pxs, b_arr, s_arr)
-                sb = sum(b_arr)
-                ss = sum(s_arr)
-                vol[i] = sb + ss
-                buy_tot[i] = sb
-                sell_tot[i] = ss
-                delta_tot[i] = sb - ss
-                continue
-
-        # Fallback: kline-based volume/delta (ensures DIV + SDIV across full 5Y history!)
-        qv = float(c.get("qvol", 0.0))
-        mid = max(closes[i], 1e-12)
-        vb = qv / mid
-        tbq = float(c.get("taker_buy_qvol", 0.0))
-        # Notice candle_rows from chart_payload stores qvol + cvd; reconstruct delta cleanly if needed
-        if "taker_buy_qvol" in c:
-            sb = tbq / mid
-            ss = max(0.0, vb - sb)
-        else:
-            prev_cvd = float(candles[i - 1]["cvd"]) if i > 0 and "cvd" in candles[i - 1] else 0.0
-            d_usd = float(c.get("cvd", 0.0)) - prev_cvd
-            sb = max(0.0, 0.5 * (qv + d_usd) / mid)
-            ss = max(0.0, 0.5 * (qv - d_usd) / mid)
-        vol[i] = sb + ss
-        buy_tot[i] = sb
-        sell_tot[i] = ss
-        delta_tot[i] = sb - ss
+    opens, highs, lows, closes, times, vol, delta_tot, bar_ladders = _build_fp_bar_arrays(
+        candles, fp_buckets, fp_tick,
+    )
 
     raw_signals: List[Dict[str, Any]] = []
 
@@ -3020,156 +3382,13 @@ def compute_signals_and_study(
             item.update(extra)
         raw_signals.append(item)
 
-    # Pass 1: Bar-level signals (bars 5 .. n-2 closed bars)
-    for l in range(5, n - 1):
-        v_tot = vol[l]
-        if v_tot <= 0:
-            continue
-        prior_v = [vol[e] for e in range(max(0, l - 20), l) if vol[e] > 0]
-        if len(prior_v) < 5:
-            continue
-        med_v = statistics.median(prior_v)
-
-        o_px, h_px, l_px, c_px = opens[l], highs[l], lows[l], closes[l]
-        rng = h_px - l_px
-        x_pos = (c_px - l_px) / rng if rng > 0 else 0.5
-        d_bar = delta_tot[l]
-        d_sum = buy_tot[l]
-        c_sum = sell_tot[l]
-
-        # ---- 1. DIV (Single-bar Price/Delta Divergence) ----
-        if v_tot >= 0.8 * med_v:
-            if c_px > o_px and d_bar < 0 and -d_bar >= 0.15 * v_tot:
-                _push(l, "div", "sell", h_px, "Rally without taker buying",
-                      f"Closed green (+{(c_px/max(o_px,1e-9)-1)*100:.2f}%) on negative delta ({d_bar/v_tot*100:.0f}%), bearish.")
-            if c_px < o_px and d_bar > 0 and d_bar >= 0.15 * v_tot:
-                _push(l, "div", "buy", l_px, "Drop without taker selling",
-                      f"Closed red ({(c_px/max(o_px,1e-9)-1)*100:.2f}%) on positive delta (+{d_bar/v_tot*100:.0f}%), bullish.")
-
-        lad = bar_ladders[l]
-        if not lad or rng <= 0:
-            continue
-        r_pxs, b_arr, s_arr = lad
-        w_rows = len(b_arr)
-
-        # ---- 2. FIN (Finished Auction: zero at top or bottom of candle ladder) ----
-        if w_rows >= 3 and v_tot >= 0.5 * med_v:
-            top_bid = s_arr[-1]   # Taker sells at top row
-            top_ask = b_arr[-1]   # Taker buys at top row
-            bot_bid = s_arr[0]    # Taker sells at bottom row
-            bot_ask = b_arr[0]    # Taker buys at bottom row
-            prior3_hi = max(highs[max(0, l - 3) : l])
-            prior3_lo = min(lows[max(0, l - 3) : l])
-            top_wick = (h_px - max(o_px, c_px)) / rng
-            bot_wick = (min(o_px, c_px) - l_px) / rng
-
-            # Finished auction HIGH (0 x Ask OR Bid x 0 at extreme top)
-            if (top_bid == 0 and top_ask > 0) or (top_ask == 0 and top_bid > 0):
-                if h_px >= prior3_hi or top_wick >= 0.18 or x_pos <= 0.72 or _near_wall(h_px, times[l]) is not None:
-                    zero_kind = "0 x Ask" if top_bid == 0 else "Bid x 0"
-                    _push(
-                        l, "fin", "sell", h_px,
-                        f"Finished Auction TOP ({zero_kind})",
-                        f"Top row @ {r_pxs[-1]} printed Bid {top_bid:.1f} x Ask {top_ask:.1f} ({zero_kind}). "
-                        f"Two-way auction completed at bar high; upper wick {top_wick*100:.0f}%.",
-                        extra={"printStr": f"{top_bid:.0f} x {top_ask:.0f}", "zeroSide": "bid" if top_bid == 0 else "ask"},
-                    )
-
-            # Finished auction LOW (Bid x 0 OR 0 x Ask at extreme bottom)
-            if (bot_ask == 0 and bot_bid > 0) or (bot_bid == 0 and bot_ask > 0):
-                if l_px <= prior3_lo or bot_wick >= 0.18 or x_pos >= 0.28 or _near_wall(l_px, times[l]) is not None:
-                    zero_kind = "Bid x 0" if bot_ask == 0 else "0 x Ask"
-                    _push(
-                        l, "fin", "buy", l_px,
-                        f"Finished Auction BOT ({zero_kind})",
-                        f"Bottom row @ {r_pxs[0]} printed Bid {bot_bid:.1f} x Ask {bot_ask:.1f} ({zero_kind}). "
-                        f"Two-way auction completed at bar low; lower wick {bot_wick*100:.0f}%.",
-                        extra={"printStr": f"{bot_bid:.0f} x {bot_ask:.0f}", "zeroSide": "ask" if bot_ask == 0 else "bid"},
-                    )
-
-        # CoinGlass gate for abs / exh / trap: v_tot >= 0.8 * med_v and w_rows >= 5
-        if v_tot < 0.8 * med_v or w_rows < 5:
-            continue
-
-        zone_n = max(2, round(0.2 * w_rows))
-        top_b = sum(b_arr[-zone_n:])
-        top_s = sum(s_arr[-zone_n:])
-        bot_b = sum(b_arr[:zone_n])
-        bot_s = sum(s_arr[:zone_n])
-
-        # ---- 3. ABS (Absorption) ----
-        if c_sum > 0 and bot_s / c_sum >= 0.30 and bot_s > 1.2 * bot_b and x_pos >= 0.60:
-            _push(l, "abs", "buy", l_px, "Selling absorbed at the low",
-                  f"{bot_s/c_sum*100:.0f}% of bar selling trapped in bottom {zone_n} rows ({bot_s:.0f} vs {bot_b:.0f} buy), closed top {(1-x_pos)*100:.0f}%.")
-        if d_sum > 0 and top_b / d_sum >= 0.30 and top_b > 1.2 * top_s and x_pos <= 0.40:
-            _push(l, "abs", "sell", h_px, "Buying absorbed at the high",
-                  f"{top_b/d_sum*100:.0f}% of bar buying absorbed in top {zone_n} rows ({top_b:.0f} vs {top_s:.0f} sell), closed bottom {x_pos*100:.0f}%.")
-
-        # ---- 4. EXH (Exhaustion: 10-bar extreme, outer 10% rows <= 2% volume) ----
-        hi10 = max(highs[max(0, l - 10) : l])
-        lo10 = min(lows[max(0, l - 10) : l])
-        exh_n = max(1, round(0.10 * w_rows))
-        top_vol10 = sum(b_arr[k] + s_arr[k] for k in range(w_rows - exh_n, w_rows))
-        bot_vol10 = sum(b_arr[k] + s_arr[k] for k in range(0, exh_n))
-        if h_px > hi10 and top_vol10 <= 0.02 * v_tot and x_pos <= 0.50:
-            _push(l, "exh", "sell", h_px, "Buyer exhaustion at 10-bar high",
-                  f"New 10-bar high @ {h_px} with only {top_vol10/v_tot*100:.2f}% volume in top 10% rows; buyers dried up.")
-        if l_px < lo10 and bot_vol10 <= 0.02 * v_tot and x_pos >= 0.50:
-            _push(l, "exh", "buy", l_px, "Seller exhaustion at 10-bar low",
-                  f"New 10-bar low @ {l_px} with only {bot_vol10/v_tot*100:.2f}% volume in bottom 10% rows; sellers dried up.")
-
-        # ---- 5. TRAP (Trapped Traders: 5-bar extreme + >=30% 1.5x dominance + <=3-bar reversal) ----
-        hi5 = max(highs[max(0, l - 5) : l])
-        lo5 = min(lows[max(0, l - 5) : l])
-        if h_px > hi5 and d_sum > 0 and top_b / d_sum >= 0.30 and top_b > 1.5 * top_s:
-            for i2 in range(l + 1, min(l + 4, n - 1)):
-                if highs[i2] > h_px:
-                    break
-                if closes[i2] <= l_px + 0.25 * rng:
-                    _push(l, "trap", "sell", h_px, "Trapped longs (Failed breakout)",
-                          f"Broke 5-bar high with {top_b:.0f} top buying vs {top_s:.0f} sell; snapped back {i2-l} bars later below 25% range.",
-                          extra={"confirmBar": i2, "confirmBars": i2 - l})
-                    break
-        if l_px < lo5 and c_sum > 0 and bot_s / c_sum >= 0.30 and bot_s > 1.5 * bot_b:
-            for i2 in range(l + 1, min(l + 4, n - 1)):
-                if lows[i2] < l_px:
-                    break
-                if closes[i2] >= h_px - 0.25 * rng:
-                    _push(l, "trap", "buy", l_px, "Trapped shorts (Failed breakdown)",
-                          f"Broke 5-bar low with {bot_s:.0f} bottom selling vs {bot_b:.0f} buy; rallied back {i2-l} bars later above 75% range.",
-                          extra={"confirmBar": i2, "confirmBars": i2 - l})
-                    break
-
-    # Pass 2: SDIV (Swing CVD Divergence — 3-bar pivots within <=40 bars)
-    cvd = np.cumsum(delta_tot)
-    last_hi = -1
-    last_lo = -1
-    for a in range(3, n - 4):
-        is_hi = True
-        is_lo = True
-        for e in range(a - 3, a + 4):
-            if e == a:
-                continue
-            if (highs[e] >= highs[a]) if e < a else (highs[e] > highs[a]):
-                is_hi = False
-            if (lows[e] <= lows[a]) if e < a else (lows[e] < lows[a]):
-                is_lo = False
-        if not is_hi and not is_lo:
-            continue
-        pv = sorted(vol[e] for e in range(max(0, a - 20), a) if vol[e] > 0)
-        d_thr = 0.25 * (pv[len(pv) // 2] if pv else 0.0)
-        if is_hi:
-            if last_hi >= 0 and (a - last_hi) <= 40 and highs[a] > highs[last_hi] and (cvd[last_hi] - cvd[a]) > d_thr:
-                _push(a, "sdiv", "sell", highs[a], "Bearish Swing CVD Divergence",
-                      f"Higher price high ({highs[a]} > {highs[last_hi]}) while CVD made lower high (gap -{cvd[last_hi]-cvd[a]:,.0f}).",
-                      extra={"prevTs": times[last_hi], "prevPrice": round(highs[last_hi], 5)})
-            last_hi = a
-        if is_lo:
-            if last_lo >= 0 and (a - last_lo) <= 40 and lows[a] < lows[last_lo] and (cvd[a] - cvd[last_lo]) > d_thr:
-                _push(a, "sdiv", "buy", lows[a], "Bullish Swing CVD Divergence",
-                      f"Lower price low ({lows[a]} < {lows[last_lo]}) while CVD made higher low (gap +{cvd[a]-cvd[last_lo]:,.0f}).",
-                      extra={"prevTs": times[last_lo], "prevPrice": round(lows[last_lo], 5)})
-            last_lo = a
+    _detect_legend_badges(
+        opens, highs, lows, closes, times, vol, delta_tot, bar_ladders, fp_tick,
+        bar_end_exclusive=n - 1,
+        pivot_end_exclusive=n - 3,
+        emit_fn=_push,
+        near_wall_fn=_near_wall,
+    )
 
     active_bos_watches = _detect_liq_vwap_bos(
         candles,

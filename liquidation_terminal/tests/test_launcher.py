@@ -44,3 +44,60 @@ def test_failed_startup_cleans_ledger_lock_and_closes_database(monkeypatch, tmp_
         launcher.main()
     assert calls == ["reset", "close"]
     assert not db.with_suffix(".engine.lock").exists()
+
+
+def test_default_boot_arms_mt5_execution_and_dry_boot_resets(monkeypatch, tmp_path):
+    from liquidation_terminal.engine.live_trade_store import LiveTradeStore
+
+    db_live = tmp_path / "live_default.db"
+    monkeypatch.setattr(sys, "argv", ["terminal", "--no-browser", "--db-path", str(db_live)])
+    monkeypatch.setattr(launcher, "LiqZ2DryTracker", lambda **_: SimpleNamespace(
+        live_executor=None, catch_up_only=lambda: {"checked": 0, "closed": 0, "sudo_latched": 0, "still_open": 0}, step_once=lambda **_: {}
+    ))
+    monkeypatch.setattr(launcher, "ensure_ui_built", lambda: None)
+
+    class Server:
+        def __init__(self, *_):
+            pass
+
+        def serve_forever(self):
+            import time
+            time.sleep(0.05)
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(launcher.srv_mod, "ReusableThreadingHTTPServer", Server)
+    monkeypatch.setattr(launcher.srv_mod, "set_live_store", lambda _: None)
+    assert launcher.main() == 0
+    s_live = LiveTradeStore(db_live)
+    try:
+        assert s_live.get_execution_enabled() is True
+    finally:
+        s_live.close()
+
+    db_dry = tmp_path / "dry_flag.db"
+    monkeypatch.setattr(sys, "argv", ["terminal", "--no-browser", "--dry-boot", "--db-path", str(db_dry)])
+    assert launcher.main() == 0
+    s_dry = LiveTradeStore(db_dry)
+    try:
+        assert s_dry.get_execution_enabled() is False
+    finally:
+        s_dry.close()
+def test_instance_lock_serializes_stale_pid_recovery(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = tmp_path / "live_trades.engine.lock"
+    lock.write_text("99999999\n", encoding="ascii")
+
+    def claim():
+        try:
+            return launcher.acquire_instance_lock(lock)
+        except RuntimeError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owners = list(pool.map(lambda _: claim(), range(2)))
+    assert owners.count(lock) == 1
+    assert owners.count(None) == 1
+

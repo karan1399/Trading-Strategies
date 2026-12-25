@@ -3,6 +3,7 @@ import { Bell, BellOff, Clock, Crosshair, Download, RefreshCw, Volume2, Zap } fr
 import { ChartController } from "../charts/LegendChartEngine";
 import { playSweepRadarChime } from "../services/audioAlerts";
 import { loadDeepTrades, loadSweepRadar, loadSweepTiming } from "../services/wsManager";
+import { useShallow } from "zustand/react/shallow";
 import { useTerminalStore } from "../store/terminalStore";
 import { ASSET_META, isFxSym, RADAR_PACK_OPTIONS, SweepZonePrediction } from "../types/terminal";
 import {
@@ -81,7 +82,32 @@ function zBadgeClass(z: number): string {
 
 export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props) {
   const { chartCtrl } = props;
-  const s = useTerminalStore();
+  const s = useTerminalStore(useShallow((state) => ({
+    data: state.data,
+    deepTrades: state.deepTrades,
+    deepTradesSeeded: state.deepTradesSeeded,
+    liqZMode: state.liqZMode,
+    livePrice: state.livePrice,
+    pinLevel: state.pinLevel,
+    setFilterState: state.setFilterState,
+    setSym: state.setSym,
+    setWin: state.setWin,
+    showSweepTimers: state.showSweepTimers,
+    sideTab: state.sideTab,
+    sweepAlertLeadMin: state.sweepAlertLeadMin,
+    sweepAlertsOn: state.sweepAlertsOn,
+    sweepRadar: state.sweepRadar,
+    sweepRadarLoading: state.sweepRadarLoading,
+    sweepRadarPack: state.sweepRadarPack,
+    sweepTimerMode: state.sweepTimerMode,
+    sweepTiming: state.sweepTiming,
+    sym: state.sym,
+    tf: state.tf,
+    toggleFlag: state.toggleFlag,
+    tradeSpikeSignals: state.tradeSpikeSignals,
+    tradeSpikeWatches: state.tradeSpikeWatches,
+    win: state.win,
+  })));
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "unsupported",
@@ -543,9 +569,9 @@ export const SweepRadarPanel = React.memo(function SweepRadarPanel(props: Props)
                     const active = s.liqZMode === mKey;
                     const tip =
                       mKey === "w288_unwin"
-                        ? "Default 3-day (288-bar) un-winsorized posmed log1p Z (posmed288) — best all-expense OOS Net R & Calmar"
+                        ? "Default 288-bar un-winsorized posmed log1p Z (posmed288; 3d on 15m, 6d on 30m) — best all-expense OOS Net R & Calmar"
                         : mKey === "w672_unwin"
-                          ? "7-day (672-bar) un-winsorized individual-asset log1p Z — 97%-100% >=p95 cascade recall"
+                          ? "672-bar un-winsorized individual-asset log1p Z (7d on 15m, 14d on 30m) — 97%-100% >=p95 cascade recall"
                           : mKey === "dual_unwin"
                             ? "Dual max(Z_288u, Z_672u) un-winsorized lookback"
                             : "Legacy 96-bar p90-winsorized log1p Z";

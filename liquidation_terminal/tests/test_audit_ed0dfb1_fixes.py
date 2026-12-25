@@ -46,8 +46,8 @@ def _mk_fake_mt5(now_i: int, symbols: dict[str, tuple[float, float]], first_tk: 
         def terminal_info(self): return SimpleNamespace(trade_allowed=True)
         def account_info(self):
             return SimpleNamespace(
-                login=5132026, currency="USD", balance=2500.0, equity=2500.0,
-                margin_free=2000.0, margin_level=500.0, server="BlueberryMarketsSVG-Live", company="Blueberry",
+                login=12198074, currency="USD", balance=2500.0, equity=2500.0,
+                margin_free=2000.0, margin_level=500.0, server="FundedNext-Server", company="FundedNext Ltd",
             )
         def symbol_select(self, sym, enable=True): return sym in self.px
         def symbol_info(self, sym):
@@ -109,7 +109,7 @@ def test_a01_cushioned_catastrophic_server_sl_lifecycle(tmp_path: Path) -> None:
     store = LiveTradeStore(tmp_path / "a01.db")
     try:
         store.set_execution_enabled(True, actor="test", now_ts=now_i)
-        ex = Z2LiveExecutor(store, mt5_mod=mt5_f)
+        ex = Z2LiveExecutor(store, mt5_mod=mt5_f, adopt_manual_sls=True)
         sig = {
             "sym": "BTC", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING",
             "confirmBarAt": now_i - 1800, "confirmedAt": now_i,
@@ -170,8 +170,8 @@ def test_a03_punch_priority_z_first_and_sqz_last(tmp_path: Path) -> None:
         out = ex.step(signals=sigs, closed_bars_by_sym={}, now_ts=now_i + 60)
         placed = [a for a in out["recent_actions"] if a["status"] == "PLACED"]
         assert len(placed) == 1 and placed[0]["sym"] == "BTC"
-        # 1.00x broker SL sizing: $30 target / $500 per-lot -> 0.06 lots = $30.00.
-        assert placed[0]["lots"] == 0.06 and placed[0]["risk_usd"] == 30.0
+        # 1.00x broker SL sizing: $20 target / $500 per-lot -> 0.04 lots = $20.00.
+        assert placed[0]["lots"] == 0.04 and placed[0]["risk_usd"] == 20.0
         assert len([r for r in mt5_f.sent if r["action"] == mt5_f.TRADE_ACTION_DEAL]) == 1
         assert mt5_f.positions[0].symbol == "BTCUSD.pi"
         assert len([a for a in out["recent_actions"] if "MAX_OPEN_POSITIONS_REACHED(1/1)" in str(a["status"])]) == 2  # ETH Z2 + BTC SQZ blocked
@@ -210,7 +210,7 @@ def test_a06_symbol_loss_cooldown_veto(tmp_path: Path) -> None:
         assert store.has_symbol_loss_cooldown("BTC", now_i) is True
 
         store.set_execution_enabled(True, actor="test", now_ts=now_i)
-        ex = Z2LiveExecutor(store, mt5_mod=mt5_f)
+        ex = Z2LiveExecutor(store, mt5_mod=mt5_f, adopt_manual_sls=True)
         sigs = [
             {"sym": "BTC", "side": "short", "setupTag": "Z2", "tradeStatus": "RUNNING", "confirmBarAt": cb_fresh, "confirmedAt": now_i,
              "confirmClose": 48000.0, "sl": 48500.0, "tp2r": 46250.0, "tpRMult": 3.5, "atr": 222.2, "zScore": 3.0, "liquidationUsd": 5_000_000.0},
@@ -377,7 +377,7 @@ def test_a01_manual_adoption_does_not_compound_server_sl(tmp_path: Path) -> None
     store = LiveTradeStore(tmp_path / "a01_manual.db")
     try:
         store.set_execution_enabled(True, actor="test", now_ts=now_i)
-        ex = Z2LiveExecutor(store, mt5_mod=mt5_f)
+        ex = Z2LiveExecutor(store, mt5_mod=mt5_f, adopt_manual_sls=True)
         # Poll 1 adopts once and cushions 58907.88 -> 58907.88 + max(2.5*6, 0.10*414.38) = 58949.32
         ex.step(signals=[], closed_bars_by_sym={}, now_ts=now_i)
         assert mt5_f.positions[0].sl == 58949.32

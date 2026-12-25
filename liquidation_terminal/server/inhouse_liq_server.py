@@ -56,6 +56,7 @@ import liquidation_terminal.server.inhouse_liq_engine as _liq_engine_mod  # noqa
 from liquidation_terminal.server.inhouse_fp_signals import build_footprint_bars, compute_signals_and_study, scan_bos_only  # noqa: E402
 from liquidation_terminal.server.inhouse_whale_tracker import fetch_live_whale_orders  # noqa: E402
 from liquidation_terminal.server.inhouse_whale_bookmap import build_whale_bookmap_payload  # noqa: E402
+from liquidation_terminal.server.inhouse_entity_flow import build_entity_flow_payload  # noqa: E402
 from liquidation_terminal.server.inhouse_quant_models import build_quant_telemetry  # noqa: E402
 from liquidation_terminal.engine.liq_fp_live_engine import (  # noqa: E402
     CORE_UNIVERSE,
@@ -360,6 +361,137 @@ def get_live_store() -> LiveTradeStore:
             _LIVE_STORE = LiveTradeStore(DEFAULT_DB_PATH)
         return _LIVE_STORE
 
+_DELTA_RISK_INR_MIN = 50.0
+_DELTA_RISK_INR_MAX = 60.0
+_DELTA_LOCK = threading.Lock()
+_DELTA_LAST_STATUS: dict[str, Any] = {
+    "mode": "DRY",
+    "ok": None,
+    "halt": "",
+    "wallet_equity_usd": None,
+    "wallet_free_usd": None,
+    "actions": 0,
+    "skips": 0,
+    "updated_utc": "",
+}
+_DELTA_BG_STARTED = False
+
+
+def _delta_symbol_map_copy() -> dict[str, str]:
+    try:
+        from liquidation_terminal.engine.delta_z2_executor import DELTA_SYMBOL_MAP
+        return dict(DELTA_SYMBOL_MAP)
+    except Exception:
+        return {}
+
+
+def _is_delta_exec_enabled(store: Any) -> bool:
+    try:
+        v = store.get_kv("delta_execution_enabled", False)
+        if isinstance(v, bool):
+            return v
+        return str(v).strip().strip('"').lower() in ("1", "true", "on", "yes")
+    except Exception:
+        return False
+
+
+def _run_delta_cycle_once(live_mode: bool) -> dict[str, Any]:
+    from datetime import datetime, timezone
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+    d_mod = dz2.load_delta_pa_helpers()
+    cfg = d_mod.load_env_config()
+    if not cfg.get("DELTA_API_KEY") or not cfg.get("DELTA_API_SECRET"):
+        return {"ok": False, "halt": "MISSING_DELTA_KEYS", "mode": "LIVE" if live_mode else "DRY"}
+    client = d_mod.DeltaClient(cfg["DELTA_API_KEY"], cfg["DELTA_API_SECRET"])
+    st_path = dz2.STATE_PATH if live_mode else dz2.DRY_STATE_PATH
+    st = dz2.load_z2_state(st_path)
+    # Guard against stale $3,000 sim peak on a real ~$24 INR wallet
+    if float(st.get("peak_equity_usd") or 0.0) > 150.0:
+        st["peak_equity_usd"] = 0.0
+        st["day_start_equity_usd"] = 0.0
+    inr_rate = float(dz2.INR_PER_USD)
+    res = dz2.run_cycle(
+        client, cfg, st,
+        tf="30M",
+        live_mode=live_mode,
+        include_eth=True,
+        order_mode="maker",
+        sim_equity_usd=None,
+        target_risk_usd=round(55.0 / inr_rate, 4),
+        max_risk_usd=round(_DELTA_RISK_INR_MAX / inr_rate, 4),
+        max_equity_pct=0.03,
+        daily_halt_usd=round(250.0 / inr_rate, 4),
+        dd_halt_usd=round(500.0 / inr_rate, 4),
+        signal_provider=lambda s, tf_s: dz2._default_signal_provider(s, tf_s, sides=("short",), max_bos_delay=12),
+        state_path=st_path,
+    )
+    out = {
+        "mode": "LIVE" if live_mode else "DRY",
+        "ok": bool(res.get("ok")),
+        "halt": str(res.get("halt") or ""),
+        "wallet_equity_usd": res.get("wallet_equity_usd"),
+        "wallet_free_usd": res.get("wallet_free_usd"),
+        "actions": len(res.get("actions") or []),
+        "skips": len(res.get("skips") or []),
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    with _DELTA_LOCK:
+        _DELTA_LAST_STATUS.clear()
+        _DELTA_LAST_STATUS.update(out)
+    return out
+
+
+def _ensure_delta_bg_thread(store: Any) -> bool:
+    global _DELTA_BG_STARTED
+    if _DELTA_BG_STARTED:
+        return False
+    _DELTA_BG_STARTED = True
+    def _loop():
+        while True:
+            if _is_delta_exec_enabled(store):
+                try:
+                    _run_delta_cycle_once(live_mode=True)
+                except Exception as exc:
+                    with _DELTA_LOCK:
+                        _DELTA_LAST_STATUS["ok"] = False
+                        _DELTA_LAST_STATUS["halt"] = f"ERR:{str(exc)[:80]}"
+            time.sleep(60)
+    threading.Thread(target=_loop, daemon=True, name="delta-z2-exec").start()
+    return True
+
+
+def maybe_resume_delta_exec(store: Any) -> bool:
+    """Auto-resume Delta background loop on server boot when kv_state left Delta ON."""
+    if not _is_delta_exec_enabled(store):
+        return False
+    started = _ensure_delta_bg_thread(store)
+    if started:
+        def _boot_kick():
+            try:
+                _run_delta_cycle_once(live_mode=True)
+            except Exception as exc:
+                with _DELTA_LOCK:
+                    _DELTA_LAST_STATUS["ok"] = False
+                    _DELTA_LAST_STATUS["halt"] = f"ERR:{str(exc)[:80]}"
+        threading.Thread(target=_boot_kick, daemon=True, name="delta-z2-boot").start()
+    return started
+
+
+def _set_delta_exec_enabled(store: Any, enabled: bool, actor: str = "ui") -> None:
+    if hasattr(store, "set_kv"):
+        store.set_kv("delta_execution_enabled", bool(enabled))
+    if enabled:
+        _ensure_delta_bg_thread(store)
+    # Run check asynchronously so the HTTP toggle returns immediately (<10ms) instead of hanging on "Delta..."
+    def _kick():
+        try:
+            _run_delta_cycle_once(live_mode=bool(enabled))
+        except Exception as exc:
+            with _DELTA_LOCK:
+                _DELTA_LAST_STATUS["ok"] = False
+                _DELTA_LAST_STATUS["halt"] = f"ERR:{str(exc)[:80]}"
+    threading.Thread(target=_kick, daemon=True, name="delta-z2-kick").start()
+
 
 _LIVE_ENGINE_HTTP_CACHE_LOCK = threading.Lock()
 _LIVE_ENGINE_HTTP_CACHE: Optional[Tuple[float, Dict[str, Any]]] = None
@@ -371,10 +503,56 @@ def invalidate_live_engine_cache() -> None:
         _LIVE_ENGINE_HTTP_CACHE = None
 
 
+_UNAVAIL_CFD_CACHE: Dict[str, Any] = {"server": None, "ts": 0.0, "syms": []}
+
+
+def _get_unavailable_broker_syms(mt5_st: Dict[str, Any]) -> List[str]:
+    if not mt5_st.get("connected"):
+        return []
+    srv_name = str(mt5_st.get("server") or "")
+    now_m = time.monotonic()
+    if _UNAVAIL_CFD_CACHE["server"] == srv_name and (now_m - _UNAVAIL_CFD_CACHE["ts"]) < 60.0:
+        return list(_UNAVAIL_CFD_CACHE["syms"])
+    res: List[str] = []
+    try:
+        from liquidation_terminal.server.inhouse_liq_engine import (
+            _INDEX_CFD_ONLY_BASES,
+            _INDEX_YAHOO_TICKERS,
+            _YAHOO_ONLY_ETFS,
+            _fetch_mt5_non_binance_quote,
+        )
+        for cfd_b in sorted(_INDEX_CFD_ONLY_BASES):
+            if cfd_b in _INDEX_YAHOO_TICKERS or cfd_b in _YAHOO_ONLY_ETFS:
+                continue
+            if cfd_b in ("UKO", "UKBRENT", "USWTI", "USDCNH", "GAUUSD"):
+                continue
+            if _fetch_mt5_non_binance_quote(cfd_b) is None:
+                res.append(cfd_b)
+    except Exception:
+        return []
+    _UNAVAIL_CFD_CACHE["server"] = srv_name
+    _UNAVAIL_CFD_CACHE["ts"] = now_m
+    _UNAVAIL_CFD_CACHE["syms"] = list(res)
+    return res
+
+
+def _active_dry_filter_syms(store: LiveTradeStore | None = None) -> frozenset[str] | None:
+    """Return enabled canonical symbols when JSON narrative mode is active, minus dry_blocked_classes."""
+    try:
+        from liquidation_terminal.engine.macro_narrative import load_macro_narrative, narrative_enabled_symbols
+
+        raw_blk = store.get_kv("dry_blocked_classes", None) if (store is not None and hasattr(store, "get_kv")) else None
+        blocked = frozenset(str(c).upper().strip() for c in raw_blk) if isinstance(raw_blk, (list, tuple, set)) else frozenset()
+        return narrative_enabled_symbols(load_macro_narrative(), blocked_classes=blocked)
+    except Exception:
+        return None
+
+
 def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, Any]:
     """Serve live/dry closed-candle P3 setups, SQLite persistent PnL, trades, toggle switch & logs."""
     st_store = store or get_live_store()
-    db_snap = st_store.get_dashboard_snapshot(log_limit=80, trade_limit=150)
+    active_dry_syms = _active_dry_filter_syms(st_store)
+    db_snap = st_store.get_dashboard_snapshot(log_limit=80, trade_limit=150, active_dry_syms=active_dry_syms)
     state: Dict[str, Any] = dict(db_snap.get("latest_snapshot") or {})
     if not state:
         companion_state = st_store.db_path.with_suffix(".state.json")
@@ -413,22 +591,49 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
     dry_profile = str(st_store.get_kv("dry_profile") or ("NARRATIVE_JSON_Z2_BOS" if narr_active else "DUAL_Z2_SQZ_V2")) if hasattr(st_store, "get_kv") else ("NARRATIVE_JSON_Z2_BOS" if narr_active else "DUAL_Z2_SQZ_V2")
     latest_kv = st_store.get_kv("latest_snapshot") if hasattr(st_store, "get_kv") else None
     z2_watches = list(latest_kv.get("watches") or []) if isinstance(latest_kv, dict) else []
-    z2_snap = st_store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(st_store, "get_z2_state_snapshot") else {"z2_trades": [], "z2_asset_stats": []}
+    z2_snap = st_store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE, active_syms=active_dry_syms) if hasattr(st_store, "get_z2_state_snapshot") else {"z2_trades": [], "z2_asset_stats": []}
+    unavailable_broker_syms = _get_unavailable_broker_syms(mt5_st)
+    phase_start_balance = None
+    if equity_verified and "fundednext" in f"{mt5_st.get('company')} {mt5_st.get('server')}".lower():
+        try:
+            baseline = float(os.getenv("Z2_FUNDEDNEXT_PHASE_START_BALANCE_USD", ""))
+            phase_start_balance = baseline if math.isfinite(baseline) and baseline > 0 else None
+        except ValueError:
+            pass
+    asset_sl_report = None
+    try:
+        from liquidation_terminal.engine.per_asset_sl_audit import audit_all_assets
+        from liquidation_terminal.engine.z2_live_executor import _symbol_asset_class
+        if getattr(st_store, "_conn", None) is not None:
+            with st_store._lock:
+                asset_sl_report = audit_all_assets(st_store._conn, class_resolver=_symbol_asset_class)
+    except Exception:
+        asset_sl_report = None
+
     return {
         "ok": True,
         "v3_active": bool(mi.get("version") == "liq_fp_ensemble_v3"),
+        "unavailable_broker_syms": unavailable_broker_syms,
         "shadow_symbols": ["XAUUSDT"],
         "execution_enabled": exec_on,
         "execution_toggled_ts": db_snap.get("execution_toggled_ts", 0),
+        "delta_execution_enabled": _is_delta_exec_enabled(st_store),
+        "delta_risk_inr_band": [50, 60],
+        "delta_risk_usd_band": [0.59, 0.71],
+        "delta_symbol_map": _delta_symbol_map_copy(),
+        "delta_last_status": dict(_DELTA_LAST_STATUS),
         "breaker_state": db_snap.get("breaker_state", {}),
+        "dd_limit_pct": state.get("dd_limit_pct"),
+        "prop_firm": {"phase_start_balance_usd": phase_start_balance, "profit_target_usd": 200.0},
+        "signal_telemetry": state.get("signal_telemetry") or [],
         "mode": "LIVE" if exec_on else "DRY",
         "last_scan_mode": scan_mode,
         "dry_profile": dry_profile,
         "strategy_profile": state.get(
             "strategy_profile",
-            f"Z2_BOS_NARRATIVE (JSON Only · MIXED Blocked · PM288 Day-VWAP · Z2 2.25A / 3.5R)"
+            f"Z2_BOS_NARRATIVE (JSON Only · MIXED Blocked · PM288 Day-VWAP · Z2 2.25A / 5.0R · STEP3)"
             if narr_active
-            else f"{Z2_SETUP_TYPE} (All {len(ALL_Z2_SYMBOLS)} Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)",
+            else f"{Z2_SETUP_TYPE} (All {len(ALL_Z2_SYMBOLS)} Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 5.0R · STEP3)",
         ),
         "narrative_config": narr_cfg if narr_active else None,
         "mt5_status": mt5_st,
@@ -440,8 +645,10 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "equity_verified": equity_verified,
         "book_risk_usd": state.get("book_risk_usd", 0.0),
         "dry_book_risk_usd": db_snap.get("dry_book_risk_usd", 0.0),
-        "min_trade_risk_usd": float(state.get("min_trade_risk_usd") or 25.0),
-        "per_trade_risk_usd": float(state.get("per_trade_risk_usd") or 30.0),
+        "min_trade_risk_usd": float(state.get("min_trade_risk_usd") or 15.0),
+        "per_trade_risk_usd": float(state.get("per_trade_risk_usd") or 20.0),
+        "allow_min_lot_fallback": bool(state.get("allow_min_lot_fallback", True)),
+        "min_lot_max_risk_usd": float(state.get("min_lot_max_risk_usd") or 45.0),
         "max_open_positions": int(state["max_open_positions"]) if state.get("max_open_positions") is not None else 4,
         "spread_gate": state.get("spread_gate") or {"enabled": True, "max_sl_ratio": 0.20},
         "sl_monitor": state.get("sl_monitor") or {},
@@ -481,6 +688,11 @@ def build_live_engine_payload(store: LiveTradeStore | None = None) -> Dict[str, 
         "trading_logs": db_snap.get("trading_logs", []),
         "replay_stats": state.get("replay_stats", {}),
         "strategy_sleeves": {},
+        "asset_sl_audit": {
+            "updated_at": asset_sl_report.get("updated_at"),
+            "summary": asset_sl_report.get("summary") or {},
+            "assets": asset_sl_report.get("assets") or [],
+        } if isinstance(asset_sl_report, dict) else None,
     }
 
 
@@ -869,16 +1081,17 @@ class LiqHandler(BaseHTTPRequestHandler):
             # 30M_LIQ_Z2_F3_SH DRY trade so UI dry PnL and per-card outcomes move continuously.
             store = get_live_store()
             try:
+                active_dry_syms = _active_dry_filter_syms(store)
                 marks = _resolve_dry_marks(store)
                 tick_trades = store.mark_dry_ticks(marks, evaluate_z2=not self.server.z2_backend_authoritative)
-                z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE) if hasattr(store, "get_z2_state_snapshot") else {}
+                z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE, active_syms=active_dry_syms) if hasattr(store, "get_z2_state_snapshot") else {}
                 latest_kv = store.get_kv("latest_snapshot", {}) or {} if hasattr(store, "get_kv") else {}
                 self._send_json(200, {
                     "ok": True,
                     "ts": int(time.time()),
                     "marks": {k: round(v, 8) for k, v in marks.items()},
                     "trades": tick_trades,
-                    "summary": store.get_dry_pnl_summary(),
+                    "summary": store.get_dry_pnl_summary(active_syms=active_dry_syms),
                     "open_positions": list(latest_kv.get("open_positions") or []),
                     "pending_orders": list(latest_kv.get("pending_orders") or []),
                     "mt5_status": dict(latest_kv.get("mt5_status") or {}),
@@ -903,7 +1116,7 @@ class LiqHandler(BaseHTTPRequestHandler):
 
             fx_mode = is_fx_symbol(sym)
             narr_meta = get_asset_narrative(sym)
-            narr_key = f"{narr_meta['narrativeOnly']}:{narr_meta['narrative']}:{int(narr_meta.get('enabled', True))}:{int(narr_meta['allowSqz'])}"
+            narr_key = f"{narr_meta['narrativeOnly']}:{narr_meta['narrative']}:{int(narr_meta.get('enabled', True))}:{int(narr_meta['allowSqz'])}:{int(bool(narr_meta.get('markovBidir')))}"
             try:
                 now_i = int(time.time())
                 bar_30m = now_i // 1800
@@ -1169,6 +1382,23 @@ class LiqHandler(BaseHTTPRequestHandler):
                 base_pay = build_live_engine_payload()
             self._send_json(200, {**base_pay, "execution_control_available": self.server.execution_control_enabled,
                                   "z2SignalWriter": "backend" if self.server.z2_backend_authoritative else "legacy"})
+            return
+
+        if parsed.path == "/api/liq/asset-sl-audit":
+            try:
+                from liquidation_terminal.engine.per_asset_sl_audit import audit_all_assets
+                from liquidation_terminal.engine.z2_live_executor import _symbol_asset_class
+
+                def _build_audit():
+                    st = get_live_store()
+                    with st._lock:
+                        res = audit_all_assets(st._conn, class_resolver=_symbol_asset_class)
+                    return {"ok": True, "updated_at": res.get("updated_at"), "summary": res.get("summary"), "assets": res.get("assets")}
+
+                payload = CACHE.get_or_build(("asset-sl-audit",), ttl_s=30.0, builder=_build_audit)
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
             return
 
         if parsed.path == "/api/liq/tape":
@@ -1450,6 +1680,19 @@ class LiqHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
+        if parsed.path == "/api/liq/entity-flow":
+            include_pos = str(qs.get("include_pos", ["1"])[0]).strip().lower() not in ("0", "false", "no")
+            try:
+                payload = CACHE.get_or_build(
+                    ("entity-flow", sym, include_pos),
+                    ttl_s=12.0,
+                    builder=lambda: build_entity_flow_payload(sym=sym, include_hl_positions=include_pos),
+                )
+                self._send_json(200, payload)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            return
+
         if parsed.path == "/api/liq/ladders":
             gran = str(qs.get("granularity", ["fine"])[0]).lower().strip()
             if gran not in ("fine", "medium", "coarse"):
@@ -1618,6 +1861,12 @@ class LiqHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"ok": False, "error": "'enabled' must be a JSON boolean"})
                     return
                 updated_cfg = set_asset_enabled(sk, req["enabled"])
+                st = get_live_store()
+                active_dry_syms = _active_dry_filter_syms(st)
+                if hasattr(st, "update_kv_dict") and hasattr(st, "get_dry_pnl_summary"):
+                    st.update_kv_dict("latest_snapshot", {
+                        "pnl_summary": st.get_dry_pnl_summary(active_syms=active_dry_syms),
+                    })
                 invalidate_live_engine_cache()
                 self._send_json(200, {
                     "ok": True,
@@ -1625,6 +1874,24 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "enabled": bool(req["enabled"]),
                     "config": updated_cfg,
                 })
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if parsed.path == "/api/liq/delta-engine/toggle":
+            if not self.server.execution_control_enabled:
+                self._send_json(403, {"ok": False, "error": "Execution controls are disabled in UI-only mode"})
+                return
+            req = self._read_protected_post_json(max_bytes=4096)
+            if req is None:
+                return
+            try:
+                if type(req.get("enabled")) is not bool:
+                    self._send_json(400, {"ok": False, "error": "'enabled' must be a JSON boolean"})
+                    return
+                _set_delta_exec_enabled(get_live_store(), bool(req["enabled"]), actor=str(req.get("actor", "ui"))[:40])
+                invalidate_live_engine_cache()
+                self._send_json(200, {"ok": True, **build_live_engine_payload(), "execution_control_available": bool(self.server.execution_control_enabled)})
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -1837,8 +2104,9 @@ class LiqHandler(BaseHTTPRequestHandler):
                 if not isinstance(sigs, list):
                     self._send_json(400, {"ok": False, "error": "'signals' must be a JSON array"})
                     return
+                active_dry_syms = _active_dry_filter_syms(store)
                 if self.server.z2_backend_authoritative:
-                    snapshot = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE)
+                    snapshot = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE, active_syms=active_dry_syms)
                     self._send_json(200, {"ok": True, "z2SignalWriter": "backend", **snapshot})
                     return
                 with _DRY_ACTION_LOCK:
@@ -1852,7 +2120,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     )
                 marks = _resolve_dry_marks(store)
                 tick_trades = store.mark_dry_ticks(marks)
-                z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE)
+                z2_snap = store.get_z2_state_snapshot(limit=2000, setup_type=Z2_SETUP_TYPE, active_syms=active_dry_syms)
                 invalidate_live_engine_cache()
                 self._send_json(200, {
                     "ok": True,
@@ -1860,7 +2128,7 @@ class LiqHandler(BaseHTTPRequestHandler):
                     "sync": sync_res,
                     "marks": {k: round(v, 8) for k, v in marks.items()},
                     "trades": tick_trades,
-                    "summary": store.get_dry_pnl_summary(),
+                    "summary": store.get_dry_pnl_summary(active_syms=active_dry_syms),
                     "z2_trades": z2_snap.get("z2_trades", []),
                     "z2_asset_stats": z2_snap.get("z2_asset_stats", []),
                     "ledger_revision": int(z2_snap.get("ledger_revision") or 0),
@@ -1929,6 +2197,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=3057)
     args = ap.parse_args()
     srv = ReusableThreadingHTTPServer((args.host, args.port), LiqHandler)
+    maybe_resume_delta_exec(get_live_store())
     print(f"[InHouseLiqLegend] Listening on http://{args.host}:{args.port} (Tailwind v4 + TS + Signals Pro)", flush=True)
     srv.serve_forever()
     return 0

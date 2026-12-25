@@ -1,3 +1,8 @@
+---
+description: Curated sovereign asset universe and real-time 3-tier telemetry ladder reference.
+trigger: model_decision
+---
+
 # CURATED 61 SOVEREIGN UNIVERSE & REAL-TIME ARCHITECTURE
 
 ## 1. Two-Tier Universe Structure

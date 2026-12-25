@@ -120,6 +120,11 @@ export interface FpSignal {
   adv12Pct: number | null;
   prevTs?: number;
   prevPrice?: number;
+  confirmTs?: number;
+  confirmBar?: number;
+  confirmBars?: number;
+  zoneLow?: number;
+  zoneHigh?: number;
 }
 
 export interface ActiveBosWatch {
@@ -552,6 +557,171 @@ export interface WhaleBookmapPayload {
   generatedAt: number;
 }
 
+export interface EntityStoppingSignal {
+  id: string;
+  label: string;
+  triggered: boolean;
+  weight: number;
+  detail: string;
+}
+
+export interface EntityAggTradeTier {
+  key: string;
+  label: string;
+  buyUsd: number;
+  sellUsd: number;
+  netUsd: number;
+  totalUsd: number;
+  count: number;
+  buyPct: number;
+}
+
+export interface EntityHlTraderRow {
+  address: string;
+  alias: string;
+  hasAlias: boolean;
+  tierTag: string;
+  isSmartMoney: boolean;
+  accountValueUsd: number;
+  allTimePnlUsd: number;
+  buyUsd: number;
+  sellUsd: number;
+  netUsd: number;
+  totalUsd: number;
+  takerBuyUsd: number;
+  takerSellUsd: number;
+  trades: number;
+  role: string;
+}
+
+export interface EntityHlPositionRow {
+  alias: string;
+  address: string;
+  tierTag: string;
+  isSmartMoney: boolean;
+  side: string;
+  usd: number;
+  upnlUsd: number;
+  entryPx: number;
+  liqPx: number | null;
+}
+
+export interface EntityCotCohortRow {
+  name: string;
+  long: number;
+  short: number;
+  net: number;
+  weeklyNetChange: number;
+  pctOiLong: number;
+  pctOiShort: number;
+  tradersLong: number;
+  tradersShort: number;
+}
+
+export interface EntityFlowPayload {
+  ok: boolean;
+  sym: string;
+  supported: boolean;
+  reason?: string;
+  binanceSymbol?: string | null;
+  hlCoin?: string;
+  hlDex?: string;
+  pushStatus: string;
+  pushDirection: string;
+  stopConfidenceScore: number;
+  dominantPusher: string;
+  stoppingSignals: EntityStoppingSignal[];
+  cohorts: {
+    topPosRatio?: number | null;
+    topPosRatioDelta1h?: number;
+    topAccRatio?: number | null;
+    topAccRatioDelta1h?: number;
+    globalAccRatio?: number | null;
+    globalRatioDelta1h?: number;
+    takerBuySellRatio?: number | null;
+    takerBuySellDelta?: number;
+    oiUsd?: number | null;
+    oiDelta1hPct?: number;
+    oiQuadrant?: string;
+    vpinPct?: number | null;
+    kyleLambdaRecentBpsPerM?: number | null;
+    kyleLambdaPriorBpsPerM?: number | null;
+    kyleImpactRatio?: number | null;
+  };
+  klineMetrics: {
+    lastClose?: number | null;
+    pct1h?: number;
+    pct4h?: number;
+    kyleLambdaRecentBpsPerM?: number | null;
+    kyleLambdaPriorBpsPerM?: number | null;
+    kyleImpactRatio?: number | null;
+    vpinPct?: number | null;
+    vol1hUsd?: number;
+    delta1hUsd?: number;
+    deltaPrior1hUsd?: number;
+    volRatioRecentVsPrior?: number | null;
+  };
+  aggTradesBuckets: {
+    tradeCount: number;
+    windowMin: number;
+    totalUsd: number;
+    netUsd: number;
+    whaleNetUsd: number;
+    whaleSharePct: number;
+    priorBigNetUsd: number;
+    recentBigNetUsd: number;
+    tiers: EntityAggTradeTier[];
+  };
+  hlRecentEntities: {
+    available?: boolean;
+    hlCoin?: string;
+    tradeCount: number;
+    uniqueWallets: number;
+    namedWallets: number;
+    totalUsd: number;
+    takerBuyUsd: number;
+    takerSellUsd: number;
+    takerNetUsd: number;
+    buyers: EntityHlTraderRow[];
+    sellers: EntityHlTraderRow[];
+  };
+  hlOpenPositions: EntityHlPositionRow[];
+  crossVenue: {
+    available: boolean;
+    bnPrice?: number | null;
+    futuresSymbol?: string;
+    futuresPrice?: number | null;
+    comexBasisBps?: number | null;
+    etfSymbol?: string;
+    etfPrice?: number | null;
+    etf5mVol?: number | null;
+    etfVolRatio?: number | null;
+    paxgPrice?: number | null;
+    paxgBasisBps?: number | null;
+    mt5Symbol?: string;
+    mt5SpotBid?: number | null;
+    mt5SpotAsk?: number | null;
+    mt5SpotMid?: number | null;
+    mt5SpreadBps?: number | null;
+    mt5BasisBps?: number | null;
+  };
+  cot: {
+    available: boolean;
+    contractCode?: string;
+    contractLabel?: string;
+    reportDate?: string;
+    openInterest?: number;
+    oiChange?: number;
+    weeklyBias?: string;
+    top4NetLongPct?: number;
+    top4NetShortPct?: number;
+    top8GrossShortPct?: number;
+    cohorts?: EntityCotCohortRow[];
+    reason?: string;
+  };
+  generatedAt: number;
+}
+
 export type LadderGranularity = "fine" | "medium" | "coarse";
 
 export interface LadderLevelRow {
@@ -910,7 +1080,34 @@ export const ASSET_GROUPS: AssetGroup[] = [
       { sym: "CADJPY", label: "Canadian Dollar / Yen", assetClass: "forex", subClass: "G10 Cross" },
       { sym: "NZDJPY", label: "New Zealand Dollar / Yen", assetClass: "forex", subClass: "G10 Cross" },
       { sym: "EURAUD", label: "Euro / Australian Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "GBPCAD", label: "British Pound / Canadian Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "GBPAUD", label: "British Pound / Australian Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "CHFJPY", label: "Swiss Franc / Japanese Yen", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "EURCAD", label: "Euro / Canadian Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "GBPNZD", label: "British Pound / NZ Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "GBPCHF", label: "British Pound / Swiss Franc", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "EURNZD", label: "Euro / NZ Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "AUDCAD", label: "Australian Dollar / Canadian Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "NZDCAD", label: "New Zealand Dollar / Canadian Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "AUDNZD", label: "Australian Dollar / NZ Dollar", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "CADCHF", label: "Canadian Dollar / Swiss Franc", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "AUDCHF", label: "Australian Dollar / Swiss Franc", assetClass: "forex", subClass: "G10 Cross" },
+      { sym: "NZDCHF", label: "New Zealand Dollar / Swiss Franc", assetClass: "forex", subClass: "G10 Cross" },
       { sym: "USDCNH", label: "US Dollar / Offshore Yuan", assetClass: "forex", subClass: "EM Major" },
+      { sym: "USDDKK", label: "US Dollar / Danish Krone", assetClass: "forex", subClass: "Nordic Cross" },
+      { sym: "EURHKD", label: "Euro / Hong Kong Dollar", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "USDSGD", label: "US Dollar / Singapore Dollar", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "EURSGD", label: "Euro / Singapore Dollar", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "SGDJPY", label: "Singapore Dollar / Japanese Yen", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "GBPSGD", label: "British Pound / Singapore Dollar", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "AUDSGD", label: "Australian Dollar / Singapore Dollar", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "NZDSGD", label: "NZ Dollar / Singapore Dollar", assetClass: "forex", subClass: "APAC Cross" },
+      { sym: "USDMXN", label: "US Dollar / Mexican Peso", assetClass: "forex", subClass: "EM Cross" },
+      { sym: "USDZAR", label: "US Dollar / South African Rand", assetClass: "forex", subClass: "EM Cross" },
+      { sym: "USDSEK", label: "US Dollar / Swedish Krona", assetClass: "forex", subClass: "Nordic Cross" },
+      { sym: "EURNOK", label: "Euro / Norwegian Krone", assetClass: "forex", subClass: "Nordic Cross" },
+      { sym: "USDNOK", label: "US Dollar / Norwegian Krone", assetClass: "forex", subClass: "Nordic Cross" },
+      { sym: "USDHUF", label: "US Dollar / Hungarian Forint", assetClass: "forex", subClass: "EM Cross" },
     ],
   },
   {
@@ -949,6 +1146,9 @@ export const ASSET_GROUPS: AssetGroup[] = [
       { sym: "EWJ", label: "MSCI Japan ETF", assetClass: "index", subClass: "Asia Index" },
       { sym: "KORU", label: "3x South Korea Bull", assetClass: "index", subClass: "Leveraged Asia" },
       { sym: "SP500", label: "S&P 500 Cash CFD", assetClass: "index", subClass: "US Broad Index" },
+      { sym: "NDX100", label: "Nasdaq 100 Cash CFD", assetClass: "index", subClass: "US Tech Index" },
+      { sym: "US30", label: "Dow Jones 30 Cash CFD", assetClass: "index", subClass: "US Blue Chip" },
+      { sym: "GER30", label: "Germany 40 / DAX Cash CFD", assetClass: "index", subClass: "Europe Index" },
       { sym: "JP225", label: "Nikkei 225 CFD", assetClass: "index", subClass: "Asia Index" },
       { sym: "HK50", label: "Hang Seng 50 CFD", assetClass: "index", subClass: "Asia Index" },
       { sym: "US2000", label: "Russell 2000 CFD", assetClass: "index", subClass: "US Small Cap" },
@@ -998,6 +1198,14 @@ export const ASSET_GROUPS: AssetGroup[] = [
       { sym: "BABA", label: "Alibaba", assetClass: "equity", subClass: "China Tech" },
       { sym: "CRWV", label: "CoreWeave", assetClass: "equity", subClass: "AI Compute" },
       { sym: "NBIS", label: "Nebius Group", assetClass: "equity", subClass: "AI Compute" },
+      { sym: "MC", label: "LVMH Moet Hennessy", assetClass: "equity", subClass: "EU Luxury" },
+      { sym: "MBG", label: "Mercedes-Benz Group", assetClass: "equity", subClass: "EU Auto" },
+      { sym: "ADS", label: "Adidas AG", assetClass: "equity", subClass: "EU Apparel" },
+      { sym: "BAYN", label: "Bayer AG", assetClass: "equity", subClass: "EU Pharma" },
+      { sym: "BMW", label: "BMW AG", assetClass: "equity", subClass: "EU Auto" },
+      { sym: "VOW3", label: "Volkswagen AG", assetClass: "equity", subClass: "EU Auto" },
+      { sym: "NKE", label: "Nike Inc.", assetClass: "equity", subClass: "US Apparel" },
+      { sym: "KO", label: "Coca-Cola Co.", assetClass: "equity", subClass: "US Staples" },
       { sym: "SPCX", label: "SpaceX Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
       { sym: "OPENAI", label: "OpenAI Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
       { sym: "ANT", label: "Anthropic Pre-IPO", assetClass: "equity", subClass: "Pre-IPO" },
@@ -1021,7 +1229,7 @@ export const RADAR_PACK_OPTIONS: Array<{ id: SweepRadarPack; label: string; syms
 
 export const SYMBOLS = ASSET_GROUPS.flatMap((g) => g.items.map((item) => item.sym));
 
-const _FX_PAIR_RE = /^(EUR|GBP|JPY|AUD|CAD|CHF|NZD|USD){2}$/;
+const _FX_PAIR_RE = /^((EUR|GBP|JPY|AUD|CAD|CHF|NZD|USD){2}|USDCNH|USDDKK|EURHKD|USDSGD|EURSGD|SGDJPY|GBPSGD|AUDSGD|NZDSGD|USDMXN|USDZAR|USDSEK|EURNOK|USDNOK|USDHUF)$/;
 const _FX_ALIASES: Record<string, string> = {
   EUR: "EURUSD", GBP: "GBPUSD", JPY: "USDJPY", AUD: "AUDUSD", CAD: "USDCAD", CHF: "USDCHF", NZD: "NZDUSD",
 };

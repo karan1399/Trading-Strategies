@@ -211,6 +211,16 @@ export function robustLogLiqZ(
  * on this side is suppressed (below the rolling baseline) — the "quiet liquidation"
  * condition used to gate clean 15m BOS-along-HTF-trend entries.
  */
+function sameLiqSource(prev: any, cur: any): boolean {
+  if (!prev || prev.isClosed === false) return false;
+  const curSrc = cur?.liqSource;
+  if (curSrc == null) return true;
+  if (prev.liqSource !== curSrc) return false;
+  const curKey = cur?.liqSourceKey ?? curSrc;
+  const prevKey = prev?.liqSourceKey ?? prev.liqSource;
+  return prevKey === curKey;
+}
+
 export function computeSideLiqZScore(
   candles: any[] | null | undefined,
   targetIdx: number,
@@ -220,10 +230,13 @@ export function computeSideLiqZScore(
 ): SideLiqZResult | null {
   if (!candles || candles.length < 2) return null;
   const idx = targetIdx >= 0 && targetIdx < candles.length ? targetIdx : candles.length - 1;
-  const cur = sideLiq(candles[idx], side);
+  const target = candles[idx];
+  const cur = sideLiq(target, side);
   const winStart = Math.max(0, idx - window);
   const arr: number[] = [];
-  for (let i = winStart; i < idx; i++) arr.push(sideLiq(candles[i], side));
+  for (let i = winStart; i < idx; i++) {
+    if (sameLiqSource(candles[i], target)) arr.push(sideLiq(candles[i], side));
+  }
   if (arr.length < 5) return { z: 0, cur, window: arr.length };
   const z = robustLogLiqZ(arr, cur, winQuantile);
   return { z, cur, window: arr.length };
@@ -255,11 +268,12 @@ export function computeLiqZScore(
 ): LiqZResult | null {
   if (!candles || candles.length < 2) return null;
   const idx = targetIdx >= 0 && targetIdx < candles.length ? targetIdx : candles.length - 1;
-  const cur = candleLiqTotal(candles[idx]);
+  const target = candles[idx];
+  const cur = candleLiqTotal(target);
   const winStart = Math.max(0, idx - window);
   const arr: number[] = [];
   for (let i = winStart; i < idx; i++) {
-    arr.push(candleLiqTotal(candles[i]));
+    if (sameLiqSource(candles[i], target)) arr.push(candleLiqTotal(candles[i]));
   }
   if (cur <= 0) return { z: 0, cur, window: arr.length };
   if (arr.length < 5) return { z: 0, cur, window: arr.length };

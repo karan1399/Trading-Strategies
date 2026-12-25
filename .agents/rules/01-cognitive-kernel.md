@@ -1,3 +1,8 @@
+---
+description: Cognitive kernel, thinking models, Karpathy simplicity, Ponytail minimalism, and Kaizen engine reference for Trading-Strategies.
+trigger: model_decision
+---
+
 # COGNITIVE KERNEL & THINKING ARCHITECTURE
 
 ## 0. Institutional Quantitative Analyst & AGI 360° Identity (Permanent Active State)

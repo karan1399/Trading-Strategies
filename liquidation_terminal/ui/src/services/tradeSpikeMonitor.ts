@@ -7,7 +7,7 @@ import {
   TRADE_LOG_STORAGE_KEY, TradeSpikeSignal, reconcileTradeAgainstCandles, scanLiquidationSpikeSignals,
   Z2_ALLOWLIST_ENABLED, Z2_ALLOWLIST_SYMS,
 } from "../utils/liquidationSpikeSignal";
-import { fetchTerminal } from "./terminalApi";
+import { fetchTerminal, reportApiHealth } from "./terminalApi";
 import { syncZ2SignalsToBackend } from "./wsManager";
 import { ensureSpikeFeedBridged, probeAndDetectClientBridge, waitInitialBridgeIfActive } from "./clientLiveBridge";
 import { ensureAudioCtx, playBosSignalChime } from "./audioAlerts";
@@ -29,6 +29,7 @@ interface MarketScan {
   failures: number;
   inFlight: boolean;
   watches: ReturnType<typeof scanLiquidationSpikeSignals>["watches"];
+  blockedWatches: ReturnType<typeof scanLiquidationSpikeSignals>["blockedWatches"];
   kissWatches: (ActiveBosWatch & { sym: string })[];
   regime?: { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeEnabled?: boolean; narrativeReason?: string };
   trend?: { candles: PriceCandle[]; expiresAt: number };
@@ -43,6 +44,7 @@ interface ChartFeed<Candle> {
   klineFallback?: boolean;
   klineVenue?: string;
   narrativeOnly?: boolean;
+  markovBidir?: boolean;
   narrative?: "SHORT" | "LONG" | "MIXED" | "NONE";
   narrativeEnabled?: boolean;
   narrativeTradeable?: boolean;
@@ -58,15 +60,17 @@ function filterSignalsByNarrative(
 ): TradeSpikeSignal[] {
   if (!cfg) return [...signals];
   const narrOnly = cfg.mode === "NARRATIVE_JSON_Z2_BOS_ONLY";
+  const markovBidir = Boolean(cfg.markov_bidir);
   const allowSqz = Boolean(cfg.allow_sqz);
   return signals.filter((sig) => {
     const entry = cfg.assets?.[normNarrSym(sig.sym)];
     if (entry?.enabled === false) return false;
     if (!narrOnly) return true;
     if (!entry) return false;
+    if (!allowSqz && sig.setupTag === "SQZ") return false;
+    if (markovBidir) return true;
     const nav = String(entry.narrative || "MIXED").toUpperCase();
     if (nav !== "SHORT" && nav !== "LONG") return false;
-    if (!allowSqz && sig.setupTag === "SQZ") return false;
     return sig.side === nav.toLowerCase();
   });
 }
@@ -95,7 +99,9 @@ function hydrateLog() {
 }
 
 async function fetchSpikeFeed(sym: string, signal: AbortSignal): Promise<ChartFeed<LiquidationCandle>> {
-  const response = await fetchTerminal(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal }, 35_000);
+  const activeSym = normNarrSym(useTerminalStore.getState().sym);
+  const reportHealth = !activeSym || normNarrSym(sym) === activeSym;
+  const response = await fetchTerminal(`/api/liq/spike-feed?sym=${encodeURIComponent(sym)}`, { signal }, 35_000, reportHealth);
   if (!response.ok) throw new Error(`Spike feed error ${response.status}`);
   const feed = await response.json();
   if (!feed.ok || feed.stale || !Array.isArray(feed.candles) || !feed.candles.length ||
@@ -129,7 +135,7 @@ function scheduleBackendZ2Sync(signals: TradeSpikeSignal[]) {
   if (z2SyncTimer) window.clearTimeout(z2SyncTimer);
   z2SyncTimer = window.setTimeout(() => {
     z2SyncTimer = 0;
-    syncZ2SignalsToBackend();
+    syncZ2SignalsToBackend(signals);
   }, 1200);
 }
 
@@ -143,6 +149,7 @@ function updateLog(
   cutoff?: number,
 ) {
   const state = useTerminalStore.getState();
+  if (state.liveEngine?.z2SignalWriter === "backend") return;
   const cfg = state.macroNarrativeConfig;
   const scopedSignals = filterSignalsByNarrative(signals, cfg);
   const baseExisting = filterSignalsByNarrative(state.tradeSpikeSignals, cfg);
@@ -196,13 +203,14 @@ export function monitorTradeSpikes() {
   let inFlight = 0;
 
   const addMarket = (sym: string) => {
-    markets.set(sym, { status: "pending", dueAt: 0, lastCheckedAt: 0, position: markets.size, failures: 0, inFlight: false, watches: [], kissWatches: [] });
+    markets.set(sym, { status: "pending", dueAt: 0, lastCheckedAt: 0, position: markets.size, failures: 0, inFlight: false, watches: [], blockedWatches: [], kissWatches: [] });
   };
   for (const sym of catalog) addMarket(sym);
 
   const publish = () => {
     const coverage: TradeSpikeCoverage = { total: markets.size, ready: 0, pending: 0, delayed: 0, unavailable: 0 };
     const watches: MarketScan["watches"] = [];
+    const blockedWatches: MarketScan["blockedWatches"] = [];
     const kissWatches: (ActiveBosWatch & { sym: string })[] = [];
     const regimeMap: Record<string, { allowedSide: "short" | "long" | null; ema233: number; price: number; frBps?: number | null; narrative?: string; narrativeEnabled?: boolean; narrativeReason?: string }> = {};
     for (const [mktSym, market] of markets.entries()) {
@@ -212,13 +220,18 @@ export function monitorTradeSpikes() {
         watches.push(...market.watches);
         kissWatches.push(...market.kissWatches);
       }
+      if (market.status === "ready" || market.status === "delayed") {
+        blockedWatches.push(...market.blockedWatches);
+      }
     }
     watches.sort((a, b) => b.spikeAt - a.spikeAt || b.liquidationUsd - a.liquidationUsd);
+    blockedWatches.sort((a, b) => b.spikeAt - a.spikeAt);
     kissWatches.sort((a, b) => (a.grade === "A+" ? -1 : 1) - (b.grade === "A+" ? -1 : 1) || (a.barsRemaining - b.barsRemaining));
     const sel = useTerminalStore.getState().selectedTradeWatch;
     const patch: Record<string, any> = {
       tradeSpikeCoverage: coverage,
       tradeSpikeWatches: watches,
+      tradeSpikeBlockedWatches: blockedWatches,
       tradeSpikeRegime: regimeMap,
       liveKissWatches: kissWatches,
     };
@@ -262,11 +275,12 @@ export function monitorTradeSpikes() {
       market.lastCheckedAt = checkedAt;
       const storeCfg = useTerminalStore.getState().macroNarrativeConfig;
       const narrMode = Boolean(feed.narrativeOnly || storeCfg?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY");
+      const markovBidir = Boolean(feed.markovBidir ?? storeCfg?.markov_bidir);
       const cfgEntry = storeCfg?.assets?.[normNarrSym(sym)];
       const effNarr = (feed.narrative ?? cfgEntry?.narrative ?? (narrMode ? "NONE" : undefined)) as "SHORT" | "LONG" | "MIXED" | "NONE" | undefined;
       const effEnabled = cfgEntry?.enabled !== undefined ? Boolean(cfgEntry.enabled) : (feed.narrativeEnabled !== undefined ? Boolean(feed.narrativeEnabled) : true);
       const effAllowSqz = feed.allowSqz !== undefined ? Boolean(feed.allowSqz) : (storeCfg ? Boolean(storeCfg.allow_sqz) : true);
-      if (!effEnabled || (narrMode && effNarr !== "SHORT" && effNarr !== "LONG")) {
+      if (!effEnabled || (narrMode && (markovBidir ? effNarr === "NONE" : (effNarr !== "SHORT" && effNarr !== "LONG")))) {
         const expectedClose = Math.floor(checkedAt / SPIKE_BAR_SECONDS) * SPIKE_BAR_SECONDS;
         market.status = "ready";
         market.watches = [];
@@ -287,7 +301,8 @@ export function monitorTradeSpikes() {
         updateLog([], startedAt, checkedAt, false, sym, feed.candles, Math.min(feed.generatedAt, checkedAt));
         return;
       }
-      const liqSpec = resolveLiqZConfig(useTerminalStore.getState().liqZMode);
+      const state = useTerminalStore.getState();
+      const liqSpec = resolveLiqZConfig(state.liveEngine?.z2SignalWriter === "backend" ? "w288_unwin" : state.liqZMode);
       const result = scanLiquidationSpikeSignals(
         sym,
         feed.candles,
@@ -295,11 +310,11 @@ export function monitorTradeSpikes() {
         Math.min(feed.generatedAt, checkedAt),
         liqSpec,
         undefined,
-        narrMode ? { narrativeBias: effNarr, allowSqz: effAllowSqz } : undefined,
+        narrMode ? { narrativeBias: effNarr, allowSqz: effAllowSqz, markovBidir } : undefined,
       );
       const expectedClose = Math.floor(checkedAt / SPIKE_BAR_SECONDS) * SPIKE_BAR_SECONDS;
       const delay = result.lastClosedAt == null ? Infinity : expectedClose - result.lastClosedAt;
-      const hasMatureHistory = narrMode ? result.eligibleBars > 0 : (trend.length >= TREND_EMA_PERIOD && result.eligibleBars > 0);
+      const hasMatureHistory = (narrMode && !markovBidir) ? result.eligibleBars > 0 : (trend.length >= TREND_EMA_PERIOD && result.eligibleBars > 0);
       const ready = hasMatureHistory && result.trendReady && delay === 0;
       const keepPrimaryWatches = Boolean(
         feed.klineFallback &&
@@ -311,13 +326,16 @@ export function monitorTradeSpikes() {
       if (!keepPrimaryWatches) {
         market.status = ready ? "ready" : hasMatureHistory ? "delayed" : "unavailable";
         market.watches = (ready || keepDelayedWatches) ? result.watches : [];
+        market.blockedWatches = (ready || keepDelayedWatches) ? result.blockedWatches : [];
         market.regime = result.allowedSide
           ? {
               allowedSide: result.allowedSide,
               ema233: result.latestEma233,
               price: result.latestPrice,
               frBps: result.latestFrBps,
-              ...(narrMode ? { narrative: effNarr, narrativeEnabled: effEnabled, narrativeReason: feed.narrativeReason ?? cfgEntry?.reason } : { narrativeEnabled: effEnabled }),
+              ...(narrMode
+                ? { narrative: effNarr, narrativeEnabled: effEnabled, narrativeReason: feed.narrativeReason ?? cfgEntry?.reason, markovBidir, markovState: result.markovState }
+                : { narrativeEnabled: effEnabled }),
             }
           : undefined;
         market.lastClosedAt = result.lastClosedAt ?? undefined;
@@ -340,6 +358,7 @@ export function monitorTradeSpikes() {
     } catch {
       if (lifecycle.signal.aborted) return;
       market.watches = [];
+      market.blockedWatches = [];
       market.kissWatches = [];
       market.lastCheckedAt = Math.floor(Date.now() / 1000);
       market.failures++;
@@ -398,10 +417,11 @@ export function monitorTradeSpikes() {
         useTerminalStore.setState({ tradeSpikeSignals: nextLog });
         try { localStorage.setItem(LOG_KEY, JSON.stringify(nextLog)); } catch {}
       }
+      const markovBidirCfg = Boolean(nextCfg.markov_bidir);
       for (const [k, m] of markets.entries()) {
         const entry = nextCfg.assets?.[normNarrSym(k)];
         const nav = entry?.narrative;
-        const isOff = entry?.enabled === false || (nextCfg.mode === "NARRATIVE_JSON_Z2_BOS_ONLY" && nav !== "SHORT" && nav !== "LONG");
+        const isOff = entry?.enabled === false || (nextCfg.mode === "NARRATIVE_JSON_Z2_BOS_ONLY" && !markovBidirCfg && nav !== "SHORT" && nav !== "LONG");
         if (isOff) {
           m.watches = [];
           m.kissWatches = [];
@@ -415,7 +435,7 @@ export function monitorTradeSpikes() {
       pump();
       return;
     }
-    if (st.liqZMode !== prev.liqZMode) {
+    if (st.liqZMode !== prev.liqZMode && st.liveEngine?.z2SignalWriter !== "backend") {
       for (const m of markets.values()) {
         m.dueAt = 0;
         m.watches = [];
@@ -424,6 +444,9 @@ export function monitorTradeSpikes() {
       try { localStorage.removeItem(LOG_KEY); } catch {}
       pump();
       return;
+    }
+    if (st.sym !== prev.sym) {
+      reportApiHealth("/api/liq/spike-feed");
     }
     if (st.sym !== prev.sym && (Z2_ALLOWLIST_ENABLED ? isZ2AllowlistedSym(st.sym) : isZ2EligibleCryptoSym(st.sym))) {
       const m = markets.get(st.sym);

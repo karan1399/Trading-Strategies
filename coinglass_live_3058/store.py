@@ -1,0 +1,945 @@
+"""Thread-safe SQLite store and cross-terminal order-intent guard for :3058."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DB = Path(__file__).resolve().parent / "data" / "cg3058.db"
+TERMINAL_3057_DB = REPO_ROOT / "engine" / "data" / "live_trades.db"
+DELTA_3057_STATE = REPO_ROOT / "historical_data" / "delta_exchange" / "state" / "delta_z2_state.json"
+
+
+STEP4R_RUNGS: tuple[tuple[float, float], ...] = ((3.5, 2.50), (2.5, 1.50), (2.0, 0.35))
+CHAND_ATR_MULT = 3.25
+CHAND_START_R = 2.0
+CHAND_MIN_STEP_R = 0.15
+CHAND_FLOOR_R = 0.35
+# Pre-Chandelier SL giveback guards (100d 48-asset proof: +784.3R->+789.8R, MDD 44.3->38.7R, PF 2.43->2.53)
+CHAND_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.75, 0.05), (1.50, -0.50))
+H4_SHORT_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.50, 0.05),)
+H4_BIDIR_MAX_HOLD_SEC = 180 * 14400
+CT_LONG_RUNGS: tuple[tuple[float, float], ...] = ((1.0, 0.05),)
+CT_LONG_MAX_HOLD_SEC = 12 * 3600
+SHADOW_VENUES: tuple[str, ...] = ("CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY")
+FUND_Z_MAX_CONC = 6
+H4_BIDIR_MAX_CONC = 6
+PERPDISC_MAX_CONC = 6
+
+_LIVE_TRADE_FIELDS = frozenset({
+    "entry_px", "sl_orig", "tp_px", "risk_usd",
+    "sl_cur", "max_r", "realized_r", "realized_usd",
+    "venue_pos_id", "sl_order_id", "tp_order_id", "trail_phase", "last_sync_ts",
+    "server_sl", "entry_spread", "entry_sp_bps", "sl_armed_tick_msc",
+})
+
+
+def compute_step4r_trail(
+    *,
+    side: str,
+    entry_px: float,
+    sl_orig: float,
+    sl_cur: float,
+    fav_px: float,
+    max_r_seen: float = 0.0,
+    cur_px: float | None = None,
+) -> tuple[float, float, str, bool]:
+    """Champion C STEP_4R monotonic SL ratchet (+2.0R->+0.35R, +2.5R->+1.50R, +3.5R->+2.50R).
+
+    Returns (new_sl, max_r, phase, improved). Never widens SL and never crosses cur_px.
+    """
+    risk = abs(float(entry_px) - float(sl_orig))
+    if risk <= 1e-12:
+        return float(sl_cur), float(max_r_seen), "INITIAL", False
+    is_s = str(side).lower() in ("short", "sell", "0")
+    sgn = -1.0 if is_s else 1.0
+    fav_r = ((float(entry_px) - float(fav_px)) if is_s else (float(fav_px) - float(entry_px))) / risk
+    max_r = max(float(max_r_seen), fav_r)
+    lock_r: float | None = None
+    for trig, lck in STEP4R_RUNGS:
+        if max_r >= trig:
+            lock_r = lck
+            break
+    phase = f"LOCK_{lock_r:.2f}R" if lock_r is not None else "INITIAL"
+    new_sl = float(sl_cur)
+    improved = False
+    if lock_r is not None:
+        cand = float(entry_px) + sgn * lock_r * risk
+        tighter = (cand < float(sl_cur) - 1e-12) if is_s else (cand > float(sl_cur) + 1e-12)
+        safe_side = True
+        if cur_px is not None and float(cur_px) > 0.0:
+            safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
+        if tighter and safe_side:
+            new_sl = cand
+            improved = True
+    return new_sl, max_r, phase, improved
+
+
+def compute_chand_trail(
+    *,
+    side: str,
+    entry_px: float,
+    sl_orig: float,
+    sl_cur: float,
+    fav_px: float,
+    atr: float | None,
+    max_r_seen: float = 0.0,
+    cur_px: float | None = None,
+    mult: float = CHAND_ATR_MULT,
+    start_r: float = CHAND_START_R,
+    min_step_r: float = CHAND_MIN_STEP_R,
+    floor_r: float = CHAND_FLOOR_R,
+    pre_rungs: tuple[tuple[float, float], ...] = CHAND_PRE_RUNGS,
+) -> tuple[float, float, str, bool]:
+    """Statistical Chandelier trail: best_fav -/+ 3.25*ATR14 from +2.0R, floor +0.35R, minStep 0.15R.
+
+    Keeps 'LOCK_<x.xx>R' phase prefix for SQL live_trailed_count parity. Falls back to STEP_4R if atr<=0.
+    Never widens SL and never crosses cur_px.
+    """
+    risk = abs(float(entry_px) - float(sl_orig))
+    if risk <= 1e-12:
+        return float(sl_cur), float(max_r_seen), "INITIAL", False
+    if atr is None or float(atr) <= 0.0:
+        return compute_step4r_trail(
+            side=side, entry_px=entry_px, sl_orig=sl_orig, sl_cur=sl_cur,
+            fav_px=fav_px, max_r_seen=max_r_seen, cur_px=cur_px,
+        )
+    is_s = str(side).lower() in ("short", "sell", "0")
+    sgn = -1.0 if is_s else 1.0
+    fav_r = ((float(entry_px) - float(fav_px)) if is_s else (float(fav_px) - float(entry_px))) / risk
+    max_r = max(float(max_r_seen), fav_r)
+    cur_lock_r = ((float(sl_cur) - float(entry_px)) * sgn) / risk
+    if max_r < start_r:
+        for trig_r, lck_r in pre_rungs:
+            if max_r >= trig_r:
+                cand = float(entry_px) + sgn * lck_r * risk
+                tighter = (cand < float(sl_cur) - 1e-12) if is_s else (cand > float(sl_cur) + 1e-12)
+                safe_side = True
+                if cur_px is not None and float(cur_px) > 0.0:
+                    safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
+                ph_new = f"LOCK_{lck_r:.2f}R" if lck_r >= 0.05 else f"CUT_{lck_r:+.2f}R"
+                if tighter and safe_side:
+                    return cand, max_r, ph_new, True
+                ph_keep = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else (f"CUT_{cur_lock_r:+.2f}R" if cur_lock_r > -0.95 else ph_new)
+                return float(sl_cur), max_r, ph_keep, False
+        ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else (f"CUT_{cur_lock_r:+.2f}R" if cur_lock_r > -0.95 else "INITIAL")
+        return float(sl_cur), max_r, ph, False
+    best_fav = float(entry_px) + sgn * max_r * risk
+    floor_sl = float(entry_px) + sgn * floor_r * risk
+    ch_sl = best_fav - sgn * float(mult) * float(atr)
+    cand = min(ch_sl, floor_sl) if is_s else max(ch_sl, floor_sl)
+    cand_lock_r = ((cand - float(entry_px)) * sgn) / risk
+    tighter = (cand < float(sl_cur) - 1e-12) if is_s else (cand > float(sl_cur) + 1e-12)
+    step_ok = (cur_lock_r < floor_r - 1e-6) or (((float(sl_cur) - cand) * (-sgn) / risk) >= min_step_r - 1e-9)
+    safe_side = True
+    if cur_px is not None and float(cur_px) > 0.0:
+        safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
+    if tighter and step_ok and safe_side:
+        return cand, max_r, f"LOCK_{cand_lock_r:.2f}R", True
+    ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else f"LOCK_{floor_r:.2f}R"
+    return float(sl_cur), max_r, ph, False
+
+
+def compute_ct_long_trail(
+    *,
+    entry_px: float,
+    sl_orig: float,
+    sl_cur: float,
+    fav_px: float,
+    max_r_seen: float = 0.0,
+    cur_px: float | None = None,
+) -> tuple[float, float, str, bool]:
+    """Counter-trend bounce monotonic BE lock (+1.0R -> +0.05R) for CT_LONG_DRY (TP=2.0R, 12h time-stop)."""
+    risk = abs(float(entry_px) - float(sl_orig))
+    if risk <= 1e-12:
+        return float(sl_cur), float(max_r_seen), "INITIAL", False
+    fav_r = (float(fav_px) - float(entry_px)) / risk
+    max_r = max(float(max_r_seen), fav_r)
+    lock_r: float | None = None
+    for trig, lck in CT_LONG_RUNGS:
+        if max_r >= trig:
+            lock_r = lck
+            break
+    phase = f"LOCK_{lock_r:.2f}R" if lock_r is not None else "INITIAL"
+    new_sl = float(sl_cur)
+    improved = False
+    if lock_r is not None:
+        cand = float(entry_px) + lock_r * risk
+        tighter = cand > float(sl_cur) + 1e-12
+        safe_side = True if (cur_px is None or float(cur_px) <= 0.0) else (cand < float(cur_px))
+        if tighter and safe_side:
+            new_sl = cand
+            improved = True
+    return new_sl, max_r, phase, improved
+
+
+class CG3058Store:
+    def __init__(self, db_path: Path = DEFAULT_DB) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_ts INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS signals (
+                    signal_key TEXT PRIMARY KEY,
+                    sym TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    confirm_bar_ts INTEGER NOT NULL,
+                    spike_bar_ts INTEGER NOT NULL,
+                    entry_px REAL NOT NULL,
+                    sl_px REAL NOT NULL,
+                    tp_px REAL NOT NULL,
+                    short_z REAL,
+                    short_modz REAL,
+                    short_liq_usd REAL,
+                    cusum_up REAL,
+                    venue_plan TEXT,
+                    status TEXT NOT NULL,
+                    created_ts INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_key TEXT UNIQUE NOT NULL,
+                    sym TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    venue TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    entry_px REAL NOT NULL,
+                    sl_orig REAL NOT NULL,
+                    sl_cur REAL NOT NULL,
+                    tp_px REAL NOT NULL,
+                    risk_usd REAL NOT NULL,
+                    max_r REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL,
+                    exit_px REAL,
+                    exit_reason TEXT,
+                    realized_r REAL NOT NULL DEFAULT 0.0,
+                    realized_usd REAL NOT NULL DEFAULT 0.0,
+                    opened_ts INTEGER NOT NULL,
+                    closed_ts INTEGER,
+                    venue_pos_id TEXT,
+                    sl_order_id TEXT,
+                    tp_order_id TEXT,
+                    trail_phase TEXT NOT NULL DEFAULT 'INITIAL',
+                    last_sync_ts INTEGER,
+                    server_sl REAL,
+                    entry_spread REAL NOT NULL DEFAULT 0.0,
+                    entry_sp_bps REAL NOT NULL DEFAULT 0.0,
+                    sl_armed_tick_msc INTEGER NOT NULL DEFAULT 0,
+                    bos_tf TEXT,
+                    bos_bars REAL,
+                    risk_pct REAL,
+                    cost_r REAL,
+                    btc_r24h REAL,
+                    btc_de233 REAL,
+                    size_mult REAL NOT NULL DEFAULT 1.0,
+                    filter_tags TEXT,
+                    mkt_imb_24h REAL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    ts_iso TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    sym TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_trades_status_venue ON trades(status, venue);
+                CREATE INDEX IF NOT EXISTS idx_trades_sym_status ON trades(sym, status);
+                CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+                """
+            )
+            # Idempotent migration for pre-existing DBs created before live trailing SL columns
+            existing_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(trades)").fetchall()}
+            for col_name, col_def in (
+                ("venue_pos_id", "TEXT"),
+                ("sl_order_id", "TEXT"),
+                ("tp_order_id", "TEXT"),
+                ("trail_phase", "TEXT NOT NULL DEFAULT 'INITIAL'"),
+                ("last_sync_ts", "INTEGER"),
+                ("server_sl", "REAL"),
+                ("entry_spread", "REAL NOT NULL DEFAULT 0.0"),
+                ("entry_sp_bps", "REAL NOT NULL DEFAULT 0.0"),
+                ("sl_armed_tick_msc", "INTEGER NOT NULL DEFAULT 0"),
+                ("bos_tf", "TEXT"),
+                ("bos_bars", "REAL"),
+                ("risk_pct", "REAL"),
+                ("cost_r", "REAL"),
+                ("btc_r24h", "REAL"),
+                ("btc_de233", "REAL"),
+                ("size_mult", "REAL NOT NULL DEFAULT 1.0"),
+                ("filter_tags", "TEXT"),
+                ("mkt_imb_24h", "REAL"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_def}")
+            # Idempotent migration for signals funding-Z shadow columns
+            sig_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(signals)").fetchall()}
+            for col_name, col_def in (
+                ("fund_z_6d", "REAL"),
+                ("fund_z_14d", "REAL"),
+                ("fund_bp", "REAL"),
+            ):
+                if col_name not in sig_cols:
+                    self._conn.execute(f"ALTER TABLE signals ADD COLUMN {col_name} {col_def}")
+            # Fail-closed defaults: NEVER auto-arm live execution on a brand-new server
+            if self.get_kv("delta_exec_enabled", None) is None:
+                self.set_kv("delta_exec_enabled", False)
+            if self.get_kv("mt5_exec_enabled", None) is None:
+                self.set_kv("mt5_exec_enabled", False)
+            if self.get_kv("ct_long_exec_enabled", None) is None:
+                self.set_kv("ct_long_exec_enabled", False)
+            if self.get_kv("fund_z_exec_enabled", None) is None:
+                self.set_kv("fund_z_exec_enabled", False)
+            if self.get_kv("h4_bidir_exec_enabled", None) is None:
+                self.set_kv("h4_bidir_exec_enabled", False)
+            if self.get_kv("perpdisc_exec_enabled", None) is None:
+                self.set_kv("perpdisc_exec_enabled", False)
+            self._conn.commit()
+
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM kv WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return default
+            try:
+                return json.loads(row["value_json"])
+            except Exception:
+                return default
+
+    def set_kv(self, key: str, value: Any) -> None:
+        now_i = int(time.time())
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO kv(key, value_json, updated_ts) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_ts=excluded.updated_ts",
+                (key, json.dumps(value), now_i),
+            )
+            self._conn.commit()
+
+    def log(self, event_type: str, message: str, *, level: str = "INFO", sym: str = "") -> None:
+        now_i = int(time.time())
+        ts_iso = datetime.fromtimestamp(now_i, tz=timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO events(ts, ts_iso, level, event_type, sym, message) VALUES(?, ?, ?, ?, ?, ?)",
+                (now_i, ts_iso, level, event_type, sym, message[:600]),
+            )
+            self._conn.commit()
+
+    def record_signal_if_new(self, sig: dict[str, Any]) -> bool:
+        """Atomically record a confirmed signal. Returns True only on first sighting."""
+        sig_key = str(sig.get("signal_key") or f"{sig['sym']}:{sig['side']}:{int(sig['confirm_bar_ts'])}")
+        now_i = int(time.time())
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO signals("
+                "signal_key, sym, side, confirm_bar_ts, spike_bar_ts, entry_px, sl_px, tp_px, "
+                "short_z, short_modz, short_liq_usd, cusum_up, venue_plan, status, created_ts, "
+                "fund_z_6d, fund_z_14d, fund_bp"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sig_key, sig["sym"], sig["side"], int(sig["confirm_bar_ts"]),
+                    int(sig.get("spike_bar_ts") or sig["confirm_bar_ts"]),
+                    float(sig["entry_px"]), float(sig["sl_px"]), float(sig["tp_px"]),
+                    float(sig.get("short_z") or 0.0), float(sig.get("short_modz") or 0.0),
+                    float(sig.get("short_liq_usd") or 0.0), float(sig.get("cusum_up") or 0.0),
+                    str(sig.get("venue_plan") or "DRY"), str(sig.get("status") or "CONFIRMED"), now_i,
+                    float(sig["fund_z_6d"]) if sig.get("fund_z_6d") is not None else None,
+                    float(sig["fund_z_14d"]) if sig.get("fund_z_14d") is not None else None,
+                    float(sig["fund_bp"]) if sig.get("fund_bp") is not None else None,
+                ),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def confirmed_spike_keys(self, limit: int = 2000, *, status: str = "CONFIRMED") -> set[tuple[str, str, int]]:
+        """Return recent (SYM, side, spike_bar_ts) tuples already confirmed for a given lane status."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sym, side, spike_bar_ts FROM signals WHERE status=? ORDER BY created_ts DESC LIMIT ?",
+                (str(status), int(max(1, limit))),
+            ).fetchall()
+            return {(str(r[0]).upper(), str(r[1]).lower(), int(r[2])) for r in rows if r[2] is not None}
+
+    def check_3057_already_fired(
+        self,
+        sym: str,
+        delta_sym: str | None,
+        confirm_bar_ts: int,
+        *,
+        db_3057: Path = TERMINAL_3057_DB,
+        delta_state_3057: Path = DELTA_3057_STATE,
+    ) -> str | None:
+        """Prevent double-firing the exact same 30m signal across :3057 and :3058."""
+        if delta_sym and delta_state_3057.exists():
+            try:
+                st = json.loads(delta_state_3057.read_text(encoding="utf-8"))
+                last_ts = int((st.get("last_signals") or {}).get(delta_sym) or 0)
+                if abs(last_ts - int(confirm_bar_ts)) <= 1800:
+                    return f"3057_DELTA_ALREADY_FIRED({delta_sym}@{last_ts})"
+            except Exception:
+                pass
+        if db_3057.exists():
+            try:
+                con = sqlite3.connect(f"file:{db_3057}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    row = con.execute(
+                        "SELECT id, mode, status FROM trades "
+                        "WHERE sym = ? AND status IN ('LIVE_OPEN', 'OPEN') "
+                        "AND ABS(COALESCE(confirm_bar_at, 0) - ?) <= 3600 LIMIT 1",
+                        (sym.upper(), int(confirm_bar_ts)),
+                    ).fetchone()
+                    if row:
+                        return f"3057_MT5_ALREADY_OPEN(id={row[0]})"
+                finally:
+                    con.close()
+            except Exception:
+                pass
+        return None
+
+    def open_trade(
+        self,
+        *,
+        signal_key: str,
+        sym: str,
+        side: str,
+        venue: str,
+        mode: str,
+        entry_px: float,
+        sl_px: float,
+        tp_px: float,
+        risk_usd: float,
+        opened_ts: int | None = None,
+        venue_pos_id: str | None = None,
+        sl_order_id: str | None = None,
+        tp_order_id: str | None = None,
+        trail_phase: str = "INITIAL",
+        server_sl: float | None = None,
+        entry_spread: float = 0.0,
+        entry_sp_bps: float = 0.0,
+        sl_armed_tick_msc: int = 0,
+        bos_tf: str | None = None,
+        bos_bars: float | None = None,
+        risk_pct: float | None = None,
+        cost_r: float | None = None,
+        btc_r24h: float | None = None,
+        btc_de233: float | None = None,
+        size_mult: float = 1.0,
+        filter_tags: str | None = None,
+        mkt_imb_24h: float | None = None,
+    ) -> bool:
+        now_i = int(time.time() if opened_ts is None else opened_ts)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO trades("
+                "signal_key, sym, side, venue, mode, entry_px, sl_orig, sl_cur, tp_px, risk_usd, max_r, status, opened_ts, "
+                "venue_pos_id, sl_order_id, tp_order_id, trail_phase, last_sync_ts, "
+                "server_sl, entry_spread, entry_sp_bps, sl_armed_tick_msc, "
+                "bos_tf, bos_bars, risk_pct, cost_r, btc_r24h, btc_de233, size_mult, filter_tags, mkt_imb_24h"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    signal_key, sym, side, venue, mode, entry_px, sl_px, sl_px, tp_px, risk_usd, now_i,
+                    venue_pos_id, sl_order_id, tp_order_id, trail_phase, now_i,
+                    server_sl, float(entry_spread), float(entry_sp_bps), int(sl_armed_tick_msc),
+                    bos_tf, bos_bars, risk_pct, cost_r, btc_r24h, btc_de233, float(size_mult), filter_tags, mkt_imb_24h,
+                ),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def get_open_live_trades(self, venue: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if venue:
+                rows = self._conn.execute(
+                    "SELECT * FROM trades WHERE status = 'OPEN' AND mode = 'LIVE' AND venue = ? ORDER BY id",
+                    (venue,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM trades WHERE status = 'OPEN' AND mode = 'LIVE' ORDER BY id"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_live_trade_state(self, trade_id: int, **fields: Any) -> None:
+        clean = {k: v for k, v in fields.items() if k in _LIVE_TRADE_FIELDS}
+        if not clean:
+            return
+        cols = ", ".join(f"{k}=?" for k in clean)
+        vals = list(clean.values()) + [int(trade_id)]
+        with self._lock:
+            self._conn.execute(f"UPDATE trades SET {cols} WHERE id=?", vals)
+            self._conn.commit()
+
+    def close_trade(
+        self,
+        trade_id: int,
+        *,
+        exit_px: float | None,
+        exit_reason: str,
+        realized_r: float,
+        realized_usd: float,
+        trail_phase: str | None = None,
+        closed_ts: int | None = None,
+    ) -> None:
+        now_i = int(time.time() if closed_ts is None else closed_ts)
+        usd_val = float(realized_usd)
+        usd_rnd = round(usd_val, 4 if abs(usd_val) < 1.0 else 2)
+        with self._lock:
+            if trail_phase is not None:
+                self._conn.execute(
+                    "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, realized_r=?, realized_usd=?, "
+                    "trail_phase=?, closed_ts=?, last_sync_ts=? WHERE id=?",
+                    (exit_px, exit_reason, round(float(realized_r), 4), usd_rnd, trail_phase, now_i, now_i, int(trade_id)),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, realized_r=?, realized_usd=?, "
+                    "closed_ts=?, last_sync_ts=? WHERE id=?",
+                    (exit_px, exit_reason, round(float(realized_r), 4), usd_rnd, now_i, now_i, int(trade_id)),
+                )
+            self._conn.commit()
+
+    def update_open_trades_step3(self, prices: dict[str, dict[str, float]], *, now_ts: int | None = None) -> int:
+        """Advance CHAND_3.25ATR trailing (STEP_4R fallback if atr<=0; CT-Long BE@+1R + 12h time-stop) on open DRY trades using live OHLC."""
+        updated = 0
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM trades WHERE status = 'OPEN' AND mode = 'DRY'").fetchall()
+            for r in rows:
+                px_info = prices.get(r["sym"])
+                if not px_info:
+                    continue
+                is_ct = str(r["venue"] or "") == "CT_LONG_DRY"
+                is_h4 = str(r["venue"] or "") == "H4_BIDIR_DRY"
+                bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
+                ent = float(r["entry_px"])
+                sl_orig = float(r["sl_orig"])
+                sl_cur = float(r["sl_cur"])
+                tp_px = float(r["tp_px"])
+                risk = abs(ent - sl_orig)
+                risk_usd = float(r["risk_usd"])
+                if risk <= 1e-12:
+                    continue
+                is_s = r["side"] == "short"
+                sgn = -1.0 if is_s else 1.0
+                # Check SL first (conservative)
+                hit_sl = (bh >= sl_cur) if is_s else (bl <= sl_cur)
+                hit_tp = (bl <= tp_px) if is_s else (bh >= tp_px)
+                if hit_sl:
+                    rr = ((sl_cur - ent) * sgn) / risk
+                    rsn = "SL_HIT" if (is_s and sl_cur >= sl_orig) or ((not is_s) and sl_cur <= sl_orig) else "TRAIL_LOCK"
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (sl_cur, rsn, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if hit_tp:
+                    rr = ((tp_px - ent) * sgn) / risk
+                    tp_rsn = "CT_TP_2R_HIT" if is_ct else f"TP_{max(1, int(round(rr)))}R_HIT"
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (tp_px, tp_rsn, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_ct and (now_i - int(r["opened_ts"] or now_i)) >= CT_LONG_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='CT_TIME_12H', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_h4 and (now_i - int(r["opened_ts"] or now_i)) >= H4_BIDIR_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='H4_TIME_30D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                fav_px = bl if is_s else bh
+                if is_ct:
+                    new_sl, max_r, phase, _ = compute_ct_long_trail(
+                        entry_px=ent,
+                        sl_orig=sl_orig,
+                        sl_cur=sl_cur,
+                        fav_px=fav_px,
+                        max_r_seen=float(r["max_r"]),
+                        cur_px=last_c,
+                    )
+                else:
+                    live_atr = (px_info.get("atr_h4") or px_info.get("atr")) if is_h4 else px_info.get("atr")
+                    if live_atr is not None and float(live_atr) > 0.0:
+                        new_sl, max_r, phase, _ = compute_chand_trail(
+                            side=r["side"],
+                            entry_px=ent,
+                            sl_orig=sl_orig,
+                            sl_cur=sl_cur,
+                            fav_px=fav_px,
+                            atr=float(live_atr),
+                            max_r_seen=float(r["max_r"]),
+                            cur_px=last_c,
+                            floor_r=0.25 if is_h4 else CHAND_FLOOR_R,
+                            pre_rungs=(() if r["side"] == "long" else H4_SHORT_PRE_RUNGS) if is_h4 else CHAND_PRE_RUNGS,
+                        )
+                    else:
+                        new_sl, max_r, phase, _ = compute_step4r_trail(
+                            side=r["side"],
+                            entry_px=ent,
+                            sl_orig=sl_orig,
+                            sl_cur=sl_cur,
+                            fav_px=fav_px,
+                            max_r_seen=float(r["max_r"]),
+                            cur_px=None,
+                        )
+                cur_r = ((last_c - ent) * sgn) / risk
+                cur_usd = cur_r * risk_usd
+                old_phase = str(r["trail_phase"] or "INITIAL")
+                if (
+                    new_sl != sl_cur
+                    or phase != old_phase
+                    or abs(max_r - float(r["max_r"])) > 1e-6
+                    or abs(cur_r - float(r["realized_r"])) > 1e-6
+                ):
+                    self._conn.execute(
+                        "UPDATE trades SET sl_cur=?, max_r=?, realized_r=?, realized_usd=?, trail_phase=?, last_sync_ts=? WHERE id=?",
+                        (new_sl, round(max_r, 4), round(cur_r, 4), round(cur_usd, 2), phase, now_i, r["id"]),
+                    )
+                    updated += 1
+            if updated:
+                self._conn.commit()
+        return updated
+
+    def prune_old_events(self, keep: int = 5000) -> int:
+        """Bound events table size to prevent unbounded DB/memory growth."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+                (int(max(100, keep)),),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def has_open_trade_for_sym(self, sym: str, *, venue: str | None = None) -> bool:
+        with self._lock:
+            if venue:
+                row = self._conn.execute(
+                    "SELECT 1 FROM trades WHERE sym = ? AND venue = ? AND status = 'OPEN' LIMIT 1",
+                    (sym.upper(), venue),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT 1 FROM trades WHERE sym = ? AND status = 'OPEN' LIMIT 1",
+                    (sym.upper(),),
+                ).fetchone()
+            return row is not None
+
+    def _count_open_venue(self, venue: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE status = 'OPEN' AND venue = ?",
+                (venue,),
+            ).fetchone()
+            return int(row[0] or 0)
+
+    def count_open_ct_long(self) -> int:
+        return self._count_open_venue("CT_LONG_DRY")
+
+    def count_open_fund_z(self) -> int:
+        return self._count_open_venue("FUND_Z_DRY")
+
+    def count_open_h4_bidir(self) -> int:
+        return self._count_open_venue("H4_BIDIR_DRY")
+
+    def count_open_perpdisc(self) -> int:
+        return self._count_open_venue("PERPDISC_DRY")
+
+    def snapshot_summary(self) -> dict[str, Any]:
+        """Lightweight SQL-only summary for /api/status (avoids loading signals/trades/events rows)."""
+        shdw_list = ",".join(f"'{v}'" for v in SHADOW_VENUES)
+        with self._lock:
+            sig_total = int(self._conn.execute("SELECT COUNT(*) FROM signals").fetchone()[0])
+            agg = self._conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN status='OPEN' AND venue NOT IN ({shdw_list}) THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue NOT IN ({shdw_list}) THEN risk_usd ELSE 0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue NOT IN ({shdw_list}) THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue NOT IN ({shdw_list}) THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND mode='LIVE' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND mode='LIVE' THEN risk_usd ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND mode='LIVE' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND mode='LIVE' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND mode='LIVE' AND trail_phase LIKE 'LOCK_%' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status='OPEN' AND mode='DRY' AND venue NOT IN ({shdw_list}) THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND mode='DRY' AND venue NOT IN ({shdw_list}) THEN risk_usd ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND mode='DRY' AND venue NOT IN ({shdw_list}) THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND mode='DRY' AND venue NOT IN ({shdw_list}) THEN realized_usd ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue NOT IN ({shdw_list}) THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue NOT IN ({shdw_list}) THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='CT_LONG_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='CT_LONG_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='CT_LONG_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='CT_LONG_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='CT_LONG_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='CT_LONG_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    COUNT(DISTINCT CASE WHEN status='OPEN' AND mode='DRY' AND venue NOT IN ({shdw_list}) THEN sym END),
+                    SUM(CASE WHEN status='OPEN' AND venue='FUND_Z_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='FUND_Z_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='FUND_Z_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='FUND_Z_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='FUND_Z_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='FUND_Z_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='H4_BIDIR_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='H4_BIDIR_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='H4_BIDIR_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='H4_BIDIR_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='H4_BIDIR_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='H4_BIDIR_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='PERPDISC_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='PERPDISC_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='PERPDISC_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN realized_usd ELSE 0.0 END), 0.0)
+                FROM trades
+                """
+            ).fetchone()
+            live_rows = self._conn.execute(
+                "SELECT side, entry_px, sl_orig, sl_cur, risk_usd FROM trades WHERE status='OPEN' AND mode='LIVE'"
+            ).fetchall()
+        rem_risk = 0.0
+        for lr in live_rows:
+            ent, sl0, slc, ru = float(lr[1]), float(lr[2]), float(lr[3]), float(lr[4])
+            r0 = abs(ent - sl0)
+            if r0 <= 1e-12:
+                rem_risk += ru
+            else:
+                sgn = -1.0 if str(lr[0]).lower() in ("short", "sell", "0") else 1.0
+                # Positive when sl_cur is still on the loss side of entry; 0.0 once locked at/past BE
+                rem_r = max(0.0, ((ent - slc) * sgn) / r0)
+                rem_risk += rem_r * ru
+        open_r = round(float(agg[2] or 0.0), 2)
+        open_usd = round(float(agg[3] or 0.0), 2)
+        closed_r = round(float(agg[13] or 0.0), 2)
+        closed_usd = round(float(agg[14] or 0.0), 2)
+        return {
+            "open_count": int(agg[0] or 0),
+            "open_risk_usd": round(float(agg[1] or 0.0), 2),
+            "open_r": open_r,
+            "open_usd": open_usd,
+            "live_open_count": int(agg[4] or 0),
+            "live_open_risk_usd": round(float(agg[5] or 0.0), 2),
+            "live_remaining_risk_usd": round(rem_risk, 2),
+            "live_open_r": round(float(agg[6] or 0.0), 2),
+            "live_open_usd": round(float(agg[7] or 0.0), 2),
+            "live_trailed_count": int(agg[8] or 0),
+            "dry_open_count": int(agg[9] or 0),
+            "dry_open_unique_syms": int(agg[21] or 0),
+            "dry_open_risk_usd": round(float(agg[10] or 0.0), 2),
+            "dry_open_r": round(float(agg[11] or 0.0), 2),
+            "dry_open_usd": round(float(agg[12] or 0.0), 2),
+            "closed_r": closed_r,
+            "closed_usd": closed_usd,
+            "total_r": round(open_r + closed_r, 2),
+            "total_usd": round(open_usd + closed_usd, 2),
+            "ct_long_open_count": int(agg[15] or 0),
+            "ct_long_open_r": round(float(agg[16] or 0.0), 2),
+            "ct_long_open_usd": round(float(agg[17] or 0.0), 2),
+            "ct_long_closed_count": int(agg[18] or 0),
+            "ct_long_closed_r": round(float(agg[19] or 0.0), 2),
+            "ct_long_closed_usd": round(float(agg[20] or 0.0), 2),
+            "fund_z_open_count": int(agg[22] or 0),
+            "fund_z_open_r": round(float(agg[23] or 0.0), 2),
+            "fund_z_open_usd": round(float(agg[24] or 0.0), 2),
+            "fund_z_closed_count": int(agg[25] or 0),
+            "fund_z_closed_r": round(float(agg[26] or 0.0), 2),
+            "fund_z_closed_usd": round(float(agg[27] or 0.0), 2),
+            "h4_bidir_open_count": int(agg[28] or 0),
+            "h4_bidir_open_r": round(float(agg[29] or 0.0), 2),
+            "h4_bidir_open_usd": round(float(agg[30] or 0.0), 2),
+            "h4_bidir_closed_count": int(agg[31] or 0),
+            "h4_bidir_closed_r": round(float(agg[32] or 0.0), 2),
+            "h4_bidir_closed_usd": round(float(agg[33] or 0.0), 2),
+            "perpdisc_open_count": int(agg[34] or 0),
+            "perpdisc_open_r": round(float(agg[35] or 0.0), 2),
+            "perpdisc_open_usd": round(float(agg[36] or 0.0), 2),
+            "perpdisc_closed_count": int(agg[37] or 0),
+            "perpdisc_closed_r": round(float(agg[38] or 0.0), 2),
+            "perpdisc_closed_usd": round(float(agg[39] or 0.0), 2),
+            "signals_total": sig_total,
+        }
+
+    def snapshot_live_ledger(self) -> dict[str, Any]:
+        """Return reconciled flat R vs risk-weighted R across non-cancelled LIVE closed trades."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT risk_usd, realized_r, realized_usd, exit_px, exit_reason FROM trades WHERE mode='LIVE' AND status='CLOSED'"
+            ).fetchall()
+        funded = [
+            r for r in rows
+            if not (str(r["exit_reason"] or "").upper().startswith("CANCELLED") or str(r["exit_reason"] or "").upper() == "LIMIT_EXPIRED")
+        ]
+        tot_risk = sum(float(r["risk_usd"] or 0.0) for r in funded)
+        tot_usd = sum(float(r["realized_usd"] or 0.0) for r in funded)
+        tot_flat_r = sum(float(r["realized_r"] or 0.0) for r in funded)
+        unrec = sum(1 for r in funded if r["exit_px"] is None)
+        return {
+            "n_funded": len(funded),
+            "flat_r": round(tot_flat_r, 4),
+            "weighted_r": round(tot_usd / tot_risk, 4) if tot_risk > 1e-9 else 0.0,
+            "usd": round(tot_usd, 2),
+            "risk_usd": round(tot_risk, 2),
+            "unrec": unrec,
+        }
+
+    def snapshot_strategy_perf(self) -> dict[str, Any]:
+        """Compute exact separated LIVE vs DRY/shadow strategy metrics and equity curves across all trades."""
+        with self._lock:
+            rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT id, signal_key, sym, side, venue, mode, entry_px, sl_orig, sl_cur, tp_px, risk_usd, max_r, status, exit_px, exit_reason, realized_r, realized_usd, opened_ts, closed_ts, venue_pos_id, sl_order_id, trail_phase, server_sl FROM trades ORDER BY opened_ts ASC, id ASC"
+                ).fetchall()
+            ]
+
+        def _is_void(r: dict[str, Any]) -> bool:
+            er = str(r.get("exit_reason") or "").upper()
+            return er.startswith("CANCELLED") or er == "LIMIT_EXPIRED"
+
+        def _calc_lane(key: str, label: str, mode_grp: str, subset: list[dict[str, Any]]) -> dict[str, Any]:
+            opn = [r for r in subset if r.get("status") == "OPEN"]
+            cls_all = [r for r in subset if r.get("status") == "CLOSED"]
+            expired = [r for r in cls_all if _is_void(r)]
+            cls = [r for r in cls_all if not _is_void(r)]
+            cls_sorted = sorted(cls, key=lambda x: (int(x.get("closed_ts") or x.get("opened_ts") or 0), int(x.get("id") or 0)))
+
+            wins = [r for r in cls if float(r.get("realized_r") or 0.0) > 0.0]
+            losses = [r for r in cls if float(r.get("realized_r") or 0.0) < 0.0]
+            gross_win = sum(float(r.get("realized_r") or 0.0) for r in wins)
+            gross_loss = abs(sum(float(r.get("realized_r") or 0.0) for r in losses))
+            pf = round(gross_win / gross_loss, 2) if gross_loss > 1e-9 else (99.0 if gross_win > 0 else 0.0)
+
+            open_r = sum(float(r.get("realized_r") or 0.0) for r in opn)
+            open_usd = sum(float(r.get("realized_usd") or 0.0) for r in opn)
+            open_risk = sum(float(r.get("risk_usd") or 0.0) for r in opn)
+            closed_r = sum(float(r.get("realized_r") or 0.0) for r in cls)
+            closed_usd = sum(float(r.get("realized_usd") or 0.0) for r in cls)
+            closed_risk = sum(float(r.get("risk_usd") or 0.0) for r in cls)
+
+            cum = 0.0
+            cum_usd = 0.0
+            peak = 0.0
+            mdd = 0.0
+            curve: list[dict[str, Any]] = []
+            rs: list[float] = []
+            for r in cls_sorted:
+                rv = float(r.get("realized_r") or 0.0)
+                uv = float(r.get("realized_usd") or 0.0)
+                rs.append(rv)
+                cum += rv
+                cum_usd += uv
+                if cum > peak:
+                    peak = cum
+                dd = peak - cum
+                if dd > mdd:
+                    mdd = dd
+                curve.append({
+                    "ts": int(r.get("closed_ts") or r.get("opened_ts") or 0),
+                    "sym": str(r.get("sym") or ""),
+                    "r": round(cum, 3),
+                    "usd": round(cum_usd, 2),
+                    "dr": round(rv, 3),
+                })
+
+            return {
+                "key": key,
+                "label": label,
+                "group": mode_grp,
+                "open_cnt": len(opn),
+                "closed_cnt": len(cls),
+                "expired_cnt": len(expired),
+                "wins": len(wins),
+                "losses": len(losses),
+                "wr_pct": round((len(wins) / len(cls)) * 100.0, 1) if cls else 0.0,
+                "open_r": round(open_r, 2),
+                "open_usd": round(open_usd, 2),
+                "open_risk_usd": round(open_risk, 2),
+                "closed_r": round(closed_r, 2),
+                "closed_usd": round(closed_usd, 2),
+                "closed_risk_usd": round(closed_risk, 2),
+                "total_r": round(open_r + closed_r, 2),
+                "total_usd": round(open_usd + closed_usd, 2),
+                "flat_r": round(closed_r, 2),
+                "weighted_r": round(closed_usd / closed_risk, 2) if closed_risk > 1e-9 else 0.0,
+                "avg_r": round(closed_r / len(cls), 2) if cls else 0.0,
+                "pf": pf,
+                "mdd_r": round(mdd, 2),
+                "best_r": round(max(rs), 2) if rs else 0.0,
+                "worst_r": round(min(rs), 2) if rs else 0.0,
+                "curve": curve,
+            }
+
+        live_all = [r for r in rows if r.get("mode") == "LIVE"]
+        live_delta = [r for r in live_all if r.get("venue") == "DELTA"]
+        live_mt5 = [r for r in live_all if r.get("venue") == "MT5_GUI"]
+        dry_all = [r for r in rows if r.get("mode") == "DRY"]
+        dry_champ = [r for r in dry_all if r.get("venue") not in SHADOW_VENUES]
+        dry_ct = [r for r in rows if r.get("venue") == "CT_LONG_DRY"]
+        dry_fz = [r for r in rows if r.get("venue") == "FUND_Z_DRY"]
+        dry_h4 = [r for r in rows if r.get("venue") == "H4_BIDIR_DRY"]
+        dry_pd = [r for r in rows if r.get("venue") == "PERPDISC_DRY"]
+
+        lanes = [
+            _calc_lane("LIVE_TOTAL", "LIVE · Total", "LIVE", live_all),
+            _calc_lane("LIVE_DELTA", "LIVE · Delta India", "LIVE", live_delta),
+            _calc_lane("LIVE_MT5", "LIVE · MT5 GUI", "LIVE", live_mt5),
+            _calc_lane("DRY_TOTAL", "DRY · Total (All Sim)", "DRY", dry_all),
+            _calc_lane("DRY_CHAMP", "DRY · Champion C", "DRY", dry_champ),
+            _calc_lane("DRY_H4", "DRY · H4-Bidir", "DRY", dry_h4),
+            _calc_lane("DRY_PD", "DRY · PerpDisc", "DRY", dry_pd),
+            _calc_lane("DRY_CT", "DRY · CT-Long", "DRY", dry_ct),
+            _calc_lane("DRY_FZ", "DRY · FundZ", "DRY", dry_fz),
+        ]
+        return {"lanes": {l["key"]: l for l in lanes}, "order": [l["key"] for l in lanes], "total_rows": len(rows)}
+
+    def recent_logs(self, limit: int = 120) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (int(max(1, limit)),)).fetchall()]
+
+    def snapshot_signals_trades(self, limit: int = 100) -> dict[str, Any]:
+        lim = int(max(1, min(1000, limit)))
+        with self._lock:
+            sigs = [dict(r) for r in self._conn.execute("SELECT * FROM signals ORDER BY confirm_bar_ts DESC LIMIT ?", (min(lim, 200),)).fetchall()]
+            trades = [dict(r) for r in self._conn.execute("SELECT * FROM trades ORDER BY opened_ts DESC, id DESC LIMIT ?", (lim,)).fetchall()]
+        return {"signals": sigs, "trades": trades, "summary": self.snapshot_summary()}
+
+    def snapshot_tables(self) -> dict[str, Any]:
+        st = self.snapshot_signals_trades()
+        return {"signals": st["signals"], "trades": st["trades"], "logs": self.recent_logs(120), "summary": st["summary"]}
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

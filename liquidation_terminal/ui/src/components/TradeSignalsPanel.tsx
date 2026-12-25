@@ -1,11 +1,12 @@
-import React, { useState } from "react";
-import { Activity, Bell, BellOff, ChevronRight, Clock3, HelpCircle, Volume2 } from "lucide-react";
+import React, { useId, useState } from "react";
+import { Activity, Bell, BellOff, ChevronDown, HelpCircle, Volume2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ensureAudioCtx, playBosSignalChime } from "../services/audioAlerts";
 import { runDryEngineAction, toggleNarrativeAsset } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
 import {
   ActiveBosWatch,
+  ALL_Z2_SYMS,
   ASSET_CLASS_BY_SYM,
   AssetClassId,
   FpSignal,
@@ -27,6 +28,9 @@ import {
   Z2_SETUP_TYPE,
 } from "../utils/liquidationSpikeSignal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
+import { isEngineSnapshotFresh } from "../services/terminalApi";
+import { signalTelemetryKey, type SignalTelemetry } from "../utils/propFirmHud";
+import { SignalAlphaPills, useTelemetryClock } from "./ExecutionHud";
 
 const utcTime = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
@@ -34,10 +38,6 @@ const utcTime = new Intl.DateTimeFormat("en-GB", {
 function formatUtc(seconds: number) {
   return `${utcTime.format(seconds * 1000)} UTC`;
 }
-function formatUtcHm(seconds: number) {
-  return new Date(seconds * 1000).toISOString().slice(11, 16);
-}
-
 function stopPctText(entry?: number, stop?: number): string {
   const e = Number(entry || 0);
   const s = Number(stop || 0);
@@ -47,16 +47,9 @@ function stopPctText(entry?: number, stop?: number): string {
 
 const VIRT_RISK_USD = 6.0;
 const normCardSym = (s: string) => (s || "").toUpperCase().replace(/\.PI$/i, "").replace(/USDT$/, "");
-const CLASS_BADGE: Record<AssetClassId, string> = {
-  crypto: "CRYP",
-  forex: "FX",
-  commodity: "CMDTY",
-  index: "IDX",
-  equity: "EQ",
-};
 const CLASS_CYCLE: readonly ("all" | AssetClassId)[] = ["all", "crypto", "forex", "commodity", "index", "equity"];
 const CLASS_LABELS: Record<"all" | AssetClassId, string> = {
-  all: "All 134",
+  all: `All ${ALL_Z2_SYMS.length}`,
   crypto: "Crypto",
   forex: "FX",
   commodity: "Cmdty",
@@ -137,7 +130,7 @@ function SigPnlChip({ pnl }: { pnl: CardPnl }) {
         </span>
       );
     }
-    return <span className="sig-pnl-chip is-idle" title="Waiting for live price mark">LIVE …</span>;
+    return null;
   }
   const pos = pnl.usd >= 0;
   const riskLabel = (pnl.riskUsd ?? VIRT_RISK_USD).toFixed(2);
@@ -152,6 +145,39 @@ function SigPnlChip({ pnl }: { pnl: CardPnl }) {
       <i className="sig-pnl-dot" aria-hidden="true" />
     </span>
   );
+}
+
+function SignalCard({ sym, short, status, activeWatch, aPlus, action, levels, footer, pnl, onInspect, details }: {
+  sym: string; short: boolean; status: string; activeWatch?: boolean; aPlus?: boolean; action?: React.ReactNode;
+  levels: { label: string; price?: number; absent?: string; tone?: string; title?: string }[];
+  footer: React.ReactNode; pnl?: React.ReactNode; onInspect?: () => void; details: () => React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  return <article className={`signal-card${activeWatch ? " is-armed" : ""}${status === "RUNNING" ? " is-running" : ""}${aPlus ? " is-aplus" : ""}`} aria-label={`${sym} ${short ? "short" : "long"} ${status}`}>
+    <button type="button" className="signal-card-main" onClick={onInspect} aria-label={`Inspect ${sym} ${short ? "short" : "long"} on chart`}>
+      <span className="signal-card-head">
+        <span className={`signal-side ${short ? "tone-down" : "tone-up"}`}>{short ? "Short" : "Long"}</span>
+        <strong className="signal-symbol">{sym}</strong>
+        {action}
+        <span className="signal-status">{status}</span>
+      </span>
+      <span className="signal-prices">
+        {levels.map(({ label, price, absent, tone, title }) => <span key={label} className="signal-price" title={title}>
+          <span>{label}</span>
+          {Number.isFinite(price) && price > 0 ? <strong className={tone}>{fmtPx(price)}</strong> : <small>{absent ?? "Not set"}</small>}
+        </span>)}
+      </span>
+    </button>
+    <footer className="signal-card-foot">
+      <span className="signal-foot-context">{footer}</span>
+      {pnl && <span className="signal-foot-pnl">{pnl}</span>}
+      <button type="button" className="signal-details-toggle" aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded((value) => !value)}>
+        Details <ChevronDown size={11} aria-hidden="true" />
+      </button>
+    </footer>
+    <div id={detailsId} className="signal-card-detail" hidden={!expanded}>{expanded && details()}</div>
+  </article>;
 }
 
 export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
@@ -182,6 +208,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   })));
 
   const narrOnlyMode = Boolean(macroNarrativeConfig?.mode === "NARRATIVE_JSON_Z2_BOS_ONLY");
+  const markovBidirMode = Boolean(macroNarrativeConfig?.markov_bidir);
   const narrAllowSqz = narrOnlyMode ? Boolean(macroNarrativeConfig?.allow_sqz) : true;
   const narrAssetEntry = macroNarrativeConfig?.assets?.[normCardSym(sym)];
   const activeAssetEnabled = narrAssetEntry?.enabled !== false;
@@ -246,6 +273,31 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const mt5LiveDbTrades: any[] = Array.isArray(liveEngine?.db_trades)
     ? liveEngine.db_trades.filter((tr: any) => tr.mode === "LIVE")
     : [];
+  const mt5LiveLogs: any[] = Array.isArray(liveEngine?.trading_logs) ? liveEngine.trading_logs : [];
+  const matchLiveVetoForSignal = (signal: TradeSpikeSignal): { tag: string; message: string; tsIso: string } | null => {
+    const sSym = normCardSym(signal.sym);
+    const cb = Number(signal.confirmBarAt || 0);
+    for (const lg of mt5LiveLogs) {
+      if (String(lg?.mode || "").toUpperCase() !== "LIVE") continue;
+      if (normCardSym(String(lg?.sym || "")) !== sSym) continue;
+      const ev = String(lg?.event_type || "").toUpperCase();
+      if (!["RISK_VETO", "SPREAD_VETO", "EFF_R_VETO", "MAX_POS", "FACTOR_CAP", "SYMBOL_COOLDOWN"].includes(ev)) continue;
+      const lgTs = Number(lg?.ts || 0);
+      if (cb > 0 && lgTs > 0 && (lgTs < cb - 60 || lgTs > cb + 3600)) continue;
+      const msg = String(lg?.message || ev);
+      const gateM = msg.match(/([\d.]+)\s+lots\s+risks\s+\$([\d.]+)\s+against\s+the\s+\$([\d.]+)\s+cap/i);
+      const spM = msg.match(/SPREAD_GATE\s+([\d.]+)bps\s*>\s*([\d.]+)bps/i);
+      let tag = "MT5 VETO";
+      if (gateM) tag = `MT5 VETO: ${gateM[1]}L $${gateM[2]}>$${gateM[3]}`;
+      else if (spM) tag = `MT5 VETO: SP ${spM[1]}>${spM[2]}bps`;
+      else if (ev === "MAX_POS") tag = "MT5 VETO: MAX POS";
+      else if (ev === "FACTOR_CAP") tag = "MT5 VETO: BUCKET CAP";
+      else if (msg.includes("GUI_F9_DIALOG_TIMEOUT")) tag = "MT5 ERR: F9 TIMEOUT";
+      else if (msg.includes("10026")) tag = "MT5 ERR: 10026";
+      return { tag, message: msg, tsIso: String(lg?.ts_iso || "") };
+    }
+    return null;
+  };
   const mt5FloatTotal = Number(
     dryPnlTick?.summary?.mt5_floating_pnl_usd
     ?? liveEngine?.pnl_summary?.mt5_floating_pnl_usd
@@ -381,7 +433,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const allowedSideFor = (cardSym: string): "short" | "long" | null => {
     const entry = macroNarrativeConfig?.assets?.[normCardSym(cardSym)];
     if (entry?.enabled === false) return null;
-    if (narrOnlyMode) {
+    if (narrOnlyMode && !markovBidirMode) {
       const nav = String(entry?.narrative || regimeMap[cardSym]?.narrative || "NONE").toUpperCase();
       if (nav === "SHORT") return "short";
       if (nav === "LONG") return "long";
@@ -406,14 +458,21 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
   const latestSpikeTs = signals.reduce((mx, r) => Math.max(mx, Number(r.confirmedAt || 0)), 0);
   const spikeCutoffSec = spikeWindow === "24h" && latestSpikeTs > 0 ? latestSpikeTs - 86400 : 0;
 
-  // Enforce per-asset toggle + JSON narrative (skip MIXED & non-JSON assets) when narrOnlyMode is active
+  const isActiveNarrativeSym = (sName: string): boolean => {
+    if (!narrOnlyMode) return true;
+    const entry = macroNarrativeConfig?.assets?.[normCardSym(sName)];
+    return Boolean(entry && entry.enabled !== false);
+  };
+
+  // Enforce per-asset toggle + JSON narrative (skip MIXED unless markov_bidirMode) when narrOnlyMode is active
   const pairAllowed = (sName: string, sd: string, tag?: string) => {
     const entry = macroNarrativeConfig?.assets?.[normCardSym(sName)];
-    if (entry?.enabled === false) return false;
+    if (!isActiveNarrativeSym(sName)) return false;
     if (narrOnlyMode) {
+      if (!narrAllowSqz && (tag || "Z2") === "SQZ") return false;
+      if (markovBidirMode) return Boolean(entry);
       const nav = String(entry?.narrative || "NONE").toUpperCase();
       if (nav !== "SHORT" && nav !== "LONG") return false;
-      if (!narrAllowSqz && (tag || "Z2") === "SQZ") return false;
       return sd === nav.toLowerCase();
     }
     return !allowlistOnly || isZ2AllowlistedPair(sName, sd);
@@ -627,7 +686,10 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
       let bNetUsd = 0;
       let bNetR = 0;
       const mapped = backendStats
-        .filter((z: any) => isZ2EligibleCryptoSym(String(z.sym || "")) && (!allowlistOnly || isZ2AllowlistedSym(String(z.sym || ""))))
+        .filter((z: any) => {
+          const zSym = String(z.sym || "");
+          return isZ2EligibleCryptoSym(zSym) && isActiveNarrativeSym(zSym) && (!allowlistOnly || isZ2AllowlistedSym(zSym));
+        })
         .map((z: any) => {
           const sKey = String(z.sym || "").toUpperCase();
           const tCount = Number(z.trades || 0);
@@ -708,7 +770,14 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
 
   const coverageTitle = coverage.total > 0
     ? `Ready: ${coverage.ready} · Queued: ${coverage.pending} · Delayed: ${coverage.delayed} · Unavailable: ${coverage.unavailable}`
-    : "Scanning 30m Liq Z>2 setups across all 134 assets";
+    : `Scanning 30m Liq Z>2 setups across all ${ALL_Z2_SYMS.length} assets`;
+  const telemetry = new Map<string, SignalTelemetry>();
+  const now = useTelemetryClock();
+  if (!replay && isEngineSnapshotFresh(liveEngine?.updated_at, now)) {
+    for (const row of (liveEngine?.signal_telemetry ?? []) as SignalTelemetry[]) {
+      if (row.confirmedAt * 1000 <= now) telemetry.set(signalTelemetryKey(row), row);
+    }
+  }
 
   const renderConfirmedCard = (signal: TradeSpikeSignal) => {
     const isShort = signal.side === "short";
@@ -725,6 +794,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
     const mt5Match = matchLiveMt5ForSignal(signal);
     const mt5Pos = mt5Match.pos;
     const mt5Db = mt5Match.db;
+    const mt5Veto = isRunning && !mt5Pos && !mt5Db ? matchLiveVetoForSignal(signal) : null;
     const mt5LiveUsd = mt5Pos
       ? Number(mt5Pos.pnl ?? mt5Pos.profit ?? 0)
       : (mt5Db && mt5Db.status === "CLOSED" ? Number(mt5Db.realized_pnl_usd ?? 0) : null);
@@ -740,217 +810,103 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
       signal.tradeStatus === "SUDO_TP" ||
       peakR >= SUDO_TP_R_MULTIPLE,
     );
-    const slPct = stopPctText(signal.confirmClose, signal.sl);
     const pk = `z2_30m:${signal.id}`;
     const alreadyInDb = isRunning && pnlNow.src === "trade";
-    const statusLabel = isRunning
-      ? "RUNNING"
-      : signal.tradeStatus === "TP"
-        ? "FULL TP HIT"
-        : signal.tradeStatus === "SUDO_TP"
-          ? "SUDO TP HIT"
-          : "SL HIT";
-    const statusCls = isRunning
-      ? "trade-tier-A"
-      : signal.tradeStatus === "TP"
-        ? "trade-tier-A"
-        : signal.tradeStatus === "SUDO_TP"
-          ? "trade-tier-B"
-          : "trade-tier-C";
-    const riskStr = riskUsd % 1 === 0 ? riskUsd.toFixed(0) : riskUsd.toFixed(2);
-    const tpR = Number(signal.realizedR ?? TP_R_MULTIPLE);
-    const tpUsd = isCapped ? 0 : (meta?.realizedPnlUsd ?? tpR * riskUsd);
-    const slR = Number(signal.realizedR ?? -1);
-    const slUsd = isCapped ? 0 : Math.abs(meta?.realizedPnlUsd ?? (slR * riskUsd));
-    const resolvedE89 = Number(signal.ema233 || 0) > 0
-      ? Number(signal.ema233)
-      : Number(regimeMap[signal.sym]?.ema233 || 0);
-    const domCtx = dominoEvalForCard(signal.sym, signal.side, signal.confirmClose, signal.sl, signal.atr);
-    return (
-      <button
-        className={`trade-bos-card is-confirm is-bos ${isRunning ? "" : "opacity-90"}`}
-        onClick={() => onInspect(signal)}
-        key={signal.id}
-        type="button"
-      >
-        <div className="sig-card-top flex-wrap gap-y-1">
-          <span className={`trade-side ${isShort ? "tone-down" : "tone-up"}`}>{isShort ? "SHORT" : "LONG"}</span>
-          <strong className="sig-sym">{signal.sym}</strong>
-          {clsTag && clsTag !== "crypto" && (
-            <span className="px-1 py-0.5 rounded text-[8.5px] font-bold bg-sky-500/15 text-sky-200 border border-sky-400/25">
-              {CLASS_BADGE[clsTag]}
-            </span>
-          )}
-          <span className={`trade-tier ${statusCls}`} title={`Status: ${statusLabel}`}>
-            {statusLabel}
-          </span>
-          {(mt5Pos || mt5Db) && mt5LiveUsd != null && (
-            <span
-              className={`px-1 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
-                mt5Pos
-                  ? (mt5LiveUsd >= 0 ? "bg-emerald-500/20 text-[#00e5a8] border-emerald-400/45" : "bg-rose-500/20 text-[#ff8aa6] border-rose-400/45")
-                  : "bg-sky-500/15 text-sky-200 border-sky-400/35"
-              }`}
-              title={`Connected Blueberry MT5 ${mt5Pos ? "LIVE OPEN" : "LIVE CLOSED"} · ${mt5Lots} lots · Risk $${mt5Risk.toFixed(2)} · SL ${fmtPx(Number(mt5Pos?.logical_sl || mt5Pos?.sl || mt5Db?.sl_price || 0))} · TP ${fmtPx(Number(mt5Pos?.tp || mt5Db?.tp_price || 0))}`}
-            >
-              MT5 {mt5Lots > 0 ? `${mt5Lots}L ` : ""}{fmtSignedUsdVal(mt5LiveUsd)}{mt5LiveR != null ? ` (${mt5LiveR >= 0 ? "+" : ""}${mt5LiveR.toFixed(2)}R)` : ""}
-            </span>
-          )}
-          {isRunning && isSudoReached && (
-            <span
-              className="px-1 py-0.5 rounded text-[9px] font-bold bg-amber-400/20 text-amber-200 border border-amber-400/40"
-              title={`Price reached >= +${SUDO_TP_R_MULTIPLE}R Sudo TP milestone (Peak +${peakR.toFixed(2)}R)`}
-            >
-              SUDO TP HIT
-            </span>
-          )}
-          <span className="trade-bos-mode">
-            {signal.setupTag === "SQZ"
-              ? `SQZ V+${Number(signal.volZ ?? signal.zScore ?? 0).toFixed(1)} · ${(signal.tpRMult ?? TP_R_MULTIPLE).toFixed(1)}R`
-              : `${isShort ? "S-Liq" : "L-Liq"} ${formatUtcHm(signal.spikeAt)} Z+${Number(signal.zScore || 0).toFixed(1)} · ${(signal.tpRMult ?? TP_R_MULTIPLE).toFixed(1)}R`}
-          </span>
-          {typeof frBps === "number" && Number.isFinite(frBps) && (
-            <span
-              className={`px-1 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
-                frBps > 0
-                  ? "bg-emerald-500/10 text-emerald-200 border-emerald-400/25"
-                  : "bg-slate-500/15 text-slate-300 border-white/15"
-              }`}
-              title="Settled funding at 30m confirm close (informational — non-gating)"
-            >
-              FR {frBps >= 0 ? "+" : ""}{frBps.toFixed(2)}bps
-            </span>
-          )}
-          <span
-            className={`px-1 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
-              isCapped
-                ? "bg-amber-400/15 text-amber-200 border-amber-400/35"
-                : "bg-slate-500/15 text-slate-200 border-white/15"
-            }`}
-            title={isCapped
-              ? `Cluster rank ${clusterRank}/${clusterSize} (>3 per 30m bar) — CAPPED ($0 risk)`
-              : `Cluster rank ${clusterRank}/${clusterSize} sharing $${VIRT_RISK_USD.toFixed(0)} risk budget ($${riskStr})`}
-          >
-            {isCapped ? `CL ${clusterRank}/${clusterSize} · CAPPED` : `CL ${clusterRank}/${clusterSize} · $${riskStr}`}
-          </span>
-          {domCtx?.slCluster && (
-            <span
-              className="px-1 py-0.5 rounded text-[9px] font-bold border bg-rose-500/15 text-rose-200 border-rose-400/35 whitespace-nowrap"
-              title={`Stop-Loss inside active Stop/Liq cluster @ ${fmtPx(domCtx.slCluster.px)} (${fmtUsd(domCtx.slCluster.usd)})`}
-            >
-              SL TRAP
-            </span>
-          )}
-          {domCtx?.magnet && (
-            <span
-              className="px-1 py-0.5 rounded text-[9px] font-bold border bg-amber-400/15 text-amber-200 border-amber-400/30 whitespace-nowrap"
-              title={`Aligned Domino Liquidation Wall magnet @ ${fmtPx(domCtx.magnet.px)} (${fmtUsd(domCtx.magnet.usd)})`}
-            >
-              MAG {fmtPx(domCtx.magnet.px)}
-            </span>
-          )}
-          <time className="sig-time ml-auto" dateTime={new Date(signal.confirmedAt * 1000).toISOString()}>
-            {formatUtc(signal.confirmedAt)}
-          </time>
-          <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
-        </div>
-
-        <div className="sig-kv-grid is-four">
-          <div className="sig-kv">
-            <span className="sig-k">Entry (Close)</span>
-            <span className="sig-v">{fmtPx(signal.confirmClose)}</span>
-          </div>
-          <div className="sig-kv">
-            <span className="sig-k">{signal.setupTag === "SQZ" ? (isShort ? "Break < 8L" : "Break > 8H") : (isShort ? "Trigger <" : "Trigger >")}</span>
-            <span className="sig-v">{fmtPx(isShort ? signal.spikeLow : signal.spikeHigh)}</span>
-          </div>
-          <div className="sig-kv">
-            <span className="sig-k">SL ({isShort ? "+" : "-"}{slAtrMult.toFixed(2)} ATR){slPct ? ` ${slPct}` : ""}</span>
-            <span className="sig-v tone-down">{fmtPx(signal.sl)}</span>
-          </div>
-          <div className="sig-kv sig-kv-right">
-            <span className="sig-k">TP ({tpRMult.toFixed(1)}R)</span>
-            <span className="sig-v tone-up">{fmtPx(signal.tp2r)}</span>
-          </div>
-        </div>
-
-        <div className="sig-swap-foot">
-          <div className="sig-foot-rest">
-            <span>
-              {signal.setupTag === "SQZ"
-                ? `SQZ ATRP ${Math.round(Number(signal.atrp ?? 0) * 100)}% · Vol Z+${Number(signal.volZ ?? signal.zScore ?? 0).toFixed(1)} · ATR ${fmtPx(signal.atr)}`
-                : `${isShort ? "S-Liq Hi" : "L-Liq Lo"} ${fmtPx(isShort ? signal.latestZ2High : signal.latestZ2Low)} · ATR ${fmtPx(signal.atr)}`}
-              {resolvedE89 > 0 ? ` · 4H E233 ${fmtPx(resolvedE89)}` : ""}
-            </span>
-            {isRunning ? (
-              <SigPnlChip pnl={pnlNow} />
-            ) : signal.tradeStatus === "TP" ? (
-              <span className={`sig-pnl-chip ${isCapped ? "is-wait" : "is-pos"}`}>
-                {isCapped
-                  ? `CAPPED TP +$0.00 · +${tpR.toFixed(2)}R`
-                  : `FULL TP HIT ${fmtSignedUsdVal(tpUsd)} · +${tpR.toFixed(2)}R`}
-              </span>
-            ) : signal.tradeStatus === "SUDO_TP" ? (
-              <span
-                className="sig-pnl-chip is-wait"
-                title={`Crossed >= +${SUDO_TP_R_MULTIPLE}R Sudo TP (Peak +${peakR.toFixed(2)}R) before reversing to raw SL`}
-              >
-                {isCapped
-                  ? `CAPPED · SUDO +${SUDO_TP_R_MULTIPLE.toFixed(2)}R · SL $0.00${slR < -1 ? ` · ${slR.toFixed(2)}R` : ""}`
-                  : `SUDO +${SUDO_TP_R_MULTIPLE.toFixed(2)}R (Pk +${peakR.toFixed(2)}R) · SL -$${slUsd.toFixed(2)}${slR < -1 ? ` · ${slR.toFixed(2)}R` : ""}`}
-              </span>
-            ) : (
-              <span className={`sig-pnl-chip ${isCapped ? "is-wait" : "is-neg"}`}>
-                {isCapped
-                  ? `CAPPED SL $0.00 · ${slR.toFixed(2)}R`
-                  : `SL HIT -$${slUsd.toFixed(2)} · ${slR.toFixed(2)}R`}
-              </span>
-            )}
-            {isRunning && !alreadyInDb && !isCapped && Number(signal.confirmClose) > 0 && Number(signal.sl) > 0 && Number(signal.tp2r) > 0 && (
-              <span
-                role="button"
-                tabIndex={0}
-                onClick={(e) => void stagePaperFromCard(e, pk, {
-                  sym: signal.sym,
-                  tf: "30M",
-                  side: isShort ? "sell" : "buy",
-                  entry: Number(signal.confirmClose),
-                  sl: Number(signal.sl),
-                  tp: Number(signal.tp2r),
-                  setup_type: Z2_SETUP_TYPE,
-                  order_type: "MARKET",
-                })}
-                className={`ml-auto px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                  stagedKeys[pk] === "ok"
-                    ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
-                    : stagedKeys[pk] === "err"
-                    ? "bg-rose-500/20 text-rose-200 border-rose-400/40"
-                    : "bg-sky-500/15 hover:bg-sky-500/30 text-sky-200 border-sky-400/35"
-                }`}
-                title={`Stage 30m Z>2 ${isShort ? "Short" : "Long"} trade into Dry-Run Paper Blotter`}
-              >
-                {stagedKeys[pk] === "ok" ? "DRY ✓" : stagedKeys[pk] === "busy" ? "…" : "+ Paper"}
-              </span>
-            )}
-          </div>
-          <div className="sig-foot-hover">
-            <span>
-              {signal.setupTag === "SQZ"
-                ? `SQZ ATRP ${Math.round(Number(signal.atrp ?? 0) * 100)}% · MFE ${peakR >= 0 ? "+" : ""}${peakR.toFixed(2)}R · ${statusLabel}`
-                : `${isShort ? "S-Liq" : "L-Liq"} ${fmtUsd(signal.liquidationUsd)} · MFE ${peakR >= 0 ? "+" : ""}${peakR.toFixed(2)}R · ${statusLabel}`}
-            </span>
-            <span className="sig-hover-cta">Open 30m chart →</span>
-          </div>
-        </div>
-      </button>
-    );
+    const status = isRunning ? (pnlNow.status === "DRY_PENDING" ? "ARMED" : "RUNNING") : signal.tradeStatus === "TP" ? "TP HIT" : signal.tradeStatus === "SUDO_TP" ? "SUDO TP" : "STOP HIT";
+    const realizedR = Number(signal.realizedR ?? (signal.tradeStatus === "TP" ? TP_R_MULTIPLE : -1));
+    const dryResult = isCapped ? 0 : (meta?.realizedPnlUsd ?? realizedR * riskUsd);
+    const ema = Number(signal.ema233 || 0) > 0 ? Number(signal.ema233) : Number(regimeMap[signal.sym]?.ema233 || 0);
+    const z = signal.setupTag === "SQZ" ? signal.volZ : signal.zScore;
+    const slPct = stopPctText(signal.confirmClose, signal.sl);
+    const alpha = telemetry.get(signalTelemetryKey({ ...signal, setupTag: signal.setupTag ?? "Z2" }));
+    const canStage = isRunning && !alreadyInDb && !isCapped && signal.confirmClose > 0 && signal.sl > 0 && signal.tp2r > 0;
+    const runningPnl = pnlNow.src != null || isCapped || pnlNow.status === "DRY_PENDING" ? <SigPnlChip pnl={pnlNow} /> : null;
+    const paperPnl = isRunning ? runningPnl : <span className={`sig-pnl-chip ${isCapped ? "is-wait" : dryResult >= 0 ? "is-pos" : "is-neg"}`}>
+      {isCapped ? "Capped" : `Dry ${fmtSignedUsdVal(dryResult)}`}
+    </span>;
+    return <SignalCard key={signal.id} sym={signal.sym} short={isShort} status={status} aPlus={isRunning && alpha?.convictionTier === "A+"}
+      action={<SignalAlphaPills sym={signal.sym} signal={alpha} showScore={false} />}
+      levels={[
+        { label: "Entry", price: signal.confirmClose, title: "Confirmation close" },
+        { label: "Trigger", price: isShort ? signal.spikeLow : signal.spikeHigh, title: isShort ? "Close below" : "Close above" },
+        { label: "SL", price: signal.sl, tone: "tone-down" },
+        { label: "TP", price: signal.tp2r, tone: "tone-up" },
+      ]}
+      footer={<>{Number.isFinite(z) && <span>{signal.setupTag === "SQZ" ? "Vol Z" : "Z"} {z.toFixed(2)}</span>}{ema > 0 && <span title={`4H EMA233 ${fmtPx(ema)}`}>EMA233</span>}</>}
+      pnl={mt5LiveUsd != null ? <span className={`sig-pnl-chip ${mt5LiveUsd < 0 ? "is-neg" : "is-pos"}`}>MT5 {fmtSignedUsdVal(mt5LiveUsd)}</span> : paperPnl}
+      onInspect={() => onInspect(signal)} details={() => {
+        const context = dominoEvalForCard(signal.sym, signal.side, signal.confirmClose, signal.sl, signal.atr);
+        return <>
+          <dl>
+            <dt>Setup</dt><dd>{signal.setupTag ?? "Z2"}{clsTag ? ` · ${CLASS_LABELS[clsTag]}` : ""}</dd>
+            <dt>Spike / confirmed</dt><dd>{formatUtc(signal.spikeAt)} → {formatUtc(signal.confirmedAt)}</dd>
+            <dt>Bracket</dt><dd>{slAtrMult.toFixed(2)} ATR stop{slPct ? ` · ${slPct}` : ""} / {tpRMult.toFixed(1)}R target</dd>
+            <dt>Liquidation</dt><dd>{fmtUsd(signal.liquidationUsd)} · ATR {fmtPx(signal.atr)}</dd>
+            {ema > 0 && <><dt>Trend reference</dt><dd>4H EMA233 {fmtPx(ema)}</dd></>}
+            {Number.isFinite(frBps) && <><dt>Funding · non-gating</dt><dd>{frBps.toFixed(2)} bps</dd></>}
+            <dt>Dry cluster</dt><dd>{clusterRank}/{clusterSize} · {isCapped ? "Capped" : `$${riskUsd.toFixed(2)} modeled risk`}</dd>
+            <dt>Peak R</dt><dd>{peakR.toFixed(2)}R{isSudoReached ? ` · +${SUDO_TP_R_MULTIPLE}R milestone reached` : ""}{!isRunning ? ` · Result ${realizedR.toFixed(2)}R` : ""}</dd>
+            {isRunning && pnlNow.r != null && <><dt>Bracket progress</dt><dd>{pnlNow.r.toFixed(2)}R · Stop −1R / Target +{tpRMult.toFixed(1)}R</dd></>}
+            {mt5Veto && <><dt>{mt5Veto.tag}</dt><dd>{mt5Veto.message}</dd></>}
+            {mt5LiveUsd != null && <><dt>MT5 {mt5Pos ? "floating" : "realized"}</dt><dd>{fmtSignedUsdVal(mt5LiveUsd)} · {mt5Lots} lots · ${mt5Risk.toFixed(2)} risk{mt5LiveR != null ? ` · ${mt5LiveR.toFixed(2)}R` : ""}</dd></>}
+            {mt5LiveUsd != null && (pnlNow.usd != null || !isRunning) && <><dt>Dry P&L</dt><dd>{fmtSignedUsdVal(pnlNow.usd ?? dryResult)}</dd></>}
+            {context?.slCluster && <><dt>Stop cluster</dt><dd>{fmtPx(context.slCluster.px)} · {fmtUsd(context.slCluster.usd)}</dd></>}
+            {context?.magnet && <><dt>Liquidation magnet</dt><dd>{fmtPx(context.magnet.px)} · {fmtUsd(context.magnet.usd)}</dd></>}
+            {signal.metaTier && signal.metaTier !== "NA_NON_CRYPTO" && <><dt>Research meta tier</dt><dd>{signal.metaTier}{signal.metaProb != null ? ` · ${(signal.metaProb * 100).toFixed(0)}%` : ""}{signal.physScore != null ? ` · Physics ${signal.physScore}/5` : ""}</dd></>}
+          </dl>
+          <SignalAlphaPills sym={signal.sym} signal={alpha} />
+          {canStage && <button type="button" className="shell-button signal-stage" disabled={stagedKeys[pk] === "busy" || stagedKeys[pk] === "ok"}
+            onClick={(event) => void stagePaperFromCard(event, pk, {
+              sym: signal.sym, tf: "30M", side: isShort ? "sell" : "buy", entry: signal.confirmClose,
+              sl: signal.sl, tp: signal.tp2r, setup_type: Z2_SETUP_TYPE, order_type: "MARKET",
+            })}>{stagedKeys[pk] === "ok" ? "Paper staged" : stagedKeys[pk] === "busy" ? "Staging" : stagedKeys[pk] === "err" ? "Retry paper staging" : "+ Paper"}</button>}
+        </>;
+      }} />;
   };
 
   return (
     <section className="trade-signals-panel" aria-label="30m Liq Z>2 Trade Signal Monitor">
       {/* Sticky Compact Controls Header */}
       <div className="sig-sticky-head">
-        <div className="trade-monitor-banner">
+        <div className="signal-monitor-toolbar">
+          <span className="sig-status-group" title={coverageTitle}>
+            <span className={`sig-pulse-dot ${coverage.ready > 0 ? "is-live" : "is-wait"}`} aria-hidden="true" />
+            <span>{coverage.total > 0 ? `${coverage.ready}/${coverage.total} ready` : "Scanning 30m"}</span>
+          </span>
+          <span className="signal-profile" title={macroNarrativeConfig?.regime_summary ?? undefined}>
+            {narrOnlyMode ? (markovBidirMode ? "MARKOV+4H BIDIR" : "JSON NARRATIVE ONLY") : "4H E233 L+S"}
+          </span>
+          {(() => {
+            const slList: any[] = Array.isArray((liveEngine as any)?.asset_sl_audit?.assets)
+              ? (liveEngine as any).asset_sl_audit.assets
+              : [];
+            const slProf = slList.find((a) => String(a?.sym || "").toUpperCase() === normCardSym(sym));
+            if (!slProf) return null;
+            const rulesTxt = Array.isArray(slProf.rules) ? slProf.rules.join("+") : "PASS";
+            const isQuar = Boolean(slProf.quarantine);
+            const isHealthy = slProf.status === "HEALTHY";
+            return (
+              <button
+                type="button"
+                id="activeAssetSlGuardBtn"
+                onClick={() => useTerminalStore.getState().setDrawer(true, "live")}
+                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border shrink-0 cursor-pointer transition hover:brightness-110 ${
+                  isQuar
+                    ? "bg-rose-500/20 text-rose-200 border-rose-400/45"
+                    : isHealthy
+                    ? "bg-emerald-500/15 text-[#00e5a8] border-emerald-400/35"
+                    : "bg-amber-500/20 text-amber-200 border-amber-400/40"
+                }`}
+                title={`Per-Asset SL Audit (${sym}): ${slProf.wins}/${slProf.losses} (${slProf.wr_pct}% · ${Number(slProf.sum_r) >= 0 ? "+" : ""}${slProf.sum_r}R) · Leak: ${slProf.dominant_leak} · Rules: ${rulesTxt} — Click to open ML Engine / SL Audit`}
+              >
+                SL:{rulesTxt}
+              </button>
+            );
+          })()}
+          <details className="signal-filter-details">
+            <summary className="shell-button">Filters <ChevronDown size={11} aria-hidden="true" /></summary>
+            <div className="signal-filter-content">
+        <div className="trade-monitor-banner flex-wrap gap-y-1.5">
           <div className="sig-status-group" title={coverageTitle}>
             <span className={`sig-pulse-dot ${coverage.ready > 0 ? "is-live" : "is-wait"}`} aria-hidden="true" />
             <span className="sig-status-text">
@@ -968,7 +924,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               onClick={() => setAllowlistOnly((v) => !v)}
               title={`Optional filter: Curated Allowlist (${Z2_ALLOWLIST_SYMS.length} pairs: 21 Crypto Short, 5 Metals Short, 6 Eq/Idx Short, 4 Dual-Panel Longs)`}
             >
-              {allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 134"}
+              {allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : `All ${ALL_Z2_SYMS.length}`}
             </button>
             <button
               type="button"
@@ -982,7 +938,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               type="button"
               className={`sig-mini-pill ${classFilter !== "all" ? "is-on" : ""}`}
               onClick={() => setClassFilter((cur) => CLASS_CYCLE[(CLASS_CYCLE.indexOf(cur) + 1) % CLASS_CYCLE.length])}
-              title="Cycle asset class filter (All 134 · Crypto · FX · Cmdty · Index · Equity)"
+              title={`Cycle asset class filter (All ${ALL_Z2_SYMS.length} · Crypto · FX · Cmdty · Index · Equity)`}
             >
               {CLASS_LABELS[classFilter]}
             </button>
@@ -1042,62 +998,19 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           </div>
         </div>
 
-        {/* Wait vs Confirmed Sub-Tabs under Trading Signals */}
-        <div className="trade-setup-tabs" role="tablist" aria-label="Wait vs Confirmed signals">
-          <button
-            id="sigSubTabAll"
-            type="button"
-            role="tab"
-            aria-selected={viewTab === "all"}
-            className={`trade-setup-tab ${viewTab === "all" ? "is-active" : ""}`}
-            onClick={() => setViewTab("all")}
-          >
-            All <span className="trade-tab-count">{scopedWatches.length + confirmedTotalCount}</span>
-          </button>
-          <button
-            id="sigSubTabWait"
-            type="button"
-            role="tab"
-            aria-selected={viewTab === "wait"}
-            className={`trade-setup-tab is-spikes ${viewTab === "wait" ? "is-active" : ""}`}
-            onClick={() => setViewTab("wait")}
-            title="Armed 30m Z>2 candles waiting for close break"
-          >
-            Wait <span className="trade-tab-count">{scopedWatches.length}</span>
-          </button>
-          <button
-            id="sigSubTabConfirmed"
-            type="button"
-            role="tab"
-            aria-selected={viewTab === "confirmed"}
-            className={`trade-setup-tab is-bos ${viewTab === "confirmed" ? "is-active" : ""}`}
-            onClick={() => setViewTab("confirmed")}
-            title="Running entries and closed trade outcomes"
-          >
-            Confirmed <span className="trade-tab-count">{runningConfirmed.length}/{confirmedTotalCount}</span>
-          </button>
-          <button
-            id="sigSubTabAssets"
-            type="button"
-            role="tab"
-            aria-selected={viewTab === "assets"}
-            className={`trade-setup-tab ${viewTab === "assets" ? "is-active" : ""}`}
-            onClick={() => setViewTab("assets")}
-            title="Per-asset win rate, Sudo TP rate, MFE & setting hints"
-          >
-            Assets <span className="trade-tab-count">{assetRows.length}</span>
-          </button>
-        </div>
-
         <div className="px-2.5 py-1 bg-[#090d16] border-b border-white/[0.06] flex items-center justify-between gap-1.5 text-[10px] font-mono text-[#9db0d1]">
           <span className="font-semibold text-[#eef4ff] truncate" title={macroNarrativeConfig?.regime_summary || undefined}>
             {narrOnlyMode
               ? (() => {
                   const vals = Object.values(macroNarrativeConfig?.assets || {});
-                  const activeN = vals.filter((a) => a.enabled !== false && (a.narrative === "SHORT" || a.narrative === "LONG")).length;
+                  const activeN = markovBidirMode
+                    ? vals.filter((a) => a.enabled !== false).length
+                    : vals.filter((a) => a.enabled !== false && (a.narrative === "SHORT" || a.narrative === "LONG")).length;
                   const mixedN = vals.filter((a) => a.enabled !== false && a.narrative === "MIXED").length;
                   const offN = vals.filter((a) => a.enabled === false).length;
-                  return `JSON Z2+BOS · ${activeN} Active (${mixedN} MIXED${offN > 0 ? ` · ${offN} OFF` : ""}) · ${sideFilter === "both" ? "L+S" : sideFilter}`;
+                  const hdrTag = markovBidirMode ? "MARKOV+4H BIDIR" : "JSON Z2+BOS";
+                  const mixTag = markovBidirMode ? `${mixedN} MIXED ON` : `${mixedN} MIXED`;
+                  return `${hdrTag} · ${activeN} Active (${mixTag}${offN > 0 ? ` · ${offN} OFF` : ""}) · ${sideFilter === "both" ? "L+S" : sideFilter}`;
                 })()
               : `${edgeFilter === "all" ? "Z2+SQZ" : edgeFilter} · ${allowlistOnly ? `Allow ${Z2_ALLOWLIST_SYMS.length}` : "All 134"} · ${sideFilter === "both" ? "L+S" : sideFilter === "short" ? "Short" : "Long"}`}
           </span>
@@ -1124,7 +1037,20 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               {sym} · LIQ BOS PAUSED (OFF)
             </span>
           ) : narrOnlyMode ? (
-            activeSymNarr === "MIXED" ? (
+            markovBidirMode && narrAssetEntry ? (
+              <span
+                className={`px-1 py-0.5 rounded font-semibold truncate ${
+                  activeAllowedSide === "short"
+                    ? "bg-[#ff3b6b]/15 text-[#ff8aa6]"
+                    : activeAllowedSide === "long"
+                      ? "bg-[#00e5a8]/15 text-[#00e5a8]"
+                      : "bg-sky-500/15 text-sky-300"
+                }`}
+                title={narrAssetEntry?.reason || `${sym} · Markov + 4H EMA233 Bidir (${activeAllowedSide || "SYNC"})`}
+              >
+                {sym} · MARKOV+4H BIDIR: {activeAllowedSide ? activeAllowedSide.toUpperCase() : "4H SYNC"} ({activeSymNarr})
+              </span>
+            ) : activeSymNarr === "MIXED" ? (
               <span
                 className="px-1 py-0.5 rounded bg-amber-400/20 text-amber-200 font-semibold truncate"
                 title={narrAssetEntry?.reason || `${sym} narrative is MIXED — filtered out (no trades)`}
@@ -1173,10 +1099,36 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             </span>
           ) : (
             <span className="text-[#64789c] truncate">
-              {allowlistOnly ? `Curated ${Z2_ALLOWLIST_SYMS.length} Allowlist · 4H E233` : "All 134 Assets · 4H E233 L+S Active"}
+              {allowlistOnly ? `Curated ${Z2_ALLOWLIST_SYMS.length} Allowlist · 4H E233` : `All ${ALL_Z2_SYMS.length} Assets · 4H E233 L+S Active`}
             </span>
           )}
           <div className="shrink-0 flex items-center gap-1">
+            {(() => {
+              const slList: any[] = Array.isArray((liveEngine as any)?.asset_sl_audit?.assets)
+                ? (liveEngine as any).asset_sl_audit.assets
+                : [];
+              const slProf = slList.find((a) => String(a?.sym || "").toUpperCase() === normCardSym(sym));
+              if (!slProf) return null;
+              const rulesTxt = Array.isArray(slProf.rules) ? slProf.rules.join("+") : "PASS";
+              const isQuar = Boolean(slProf.quarantine);
+              const isHealthy = slProf.status === "HEALTHY";
+              return (
+                <button
+                  type="button"
+                  onClick={() => useTerminalStore.getState().setDrawer(true, "live")}
+                  className={`px-1 py-0.5 rounded text-[9px] font-bold border ${
+                    isQuar
+                      ? "bg-rose-500/20 text-rose-200 border-rose-400/40"
+                      : isHealthy
+                      ? "bg-emerald-500/15 text-[#00e5a8] border-emerald-400/30"
+                      : "bg-amber-500/20 text-amber-200 border-amber-400/35"
+                  }`}
+                  title={`Per-Asset SL Audit (${sym}): ${slProf.wins}/${slProf.losses} (${slProf.wr_pct}% · ${Number(slProf.sum_r) >= 0 ? "+" : ""}${slProf.sum_r}R) · Leak: ${slProf.dominant_leak} · Rules: ${rulesTxt} — Click for full Per-Asset SL Audit table`}
+                >
+                  SL:{rulesTxt}
+                </button>
+              );
+            })()}
             {activeEligible && typeof activeFrBps === "number" && Number.isFinite(activeFrBps) && (
               <span
                 className={`px-1 py-0.5 rounded font-bold ${
@@ -1208,13 +1160,19 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
           </div>
         </div>
 
-        {replay && <p className="trade-monitor-note">Replay open — live alerts muted.</p>}
-
         {showRules && (
           <div className="trade-rule">
             {narrOnlyMode ? (
               <p>
-                <b>JSON NARRATIVE ONLY (PM288 + DAY-VWAP + BOS · MIXED BLOCKED):</b> Signals use <code>data/macro_narrative.json</code> (updated via ForexFactory news cron) ONLY. SHORT arms S-Liq Z&gt;2.0 above UTC Day VWAP + close below spike low (VolZ&ge;0.5); LONG arms L-Liq Z&gt;3.0 below Day VWAP + BOS close below Day VWAP (VolZ&ge;0.5); MIXED blocked. SL = Close &plusmn; {SL_ATR_MULT.toFixed(2)} ATR, TP = {TP_R_MULTIPLE.toFixed(1)}R.
+                {markovBidirMode ? (
+                  <>
+                    <b>MARKOV + 4H BIDIR (PM288 DAY-VWAP + BOS · MIXED UNLOCKED):</b> Curated enabled assets trade along live <b>4H EMA233</b> (E233&le;50 ATR). Prior-day UTC Markov filters FX Longs to <code>BULL_PULL</code> and aligns Crypto top-L/S crowding (A+ $20 risk on <code>BEAR_BOUNCE</code>/<code>BULL_PULL</code>/crowding). SL = Close &plusmn; {SL_ATR_MULT.toFixed(2)} ATR, TP = {TP_R_MULTIPLE.toFixed(1)}R.
+                  </>
+                ) : (
+                  <>
+                    <b>JSON NARRATIVE ONLY (PM288 + DAY-VWAP + BOS · MIXED BLOCKED):</b> Signals use <code>data/macro_narrative.json</code> (updated via ForexFactory news cron) ONLY. SHORT arms S-Liq Z&gt;2.0 above UTC Day VWAP + close below spike low (VolZ&ge;0.5); LONG arms L-Liq Z&gt;3.0 below Day VWAP + BOS close below Day VWAP (VolZ&ge;0.5); MIXED blocked. SL = Close &plusmn; {SL_ATR_MULT.toFixed(2)} ATR, TP = {TP_R_MULTIPLE.toFixed(1)}R.
+                  </>
+                )}
               </p>
             ) : (
               <p>
@@ -1226,6 +1184,55 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
             </p>
           </div>
         )}
+            </div>
+          </details>
+        </div>
+        <div className="trade-setup-tabs" role="tablist" aria-label="Wait vs Confirmed signals">
+          <button
+            id="sigSubTabAll"
+            type="button"
+            role="tab"
+            aria-selected={viewTab === "all"}
+            className={`trade-setup-tab ${viewTab === "all" ? "is-active" : ""}`}
+            onClick={() => setViewTab("all")}
+          >
+            All <span className="trade-tab-count">{scopedWatches.length + confirmedTotalCount}</span>
+          </button>
+          <button
+            id="sigSubTabWait"
+            type="button"
+            role="tab"
+            aria-selected={viewTab === "wait"}
+            className={`trade-setup-tab is-spikes ${viewTab === "wait" ? "is-active" : ""}`}
+            onClick={() => setViewTab("wait")}
+            title="Armed 30m Z>2 candles waiting for close break"
+          >
+            Wait <span className="trade-tab-count">{scopedWatches.length}</span>
+          </button>
+          <button
+            id="sigSubTabConfirmed"
+            type="button"
+            role="tab"
+            aria-selected={viewTab === "confirmed"}
+            className={`trade-setup-tab is-bos ${viewTab === "confirmed" ? "is-active" : ""}`}
+            onClick={() => setViewTab("confirmed")}
+            title="Running entries and closed trade outcomes"
+          >
+            Confirmed <span className="trade-tab-count">{runningConfirmed.length}/{confirmedTotalCount}</span>
+          </button>
+          <button
+            id="sigSubTabAssets"
+            type="button"
+            role="tab"
+            aria-selected={viewTab === "assets"}
+            className={`trade-setup-tab ${viewTab === "assets" ? "is-active" : ""}`}
+            onClick={() => setViewTab("assets")}
+            title="Per-asset win rate, Sudo TP rate, MFE & setting hints"
+          >
+            Assets <span className="trade-tab-count">{assetRows.length}</span>
+          </button>
+        </div>
+        {replay && <p className="trade-monitor-note">Replay open — live alerts muted.</p>}
       </div>
 
       {/* SINGLE UNIFIED SCROLLABLE VIEWPORT */}
@@ -1247,88 +1254,31 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
               const estTp = watch.estTp2r ?? (isShortW
                 ? (brkLevel - wTpMult * Math.abs(estSl - brkLevel))
                 : (brkLevel + wTpMult * Math.abs(brkLevel - estSl)));
-              const wFr = watch.frBps;
-              return (
-                <button
-                  type="button"
-                  className="trade-watch sig-center"
-                  key={`${watch.sym}:${watch.setupTag || "Z2"}:${watch.side}:${watch.spikeAt}`}
-                  onClick={() => onInspectWatch?.(watch)}
-                >
-                  <div className="sig-card-top flex-wrap gap-y-1">
-                    <span className={`trade-side ${isShortW ? "tone-down" : "tone-up"}`}>{isShortW ? "SHORT" : "LONG"}</span>
-                    <strong className="sig-sym">{watch.sym}</strong>
-                    {wClsTag && wClsTag !== "crypto" && (
-                      <span className="px-1 py-0.5 rounded text-[8.5px] font-bold bg-sky-500/15 text-sky-200 border border-sky-400/25">
-                        {CLASS_BADGE[wClsTag]}
-                      </span>
-                    )}
-                    <span className="trade-bos-mode">{isSqzW ? `SQZ ${wSlMult.toFixed(2)}A` : `Z2 ${wSlMult.toFixed(2)}A`}</span>
-                    <span className="sig-state-pill is-hot">
-                      <Clock3 size={10} aria-hidden="true" /> {isSqzW ? "Sqz Coil" : watch.isForming ? "Forming" : "Wait Close"}
-                    </span>
-                    {typeof wFr === "number" && Number.isFinite(wFr) && (
-                      <span
-                        className={`px-1 py-0.5 rounded text-[9px] font-bold border whitespace-nowrap ${
-                          wFr > 0
-                            ? "bg-emerald-500/10 text-emerald-200 border-emerald-400/25"
-                            : "bg-slate-500/15 text-slate-300 border-white/15"
-                        }`}
-                        title="Latest bar funding (informational — non-gating)"
-                      >
-                        FR {wFr >= 0 ? "+" : ""}{wFr.toFixed(2)}bps
-                      </span>
-                    )}
-                    <time className="sig-time ml-auto" title={isSqzW
-                      ? `30m SQZ compressed coil (${Math.round(Number(watch.atrp ?? 0) * 100)}% ATR60p) · Confirms on Vol Z>=1.0 close ${isShortW ? "< 8L" : "> 8H"}`
-                      : `30m ${isShortW ? "S-Liq" : "L-Liq"} Z>2 ${watch.isForming ? "forming candle" : "spike bar"}: ${formatUtc(watch.spikeAt)} · Confirms within 12 bars on closed close ${isShortW ? "< Low" : "> High"}`}>
-                      {isSqzW ? "Coil" : watch.isForming ? "Forming" : "Spike"} {formatUtc(watch.spikeAt)}
-                    </time>
-                    <ChevronRight className="sig-chevron" size={13} aria-hidden="true" />
-                  </div>
-
-                  <div className="sig-kv-grid is-four">
-                    <div className="sig-kv">
-                      <span className="sig-k">{isSqzW ? (isShortW ? "Break < 8L" : "Break > 8H") : (isShortW ? "Close < Low" : "Close > High")}</span>
-                      <span className="sig-v">{fmtPx(brkLevel)}</span>
-                    </div>
-                    <div className="sig-kv">
-                      <span className="sig-k">{isSqzW ? "ATR60p" : (isShortW ? "S-Liq Z" : "L-Liq Z")}</span>
-                      <span className="sig-v">{isSqzW ? `${Number(watch.zScore || 0).toFixed(0)}%` : `+${Number(watch.zScore || 0).toFixed(2)}σ`}</span>
-                    </div>
-                    <div className="sig-kv">
-                      <span className="sig-k">Est SL ({isShortW ? "+" : "-"}{wSlMult.toFixed(2)} ATR)</span>
-                      <span className="sig-v tone-down">{fmtPx(estSl)}</span>
-                    </div>
-                    <div className="sig-kv sig-kv-right">
-                      <span className="sig-k">Est TP {wTpMult.toFixed(1)}R</span>
-                      <span className="sig-v tone-up">{fmtPx(estTp)}</span>
-                    </div>
-                  </div>
-
-                  <div className="sig-swap-foot">
-                    <div className="sig-foot-rest">
-                      <span>
-                        {isSqzW
-                          ? `ATRP ${Math.round(Number(watch.atrp ?? 0) * 100)}% · ${isShortW ? "8H" : "8L"} ${fmtPx(isShortW ? watch.spikeHigh : watch.spikeLow)}`
-                          : `${fmtUsd(watch.liquidationUsd)} · ${isShortW ? "S-Liq Hi" : "L-Liq Lo"} ${fmtPx(isShortW ? watch.spikeHigh : watch.spikeLow)}`}
-                        {watch.ema233 ? ` · 4H E233 ${fmtPx(watch.ema233)}` : ""}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-amber-400/10 border border-amber-400/25 text-amber-200 font-semibold">
-                        {isSqzW ? "COILED" : watch.isForming ? "FORMING" : "WAIT CLOSE"}
-                      </span>
-                    </div>
-                    <div className="sig-foot-hover">
-                      <span>
-                        {isSqzW
-                          ? `ATR ${watch.atr ? fmtPx(watch.atr) : "--"} · needs Vol Z >= 1.0 close ${isShortW ? "< 8L" : "> 8H"}`
-                          : `ATR ${watch.atr ? fmtPx(watch.atr) : "--"} · Vol Z+${Number(watch.volZ ?? 0).toFixed(1)} · <= 12 bars`}
-                      </span>
-                      <span className="sig-hover-cta">Open 30m chart →</span>
-                    </div>
-                  </div>
-                </button>
-              );
+              const mark = normCardSym(watch.sym) === normCardSym(sym) ? livePrice : (now - Number(dryPnlTick?.ts || 0) < 5_000 ? liveMarks[normCardSym(watch.sym)] : null);
+              const distance = mark > 0 && brkLevel > 0 ? Math.abs(mark - brkLevel) / mark * 100 : null;
+              return <SignalCard key={`${watch.sym}:${watch.setupTag || "Z2"}:${watch.side}:${watch.spikeAt}`}
+                sym={watch.sym} short={isShortW} status={watch.isForming ? "WATCH" : "ARMED"} activeWatch={!watch.isForming && !replay}
+                levels={[
+                  { label: "Entry", absent: "Pending", title: "No confirmed entry until the candle closes beyond the trigger" },
+                  { label: "Trigger", price: brkLevel, title: isShortW ? "Close below" : "Close above" },
+                  { label: "SL", price: estSl, tone: "tone-down", title: "Indicative stop" },
+                  { label: "TP", price: estTp, tone: "tone-up", title: "Indicative target" },
+                ]}
+                footer={<>
+                  {isSqzW ? (Number.isFinite(watch.volZ) && <span>Vol Z {watch.volZ.toFixed(2)}</span>) : (Number.isFinite(watch.zScore) && <span>Z {watch.zScore.toFixed(2)}</span>)}
+                  {watch.ema233 > 0 && <span title={`4H EMA233 ${fmtPx(watch.ema233)}`}>EMA233</span>}
+                </>}
+                pnl={distance == null ? null : <span className="signal-distance" title="Absolute distance from the mark to the trigger">{distance.toFixed(2)}% away</span>}
+                onInspect={() => onInspectWatch?.(watch)} details={() => <dl>
+                  <dt>Setup</dt><dd>{watch.setupTag ?? "Z2"}{wClsTag ? ` · ${CLASS_LABELS[wClsTag]}` : ""} · {watch.isForming ? "Forming" : "Waiting for close"}</dd>
+                  <dt>Spike</dt><dd>{formatUtc(watch.spikeAt)}</dd>
+                  <dt>Bracket estimate</dt><dd>{wSlMult.toFixed(2)} ATR stop / {wTpMult.toFixed(1)}R target</dd>
+                  {Number.isFinite(watch.atr) && <><dt>ATR</dt><dd>{fmtPx(watch.atr)}</dd></>}
+                  {isSqzW && Number.isFinite(watch.atrp) && <><dt>ATR60 percentile</dt><dd>{Math.round(watch.atrp * 100)}%</dd></>}
+                  {Number.isFinite(watch.frBps) && <><dt>Funding · non-gating</dt><dd>{watch.frBps.toFixed(2)} bps</dd></>}
+                  {watch.ema233 > 0 && <><dt>Trend reference</dt><dd>4H EMA233 {fmtPx(watch.ema233)}</dd></>}
+                  {!isSqzW && <><dt>Liquidation</dt><dd>{fmtUsd(watch.liquidationUsd)}</dd></>}
+                </dl>} />;
             })}
           </>
         )}
@@ -1358,7 +1308,7 @@ export const TradeSignalsPanel = React.memo(function TradeSignalsPanel({
                     {Object.keys(macroNarrativeConfig.assets).length} enabled
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-1">
+                <div className="grid grid-cols-2 gap-1 max-h-[340px] overflow-y-auto pr-0.5">
                   {Object.entries(macroNarrativeConfig.assets)
                     .sort(([, a], [, b]) => {
                       const rank = (x: typeof a) => (x.enabled === false ? 2 : x.narrative === "MIXED" ? 1 : 0);

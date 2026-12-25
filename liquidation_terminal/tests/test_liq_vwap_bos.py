@@ -515,3 +515,72 @@ def test_build_light_bos_candles_causal_fr_and_fail_safe(tmp_path, monkeypatch) 
     res_fail = eng.build_light_bos_candles("ETH", tf="30m", window="3d")
     assert res_fail["ok"] is True
     assert all(c["fr"] is None for c in res_fail["candles"])
+
+
+def test_fx_chart_and_spike_feed_share_liquidation_source(monkeypatch) -> None:
+    """EURJPY chart subpane (build_chart_payload) and Watch scanner (build_light_bos_candles)
+    must emit identical synthLongLiqUsd/synthShortLiqUsd and liqSource while keeping sweptShortUsd."""
+    from liquidation_terminal.server import inhouse_fx_engine as fx_eng
+    from liquidation_terminal.server import inhouse_liq_engine as eng
+
+    t0 = 1_797_400_000 - (1_797_400_000 % 1800)
+    kl = [
+        {
+            "ts": t0 + i * 1800,
+            "o": 173.1 + 0.005 * i,
+            "h": 173.15 + 0.005 * i,
+            "l": 173.05 + 0.005 * i,
+            "c": 173.12 + 0.005 * i,
+            "vol": 100.0 + i,
+            "qvol": 1_000_000.0,
+            "base_qvol": 5_780.0,
+            "taker_buy_qvol": 550_000.0,
+        }
+        for i in range(45)
+    ]
+    seen_qvols: list[float] = []
+
+    def fake_overlay(sym, tf_k, kl_in, oi_map=None):
+        seen_qvols.append(float(kl_in[0]["qvol"]))
+        s_vals = [2_276_854.3 if idx == 44 else 1_200.0 for idx in range(len(kl_in))]
+        l_vals = [500.0] * len(kl_in)
+        srcs = ["synth_of_runtime"] * len(kl_in)
+        return l_vals, s_vals, srcs
+
+    monkeypatch.setattr(eng, "load_hybrid_klines_and_oi", lambda sym, tf_k, win_k, **kw: (kl, {}, {"stale": False, "liveStats": {}}))
+    monkeypatch.setattr(eng, "_lookup_orderflow_liq_overlay", fake_overlay)
+    monkeypatch.setattr(fx_eng, "fetch_bis_policy_rates", lambda: {})
+    monkeypatch.setattr(fx_eng, "fetch_fx_cot_positioning", lambda pair: {})
+    monkeypatch.setattr(
+        fx_eng,
+        "build_fx_liq_heatmap",
+        lambda sym, candles, bar_minutes, model_id=1, mode="coin": {
+            "_y": [173.0, 173.5],
+            "_mat": __import__("numpy").zeros((len(candles), 2)),
+            "_tail": __import__("numpy").zeros(2),
+            "_dois": __import__("numpy").zeros(len(candles)),
+            "_swept_long": __import__("numpy").zeros(len(candles)),
+            "_swept_short": __import__("numpy").array([80_159_203.2 if i == 43 else 0.0 for i in range(len(candles))]),
+            "_births": set(),
+            "priceStep": 0.01,
+            "model": 1,
+            "modelName": "FX-Mock",
+            "lastPrice": float(candles[-1]["c"]),
+            "rows": 2,
+            "births": 0,
+            "oiCoveragePct": 100.0,
+            "volatility": {},
+            "walls": [],
+            "behaviorStats": {},
+            "overview": {"openLongUsd": 0.0, "openShortUsd": 0.0},
+            "keyLevels": {"above": [], "below": []},
+        },
+    )
+    light = eng.build_light_bos_candles("EURJPY", tf="30m", window="7d")
+    chart = eng.build_chart_payload("EURJPY", tf="30m", window="7d", model_id=1, mode="pair")
+
+    assert seen_qvols == [5_780.0, 5_780.0]
+    assert chart["candles"][-1]["liqSource"] == light["candles"][-1]["liqSource"] == "synth_of_runtime"
+    assert chart["candles"][-1]["synthShortLiqUsd"] == light["candles"][-1]["synthShortLiqUsd"] == 2_276_854.3
+    # Heatmap swept pool bar on bar 43 remains preserved separately on sweptShortUsd
+    assert chart["candles"][43]["sweptShortUsd"] == pytest.approx(80_159_203.2)

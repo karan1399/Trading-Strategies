@@ -9,7 +9,7 @@ import {
   SortingState,
   useReactTable,
 } from "@tanstack/react-table";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion, useIsPresent, useReducedMotion } from "framer-motion";
 import {
   ArrowDownUp,
   ChevronDown,
@@ -27,7 +27,7 @@ import { ChartController } from "../charts/LegendChartEngine";
 import { StrategyPerformancePanel } from "./StrategyPerformancePanel";
 import { loadAll, loadLiveEngine, loadQuantTelemetry, runDryEngineAction, toggleExecutionSwitch } from "../services/wsManager";
 import { useTerminalStore } from "../store/terminalStore";
-import { FpSignal, IcebergOrderEvent, isFxSym, SignalStudyMetric, WallRow } from "../types/terminal";
+import { ALL_Z2_SYMS, FpSignal, IcebergOrderEvent, isFxSym, SignalStudyMetric, WallRow } from "../types/terminal";
 import { fmtPx, fmtUsd } from "../utils/formatters";
 
 interface Props {
@@ -135,6 +135,8 @@ function SortableTable<T extends object>({
 
 export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(props: Props) {
   const { chartCtrl } = props;
+  const reducedMotion = useReducedMotion();
+  const isPresent = useIsPresent();
   const s = useTerminalStore(useShallow((state) => ({
     activeTierTf: state.activeTierTf, clearLevelHighlights: state.clearLevelHighlights, conf: state.conf, data: state.data, drawerOpen: state.drawerOpen,
     drawerTall: state.drawerTall, enabledSigTypes: state.enabledSigTypes, focusIcebergLevel: state.focusIcebergLevel, gexData: state.gexData, iceEvents: state.iceEvents,
@@ -146,7 +148,9 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
     wallFilter: state.wallFilter, wallSearch: state.wallSearch,
   })));
 
-  const [liveSubTab, setLiveSubTab] = useState<"overview" | "scanner" | "blotter" | "logs">("overview");
+  const [liveSubTab, setLiveSubTab] = useState<"overview" | "scanner" | "blotter" | "sl_audit" | "logs">("overview");
+  const [slAuditFilter, setSlAuditFilter] = useState<"ALL" | "GUARDED" | "QUARANTINED" | "CD12H" | "MAXZ" | "HEALTHY">("ALL");
+  const [slAuditSearch, setSlAuditSearch] = useState("");
   const [blotterStatusFilter, setBlotterStatusFilter] = useState<"ALL" | "OPEN" | "CLOSED">("ALL");
   const [blotterSearch, setBlotterSearch] = useState("");
   const [scannerStatusFilter, setScannerStatusFilter] = useState<"ALL" | "READY" | "ML_FILTERED" | "EXCLUDED" | "NO_WALL">("ALL");
@@ -539,13 +543,14 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
   };
 
   return (
-    <AnimatePresence initial={false}>
       <motion.section
-        inert={!s.drawerOpen}
+        inert={!isPresent || !s.drawerOpen}
+        aria-hidden={!isPresent || !s.drawerOpen}
         aria-label="Analytics workspace"
-        initial={false}
-        animate={{ height: s.drawerOpen ? (s.drawerTall ? 430 : 272) : 0 }}
-        transition={{ duration: 0.18, ease: "easeOut" }}
+        initial={reducedMotion ? false : { height: 0, opacity: 0 }}
+        animate={{ height: s.drawerTall ? 430 : 272, opacity: 1 }}
+        exit={{ height: 0, opacity: 0 }}
+        transition={{ duration: reducedMotion ? 0 : 0.18, ease: "easeOut" }}
         className={`analytics-drawer ${
           s.drawerOpen ? "" : "pointer-events-none"
         }`}
@@ -1143,7 +1148,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                     MT5 Eq: <strong className="text-[#00e5a8]">{fmtUsd(Number(le.equity_usd || 0))}</strong>
                     <span className="text-[#9db0d1] ml-1">
                       · Bal {fmtUsd(Number(pnl.mt5_balance_usd ?? le.mt5_status?.balance ?? 0))}
-                      {" "}· Pos {Number((le.open_positions || []).length)}{Number(le.max_open_positions ?? 4) > 0 ? `/${Number(le.max_open_positions ?? 4)}` : " (No Cap)"} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 25)}–${Number(le.per_trade_risk_usd ?? 30)} · Spread Gate ON
+                      {" "}· Pos {Number((le.open_positions || []).length)}{Number(le.max_open_positions ?? 4) > 0 ? `/${Number(le.max_open_positions ?? 4)}` : " (No Cap)"} · Risk/Tr ${Number(le.min_trade_risk_usd ?? 15)}–${Number(le.per_trade_risk_usd ?? 20)}{le.allow_min_lot_fallback !== false ? ` (else 0.01 <= $${Number(le.min_lot_max_risk_usd ?? 45)})` : ""} · Spread Gate ON
                     </span>
                   </>
                 ) : (
@@ -1175,7 +1180,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
 
             <div className="flex items-center gap-1 flex-wrap">
               <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-[10px] font-mono font-bold text-sky-200">
-                Strategy: {le.strategy_profile || "30M_DUAL_Z2_SQZ (All 134 Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 3.5R)"}
+                Strategy: {le.strategy_profile || `30M_DUAL_Z2_SQZ (All ${ALL_Z2_SYMS.length} Assets L+S · 4H E233 · PM288 Day-VWAP · Z2 2.25A + SQZ 1.75A / 5.0R · STEP3)`}
               </span>
               {(["ALL", "LIVE", "DRY"] as const).map((m) => (
                 <button
@@ -1213,6 +1218,7 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
                 ["overview", `Active Book & Ready (${actionableEngineCount})`],
                 ["scanner", `Universe Matrix (${(le.active_setups || []).length})`],
                 ["blotter", `SQLite Blotter (${dbTrades.length})`],
+                ["sl_audit", `Per-Asset SL Audit (${(le.asset_sl_audit?.assets || []).length})`],
                 ["logs", `Execution & Dry Logs (${(le.trading_logs || []).length})`],
               ] as const).map(([tid, tlabel]) => (
                 <button
@@ -1831,6 +1837,139 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
             </div>
           )}
 
+          {/* SUB-TAB 3.5: PER-ASSET SL FORENSIC AUDIT & GUARDRAILS */}
+          {liveSubTab === "sl_audit" && (() => {
+            const slReport = le.asset_sl_audit || {};
+            const slSummary = slReport.summary || {};
+            const allAssets: any[] = Array.isArray(slReport.assets) ? slReport.assets : [];
+            const q = slAuditSearch.trim().toLowerCase();
+            const filteredSl = allAssets.filter((a: any) => {
+              if (slAuditFilter === "QUARANTINED" && !a.quarantine) return false;
+              if (slAuditFilter === "CD12H" && !(Number(a.cooldown_hours || 0) > 0)) return false;
+              if (slAuditFilter === "MAXZ" && a.max_z == null) return false;
+              if (slAuditFilter === "HEALTHY" && a.status !== "HEALTHY") return false;
+              if (slAuditFilter === "GUARDED" && a.status === "HEALTHY") return false;
+              if (q) {
+                const txt = `${a.sym || ""} ${a.asset_class || ""} ${a.dominant_leak || ""} ${(a.rules || []).join(" ")}`.toLowerCase();
+                if (!txt.includes(q)) return false;
+              }
+              return true;
+            });
+            return (
+              <div className="flex flex-col flex-1 min-h-0">
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[#060913]/55 border-b border-white/[0.06] shrink-0 flex-wrap text-[10px]">
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {([
+                      ["ALL", `All (${allAssets.length})`],
+                      ["GUARDED", `Guarded (${allAssets.filter((x: any) => x.status !== "HEALTHY").length})`],
+                      ["QUARANTINED", `Quarantined (${slSummary.quarantined_count ?? 0})`],
+                      ["CD12H", `12h Cooldown (${slSummary.cooldown_12h_count ?? 0})`],
+                      ["MAXZ", `MaxZ<3.5 (${slSummary.max_z_capped_count ?? 0})`],
+                      ["HEALTHY", "Healthy"],
+                    ] as const).map(([fk, fl]) => (
+                      <button
+                        key={fk}
+                        type="button"
+                        onClick={() => setSlAuditFilter(fk)}
+                        className={`px-2 py-0.5 rounded font-bold ${
+                          slAuditFilter === fk ? "bg-sky-500 text-white" : "bg-white/[0.04] text-[#9db0d1] hover:text-white"
+                        }`}
+                      >
+                        {fl}
+                      </button>
+                    ))}
+                    <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#060913] border border-sky-400/[0.16] ml-1">
+                      <Search className="w-3 h-3 text-[#64789c]" />
+                      <input
+                        value={slAuditSearch}
+                        onChange={(e) => setSlAuditSearch(e.target.value)}
+                        placeholder="Search asset, leak, rule..."
+                        className="bg-transparent text-[10.5px] text-[#eef4ff] placeholder-[#64789c] focus:outline-none w-36"
+                      />
+                    </div>
+                  </div>
+                  <span className="font-mono text-[#9db0d1]">
+                    Side Blocked: <b>{slSummary.side_blocked_count ?? 0}</b> · Throttled 0.5x: <b>{slSummary.throttled_count ?? 0}</b>
+                  </span>
+                </div>
+                <div className="overflow-auto flex-1">
+                  <table className="w-full text-left border-collapse text-[10.5px] font-mono">
+                    <thead className="sticky top-0 bg-[#0a101d] z-10 border-b border-sky-400/[0.14] text-[#64789c] uppercase text-[9.5px]">
+                      <tr>
+                        <th className="px-2.5 py-1.5">Asset</th>
+                        <th className="px-2 py-1.5">Class</th>
+                        <th className="px-2 py-1.5 text-right">Active W/L (Sum R)</th>
+                        <th className="px-2 py-1.5 text-right">Full W/L (WR% · Sum R)</th>
+                        <th className="px-2 py-1.5 text-right">PF</th>
+                        <th className="px-2 py-1.5 text-right">12h Re-entry</th>
+                        <th className="px-2 py-1.5 text-right">Z &ge; 3.5</th>
+                        <th className="px-2 py-1.5 text-right">MFE&ge;1.25&rarr;SL</th>
+                        <th className="px-2 py-1.5">Primary Leak</th>
+                        <th className="px-2.5 py-1.5">Active Guardrails</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-sky-400/[0.06]">
+                      {filteredSl.length === 0 ? (
+                        <tr>
+                          <td colSpan={10} className="py-6 text-center text-[#64789c] font-sans">
+                            No per-asset SL records match current filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredSl.map((a: any) => {
+                          const isCurrent = String(a.sym || "").toUpperCase() === String(s.sym || "").toUpperCase().replace(/USDT$/, "");
+                          return (
+                            <tr
+                              key={a.sym}
+                              onClick={() => jumpSymTf(a.sym, "30M")}
+                              className={`cursor-pointer hover:bg-sky-500/[0.10] ${isCurrent ? "bg-sky-500/[0.12]" : ""}`}
+                            >
+                              <td className="px-2.5 py-1 font-bold text-[#eef4ff]">{a.sym}</td>
+                              <td className="px-2 py-1 text-[#9db0d1]">{a.asset_class || "CRYPTO"}</td>
+                              <td className={`px-2 py-1 text-right font-semibold ${Number(a.active_sum_r || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+                                {a.active_n ? `${a.active_wins}/${a.active_losses} (${Number(a.active_sum_r) >= 0 ? "+" : ""}${Number(a.active_sum_r).toFixed(1)}R)` : "—"}
+                              </td>
+                              <td className={`px-2 py-1 text-right font-semibold ${Number(a.sum_r || 0) >= 0 ? "text-[#00e5a8]" : "text-[#ff8aa6]"}`}>
+                                {a.wins}/{a.losses} ({Number(a.wr_pct || 0).toFixed(0)}% · {Number(a.sum_r || 0) >= 0 ? "+" : ""}{Number(a.sum_r || 0).toFixed(1)}R)
+                              </td>
+                              <td className="px-2 py-1 text-right text-cyan-300">{Number(a.pf || 0).toFixed(2)}</td>
+                              <td className={`px-2 py-1 text-right ${Number(a.re12_sum_r || 0) < 0 ? "text-[#ff8aa6]" : "text-[#9db0d1]"}`}>
+                                {a.re12_n ? `${a.re12_wins}/${a.re12_n} (${Number(a.re12_sum_r) >= 0 ? "+" : ""}${Number(a.re12_sum_r).toFixed(1)}R)` : "—"}
+                              </td>
+                              <td className={`px-2 py-1 text-right ${Number(a.z35_sum_r || 0) < 0 ? "text-[#ff8aa6]" : "text-[#9db0d1]"}`}>
+                                {a.z35_n ? `${a.z35_wins}/${a.z35_n} (${Number(a.z35_sum_r) >= 0 ? "+" : ""}${Number(a.z35_sum_r).toFixed(1)}R)` : "—"}
+                              </td>
+                              <td className="px-2 py-1 text-right text-amber-200">{a.losses ? `${a.mfe_125_rev_n}/${a.losses}` : "—"}</td>
+                              <td className="px-2 py-1 text-[#cbd5e1]">{a.dominant_leak}</td>
+                              <td className="px-2.5 py-1">
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {(a.rules || ["PASS"]).map((r: string) => (
+                                    <span
+                                      key={r}
+                                      className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ${
+                                        r === "QUARANTINE"
+                                          ? "bg-rose-500/20 text-rose-200 border-rose-400/40"
+                                          : r === "PASS"
+                                          ? "bg-emerald-500/15 text-[#00e5a8] border-emerald-400/35"
+                                          : "bg-amber-500/20 text-amber-200 border-amber-400/35"
+                                      }`}
+                                    >
+                                      {r}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* SUB-TAB 4: STRUCTURED EXECUTION & DRY-RUN AUDIT LOGS */}
           {liveSubTab === "logs" && (
             <div className="flex flex-col flex-1 min-h-0">
@@ -1936,6 +2075,5 @@ export const BottomAnalyticsDrawer = React.memo(function BottomAnalyticsDrawer(p
           <StrategyPerformancePanel />
         )}
       </motion.section>
-    </AnimatePresence>
   );
 });

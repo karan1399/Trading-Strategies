@@ -38,6 +38,21 @@ def posmed_log1p_z(values: list[float], current: float, win: int = 288) -> float
     return (math.log1p(current / scale) - mean) / sd
 
 
+def posmed_modz_log1p(values: list[float], current: float, win: int = 288) -> float:
+    """Causal Iglewicz-Hoaglin Modified Z-score on `log1p(v / pos_med)` (`0.6745 * (y - med) / max(0.15, MAD)`)."""
+    if _nonnegative(current) is None:
+        return 0.0
+    hist = [v for v in values[-win:] if _nonnegative(v) is not None]
+    if len(hist) < 5:
+        return 0.0
+    positives = [v for v in hist if v > 0]
+    scale = max(1.0, median(positives)) if positives else 1.0
+    logs = [math.log1p(v / scale) for v in hist]
+    med_y = median(logs)
+    mad_y = max(0.15, median(abs(v - med_y) for v in logs))
+    return 0.6745 * (math.log1p(current / scale) - med_y) / mad_y
+
+
 def win90_log1p_z(
     values: list[float],
     current: float,
@@ -101,7 +116,8 @@ def score_z2_bar(
         min_notional = min(raw_q, max(5_000.0, 2.5 * pos_med)) if pos_med > 0 else raw_q
         vals = [v for _, v in weighted]
         z = posmed_log1p_z(vals, current, win=Z2_POSMED_WINDOW)
-        result[side] = {"z": z, "eligible": current >= min_notional, "minNotionalUsd": min_notional}
+        mod_z = posmed_modz_log1p(vals, current, win=Z2_POSMED_WINDOW)
+        result[side] = {"z": z, "modZ": mod_z, "eligible": current >= min_notional, "minNotionalUsd": min_notional}
     return result
 
 
@@ -216,7 +232,10 @@ def score_z2_batch(
             mu = float(y_hist.mean())
             sd = max(0.15, float(np.sqrt(((y_hist - mu) ** 2).mean())))
             z = float((y_cur - mu) / sd)
-            entry[side] = {"z": z, "eligible": cur >= min_notional, "minNotionalUsd": min_notional}
+            med_y = _fast_median(y_hist)
+            mad_y = max(0.15, _fast_median(np.abs(y_hist - med_y)))
+            mod_z = float(0.6745 * (y_cur - med_y) / mad_y)
+            entry[side] = {"z": z, "modZ": mod_z, "eligible": cur >= min_notional, "minNotionalUsd": min_notional}
     return out
 
 

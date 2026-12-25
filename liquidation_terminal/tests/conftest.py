@@ -57,6 +57,29 @@ def reset_all_module_state() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_macro_narrative(tmp_path_factory, monkeypatch):
+    """Autouse: unit tests never read or write the operator's live data/macro_narrative.json.
+
+    The 4h cron rewrites that file (narratives, toggles, `markov_bidir`), so any test that fell
+    through to the default path passed or failed with the macro regime.  Every test starts from
+    the clean-clone state (file absent); tests that need a narrative install their own path.
+    """
+    from liquidation_terminal.engine import macro_narrative as narr
+
+    absent = tmp_path_factory.mktemp("narrative") / "macro_narrative.json"
+    monkeypatch.setattr(narr, "MACRO_NARRATIVE_PATH", absent)
+    try:
+        import scripts.ff_news_narrative_cron as cron
+        if hasattr(cron, "MACRO_NARRATIVE_PATH"):
+            monkeypatch.setattr(cron, "MACRO_NARRATIVE_PATH", absent)
+    except Exception:
+        pass
+    narr.invalidate_macro_narrative_cache()
+    yield
+    narr.invalidate_macro_narrative_cache()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_module_state():
     """Autouse: reset documented module-global state before and after each test."""
     reset_all_module_state()
