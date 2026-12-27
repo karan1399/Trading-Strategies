@@ -116,7 +116,7 @@ def test_http_endpoints_and_toggle_confirm(tmp_path: Path) -> None:
     th.start()
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
-            assert r.status == 200 and b"48-Asset Tri-Layout" in r.read()
+            assert r.status == 200 and b"BrightFunded 39-Asset" in r.read()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
             js = json.loads(r.read().decode("utf-8"))
             assert js["ok"] is True and js["delta_exec_enabled"] is False and js["mt5_exec_enabled"] is False
@@ -3105,7 +3105,7 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
     assert nst_raw["nest_confirmed"] is None
     nst_ok = evaluate_nest4h1h_brk("ETH", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
     assert nst_ok["nest_confirmed"] is not None
-    assert nst_ok["nest_confirmed"]["side"] == "short" and nst_ok["nest_confirmed"]["tp_r"] == 3.0
+    assert nst_ok["nest_confirmed"]["side"] == "short" and nst_ok["nest_confirmed"]["tp_r"] == 3.5
 
     st = CG3058Store(db_path=tmp_path / "tl_nest.db")
     eng = CG3058Engine(st)
@@ -3113,10 +3113,14 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
         assert st.get_kv("tl4h_exec_enabled") is False
         assert st.get_kv("nest4h1h_exec_enabled") is False
         st.open_trade(signal_key="TL4H:ETH:short:1000", sym="ETH", side="short", venue="TL4H_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=70.0, risk_usd=15.0, opened_ts=1000, bos_tf="4h")
-        st.open_trade(signal_key="NEST4H1H:SOL:short:1000", sym="SOL", side="short", venue="NEST4H1H_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=70.0, risk_usd=15.0, opened_ts=1000, bos_tf="1h")
+        st.open_trade(signal_key="NEST4H1H:SOL:short:1000", sym="SOL", side="short", venue="NEST4H1H_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=65.0, risk_usd=15.0, opened_ts=1000, bos_tf="1h")
+        st.open_trade(signal_key="NEST4H1H:ADA:short:1000", sym="ADA", side="short", venue="NEST4H1H_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=65.0, risk_usd=15.0, opened_ts=1000, bos_tf="1h")
+        # ADA fails to reach +0.25R MFE within 24h -> closes on NEST4H1H_EARLY_CUT_24H; SOL has low=88 (1.2R >= 0.25R) -> stays until 10D
+        st.update_open_trades_step3({"ADA": {"high": 102.0, "low": 98.5, "close": 101.0, "atr": 1.0}}, now_ts=1000 + 25 * 3600)
         st.update_open_trades_step3({"SOL": {"high": 102.0, "low": 88.0, "close": 90.0, "atr": 1.0}}, now_ts=1000 + NEST4H1H_MAX_HOLD_SEC + 5)
         st.update_open_trades_step3({"ETH": {"high": 102.0, "low": 88.0, "close": 90.0, "atr": 1.0}}, now_ts=1000 + TL4H_MAX_HOLD_SEC + 5)
         by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["ADA"]["exit_reason"] == "NEST4H1H_EARLY_CUT_24H"
         assert by_s["ETH"]["exit_reason"] == "TL4H_TIME_20D"
         assert by_s["SOL"]["exit_reason"] == "NEST4H1H_TIME_10D"
         perf = st.snapshot_strategy_perf()
@@ -3128,12 +3132,14 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
         st.close()
 
     html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
-    for tok in ("6 STRATEGIES", "DRY_TL4H", "DRY_NEST", "strategyInspector", "Strategy Performance", "Strategy Rules", "SHADOW · LIVE RULE"):
+    for tok in ("8 STRATEGIES", "DRY_TL4H", "DRY_NEST", "DRY_FIB_GP", "DRY_COMM7", "strategyInspector", "Strategy Performance", "Strategy Rules", "Active Alpha Basket", "SHADOW · LIVE RULE"):
         assert tok in html
 
-    # Verify L6 EMA233 upgrade math parity (`2/(span+1)` recursion), HYPE 37A inclusion, TradFi exclusion, and L5/L6 live routing
-    from coinglass_live_3058.engine import NEST_SYMS_37, _build_htf_ema_map
+    # Verify L6 EMA233 upgrade math parity (`2/(span+1)` recursion), strict BF32 shadow guard (HYPE/RIVER excluded), and L5/L6 live routing
+    from coinglass_live_3058.engine import BF_CRYPTO_32, BRK4H_SHADOW_SYMS, NEST_SHADOW_SYMS, NEST_SYMS_37, _build_htf_ema_map
     assert "HYPE" in NEST_SYMS_37 and "NVDA" not in NEST_SYMS_37 and "XAU" not in NEST_SYMS_37
+    assert BRK4H_SHADOW_SYMS == BF_CRYPTO_32 and NEST_SHADOW_SYMS == BF_CRYPTO_32
+    assert "HYPE" not in NEST_SHADOW_SYMS and "RIVER" not in NEST_SHADOW_SYMS
     h1_bars_p = [{"time": h1_base + idx * 3600, "close": 100.0 + 0.5 * idx} for idx in range(300)]
     ema_live = _build_htf_ema_map(h1_bars_p, bar_sec=3600, ema_span=233, now_ts=h1_base + 301 * 3600)
     a_ref = 2.0 / (233 + 1.0)
@@ -3147,7 +3153,9 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
     nst_xau = evaluate_nest4h1h_brk("XAU", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
     assert nst_xau["nest_confirmed"] is None
     nst_hype = evaluate_nest4h1h_brk("HYPE", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
-    assert nst_hype["nest_confirmed"] is not None
+    assert nst_hype["nest_confirmed"] is None
+    nst_sol = evaluate_nest4h1h_brk("SOL", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
+    assert nst_sol["nest_confirmed"] is not None
 
     st2 = CG3058Store(db_path=tmp_path / "tl_nest_live.db")
     eng2 = CG3058Engine(st2)
@@ -3296,6 +3304,193 @@ def test_e2_funding_tighten_chandelier_runner() -> None:
         fav_px=92.0, atr=2.0, max_r_seen=1.6, cur_px=92.5, floor_r=0.50, pre_rungs=(), fund_bp_24h=-1.5,
     )
     assert not imp3 and abs(sl3 - 93.5) < 1e-9
+
+
+def test_bf39_v8_safeguards_fib_comm7_and_endpoints(tmp_path: Path) -> None:
+    """Verify F5 stale-funding guard, F3 distinct LIVE+DRY cap, CSRF Origin check, /api/alpha-baskets, and S7/S8 evaluators."""
+    from coinglass_live_3058.engine import (
+        BF_COMM_7,
+        evaluate_comm7_bn_liq,
+        evaluate_fib_gp_short,
+    )
+    from coinglass_live_3058.store import FUND_STALE_MAX_SEC, compute_chand_trail
+
+    # 1. F5: stale funding (> FUND_STALE_MAX_SEC) must disable E2_FUND_TIGHT1ATR tighten
+    sl_st, _, ph_st, imp_st = compute_chand_trail(
+        side="short", entry_px=100.0, sl_orig=105.0, sl_cur=105.0,
+        fav_px=92.0, atr=2.0, max_r_seen=0.0, cur_px=93.0, floor_r=0.50,
+        pre_rungs=(), fund_bp_24h=-2.0, fund_age_s=FUND_STALE_MAX_SEC + 60,
+    )
+    assert not imp_st and ph_st == "INITIAL" and abs(sl_st - 105.0) < 1e-9
+    sl_fr, _, ph_fr, imp_fr = compute_chand_trail(
+        side="short", entry_px=100.0, sl_orig=105.0, sl_cur=105.0,
+        fav_px=92.0, atr=2.0, max_r_seen=0.0, cur_px=93.0, floor_r=0.50,
+        pre_rungs=(), fund_bp_24h=-2.0, fund_age_s=3600,
+    )
+    assert imp_fr and ph_fr == "LOCK_1.20R" and abs(sl_fr - 94.0) < 1e-9
+
+    # 2. F3: count_open_core_side includes LIVE DELTA/MT5_GUI uniquely via DISTINCT UPPER(sym)
+    st = CG3058Store(db_path=tmp_path / "f3_s7_s8.db")
+    eng = CG3058Engine(st)
+    try:
+        st.open_trade(signal_key="D:BTC:s:1", sym="BTC", side="short", venue="DELTA", mode="LIVE", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=1.0, opened_ts=1000)
+        st.open_trade(signal_key="SP:BTC:s:1", sym="BTC", side="short", venue="SP_EMA1597_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1001)
+        st.open_trade(signal_key="M:ETH:s:1", sym="ETH", side="short", venue="MT5_GUI", mode="LIVE", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=10.0, opened_ts=1002)
+        assert st.count_open_core_side("short") == 2  # BTC counted once + ETH once
+        assert st.has_open_core_sym("ETH", exclude_venue="FIB_GP_DRY") == "MT5_GUI"
+
+        # S7/S8 DRY time-stops & store summary/performance lanes
+        st.open_trade(signal_key="FIB_GP:SOL:short:1", sym="SOL", side="short", venue="FIB_GP_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=20.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="COMM7:XPD:long:1", sym="XPD", side="long", venue="COMM7_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=130.0, risk_usd=15.0, opened_ts=1000)
+        st.update_open_trades_step3({"SOL": {"high": 100.0, "low": 98.0, "close": 99.0}, "XPD": {"high": 102.0, "low": 99.0, "close": 101.0}}, now_ts=1000 + 61 * 14400)
+        by_v = {t["venue"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_v["FIB_GP_DRY"]["exit_reason"] == "FIB_GP_TIME_7D"
+        assert by_v["COMM7_DRY"]["exit_reason"] == "COMM7_TIME_10D"
+        perf = st.snapshot_strategy_perf()
+        assert "DRY_FIB_GP" in perf["lanes"] and "DRY_COMM7" in perf["lanes"]
+        sp = eng.status_payload()
+        assert sp["fib_gp_status"]["mode"] == "SHADOW_DRY_ONLY"
+        assert sp["comm7_status"]["mode"] == "SHADOW_DRY_ONLY"
+        assert sp["comm7_status"]["universe_size"] == len(BF_COMM_7)
+
+        # 3. S7 FIB_GP causal Golden Pocket trigger on BF_CRYPTO_32 (blocked on XAU / RIVER)
+        t0 = 1790000000 - (1790000000 % 14400)
+        h4 = []
+        for i in range(70):
+            # Mild downtrend from 200 down to 130 so EMA233 slopes down & close < EMA233
+            px = 200.0 - 0.8 * i
+            h4.append({"time": t0 + i * 14400, "open": px + 0.3, "high": px + 1.0, "low": px - 1.0, "close": px})
+        # Clear pivot high at idx 55 (180), pivot low at idx 63 (100), swing=80, gp=[149.44, 162.88]
+        for idx_p, (hi_v, lo_v, cl_v) in (
+            (54, (165.0, 158.0, 162.0)), (55, (180.0, 160.0, 170.0)), (56, (165.0, 155.0, 158.0)),
+            (57, (158.0, 150.0, 152.0)), (58, (152.0, 140.0, 142.0)), (59, (142.0, 128.0, 130.0)),
+            (60, (130.0, 118.0, 120.0)), (61, (122.0, 112.0, 114.0)), (62, (116.0, 106.0, 108.0)),
+            (63, (112.0, 100.0, 106.0)), (64, (120.0, 105.0, 118.0)), (65, (132.0, 116.0, 130.0)),
+            (66, (145.0, 128.0, 142.0)), (67, (150.0, 140.0, 148.0)), (68, (158.0, 147.0, 156.0)),
+            (69, (157.0, 150.0, 151.0)),  # touches gp_lo (149.44), closes <= gp_hi (162.88), red close (<156)
+        ):
+            h4[idx_p] = {"time": t0 + idx_p * 14400, "open": cl_v + 1.0, "high": hi_v, "low": lo_v, "close": cl_v}
+        now_f = t0 + 70 * 14400 + 10
+        assert evaluate_fib_gp_short("RIVER", h4, now_ts=now_f)["fib_gp_confirmed"] is None
+        assert evaluate_fib_gp_short("XAU", h4, now_ts=now_f)["fib_gp_confirmed"] is None
+        fib_ok = evaluate_fib_gp_short("SOL", h4, now_ts=now_f)
+        assert fib_ok["fib_gp_confirmed"] is not None and fib_ok["fib_gp_confirmed"]["side"] == "short"
+
+        # 4. S8 COMM7 Binance-only trigger (blocked on BTC, fires on XPD after z36>1.5 spike + EMA233-aligned breakout)
+        c7_bars = []
+        bn_lq = {}
+        for i in range(65):
+            px = 100.0 + 0.4 * i
+            t_b = t0 + i * 14400
+            hi_b = px + 0.6
+            if i == 63:
+                bn_lq[t_b] = (500_000.0, 10.0)  # massive short liquidation spike
+                hi_b = px + 1.0
+            else:
+                bn_lq[t_b] = (100.0 + (i % 5) * 20.0, 50.0)
+            cl_b = (hi_b + 0.8) if i == 64 else px
+            c7_bars.append({"time": t_b, "open": px - 0.1, "high": hi_b if i != 64 else cl_b + 0.2, "low": px - 0.5, "close": cl_b})
+        now_c7 = t0 + 65 * 14400 + 10
+        assert evaluate_comm7_bn_liq("BTC", c7_bars, bn_lq, now_ts=now_c7)["comm7_confirmed"] is None
+        c7_ok = evaluate_comm7_bn_liq("XPD", c7_bars, bn_lq, now_ts=now_c7)
+        assert c7_ok["comm7_confirmed"] is not None and c7_ok["comm7_confirmed"]["side"] == "long"
+
+        # 5. HTTP /api/alpha-baskets + F11 CSRF Origin host-boundary protection
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/alpha-baskets", timeout=5) as r:
+                ab = json.loads(r.read().decode("utf-8"))
+                assert ab["ok"] is True and "DRY_FIB_GP" in ab["baskets"] and "DRY_COMM7" in ab["baskets"]
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/toggle",
+                data=json.dumps({"venue": "fib_gp", "enabled": True, "confirm": True}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1.evil.com"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as ei:
+                urllib.request.urlopen(bad_req, timeout=5)
+            assert ei.value.code == 403
+            ok_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/toggle",
+                data=json.dumps({"venue": "fib_gp", "enabled": False}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:3058"},
+                method="POST",
+            )
+            with urllib.request.urlopen(ok_req, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["ok"] is True
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/equity-curve-5k", timeout=5) as r:
+                ec5 = json.loads(r.read().decode("utf-8"))
+                assert ec5["ok"] is True and float(ec5["start_balance"]) == 5000.0
+                assert len(ec5["points"]) > 100
+        finally:
+            srv.shutdown()
+    finally:
+        st.close()
+
+
+def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
+    """Verify $5K Core-6 engine: Quiet booster, +1.5R BE slot recycling, 2/bar cap, 4.5% heat veto, and S2/S3 demotion."""
+    from pathlib import Path
+    from coinglass_live_3058.store import CORE6_VENUES, CG3058Store
+
+    st = CG3058Store(db_path=tmp_path / "p5k.db")
+    try:
+        # 1. Fresh $5,000 paper account -> quiet booster = 1.50x -> 0.80% * 1.50 = 1.20% ($60)
+        snap0 = st.paper_5k_snapshot(now_ts=1_790_000_000)
+        assert snap0["start_usd"] == 5000.0
+        assert snap0["equity_usd"] == 5000.0
+        assert snap0["booster_mult"] == pytest.approx(1.50, abs=1e-6)
+        assert snap0["recycled_be_cnt"] == 0
+
+        risk1, mult1, veto1 = st.allocate_core6_paper_risk("COMM7_DRY", "XAU", "short", now_ts=1_790_000_010)
+        assert veto1 is None
+        assert risk1 == pytest.approx(69.0, abs=0.25)
+        assert mult1 == pytest.approx(1.50 * 1.15, abs=0.02)
+
+        # Open 2 Core-6 trades in same 4H bar -> hits 2/bar cap on 3rd
+        st.open_trade(signal_key="SIG_C1", mode="DRY", venue="COMM7_DRY", sym="XAU", side="short", entry_px=2600.0, sl_px=2650.0, tp_px=2450.0, risk_usd=69.0, size_mult=1.725, opened_ts=1_790_000_020)
+        risk2, _, veto2 = st.allocate_core6_paper_risk("SP_EMA1597_DRY", "BTC", "short", now_ts=1_790_000_030)
+        assert veto2 is None
+        st.open_trade(signal_key="SIG_C2", mode="DRY", venue="SP_EMA1597_DRY", sym="BTC", side="short", entry_px=50000.0, sl_px=51000.0, tp_px=46000.0, risk_usd=risk2, size_mult=1.725, opened_ts=1_790_000_040)
+        risk3, _, veto3 = st.allocate_core6_paper_risk("NEST4H1H_DRY", "ETH", "short", now_ts=1_790_000_050)
+        assert risk3 == 0.0 and "4H bar cap" in str(veto3)
+
+        # 2. Demoted S2 (BRK4H_DRY) and S3 (VWAP4H_DRY) NEVER block Core-6 same-symbol dedup
+        st.open_trade(signal_key="SIG_S2", mode="DRY", venue="BRK4H_DRY", sym="SOL", side="short", entry_px=150.0, sl_px=155.0, tp_px=140.0, risk_usd=15.0, opened_ts=1_790_000_060)
+        st.open_trade(signal_key="SIG_S3", mode="DRY", venue="VWAP4H_DRY", sym="ETH", side="short", entry_px=3000.0, sl_px=3100.0, tp_px=2800.0, risk_usd=15.0, opened_ts=1_790_000_070)
+        assert st.has_open_core_sym("SOL", venues_override=CORE6_VENUES) is None
+        assert st.has_open_core_sym("BTC", venues_override=CORE6_VENUES) == "SP_EMA1597_DRY"
+
+        # Next 4H bar: advance clock by 14,400s
+        next_bar = 1_790_000_010 + 14400
+        # Open 2 more trades in next bar (ETH, SOL) -> active risk count = 2 -> booster drops to 1.20x -> ETH allowed even though VWAP4H holds ETH
+        r_eth, m_eth, v_eth = st.allocate_core6_paper_risk("NEST4H1H_DRY", "ETH", "short", now_ts=next_bar)
+        assert v_eth is None and m_eth == pytest.approx(1.20 * 1.10, abs=0.02)
+        st.open_trade(signal_key="SIG_C3", mode="DRY", venue="NEST4H1H_DRY", sym="ETH", side="short", entry_px=3000.0, sl_px=3100.0, tp_px=2700.0, risk_usd=r_eth, size_mult=m_eth, opened_ts=next_bar + 5)
+
+        # Mark XAU (COMM7_DRY) as moved to break-even (max_r=1.6, sl_cur <= entry_px) -> recycled free slot!
+        with st._lock:
+            st._conn.execute("UPDATE trades SET max_r=1.65, sl_cur=2600.0, trail_phase='LOCK_BE' WHERE signal_key='SIG_C1'")
+            st._conn.commit()
+        snap_be = st.paper_5k_snapshot(now_ts=next_bar + 10)
+        assert snap_be["recycled_be_cnt"] == 1
+        assert snap_be["active_risk_cnt"] == 2  # only BTC and ETH count toward heat (XAU is risk-free)
+
+        # Heat cap guard: fill heat near 4.5% ($225), next trade requiring more than remaining cap is vetoed
+        st.open_trade(signal_key="SIG_H1", mode="DRY", venue="VWAP6H_DRY", sym="LINK", side="short", entry_px=20.0, sl_px=21.0, tp_px=18.0, risk_usd=130.0, opened_ts=next_bar + 20)
+        r_cap, _, v_cap = st.allocate_core6_paper_risk("TL4H_DRY", "ADA", "short", now_ts=next_bar + 14400)
+        assert r_cap == 0.0 and "Core-6 heat cap" in str(v_cap)
+
+        # Verify UI HTML contains Paper $5K dashboard hooks and Core-6 / Demoted labels
+        html = Path("coinglass_live_3058/static/index.html").read_text(encoding="utf-8")
+        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1"):
+            assert tok in html
+    finally:
+        st.close()
+
 
 
 

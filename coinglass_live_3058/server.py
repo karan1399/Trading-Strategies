@@ -78,11 +78,32 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                 else:
                     self._json(200, {"ok": False, "points": []})
                 return
+            if path == "/api/equity-curve-5k":
+                ec5_p = Path(__file__).resolve().parent / "data" / "runtime" / "equity_curve_5k.json"
+                if ec5_p.exists():
+                    self._json(200, {"ok": True, **json.loads(ec5_p.read_text(encoding="utf-8"))})
+                else:
+                    self._json(200, {"ok": False, "points": []})
+                return
+            if path == "/api/alpha-baskets":
+                ab_p = Path(__file__).resolve().parent / "data" / "runtime" / "alpha_baskets.json"
+                if ab_p.exists():
+                    self._json(200, {"ok": True, **json.loads(ab_p.read_text(encoding="utf-8"))})
+                else:
+                    self._json(200, {"ok": False, "baskets": {}})
+                return
             self._json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/api/toggle":
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    from urllib.parse import urlparse
+                    parsed_host = (urlparse(origin).hostname or "").lower()
+                    if parsed_host not in ("127.0.0.1", "localhost"):
+                        self._json(403, {"ok": False, "error": "forbidden_origin"})
+                        return
                 ln = int(self.headers.get("Content-Length") or "0")
                 try:
                     body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
@@ -91,7 +112,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                     return
                 venue = str(body.get("venue") or "").lower()
                 enabled = bool(body.get("enabled"))
-                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h"):
+                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h", "fib_gp", "comm7"):
                     self._json(400, {"ok": False, "error": "invalid_venue"})
                     return
                 if enabled and venue != "sp_ema1597_only" and not bool(body.get("confirm")):
@@ -111,6 +132,8 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                     "vwap6h": "vwap6h_exec_enabled",
                     "tl4h": "tl4h_exec_enabled",
                     "nest4h1h": "nest4h1h_exec_enabled",
+                    "fib_gp": "fib_gp_exec_enabled",
+                    "comm7": "comm7_exec_enabled",
                 }[venue]
                 store.set_kv(key, enabled)
                 if venue == "sp_ema1597_only":

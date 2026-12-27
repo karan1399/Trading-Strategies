@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>CoinGlass Live 48-Asset Tri-Layout Terminal · :3058</title>
+<title>BrightFunded 39-Asset Terminal · :3058</title>
 <style>
   :root, html[data-theme="dark"] {
     --bg: #141413;
@@ -176,8 +176,9 @@
   .wrap { max-width: 1680px; margin: 0 auto; padding: 16px 22px 28px; display: grid; gap: 14px; }
 
   .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
-  @media (max-width: 1280px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpis-5k { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 1280px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } .kpis-5k { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .kpis-5k { grid-template-columns: 1fr; } }
   .kpi {
     background: var(--panel); border: 1px solid var(--border);
     border-radius: var(--radius); padding: 11px 14px;
@@ -202,9 +203,18 @@
   .pill-live { color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); }
   .pill-dry  { color: var(--blue); background: var(--blue-soft); border: 1px solid var(--blue-border); }
 
-  .strat-cards, .strat-cards.two-two { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-  @media (max-width: 1100px) { .strat-cards, .strat-cards.two-two { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .strat-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .strat-cards.two-two { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 1200px) { .strat-cards, .strat-cards.two-two { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 720px) { .strat-cards, .strat-cards.two-two { grid-template-columns: 1fr; } }
+
+  .tier-pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 600; font-family: var(--mono); border: 1px solid var(--border); }
+  .tier-TOP { color: var(--green); background: var(--green-soft); border-color: var(--green-border); }
+  .tier-CORE { color: var(--blue); background: var(--blue-soft); border-color: var(--blue-border); }
+  .tier-WATCH { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-border); }
+  .tier-PAUSE { color: var(--red); background: var(--red-soft); border-color: rgba(207, 114, 103, 0.36); }
+  .insp-basket { margin: 0 16px 14px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+  .insp-basket-hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 14px; border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 600; }
 
   .scard {
     text-align: left; min-height: 152px; justify-content: space-between;
@@ -249,6 +259,8 @@
   .scard-name { font-size: 11.5px; font-weight: 600; color: var(--text); }
   .scard-tag { font-family: var(--mono); font-size: 9.5px; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); }
   .scard-tag.live { color: var(--accent); border-color: var(--accent-border); }
+  .scard-tag.core { color: var(--blue); border-color: var(--blue-border); background: var(--blue-soft); font-weight: 600; }
+  .scard-tag.demoted { color: var(--amber); border-color: var(--amber-border); background: var(--amber-soft); font-weight: 600; }
   .scard-cnt { font-family: var(--mono); font-size: 10px; color: var(--muted); }
   .scard-main { font-family: var(--mono); font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .scard-usd { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
@@ -367,14 +379,15 @@
   <div class="hdr-top">
     <div class="brand-wrap">
       <span class="live-dot" title="Live telemetry connected"></span>
-      <h1 class="brand">CoinGlass BrightFunded 39-Asset Terminal<span class="port-tag">:3058</span></h1>
-      <span id="scopePill" class="scope-pill"><span id="scopeLbl">All 6 Strategies</span><button onclick="resetFocus()" title="Clear strategy focus (show all 6)">×</button></span>
+      <h1 class="brand">BrightFunded 39-Asset Terminal<span class="port-tag">:3058</span></h1>
+      <span id="scopePill" class="scope-pill"><span id="scopeLbl">All 8 Strategies</span><button onclick="resetFocus()" title="Clear strategy focus (show all 8)">×</button></span>
       <span id="cycleInfo" class="m" style="font-family:var(--mono);font-size:11px;margin-left:4px">Connecting...</span>
     </div>
     <div class="controls">
       <span id="mktLiqBadge" class="chip">Liq24: -</span>
       <span id="trailBadge" class="chip">Trail: -</span>
       <span id="capBadge" class="chip">Caps: -</span>
+      <span id="paper5kBadge" class="chip" title="Paper Core-6 $5,000 engine: Priority + BE Recycling + Quiet Booster">$5K Paper: -</span>
       <button id="themeBtn" class="theme-btn" onclick="toggleTheme()" title="Switch Dark / Light theme">Light</button>
       <button id="btnDelta" class="tgl" onclick="toggleVenue('delta')" title="Delta India live execution">Delta India: DRY</button>
       <button id="btnMt5" class="tgl" onclick="toggleVenue('mt5')" title="MT5 GUI F9 live execution">MT5 GUI F9: DRY</button>
@@ -386,17 +399,24 @@
   <section class="kpis">
     <div class="kpi"><div class="lbl" id="kLiveLbl">Assets in Scope</div><div id="kLive" class="val">-</div></div>
     <div class="kpi"><div class="lbl" id="kWatchLbl">Active Watches</div><div id="kWatch" class="val a">-</div></div>
-    <div class="kpi"><div class="lbl" id="kOpenLbl">Open (LIVE / 6-Strat DRY)</div><div id="kOpen" class="val">-</div></div>
+    <div class="kpi"><div class="lbl" id="kOpenLbl">Open (LIVE / 8-Strat DRY)</div><div id="kOpen" class="val">-</div></div>
     <div class="kpi"><div class="lbl" id="kClosedLbl">R · Live / DRY · Closed</div><div id="kClosedR" class="val">-</div></div>
-    <div class="kpi"><div class="lbl" id="kBtMakerLbl">BF32 V6 Equity</div><div id="kBtMaker" class="val g">-</div></div>
-    <div class="kpi"><div class="lbl" id="kBtOosLbl">MDD / Prop Pass @2.5%</div><div id="kBtOos" class="val">-</div></div>
+    <div class="kpi"><div class="lbl" id="kBtMakerLbl">V6 + Comm7 Backtest</div><div id="kBtMaker" class="val g">-</div></div>
+    <div class="kpi"><div class="lbl" id="kBtOosLbl">Safety / Prop @3.2%</div><div id="kBtOos" class="val">-</div></div>
   </section>
 
-  <section class="arena-grid" aria-label="Live Execution and 6 Core Strategies">
+  <section class="kpis-5k" aria-label="Core-6 $5,000 Paper Engine">
+    <div class="kpi"><div class="lbl">Core-6 $5K Paper Equity</div><div id="k5kEq" class="val g">$5,000.00 (+0.0%)</div></div>
+    <div class="kpi"><div class="lbl">Active Heat / BE Recycled</div><div id="k5kHeat" class="val">0.00% / 4.5% cap</div></div>
+    <div class="kpi"><div class="lbl">Quiet Booster / Next Risk</div><div id="k5kBoost" class="val">1.50x · $60.00</div></div>
+    <div class="kpi"><div class="lbl">5K Full-Pot Sim (542D OOS+)</div><div id="k5kSim" class="val g">Safe $15,845 · Full $23,202</div></div>
+  </section>
+
+  <section class="arena-grid" aria-label="Live Execution and 8 Core Strategies">
     <div class="arena-col">
       <div class="arena-hdr">
-        <h2><span class="pill-live">LIVE</span> Execution Accounts <span class="m" style="font-weight:400;font-size:11.5px">(Strategy 1 · 30m Liquidation Trend)</span></h2>
-        <span id="liveSummarySub" class="sub">Click card to view performance &amp; rules and filter views</span>
+        <h2><span class="pill-live">LIVE</span> Execution Accounts <span class="m" style="font-weight:400;font-size:11.5px">(Strategy 1 · 30m Liq Trend)</span></h2>
+        <span id="liveSummarySub" class="sub">Click card to view rules, stats &amp; active assets</span>
       </div>
       <div id="liveCards" class="strat-cards">
         <div class="m" style="padding:10px">Loading live metrics...</div>
@@ -405,8 +425,8 @@
 
     <div class="arena-col">
       <div class="arena-hdr">
-        <h2><span class="pill-dry">6 STRATEGIES</span> Core Portfolio Stack</h2>
-        <span id="drySummarySub" class="sub">Click any strategy card to view Strategy Performance &amp; Rules</span>
+        <h2><span class="pill-dry">8 STRATEGIES</span> Core Portfolio Stack</h2>
+        <span id="drySummarySub" class="sub">Click any strategy card to view Strategy Performance, Rules &amp; Active Alpha Basket</span>
       </div>
       <div id="dryCards" class="strat-cards two-two">
         <div class="m" style="padding:10px">Loading strategy metrics...</div>
@@ -414,12 +434,12 @@
     </div>
   </section>
 
-  <section id="strategyInspector" class="card" aria-label="Strategy Performance and Rules">
+  <section id="strategyInspector" class="card" aria-label="Strategy Performance, Rules and Alpha Basket">
     <div class="card-hdr">
-      <h3 id="inspTitle">Portfolio Overview · 6 Simple Strategies &amp; BF32 Equity Upgrade</h3>
+      <h3 id="inspTitle">Portfolio Overview · 8 Simple Strategies (BrightFunded 39 Assets)</h3>
       <div class="pill-group">
-        <span id="inspSub" class="m" style="font-size:11px;font-family:var(--mono)">39 BrightFunded (32 Crypto + 7 Comm) · V6 Stack (+28.9wR exO10, Sh 2.63, Calmar 5.56, 6/6 Q+, MDD -4.5wR, P1 66% / P2 38.3% @2.5%)</span>
-        <button id="inspResetBtn" class="flt-btn" style="display:none" onclick="resetFocus()">All 6 Overview</button>
+        <span id="inspSub" class="m" style="font-size:11px;font-family:var(--mono)">32 Crypto + 7 Commodities · V6 + Comm7: Sharpe 3.03 (OOS 3.31) · 81% DSR · P1 73.5% / Breached 0.66% @3.2%</span>
+        <button id="inspResetBtn" class="flt-btn" style="display:none" onclick="resetFocus()">All 8 Overview</button>
       </div>
     </div>
     <div id="inspBody">
@@ -429,17 +449,20 @@
 
   <section class="card">
     <div class="card-hdr">
-      <h3 id="chartTitle">Equity Curve · Live vs 6-Strategy DRY</h3>
+      <h3 id="chartTitle">Equity Curve · Live vs 8-Strategy DRY</h3>
       <div class="pill-group" id="chartTabs">
-        <button class="flt-btn active" data-mode="COMPARE" onclick="setChartMode('COMPARE')">Live vs 6-Strat</button>
+        <button class="flt-btn active" data-mode="COMPARE" onclick="setChartMode('COMPARE')">Live vs 8-Strat</button>
+        <button class="flt-btn" data-mode="SIM_5K" onclick="setChartMode('SIM_5K')">Core 6 $5K Sim</button>
         <button class="flt-btn" data-mode="LIVE_DELTA" onclick="setChartMode('LIVE_DELTA')">LIVE · Delta</button>
         <button class="flt-btn" data-mode="LIVE_MT5" onclick="setChartMode('LIVE_MT5')">LIVE · MT5</button>
-        <button class="flt-btn" data-mode="DRY_SP" onclick="setChartMode('DRY_SP')">1 · 30m Trend</button>
-        <button class="flt-btn" data-mode="DRY_BRK4H" onclick="setChartMode('DRY_BRK4H')">2 · 4H Break</button>
+        <button class="flt-btn" data-mode="DRY_SP" onclick="setChartMode('DRY_SP')">1 · 30m Liq</button>
+        <button class="flt-btn" data-mode="DRY_BRK4H" onclick="setChartMode('DRY_BRK4H')">2 · 4H Range</button>
         <button class="flt-btn" data-mode="DRY_VWAP4H" onclick="setChartMode('DRY_VWAP4H')">3 · 4H VWAP</button>
         <button class="flt-btn" data-mode="DRY_VWAP6H" onclick="setChartMode('DRY_VWAP6H')">4 · 6H VWAP</button>
         <button class="flt-btn" data-mode="DRY_TL4H" onclick="setChartMode('DRY_TL4H')">5 · 4H Line</button>
-        <button class="flt-btn" data-mode="DRY_NEST" onclick="setChartMode('DRY_NEST')">6 · Multi-TF Wedge</button>
+        <button class="flt-btn" data-mode="DRY_NEST" onclick="setChartMode('DRY_NEST')">6 · Wedge</button>
+        <button class="flt-btn" data-mode="DRY_FIB_GP" onclick="setChartMode('DRY_FIB_GP')">7 · Fib Pullback</button>
+        <button class="flt-btn" data-mode="DRY_COMM7" onclick="setChartMode('DRY_COMM7')">8 · Commodity Liq</button>
       </div>
     </div>
     <div class="chart-wrap">
@@ -456,17 +479,19 @@
       </div>
       <div class="toolbar">
         <div class="pill-group">
-          <button id="tmALL" class="flt-btn active-all" onclick="setTradeFilter('ALL')">All (Live + 6)</button>
+          <button id="tmALL" class="flt-btn active-all" onclick="setTradeFilter('ALL')">All (Live + 8)</button>
           <button id="tmLIVE" class="flt-btn" onclick="setTradeFilter('LIVE')">LIVE</button>
           <button id="tmLIVE_DELTA" class="flt-btn" onclick="setTradeFilter('LIVE_DELTA')">Delta</button>
           <button id="tmLIVE_MT5" class="flt-btn" onclick="setTradeFilter('LIVE_MT5')">MT5</button>
-          <button id="tmDRY" class="flt-btn" onclick="setTradeFilter('DRY')">DRY·6-Strat</button>
-          <button id="tmDRY_SP" class="flt-btn" onclick="setTradeFilter('DRY_SP')">1·30m Trend</button>
-          <button id="tmDRY_BRK4H" class="flt-btn" onclick="setTradeFilter('DRY_BRK4H')">2·4H Break</button>
+          <button id="tmDRY" class="flt-btn" onclick="setTradeFilter('DRY')">DRY·8-Strat</button>
+          <button id="tmDRY_SP" class="flt-btn" onclick="setTradeFilter('DRY_SP')">1·30m Liq</button>
+          <button id="tmDRY_BRK4H" class="flt-btn" onclick="setTradeFilter('DRY_BRK4H')">2·4H Range</button>
           <button id="tmDRY_VWAP4H" class="flt-btn" onclick="setTradeFilter('DRY_VWAP4H')">3·4H VWAP</button>
           <button id="tmDRY_VWAP6H" class="flt-btn" onclick="setTradeFilter('DRY_VWAP6H')">4·6H VWAP</button>
           <button id="tmDRY_TL4H" class="flt-btn" onclick="setTradeFilter('DRY_TL4H')">5·4H Line</button>
           <button id="tmDRY_NEST" class="flt-btn" onclick="setTradeFilter('DRY_NEST')">6·Wedge</button>
+          <button id="tmDRY_FIB_GP" class="flt-btn" onclick="setTradeFilter('DRY_FIB_GP')">7·Fib</button>
+          <button id="tmDRY_COMM7" class="flt-btn" onclick="setTradeFilter('DRY_COMM7')">8·Comm</button>
         </div>
         <div class="pill-group">
           <select id="tStatusSel" class="sel-inp" onchange="setTradeStatus(this.value)" aria-label="Filter trade status">
@@ -514,6 +539,8 @@
           <button id="lgVWAP6H" class="flt-btn" onclick="setLogFilter('VWAP6H')">4·6H VWAP</button>
           <button id="lgTL4H" class="flt-btn" onclick="setLogFilter('TL4H')">5·Line</button>
           <button id="lgNEST" class="flt-btn" onclick="setLogFilter('NEST')">6·Wedge</button>
+          <button id="lgFIB_GP" class="flt-btn" onclick="setLogFilter('FIB_GP')">7·Fib</button>
+          <button id="lgCOMM7" class="flt-btn" onclick="setLogFilter('COMM7')">8·Comm</button>
           <button id="lgTRAIL" class="flt-btn" onclick="setLogFilter('TRAIL')">Trail</button>
           <button id="lgWARN" class="flt-btn" onclick="setLogFilter('WARN')">Warn</button>
         </div>
@@ -524,7 +551,7 @@
 
   <section class="card">
     <div class="card-hdr">
-      <span class="rule-title"><strong>Asset Telemetry</strong> Loading active 6-strategy rules...</span>
+      <span class="rule-title"><strong>Asset Telemetry</strong> Loading active 8-strategy rules...</span>
       <span id="btWin" class="m" style="font-size:11px;font-family:var(--mono)"></span>
     </div>
     <div class="toolbar">
@@ -574,117 +601,151 @@ const fPx = (v) => v == null ? '-' : (v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toF
 const fTs = (ts) => ts ? new Date(Number(ts) * 1000).toISOString().slice(5, 16).replace('T', ' ') + 'Z' : '-';
 const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const SIX_DRY_VENUES = new Set(['SP_EMA1597_DRY', 'BRK4H_DRY', 'VWAP4H_DRY', 'VWAP6H_DRY', 'TL4H_DRY', 'NEST4H1H_DRY']);
-const SIX_DRY_KEYS = ['DRY_SP', 'DRY_BRK4H', 'DRY_VWAP4H', 'DRY_VWAP6H', 'DRY_TL4H', 'DRY_NEST'];
+const EIGHT_DRY_VENUES = new Set(['SP_EMA1597_DRY', 'BRK4H_DRY', 'VWAP4H_DRY', 'VWAP6H_DRY', 'TL4H_DRY', 'NEST4H1H_DRY', 'FIB_GP_DRY', 'COMM7_DRY']);
+const EIGHT_DRY_KEYS = ['DRY_COMM7', 'DRY_SP', 'DRY_NEST', 'DRY_VWAP6H', 'DRY_TL4H', 'DRY_FIB_GP', 'DRY_BRK4H', 'DRY_VWAP4H'];
+const CORE6_PRIO_BY_KEY = {
+  DRY_COMM7: 'PRIO #1 · CORE 6',
+  DRY_SP: 'PRIO #2 · CORE 6',
+  DRY_NEST: 'PRIO #3 · CORE 6',
+  DRY_VWAP6H: 'PRIO #4 · CORE 6',
+  DRY_TL4H: 'PRIO #5 · CORE 6',
+  DRY_FIB_GP: 'PRIO #6 · CORE 6',
+  DRY_BRK4H: 'DEMOTED · WATCH ONLY',
+  DRY_VWAP4H: 'DEMOTED · WATCH ONLY',
+};
 const LIVE_VENUES = new Set(['DELTA', 'MT5_GUI']);
 
 const LANE_META = {
   LIVE_TOTAL: {
     title: 'LIVE Accounts (Delta + MT5)',
-    rule: '<strong>Strategy 1 LIVE Execution</strong> Delta India + MT5 GUI (30m Liquidation Trend)',
+    rule: '<strong>Real Money · Delta + MT5</strong> Runs Strategy 1 (30m Liq Trend) only',
     trade: 'LIVE', chart: 'COMPARE', log: 'LIVE', venueKey: null, badgeId: null,
     bt: { n: '644 (25A)', wr: '47.8%', pf: '1.94', r10: '+316.5R', r20: '+200.1R', dd: '-21.0R', sh: '3.44', split: 'IS +94 -> OOS +184R', plac: 'p=0.0000 · DSR 95.5%' },
     rules: [
-      ['Exec Mode', 'REAL MONEY · Delta India (max 4 conc, INR 60-70 risk) + MT5 GUI F9 (BTC/ETH/XLM, 1% equity cap enforced).'],
-      ['Active Signal', 'Runs Strategy 1 (30m Liquidation Trend + OI) with manual magic=0 protection & server-side SL/TP interlock.'],
-      ['Risk & Margin', 'Cross-venue cap strictly checks Equity SL Risk Headroom; SL synced every 20s via mark price / bid-logical tick guard.'],
-      ['Exit Engine', 'Pre-rungs [+1.50R->-0.50R, +1.75R->+0.05R], >=2.0R Trail 3.25xATR (+E2 Funding Squeeze 1.0xATR @+1.25R if 24h fund <-1bp/+1.8bp), TP 8.0R.'],
+      ['What Trades Live', 'Only Strategy 1 (30m Liq Trend) puts real money to work right now. Strategies 2–8 run in safe Paper mode.'],
+      ['Accounts', 'Delta India (up to 4 live coins at a time) + MT5 GUI (BTC, ETH, XLM only, 1% equity risk cap ON).'],
+      ['Safety Checks', 'Every trade gets a real stop-loss & take-profit on the broker immediately. Manual MT5 orders are never touched.'],
+      ['How It Exits', 'Protects profit with a moving stop after +1.5R; tightens automatically when 24h funding crowds against us (ignores >24h stale data).'],
     ],
   },
   LIVE_DELTA: {
     title: 'LIVE · Delta India',
-    rule: '<strong>Delta India LIVE</strong> Strategy 1 · 30m Liquidation Trend (Cap 4, 25 Coins)',
+    rule: '<strong>Delta India · Real Money</strong> Strategy 1 · 30m Liq Trend (Max 4 open coins)',
     trade: 'LIVE_DELTA', chart: 'LIVE_DELTA', log: 'LIVE', venueKey: 'DELTA', badgeId: 'spBadge',
     bt: { n: '644 (25A)', wr: '47.8%', pf: '1.94', r10: '+316.5R', r20: '+200.1R', dd: '-21.0R', sh: '3.44', split: 'IS +94 -> OOS +184R', plac: 'p=0.0000' },
     rules: [
-      ['Universe', 'Delta India USDT perps inside Strategy 1 25-coin curated list (max 4 concurrent live positions).'],
-      ['Entry Order', 'Maker Post-Only L1 / bounded taker fallback; server stop_loss_order + take_profit_order armed immediately.'],
-      ['Trail Sync', 'Monotonic 20s Chandelier 3.25xATR30 trail ratcheting reduce_only stop_loss_order using mark price.'],
-      ['Guardrails', 'Margin availability veto (<$1.50), leverage 20x sanity clamp, zero naked fills.'],
+      ['Coins Allowed', '21 BrightFunded coins traded on Delta India (up to 4 live trades open at once).'],
+      ['Entry Order', 'Maker limit order first with immediate broker stop-loss & target attached.'],
+      ['Profit Protection', 'Moves stop-loss tighter every 20s using live mark price; never widens risk.'],
+      ['Safety Guard', 'Blocks trades if free cash is under $1.50 or exchange leverage cap fails.'],
     ],
   },
   LIVE_MT5: {
     title: 'LIVE · MT5 GUI F9',
-    rule: '<strong>MT5 GUI LIVE</strong> Strategy 1 · 30m Liquidation Trend (BTC, ETH, XLM)',
+    rule: '<strong>MT5 GUI · Real Money</strong> Strategy 1 · BTC, ETH, XLM (1% risk cap ON)',
     trade: 'LIVE_MT5', chart: 'LIVE_MT5', log: 'LIVE', venueKey: 'MT5_GUI', badgeId: 'spBadge',
     bt: { n: 'BTC/ETH/XLM', wr: '47.8%', pf: '1.94', r10: '+316.5R', r20: '+200.1R', dd: '-21.0R', sh: '3.44', split: 'IS +94 -> OOS +184R', plac: 'p=0.0000' },
     rules: [
-      ['Universe & Cap', 'MT5 GUI F9 execution on BTCUSD, ETHUSD, XLMUSD with 1% equity risk cap enforced (never touches magic=0 manual trades).'],
-      ['Entry Trigger', 'Strategy 1 (30m Liquidation Trend) confirmed 5m/30m BOS signals passing Spread/SL <= 20% and free-headroom check.'],
-      ['Spread-Immune SL', 'Uses BID_LOGICAL + 1.0x spread cushion; Chandelier trail tightens monotonically while respecting trade_allowed interlocking.'],
-      ['Exit Target', '8.0R TP ceiling or Chandelier 3.25xATR30 lock after +2.0R (+0.50R floor).'],
+      ['Coins Allowed', 'Only BTC, ETH, and XLM (low-spread symbols on MT5). 1% equity risk cap stays ON.'],
+      ['Entry Check', 'Spread must be <= 20% of stop distance. Never touches manual trades (magic=0).'],
+      ['Spread Cushion', 'Logical stop checks BID price so temporary spread spikes do not knock you out early.'],
+      ['Target', 'Big 8R target ceiling with moving stop after +2.0R (+0.50R minimum locked).'],
     ],
   },
   DRY_SP: {
-    title: '1 · 30m Liquidation Trend (LIVE · 25 Coins)',
-    rule: '<strong>Strategy 1 · 30m Liquidation Trend (LIVE)</strong> 25 coins · 30m BOS · 46d SMA · LIVE: Trail 3.25x ATR | BF32 Grid: Trail 4.0x @2.5R (+258.4R, PF 1.71)',
+    title: '1 · 30m Liq Trend',
+    rule: '<strong>1 · 30m Liq Trend (LIVE)</strong> Follows big 30m forced-liquidation spikes with the 46-day trend',
     trade: 'DRY_SP', chart: 'DRY_SP', log: 'SP', venueKey: 'SP_EMA1597_DRY', badgeId: 'spBadge',
-    bt: { n: '573 (BF32)', wr: '42.9%', pf: '1.71', r10: '+258.4R', r20: '+258.4R exO10', dd: '-14.0R', sh: '1.93', split: 'IS +101.7 -> OOS +164.3R (6/6 Q+)', plac: 'stPF 1.43 · Trail 4.0x @2.5R fl+1R' },
+    bt: { n: '573 (BF32)', wr: '42.9%', pf: '1.71', r10: '+258.4R', r20: '+258.4R exO10', dd: '-14.0R', sh: '1.93', split: 'IS +101.7 -> OOS +164.3R (6/6 Q+)', plac: 'stPF 1.43 · 6/6 Q+' },
     rules: [
-      ['Universe & TF', '25 sovereign crypto coins · 30m causal bars + 5m BOS confirmation (30m fallback when breaker active).'],
-      ['Trend & Macro', '46d SMA trend filter: Shorts when asset < 46d SMA & BTC <= -5%; Longs when asset > 46d SMA & BTC > +0.5%; 24h Liq Imb <= +0.30.'],
-      ['Liq & OI Filter', '6d Liquidation Z > 1.75 (TTL 12 bars); Long requires OI >= 0.0%, Short <= -0.5%. 6/6 Quarters positive on BF32.'],
-      ['SL / Exit / Cap', 'LIVE: Trail 3.25×ATR + E2 Funding Tighten (1.0×ATR @+1.25R when 24h funding <-1.0bp Short / >+1.8bp Long: +270.6R, PF 1.76).'],
+      ['Coins & Chart', '21 BrightFunded crypto coins checked on 30-minute candles (5-minute confirm).'],
+      ['Trend Rule', 'Shorts only when coin is under its 46-day average & BTC is weak (<= -5%). Longs when above & BTC > +0.5%.'],
+      ['Trigger', 'Waits for a big forced-liquidation flush (Z > 1.75) and Open Interest confirmation, then enters on the break.'],
+      ['Stop & Exit', 'Moving stop trails 3.25× ATR after +2.0R (tightens to 1.0× ATR if fresh 24h funding crowds against trade). TP 8R.'],
     ],
   },
   DRY_BRK4H: {
-    title: '2 · 4H Range Breakout (Paper · Low Prio)',
-    rule: '<strong>Strategy 2 · 4H Range Breakout (Paper · Low Priority)</strong> 32 BF crypto · Weakest TIER_REAL lane (PF 1.08, stPF 0.93) — kept behind stronger core lanes',
+    title: '2 · 4H Range Break',
+    rule: '<strong>2 · 4H Range Break (DEMOTED · Watch Only)</strong> Removed from Core-6 $5K heat/queue (after fees PF 0.93)',
     trade: 'DRY_BRK4H', chart: 'DRY_BRK4H', log: 'BRK4H', venueKey: 'BRK4H_DRY', badgeId: 'brk4hBadge',
-    bt: { n: '376 (q>=$15M)', wr: '42.0%', pf: '1.08', r10: '+19.3R', r20: 'stPF 0.93', dd: '-27.9R', sh: '0.40', split: 'IS -3.8 -> OOS +15.3R (3/6 Q+)', plac: 'Excluded from V4/V6 Core Stack' },
+    bt: { n: '376 (q>=$15M)', wr: '42.0%', pf: '1.08', r10: '+19.3R', r20: 'stPF 0.93', dd: '-27.9R', sh: '0.40', split: 'IS -3.8 -> OOS +15.3R (3/6 Q+)', plac: 'DEMOTED · Watch only' },
     rules: [
-      ['Status (2026-12-27)', 'Low Priority SHADOW lane. Under realistic tiered slippage + stress, PF 0.93 dragged portfolio Sharpe down — excluded from V6 core.'],
-      ['Trend & Spike', 'Price aligned with 4H 46d SMA; Liquidation Z36 > 1.25 (min_pos=10), spike range <= 5.0%.'],
-      ['Multi-Watch & Vol', '24h watch window (TTL=6); breakout volume > spike volume; 24h volume >= $15M floor + MAX_DIR guard.'],
-      ['SL / Exit / Cap', 'SL = max(|entry - spike extreme|, 3.5×ATR), Fixed 2.0R target, 12h symbol loss cooldown, Paper only.'],
+      ['Core-6 Status', 'DEMOTED · Watch only. Excluded from the $5,000 Core-6 capital queue & heat budget so stronger strategies never lose slots.'],
+      ['Coins & Chart', 'All 32 BrightFunded crypto coins on 4-hour candles ($15M+ daily volume required).'],
+      ['Trigger', '4H liquidation spike (Z > 1.25) with tight bar range; enters if price breaks out within 24h on higher volume.'],
+      ['Stop & Exit', 'Fixed 2.0R target. 12-hour pause after any loss on the same coin.'],
     ],
   },
   DRY_VWAP4H: {
-    title: '3 · 4H VWAP Breakout (Paper · 32 Coins)',
-    rule: '<strong>Strategy 3 · 4H VWAP Breakout (Paper)</strong> 32 BF crypto · 4H UTC VWAP [1.0, 2.5) SD · Overshoot >1.5% dropped · BF32 V6 upgrade: Trail 2.0x (+116.8R)',
+    title: '3 · 4H VWAP Break',
+    rule: '<strong>3 · 4H VWAP Break (DEMOTED · Watch Only)</strong> Removed from Core-6 $5K heat/queue (negative ex-top-3d in 8-strat overlap)',
     trade: 'DRY_VWAP4H', chart: 'DRY_VWAP4H', log: 'VWAP4H', venueKey: 'VWAP4H_DRY', badgeId: 'vwap4hBadge',
-    bt: { n: '261 (BF32)', wr: '54.0%', pf: '1.98', r10: '+115.4R', r20: '+116.8R exO10', dd: '-12.0R', sh: '1.91', split: 'IS +43.3 -> OOS +73.0R', plac: 'stPF 1.68 · Trail 2.0x @2.5R fl0' },
+    bt: { n: '261 (BF32)', wr: '54.0%', pf: '1.98', r10: '+115.4R', r20: '+116.8R exO10', dd: '-12.0R', sh: '1.91', split: 'IS +43.3 -> OOS +73.0R', plac: 'stPF 1.68 · Solid' },
     rules: [
-      ['Universe & TF', '32 BrightFunded crypto · 4H bars + UTC-day VWAP Z-score + 24h volume >= $15M floor.'],
-      ['Setup Band', 'Liquidation Z36 > 1.25 (min_pos=10) with |VWAP Z| in [1.0, 2.5) SD aligned with 4H trend (TTL=6).'],
-      ['Breakout Band', '4H close breaks watch boundary cleanly inside +0.25%..+1.50% (overshoots >1.50% dropped automatically).'],
-      ['SL / Exit / Cap', 'Shadow: Fixed 3.0R target. BF32 V6 upgrade: Trail 2.0×ATR @2.5R (+116.8R exO10, OOS +73.0R, stPF 1.68).'],
+      ['Coins & Chart', 'All 32 BrightFunded crypto coins on 4-hour candles ($15M+ daily volume required).'],
+      ['Sweet-Spot Zone', 'Price stretches 1.0 to 2.5 units away from daily VWAP during a liquidation spike (Z > 1.25).'],
+      ['Trigger', '4H candle closes 0.25%–1.50% past the spike boundary. Big runaway gaps (>1.5%) are skipped automatically.'],
+      ['Stop & Exit', 'Paper uses Fixed 3.0R target (backtest upgrade: moving 2.0× ATR stop from +2.5R).'],
     ],
   },
   DRY_VWAP6H: {
-    title: '4 · 6H VWAP Breakout (Paper · Core #3)',
-    rule: '<strong>Strategy 4 · 6H VWAP Breakout (Paper · Core #3)</strong> 32 BF crypto · 6H UTC VWAP [1.0, 2.5) SD · Strong both ways · SPA p=0.002',
+    title: '4 · 6H VWAP Break',
+    rule: '<strong>4 · 6H VWAP Break (Paper · Core #3)</strong> Slower, cleaner 6H VWAP break that wins in up and down markets',
     trade: 'DRY_VWAP6H', chart: 'DRY_VWAP6H', log: 'VWAP6H', venueKey: 'VWAP6H_DRY', badgeId: 'vwap6hBadge',
-    bt: { n: '178 (q>=$15M)', wr: '54.5%', pf: '1.83', r10: '+66.2R', r20: '+64.4R exO10', dd: '-16.1R', sh: '1.97', split: 'IS +23.0 -> OOS +41.9R (Sh +2.99)', plac: 'p=0.002 · Grid Trail 2.0x OOS PF 2.94' },
+    bt: { n: '178 (q>=$15M)', wr: '54.5%', pf: '1.83', r10: '+66.2R', r20: '+64.4R exO10', dd: '-16.1R', sh: '1.97', split: 'IS +23.0 -> OOS +41.9R (Sh +2.99)', plac: 'p=0.002 · High quality' },
     rules: [
-      ['Universe & TF', '32 BrightFunded crypto · 6H bars (exact 00/08/16Z prorated funding) + 46d SMA + $15M volume floor.'],
-      ['Setup Band', 'Liquidation Z24 > 1.25 (min_pos=10) inside UTC VWAP [1.0, 2.5) SD; overshoot >1.50% dropped cleanly.'],
-      ['Breakout Filter', '6H close breaks watch boundary 0.25%..1.50% + BTC 7d Futures CVD aligned & 24h OI < 0% (both Long & Short).'],
-      ['SL / Exit / Cap', 'Shadow: Fixed 2.0R target. Upgraded Grid Winner: Trail 2.0×ATR @2.5R (OOS PF 2.94).'],
+      ['Coins & Chart', 'All 32 BrightFunded crypto coins on 6-hour candles ($15M+ daily volume required).'],
+      ['Sweet-Spot Zone', 'Liquidation spike (Z > 1.25) inside the 1.0–2.5 daily VWAP band, lined up with the 46-day trend.'],
+      ['Extra Filter', 'BTC 7-day futures flow must point the same way and 24h Open Interest must be shrinking (< 0%).'],
+      ['Stop & Exit', 'Fixed 2.0R target in Paper mode. Max hold 20 days.'],
     ],
   },
   DRY_TL4H: {
-    title: '5 · 4H Trendline Break (Paper · Core #4)',
-    rule: '<strong>Strategy 5 · 4H Trendline Break (Paper · Core #4)</strong> 32 BF crypto · Breakout only (Wick rejections tested & rejected -63R..-379R!) · 6H Trail 2.0x (+339.9R BF32)',
+    title: '5 · 4H Line Break',
+    rule: '<strong>5 · 4H Line Break (Paper · Core #4)</strong> Breaks a clean 4H trendline after a forced-liquidation flush',
     trade: 'DRY_TL4H', chart: 'DRY_TL4H', log: 'TL4H', venueKey: 'TL4H_DRY', badgeId: 'tl4hBadge',
-    bt: { n: '751 (6H BF32)', wr: '55.4%', pf: '2.04', r10: '+339.5R', r20: '+339.9R exO10', dd: '-14.0R', sh: '1.42', split: 'IS +178.1 -> OOS +170.4R', plac: 'stPF 1.74 · Line Rej REJECTED (-63..-379R)' },
+    bt: { n: '751 (6H BF32)', wr: '55.4%', pf: '2.04', r10: '+339.5R', r20: '+339.9R exO10', dd: '-14.0R', sh: '1.42', split: 'IS +178.1 -> OOS +170.4R', plac: 'stPF 1.74 · Verified' },
     rules: [
-      ['Breakout vs Rej', 'ONLY trendline BREAKOUTS pass. Tested wick bounce/rejection (hf_07): 4H -63R (PF 0.90), 1H -379R (PF 0.85) — REJECTED.'],
-      ['Causal Trendline', 'Strict causal pivot highs/lows (no lookahead, 1D->4H continuous slope); 24h volume >= $15M floor.'],
-      ['Trigger + Liq', 'Break trendline >=0.1% with MA aligned + Liquidation Z > 1.25 + OI1d < 0 + 4H EMA233 slope + Long prem >= -2bp.'],
-      ['SL / Exit / Cap', 'Shadow: 4H Fixed 3.0R. BF32 V6 upgrade: 6H Trail 2.0×ATR @2.5R (+339.9R exO10, IS +178R / OOS +170R, stPF 1.74).'],
+      ['Breakout Only', 'Only trades trendline BREAKOUTS. Simple line bounces lost money in testing (-63R to -379R) and were removed.'],
+      ['Coins & Chart', 'All 32 BrightFunded crypto coins on 4-hour candles ($15M+ daily volume required).'],
+      ['Trigger', 'Clean break (>=0.1%) of a real swing trendline with a recent liquidation spike (Z > 1.25), BTC flow & OI drop aligned.'],
+      ['Stop & Exit', 'SL at 3.5× ATR, Fixed 3.0R target in Paper mode. Max hold 20 days.'],
     ],
   },
   DRY_NEST: {
-    title: '6 · Multi-TF Wedge Break (Paper · Core #2)',
-    rule: '<strong>Strategy 6 · Multi-TF Wedge Break (Paper · Core #2)</strong> 32 BF crypto · Outer 4H + Inner 1H wedge · BF32 + Cut24h exit: PF 2.23, stPF 1.88 (+59.1R)',
+    title: '6 · Multi-TF Wedge',
+    rule: '<strong>6 · Multi-TF Wedge (Paper · Core #3)</strong> Small 1H wedge breaking inside a bigger 4H wedge (TP 3.5R + 24h early dead-trade cut)',
     trade: 'DRY_NEST', chart: 'DRY_NEST', log: 'NEST', venueKey: 'NEST4H1H_DRY', badgeId: 'nestBadge',
-    bt: { n: '85 (BF32)', wr: '44.7%', pf: '2.23', r10: '+59.1R', r20: '+59.1R exO10', dd: '-9.0R', sh: '1.99', split: 'IS +48.5 -> OOS +16.8R (6/6 Q+)', plac: 'stPF 1.88 · Partner V9 6H/1H PF 3.32' },
+    bt: { n: '109 (BF32)', wr: '43.1%', pf: '2.17', r10: '+79.7R', r20: 'Str +67.6R', dd: '-9.0R', sh: '1.99', split: 'IS +49.8 -> OOS +35.9R (6/6 Q+)', plac: '24h <+0.25R cut · Verified' },
     rules: [
-      ['Nested Geometry', 'Outer 4H wedge + steeper Inner 1H trendline + 1H EMA233 (kept tested 6x slope threshold).'],
-      ['Strict BF32 Gate', '24h volume >= $15M + 4H EMA233 slope aligned + OI1d < 0 + Long prem24 >= -2bp (eliminated weak microcap bleed).'],
-      ['V6 Portfolio Partner', 'Paired with 6H/1H Nested Wedge (V9: BF32 N=84, PF 3.32, stPF 2.83, WR 60.7%, OOS +55.8R) + Crowd Squeeze (PF 1.52).'],
-      ['SL / Exit / Cap', 'BF32 Winner: Cut flat trades at 24h (MFE < 0.25R) else 3.5R target -> PF 2.23, stPF 1.88. Paper only.'],
+      ['Strict BF32 Only', 'Retired non-BrightFunded tokens (like RIVER, HYPE, BEAT) are now blocked from this lane completely.'],
+      ['Pattern', 'Waits for a tight, steeper 1-hour wedge to sit inside a bigger 4-hour wedge in the trend direction.'],
+      ['Trigger', '1H close breaks out of the inner wedge with a liquidation spike (Z > 1.25), BTC 7d flow & 24h OI drop aligned.'],
+      ['Stop & Exit', 'SL at 3.5× ATR, TP 3.5R. Auto-closes dead trades after 24h if MFE < +0.25R. Max hold 10 days.'],
+    ],
+  },
+  DRY_FIB_GP: {
+    title: '7 · 4H Fib Pullback',
+    rule: '<strong>7 · 4H Fib Pullback (Paper · Core #6)</strong> Sells a bounce into the 61.8%–78.6% Fibonacci pocket (strict next-bar op[i+1])',
+    trade: 'DRY_FIB_GP', chart: 'DRY_FIB_GP', log: 'FIB_GP', venueKey: 'FIB_GP_DRY', badgeId: 'fibGpBadge',
+    bt: { n: '560 (BF32)', wr: '49.1%', pf: '1.59', r10: '+168.4R', r20: 'Str +115.2R', dd: '-2.38 wR (V7)', sh: '2.99 (Core6)', split: 'IS +157.1 -> OOS +29.0R', plac: 'Causal op[i+1] · SPA 0.001' },
+    rules: [
+      ['Why We Added It', 'Low overlap (+0.23 correlation) with liquidation strategies. Smooths portfolio dips (Calmar 5.6 -> 10.2 in V7).'],
+      ['Coins & Trend', '32 BrightFunded crypto coins on 4-hour candles ($15M+ vol). Only shorts below a falling 4H EMA233.'],
+      ['Trigger', 'After a big down-leg (>= 3× ATR), price bounces into the 0.618–0.786 Golden Pocket and prints a red rejection close.'],
+      ['Stop & Exit', 'SL above pocket + 1.5× ATR. Moving 2.0× ATR stop starts at +2.5R (break-even floor 0R), TP 8R, max hold 7 days.'],
+    ],
+  },
+  DRY_COMM7: {
+    title: '8 · 4H Commodity Liq',
+    rule: '<strong>8 · 4H Commodity Liq (Paper · New)</strong> Trades Gold, Silver, Oil & Gas using Binance-only 4H liquidation spikes',
+    trade: 'DRY_COMM7', chart: 'DRY_COMM7', log: 'COMM7', venueKey: 'COMM7_DRY', badgeId: 'comm7Badge',
+    bt: { n: '76 (BF7)', wr: '44.7%', pf: '1.46', r10: 'V6+C7 Sh 3.03', r20: 'OOS Sh 3.31', dd: '-3.33 wR', sh: '3.03 (V6+C7)', split: 'V6+C7 BrS 0.66% @3.2%', plac: 'DSR 81% (up from 60%)' },
+    rules: [
+      ['Why We Added It', 'Metals & energy move separately from crypto. Adding this to V6 lifts reliability (DSR 60% -> 81%) & cuts prop breach odds.'],
+      ['Coins & Feed', '7 BrightFunded commodities (BZ, CL, NATGAS, XAG, XAU, XPD, XPT) using live Binance-only 4H liquidation data.'],
+      ['Trigger', '4H liquidation spike (Z > 1.5) sets a 24h watch. Enters when price breaks out aligned with 4H EMA233.'],
+      ['Stop & Exit', 'SL at 3.0× ATR, Fixed 3.0R target, max hold 10 days. Note: Gold (XAU) lost in recent OOS (-3.7R) — watch closely.'],
     ],
   },
 };
@@ -694,6 +755,10 @@ let lastAssets = [];
 let lastTrades = [];
 let lastLogs = [];
 let lastPerf = { lanes: {}, order: [] };
+let lastBaskets = {};
+let lastBasketsFetchedAt = 0;
+let lastSim5k = null;
+let basketTierFilter = 'ALL';
 let pollTimer = null;
 let inFlight = false;
 let lastUiSig = '';
@@ -733,7 +798,7 @@ try {
 
 function isAllowedTrade(t) {
   if (t.mode === 'LIVE' && LIVE_VENUES.has(t.venue)) return true;
-  if (t.mode === 'DRY' && SIX_DRY_VENUES.has(t.venue)) return true;
+  if (t.mode === 'DRY' && EIGHT_DRY_VENUES.has(t.venue)) return true;
   return false;
 }
 
@@ -747,19 +812,32 @@ function assetInFocusedScope(a) {
   if (focusedLane === 'DRY_VWAP6H') return a.vwap6h_dist_pct != null || a.vwap6h_watch != null || a.brk4h_dist_pct != null;
   if (focusedLane === 'DRY_TL4H') return a.tl4h_dist_pct != null || a.tl4h_watch != null || a.brk4h_dist_pct != null;
   if (focusedLane === 'DRY_NEST') return a.nest_dist_pct != null || a.nest_watch != null || a.brk4h_dist_pct != null;
+  if (focusedLane === 'DRY_FIB_GP') return a.fib_gp_dist_pct != null || a.fib_gp_watch != null || a.brk4h_dist_pct != null;
+  if (focusedLane === 'DRY_COMM7') return a.comm7_dist_pct != null || a.comm7_watch != null || ['BZ','CL','NATGAS','XAG','XAU','XPD','XPT'].includes(a.sym);
   return true;
 }
 
 function watchesForAsset(a) {
   const list = [];
   const allow = (k) => !focusedLane || focusedLane === 'LIVE_TOTAL' || focusedLane === k || ((focusedLane === 'LIVE_DELTA' || focusedLane === 'LIVE_MT5') && k === 'DRY_SP');
-  if (allow('DRY_SP') && a.sp_watch) list.push({ k: 'DRY_SP', tag: '1·Trend', cls: 'a', tip: '30m Liquidation Trend watch', w: a.sp_watch });
-  if (allow('DRY_BRK4H') && a.brk4h_watch) list.push({ k: 'DRY_BRK4H', tag: '2·4H', cls: 'm', style: 'color:var(--blue)', tip: `4H Range Break (z36=${fNum(a.brk4h_watch.z)})`, w: a.brk4h_watch });
+  if (allow('DRY_SP') && a.sp_watch) list.push({ k: 'DRY_SP', tag: '1·Liq', cls: 'a', tip: '30m Liq Trend watch', w: a.sp_watch });
+  if (allow('DRY_BRK4H') && a.brk4h_watch) list.push({ k: 'DRY_BRK4H', tag: '2·Rng', cls: 'm', style: 'color:var(--blue)', tip: `4H Range Break (z36=${fNum(a.brk4h_watch.z)})`, w: a.brk4h_watch });
   if (allow('DRY_VWAP4H') && a.vwap4h_watch) list.push({ k: 'DRY_VWAP4H', tag: '3·4VW', cls: 'm', style: 'color:var(--violet)', tip: `4H VWAP Break (vz=${fNum(a.vwap4h_watch.vz)}, z36=${fNum(a.vwap4h_watch.z)})`, w: a.vwap4h_watch });
   if (allow('DRY_VWAP6H') && a.vwap6h_watch) list.push({ k: 'DRY_VWAP6H', tag: '4·6VW', cls: 'g', tip: `6H VWAP Break (vz=${fNum(a.vwap6h_watch.vz)}, z24=${fNum(a.vwap6h_watch.z)})`, w: a.vwap6h_watch });
-  if (allow('DRY_TL4H') && a.tl4h_watch) list.push({ k: 'DRY_TL4H', tag: '5·Line', cls: 'm', style: 'color:var(--amber)', tip: `4H Trendline Break (line ${fNum(a.tl4h_watch.line_pct)}%)`, w: a.tl4h_watch });
+  if (allow('DRY_TL4H') && a.tl4h_watch) list.push({ k: 'DRY_TL4H', tag: '5·Line', cls: 'm', style: 'color:var(--amber)', tip: `4H Line Break (line ${fNum(a.tl4h_watch.line_pct)}%)`, w: a.tl4h_watch });
   if (allow('DRY_NEST') && a.nest_watch) list.push({ k: 'DRY_NEST', tag: '6·Wdg', cls: 'm', style: 'color:var(--green)', tip: `Multi-TF Wedge (${fNum(a.nest_watch.steep_x, 1)}x steep)`, w: a.nest_watch });
+  if (allow('DRY_FIB_GP') && a.fib_gp_watch) list.push({ k: 'DRY_FIB_GP', tag: '7·Fib', cls: 'm', style: 'color:var(--accent)', tip: `4H Fib Pocket ${fPx(a.fib_gp_watch.gp_lo)}–${fPx(a.fib_gp_watch.gp_hi)}`, w: a.fib_gp_watch });
+  if (allow('DRY_COMM7') && a.comm7_watch) list.push({ k: 'DRY_COMM7', tag: '8·Com', cls: 'g', tip: `Commodity Liq BN-only (z36=${fNum(a.comm7_watch.z)})`, w: a.comm7_watch });
   return list;
+}
+
+function setBasketTier(t) {
+  basketTierFilter = t;
+  renderStrategyInspector();
+}
+function jumpToSym(sym) {
+  const inp = document.getElementById('symSearch');
+  if (inp) { inp.value = sym; setSearch(sym); inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
 }
 
 function focusLane(laneKey) {
@@ -768,6 +846,7 @@ function focusLane(laneKey) {
     return;
   }
   focusedLane = laneKey;
+  basketTierFilter = 'ALL';
   const meta = LANE_META[laneKey];
   if (!meta) return;
   expandedTradeId = null;
@@ -781,6 +860,7 @@ function focusLane(laneKey) {
 
 function resetFocus() {
   focusedLane = null;
+  basketTierFilter = 'ALL';
   expandedTradeId = null;
   activeFilter = 'all';
   setFilter('all', false);
@@ -816,7 +896,7 @@ function renderScopeHeaderAndKpis() {
   const scopedLive = scopedAssets.filter(a => a.source === 'COINGLASS_LIVE').length;
   document.getElementById('kLiveLbl').textContent = meta ? `${meta.title.split(' ')[0]} · Universe` : 'Live CG Assets';
   document.getElementById('kLive').textContent = `${scopedLive}/${scopedAssets.length || st.assets_total || 48}`;
-  document.getElementById('kWatchLbl').textContent = meta ? 'Strategy Watches' : 'Active Watches (6-Strat)';
+  document.getElementById('kWatchLbl').textContent = meta ? 'Strategy Watches' : 'Active Watches (8-Strat)';
   document.getElementById('kWatch').textContent = `${watchCount}`;
 
   const trList = (lastTrades || []).filter(t => isAllowedTrade(t) && (!meta || _tradeMatchesLane(t, meta.trade)));
@@ -839,7 +919,7 @@ function renderScopeHeaderAndKpis() {
     const liveR = Number(st.summary?.live_open_r ?? 0);
     const dry4R = trList.filter(t => t.status === 'OPEN' && t.mode === 'DRY').reduce((a, t) => a + Number(t.realized_r || 0), 0);
     const liveClR = trList.filter(t => t.status === 'CLOSED' && t.mode === 'LIVE' && !isTradeVoid(t)).reduce((a, t) => a + Number(t.realized_r || 0), 0);
-    document.getElementById('kOpenLbl').textContent = 'Open (LIVE / 6-Strat DRY)';
+    document.getElementById('kOpenLbl').textContent = 'Open (LIVE / 8-Strat DRY)';
     document.getElementById('kOpen').textContent = `${liveOpen}L / ${fourOpen}D (rem $${remUsd})`;
     document.getElementById('kClosedLbl').textContent = 'R · Live / DRY · Closed';
     const kr = document.getElementById('kClosedR');
@@ -847,13 +927,13 @@ function renderScopeHeaderAndKpis() {
     kr.className = 'val ' + ((liveR + liveClR) >= 0 ? 'g' : 'r');
   }
 
-  document.getElementById('tradesTitle').textContent = meta ? `Trades Explorer · ${meta.title}` : 'Trades Explorer · Live + 6 Strategies';
+  document.getElementById('tradesTitle').textContent = meta ? `Trades Explorer · ${meta.title}` : 'Trades Explorer · Live + 8 Strategies';
   document.getElementById('logsTitle').textContent = meta ? `Event & Safety Audit · ${meta.title}` : 'Event & Safety Audit';
   const ruleEl = document.querySelector('.rule-title');
   if (ruleEl) {
     ruleEl.innerHTML = meta
       ? meta.rule
-      : '<strong>39-Asset BrightFunded Telemetry</strong> 6 Strategies: 1 · 30m Liquidation Trend (LIVE) · 2 · 4H Range Breakout · 3 · 4H VWAP Breakout · 4 · 6H VWAP Breakout · 5 · 4H Trendline Break · 6 · Multi-TF Wedge Break';
+      : '<strong>BrightFunded 39 Assets</strong> 32 Crypto + 7 Commodities · 8 Simple Strategies (1 Live, 7 Paper) · Click any card for rules &amp; Active Alpha Basket';
   }
 }
 
@@ -866,30 +946,37 @@ function renderStrategyInspector() {
   if (!titleEl || !bodyEl) return;
 
   if (!focusedLane || !LANE_META[focusedLane]) {
-    titleEl.textContent = 'Portfolio Overview · 6 Simple Strategies & BF32 Equity Upgrade';
-    subEl.textContent = 'BF32 V6 Multi-TF Stack: +28.9 wR ex-Oct10 · Sharpe 2.63 (OOS +2.91) · Calmar 5.56 · 6/6 Q+ · Prop P1 66% / P2 38.3% @2.5% (Click any card)';
+    const p5k = lastState.paper_5k || {};
+    titleEl.textContent = 'Portfolio Overview · Core 6 Priority Stack + 2 Demoted Watch Lanes';
+    subEl.textContent = `Core 6 ($5K Paper): Eq $${fNum(p5k.equity_usd ?? 5000, 0)} · Heat ${fNum(p5k.active_heat_pct ?? 0, 2)}%/${fNum(p5k.max_heat_pct ?? 4.5, 1)}% · Booster ${fNum(p5k.booster_mult ?? 1.5, 2)}x · Click any card for Rules & Alpha Basket`;
     if (resetBtn) resetBtn.style.display = 'none';
-    const rowsHtml = SIX_DRY_KEYS.map(k => {
+    const rowsHtml = EIGHT_DRY_KEYS.map(k => {
       const m = LANE_META[k];
       const l = lanes[k] || {};
       const bt = m.bt || {};
+      const bList = lastBaskets[k] || [];
+      const topCnt = bList.filter(x => x.tier === 'TOP').length;
+      const prio = CORE6_PRIO_BY_KEY[k] || '';
+      const isDemoted = prio.startsWith('DEMOTED');
+      const prioBadge = `<span class="scard-tag ${isDemoted ? 'demoted' : 'core'}">${escHtml(prio)}</span>`;
       const pfTxt = l.closed_cnt ? (l.pf >= 99 ? '∞' : fNum(l.pf, 2)) : '—';
       const wrTxt = l.closed_cnt ? `${fNum(l.wr_pct, 1)}%` : '—';
       const trigRule = (m.rules && m.rules[2]) ? m.rules[2][1] : '';
       const exitRule = (m.rules && m.rules[3]) ? m.rules[3][1] : '';
       return `<tr class="clickable" onclick="focusLane('${k}')">
         <td class="l"><b>${escHtml(m.title)}</b></td>
+        <td class="l">${prioBadge}</td>
+        <td>${bList.length ? `${bList.length} (${topCnt} TOP)` : '—'}</td>
         <td>${l.open_cnt ?? 0}O · ${l.closed_cnt ?? 0}C</td>
         <td class="${Number(l.total_r || 0) >= 0 ? 'g' : 'r'}">${fSignR(l.total_r || 0)}</td>
         <td>${wrTxt} / ${pfTxt}</td>
         <td class="g">${escHtml(bt.r10 || '-')} <span class="m">(${escHtml(bt.r20 || '-')})</span></td>
-        <td>${escHtml(bt.plac || '-')}</td>
         <td class="l m" style="white-space:normal;max-width:340px">${escHtml(trigRule)}</td>
         <td class="l m" style="white-space:normal;max-width:260px">${escHtml(exitRule)}</td>
       </tr>`;
     }).join('');
     bodyEl.innerHTML = `<div class="tbl-wrap" style="max-height:none"><table>
-      <thead><tr><th class="l">Strategy</th><th>Live/DRY</th><th>Net R</th><th>WR / PF</th><th>542D (20bp)</th><th>Placebo</th><th class="l">Entry &amp; Gate Rule</th><th class="l">SL / Exit / Cap</th></tr></thead>
+      <thead><tr><th class="l">Strategy</th><th class="l">Queue Role</th><th>Active Coins</th><th>Live/DRY</th><th>Net R</th><th>WR / PF</th><th>Backtest</th><th class="l">How It Enters</th><th class="l">Stop &amp; Exit</th></tr></thead>
       <tbody>${rowsHtml}</tbody>
     </table></div>`;
     return;
@@ -900,8 +987,8 @@ function renderStrategyInspector() {
   const l = lanes[k] || {};
   const bt = m.bt || {};
   const isLive = k.startsWith('LIVE_');
-  titleEl.textContent = `${m.title} · Strategy Performance & Rules`;
-  subEl.textContent = isLive ? 'LIVE REAL-MONEY ACCOUNT' : 'SHADOW / PAPER VERIFICATION LANE';
+  titleEl.textContent = `${m.title} · Stats, Rules & Active Alpha Basket`;
+  subEl.textContent = isLive ? 'LIVE REAL-MONEY ACCOUNT' : 'PAPER / SHADOW TESTING LANE';
   if (resetBtn) resetBtn.style.display = 'inline-flex';
 
   const pfTxt = l.closed_cnt ? (l.pf >= 99 ? '∞' : fNum(l.pf, 2)) : '—';
@@ -909,9 +996,70 @@ function renderStrategyInspector() {
   const totCls = Number(l.total_r || 0) > 0 ? 'g' : (Number(l.total_r || 0) < 0 ? 'r' : 'm');
   const rulesHtml = (m.rules || []).map(([rk, rv]) => `<div class="rule-row"><span class="rk">${escHtml(rk)}</span><span class="rv">${escHtml(rv)}</span></div>`).join('');
 
+  // Active Alpha Basket strictly for this strategy (synced live with lastAssets & lastTrades)
+  const rawBasket = lastBaskets[k] || [];
+  const tierCnts = { ALL: rawBasket.length, TOP: 0, CORE: 0, WATCH: 0, PAUSE: 0 };
+  for (const b of rawBasket) { if (tierCnts[b.tier] != null) tierCnts[b.tier]++; }
+  const shownBasket = basketTierFilter === 'ALL' ? rawBasket : rawBasket.filter(b => b.tier === basketTierFilter);
+  const bySym = {};
+  for (const a of (lastAssets || [])) bySym[String(a.sym || '').toUpperCase()] = a;
+  const openMap = {};
+  for (const t of (lastTrades || [])) {
+    if (t.status !== 'OPEN' || !isAllowedTrade(t) || !_tradeMatchesLane(t, m.trade)) continue;
+    openMap[String(t.sym || '').toUpperCase()] = t;
+  }
+  const tierBtns = ['ALL', 'TOP', 'CORE', 'WATCH', 'PAUSE']
+    .filter(t => t === 'ALL' || tierCnts[t] > 0)
+    .map(t => `<button class="flt-btn${basketTierFilter === t ? ' active-all' : ''}" onclick="setBasketTier('${t}')">${t} (${tierCnts[t]})</button>`)
+    .join('');
+  const basketRows = shownBasket.map(b => {
+    const sy = String(b.sym || '').toUpperCase();
+    const lv = bySym[sy] || {};
+    const op = openMap[sy];
+    const ws = lv.sym ? watchesForAsset(lv).filter(x => x.k === k || isLive && x.k === 'DRY_SP') : [];
+    let stBadge = '<span class="dim">READY</span>';
+    if (op) stBadge = `<span class="badge st-CONFIRMED_NEW">${op.mode === 'LIVE' ? 'OPEN LIVE' : 'OPEN DRY'}</span>`;
+    else if (ws.length) stBadge = `<span class="badge st-WATCH_ARMED">WATCH</span>`;
+    else if (b.tier === 'PAUSE') stBadge = '<span class="m">PAUSED</span>';
+    const dVal = (k === 'DRY_COMM7') ? lv.comm7_dist_pct
+      : (k === 'DRY_FIB_GP') ? lv.fib_gp_dist_pct
+      : (k === 'DRY_NEST') ? lv.nest_dist_pct
+      : (k === 'DRY_TL4H') ? lv.tl4h_dist_pct
+      : (k === 'DRY_VWAP6H') ? lv.vwap6h_dist_pct
+      : (k === 'DRY_VWAP4H') ? lv.vwap4h_dist_pct
+      : (k === 'DRY_BRK4H') ? lv.brk4h_dist_pct
+      : lv.sp_ema1597_dist_pct;
+    const dTxt = dVal != null ? `${Number(dVal) >= 0 ? '+' : ''}${Number(dVal).toFixed(1)}%` : '—';
+    const trCls = Number(b.tot_r || 0) > 0 ? 'g' : (Number(b.tot_r || 0) < 0 ? 'r' : 'm');
+    const ooCls = Number(b.oos_r || 0) > 0 ? 'g' : (Number(b.oos_r || 0) < 0 ? 'r' : 'm');
+    return `<tr class="clickable" onclick="jumpToSym('${escHtml(sy)}')" title="Click to filter ${escHtml(sy)} in bottom table">
+      <td class="l"><b>${escHtml(sy)}</b></td>
+      <td class="l"><span class="tier-pill tier-${escHtml(b.tier)}">${escHtml(b.tier)}</span></td>
+      <td>${lv.price != null ? fPx(lv.price) : '—'}</td>
+      <td class="l">${stBadge}</td>
+      <td class="${dVal != null ? (Number(dVal) < 0 ? 'r' : 'g') : 'm'}">${dTxt}</td>
+      <td>${Number(b.n || 0)}</td>
+      <td>${fNum(b.wr_pct, 1)}% / ${fNum(b.pf, 2)}</td>
+      <td class="${trCls}">${fSignR(b.tot_r || 0)}</td>
+      <td class="${ooCls}">${fSignR(b.oos_r || 0)}</td>
+      <td class="l m" style="white-space:normal;max-width:260px">${escHtml(b.note || '')}</td>
+    </tr>`;
+  }).join('');
+
+  const basketHtml = rawBasket.length ? `<div class="insp-basket">
+    <div class="insp-basket-hdr">
+      <span>Active Alpha Basket · ${rawBasket.length} BrightFunded Assets (${tierCnts.TOP} TOP · ${tierCnts.CORE} CORE · ${tierCnts.WATCH} WATCH · ${tierCnts.PAUSE} PAUSE)</span>
+      <div class="pill-group">${tierBtns}</div>
+    </div>
+    <div class="tbl-wrap" style="max-height:290px"><table>
+      <thead><tr><th class="l">Asset</th><th class="l">Rank</th><th>Live Price</th><th class="l">Live State</th><th>Trend Dist</th><th>BT Trades</th><th>WR / PF</th><th>Total R</th><th>Fresh OOS R</th><th class="l">Plain Note</th></tr></thead>
+      <tbody>${basketRows}</tbody>
+    </table></div>
+  </div>` : `<div class="insp-basket m" style="padding:12px 14px">Alpha basket loading from /api/alpha-baskets...</div>`;
+
   bodyEl.innerHTML = `<div class="insp-grid">
     <div class="insp-box">
-      <div class="insp-subhdr"><span>Strategy Performance</span><span class="tag">${isLive ? 'REAL MONEY' : 'DRY TELEMETRY'} · 542D OOS PROOF</span></div>
+      <div class="insp-subhdr"><span>Strategy Performance</span><span class="tag">${isLive ? 'REAL MONEY' : 'PAPER TRACKING'} · VERIFIED STATS</span></div>
       <div class="insp-kpis">
         <div class="ikpi"><div class="l">Net Total R</div><div class="v ${totCls}">${fSignR(l.total_r || 0)}</div></div>
         <div class="ikpi"><div class="l">Net Total $</div><div class="v ${totCls}">${fSignUsd(l.total_usd || 0)}</div></div>
@@ -919,21 +1067,21 @@ function renderStrategyInspector() {
         <div class="ikpi"><div class="l">Wins / Losses</div><div class="v">${l.wins ?? 0}W / ${l.losses ?? 0}L</div></div>
         <div class="ikpi"><div class="l">Win Rate / PF</div><div class="v">${wrTxt} · ${pfTxt}</div></div>
         <div class="ikpi"><div class="l">Closed / Wgt R</div><div class="v">${fSignR(l.flat_r || 0)} / ${fSignR(l.weighted_r || 0)}</div></div>
-        <div class="ikpi"><div class="l">Max DD / Avg</div><div class="v">${fNum(l.mdd_r || 0, 1)}R · ${l.closed_cnt ? fSignR(l.avg_r || 0) : '—'}</div></div>
+        <div class="ikpi"><div class="l">Max Dip / Avg</div><div class="v">${fNum(l.mdd_r || 0, 1)}R · ${l.closed_cnt ? fSignR(l.avg_r || 0) : '—'}</div></div>
         <div class="ikpi"><div class="l">Best / Worst</div><div class="v">${l.closed_cnt ? `${fSignR(l.best_r || 0)} / ${fSignR(l.worst_r || 0)}` : '—'}</div></div>
       </div>
       <div class="bt-strip">
-        <div><span>542D Net (10/20bp)</span><b>${escHtml(bt.r10 || '-')} / ${escHtml(bt.r20 || '-')}</b></div>
-        <div><span>542D WR / PF / Sh</span><b>${escHtml(bt.wr || '-')} · ${escHtml(bt.pf || '-')} · Sh ${escHtml(bt.sh || '-')}</b></div>
-        <div><span>IS -> OOS Split</span><b>${escHtml(bt.split || '-')}</b></div>
-        <div><span>Placebo / DSR</span><b>${escHtml(bt.plac || '-')}</b></div>
+        <div><span>Backtest Net</span><b>${escHtml(bt.r10 || '-')} / ${escHtml(bt.r20 || '-')}</b></div>
+        <div><span>WR / PF / Sharpe</span><b>${escHtml(bt.wr || '-')} · ${escHtml(bt.pf || '-')} · Sh ${escHtml(bt.sh || '-')}</b></div>
+        <div><span>Fresh Test (OOS)</span><b>${escHtml(bt.split || '-')}</b></div>
+        <div><span>Quality Check</span><b>${escHtml(bt.plac || '-')}</b></div>
       </div>
     </div>
     <div class="insp-box">
       <div class="insp-subhdr"><span>Strategy Rules</span><span class="tag">${escHtml(l.label || m.title)}</span></div>
       <div class="rule-spec">${rulesHtml}</div>
     </div>
-  </div>`;
+  </div>${basketHtml}`;
 }
 
 function syncAllViews() {
@@ -963,12 +1111,18 @@ function renderPerfCards() {
       DRY_VWAP6H: lastState.vwap6h_status,
       DRY_TL4H: lastState.tl4h_status,
       DRY_NEST: lastState.nest4h1h_status,
+      DRY_FIB_GP: lastState.fib_gp_status,
+      DRY_COMM7: lastState.comm7_status,
     };
     const isLiveRule = isDry ? Boolean(stByDry[k]?.live_enabled) : true;
+    const prioLbl = CORE6_PRIO_BY_KEY[k] || '';
+    const isDem = prioLbl.startsWith('DEMOTED');
     const modeTag = !isDry
       ? '<span class="scard-tag live">REAL MONEY</span>'
-      : (isLiveRule ? '<span class="scard-tag live">SHADOW · LIVE RULE</span>' : '<span class="scard-tag">PAPER · DRY</span>');
-    return `<button class="scard${selCls}" onclick="focusLane('${k}')" title="Click to view ${escHtml(shortName)} Performance &amp; Rules and focus views">
+      : (isDem
+        ? '<span class="scard-tag demoted">DEMOTED · WATCH ONLY</span>'
+        : (isLiveRule ? `<span class="scard-tag live">SHADOW · LIVE RULE · ${escHtml(prioLbl)}</span>` : `<span class="scard-tag core">${escHtml(prioLbl)}</span>`));
+    return `<button class="scard${selCls}" onclick="focusLane('${k}')" title="Click to view ${escHtml(shortName)} Rules, Performance &amp; Active Alpha Basket">
       <div class="scard-top">
         <span class="scard-name">${escHtml(shortName)}</span>
         <span class="scard-cnt">${l.open_cnt}O · ${l.closed_cnt}C</span>
@@ -986,26 +1140,28 @@ function renderPerfCards() {
 
   document.getElementById('liveCards').innerHTML =
     cardHtml('LIVE_TOTAL', 'Total Live', 'Delta + MT5', false) +
-    cardHtml('LIVE_DELTA', 'Delta India', '30m Trend · Cap 4', false) +
+    cardHtml('LIVE_DELTA', 'Delta India', '30m Liq · Cap 4', false) +
     cardHtml('LIVE_MT5', 'MT5 GUI F9', 'BTC, ETH, XLM', false);
 
   document.getElementById('dryCards').innerHTML =
-    cardHtml('DRY_SP', '1 · 30m Trend', 'LIVE · Trail 3.25x', true) +
-    cardHtml('DRY_BRK4H', '2 · 4H Range Break', 'Paper · Low Prio', true) +
-    cardHtml('DRY_VWAP4H', '3 · 4H VWAP Break', 'Paper · 32 BF Crypto', true) +
-    cardHtml('DRY_VWAP6H', '4 · 6H VWAP Break', 'Paper · Core #3', true) +
-    cardHtml('DRY_TL4H', '5 · 4H Line Break', 'Paper · Core #4', true) +
-    cardHtml('DRY_NEST', '6 · Multi-TF Wedge', 'Paper · Core #2', true);
+    cardHtml('DRY_COMM7', '8 · 4H Commodity Liq', 'Core #1 · 7 Metals/Oil', true) +
+    cardHtml('DRY_SP', '1 · 30m Liq Trend', 'LIVE + Core #2 · 21 Coins', true) +
+    cardHtml('DRY_NEST', '6 · Multi-TF Wedge', 'Core #3 · Strict BF32', true) +
+    cardHtml('DRY_VWAP6H', '4 · 6H VWAP Break', 'Core #4 · High PF', true) +
+    cardHtml('DRY_TL4H', '5 · 4H Line Break', 'Core #5 · 4H Trendline', true) +
+    cardHtml('DRY_FIB_GP', '7 · 4H Fib Pullback', 'Core #6 · New V7', true) +
+    cardHtml('DRY_BRK4H', '2 · 4H Range Break', 'Demoted · Watch Only', true) +
+    cardHtml('DRY_VWAP4H', '3 · 4H VWAP Break', 'Demoted · Watch Only', true);
 
   const lt = lanes.LIVE_TOTAL;
   if (lt) {
     document.getElementById('liveSummarySub').textContent = `Open risk $${fNum(lt.open_risk_usd, 2)} · Closed ${lt.closed_cnt} (${lt.wins}W/${lt.losses}L)`;
   }
-  const six = SIX_DRY_KEYS.map(k => lanes[k]).filter(Boolean);
-  const fO = six.reduce((a, l) => a + (l.open_cnt || 0), 0);
-  const fC = six.reduce((a, l) => a + (l.closed_cnt || 0), 0);
-  const fR = six.reduce((a, l) => a + (l.total_r || 0), 0);
-  document.getElementById('drySummarySub').textContent = `Active 6-Strat: ${fO}O · ${fC}C · ${fSignR(fR)} · click any card to view performance & rules`;
+  const eight = EIGHT_DRY_KEYS.map(k => lanes[k]).filter(Boolean);
+  const fO = eight.reduce((a, l) => a + (l.open_cnt || 0), 0);
+  const fC = eight.reduce((a, l) => a + (l.closed_cnt || 0), 0);
+  const fR = eight.reduce((a, l) => a + (l.total_r || 0), 0);
+  document.getElementById('drySummarySub').textContent = `Core 6 ($5K Priority + BE Recycle + Booster) + 2 Demoted Watch: ${fO}O · ${fC}C · ${fSignR(fR)} · click any card`;
 }
 
 function setChartMode(mode, rerender = true) {
@@ -1013,6 +1169,11 @@ function setChartMode(mode, rerender = true) {
   document.querySelectorAll('#chartTabs .flt-btn').forEach(b => {
     b.classList.toggle('active', b.getAttribute('data-mode') === mode);
   });
+  if (mode === 'SIM_5K' && !lastSim5k) {
+    fetchJson('/api/equity-curve-5k').then(d => {
+      if (d && d.ok) { lastSim5k = d; if (chartMode === 'SIM_5K') renderChart(); }
+    }).catch(() => {});
+  }
   if (rerender) renderChart();
 }
 
@@ -1030,9 +1191,9 @@ function _hideChartTip() {
   document.getElementById('chartTip').style.display = 'none';
 }
 
-function _combinedSixStratCurve(lanes) {
+function _combinedEightStratCurve(lanes) {
   const pts = [];
-  for (const k of SIX_DRY_KEYS) {
+  for (const k of EIGHT_DRY_KEYS) {
     for (const p of (lanes[k]?.curve || [])) pts.push({ ...p });
   }
   pts.sort((a, b) => a.ts - b.ts);
@@ -1050,16 +1211,72 @@ function renderChart() {
   const title = document.getElementById('chartTitle');
   const cAccent = _cssVar('--accent') || '#cc775c';
   const cBlue = _cssVar('--blue') || '#709bb6';
+  const cGreen = _cssVar('--green') || '#43966b';
+  const cAmber = _cssVar('--amber') || '#d49a3a';
   const cMuted = _cssVar('--muted') || '#8a867c';
   const cGrid = _cssVar('--border-soft') || 'rgba(138,134,124,0.12)';
+
+  if (chartMode === 'SIM_5K') {
+    title.textContent = 'Simulated $5,000 Equity Curve · Core-6 Priority + BE Recycling + Quiet Booster (542D Real Market)';
+    const pts = (lastSim5k && Array.isArray(lastSim5k.points)) ? lastSim5k.points : [];
+    if (!pts.length) {
+      stats.innerHTML = '<span>Loading 542-day $5,000 Core-6 simulation from /api/equity-curve-5k...</span>';
+      wrap.innerHTML = '<div class="m" style="padding:22px 4px">Fetching /api/equity-curve-5k...</div>';
+      return;
+    }
+    const lastPt = pts[pts.length - 1];
+    const simSeries = [
+      { name: 'Full-Pot (1.35%)', key: 'full', color: cAccent, dash: '4,3' },
+      { name: 'Growth (1.15%)', key: 'growth', color: cAmber, dash: '5,3' },
+      { name: 'PropSafe (0.80%)', key: 'safe', color: cGreen, dash: '' },
+    ];
+    stats.innerHTML = simSeries.map(s => {
+      const val = Number(lastPt[s.key] || 5000);
+      const pct = ((val / 5000) - 1) * 100;
+      return `<span><i style="display:inline-block;width:10px;height:2.5px;background:${s.color};vertical-align:middle;margin-right:5px"></i>${escHtml(s.name)}: <b>$${val.toLocaleString('en-US',{maximumFractionDigits:0})}</b> (+${pct.toFixed(1)}%)</span>`;
+    }).join('') + '<span>· Flat 8-Strat Baseline: <b>$6,938</b> (+38.8%)</span>';
+
+    const w = 1120, h = 178, padL = 56, padR = 20, padT = 18, padB = 26;
+    const minT = pts[0].t, maxT = pts[pts.length - 1].t;
+    const spanT = Math.max(60, maxT - minT);
+    const ys = pts.flatMap(p => [Number(p.safe), Number(p.growth), Number(p.full)]).concat([5000]);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+    const spanY = Math.max(500, maxY - minY);
+    const xOf = t => padL + ((t - minT) / spanT) * (w - padL - padR);
+    const yOf = v => h - padB - ((v - minY) / spanY) * (h - padT - padB);
+    const y5k = yOf(5000).toFixed(1);
+    let linesSvg = '';
+    for (const s of simSeries) {
+      const poly = pts.map(p => `${xOf(p.t).toFixed(1)},${yOf(Number(p[s.key])).toFixed(1)}`).join(' ');
+      linesSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.key === 'safe' ? '2.4' : '1.7'}" stroke-dasharray="${s.dash}" stroke-linejoin="round" points="${poly}"/>`;
+    }
+    window.__sim5kHover = pts;
+    const step = Math.max(1, Math.floor(pts.length / 45));
+    let dotsSvg = '';
+    for (let i = 0; i < pts.length; i += step) {
+      const p = pts[i];
+      dotsSvg += `<circle cx="${xOf(p.t).toFixed(1)}" cy="${yOf(Number(p.safe)).toFixed(1)}" r="2.8" fill="${cGreen}" style="cursor:pointer" onmousemove="const p=window.__sim5kHover[${i}];_showChartTip(event,'<b>'+fTs(p.t)+'</b><br>PropSafe: <b>$'+Math.round(p.safe).toLocaleString()+'</b><br>Growth: <b>$'+Math.round(p.growth).toLocaleString()+'</b><br>FullPot: <b>$'+Math.round(p.full).toLocaleString()+'</b>')" onmouseleave="_hideChartTip()"/>`;
+    }
+    wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:178px;display:block" onmouseleave="_hideChartTip()">
+      <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="${cGrid}"/>
+      <line x1="${padL}" y1="${y5k}" x2="${w-padR}" y2="${y5k}" stroke="${cMuted}" stroke-opacity="0.45" stroke-dasharray="3,3"/>
+      <line x1="${padL}" y1="${h-padB}" x2="${w-padR}" y2="${h-padB}" stroke="${cGrid}"/>
+      ${linesSvg}${dotsSvg}
+      <text x="4" y="${padT+4}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">$${Math.round(maxY).toLocaleString()}</text>
+      <text x="4" y="${Number(y5k)+4}" fill="${cMuted}" font-size="10.5" font-family="ui-monospace,monospace">$5,000</text>
+      <text x="${padL}" y="${h-7}" fill="${cMuted}" font-size="10" font-family="ui-monospace,monospace">${fTs(minT)}</text>
+      <text x="${w-padR-86}" y="${h-7}" fill="${cMuted}" font-size="10" font-family="ui-monospace,monospace">${fTs(maxT)}</text>
+    </svg>`;
+    return;
+  }
 
   const lanes = lastPerf.lanes || {};
   const series = [];
   if (chartMode === 'COMPARE') {
-    title.textContent = 'Equity Curve · LIVE vs 6-Strategy DRY Cumulative Closed R';
+    title.textContent = 'Equity Curve · LIVE vs 8-Strategy DRY Cumulative Closed R';
     if (lanes.LIVE_TOTAL) series.push({ name: 'LIVE Total', color: cAccent, pts: lanes.LIVE_TOTAL.curve || [], dash: '' });
-    const sixPts = _combinedSixStratCurve(lanes);
-    series.push({ name: '6-Strat DRY', color: cBlue, pts: sixPts, dash: '5,3' });
+    const eightPts = _combinedEightStratCurve(lanes);
+    series.push({ name: '8-Strat DRY', color: cBlue, pts: eightPts, dash: '5,3' });
   } else {
     const l = lanes[chartMode];
     if (!l) { wrap.innerHTML = '<div class="m" style="padding:20px">No closed trades yet.</div>'; return; }
@@ -1128,19 +1345,21 @@ function _tradeMatchesLane(t, f) {
   if (f === 'LIVE') return t.mode === 'LIVE' && LIVE_VENUES.has(t.venue);
   if (f === 'LIVE_DELTA') return t.mode === 'LIVE' && t.venue === 'DELTA';
   if (f === 'LIVE_MT5') return t.mode === 'LIVE' && t.venue === 'MT5_GUI';
-  if (f === 'DRY') return t.mode === 'DRY' && SIX_DRY_VENUES.has(t.venue);
+  if (f === 'DRY') return t.mode === 'DRY' && EIGHT_DRY_VENUES.has(t.venue);
   if (f === 'DRY_SP') return t.venue === 'SP_EMA1597_DRY';
   if (f === 'DRY_BRK4H') return t.venue === 'BRK4H_DRY';
   if (f === 'DRY_VWAP4H') return t.venue === 'VWAP4H_DRY';
   if (f === 'DRY_VWAP6H') return t.venue === 'VWAP6H_DRY';
   if (f === 'DRY_TL4H') return t.venue === 'TL4H_DRY';
   if (f === 'DRY_NEST') return t.venue === 'NEST4H1H_DRY';
+  if (f === 'DRY_FIB_GP') return t.venue === 'FIB_GP_DRY';
+  if (f === 'DRY_COMM7') return t.venue === 'COMM7_DRY';
   return true;
 }
 
 function setTradeFilter(m, rerender = true) {
   tradeFilter = m;
-  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_SP','DRY_BRK4H','DRY_VWAP4H','DRY_VWAP6H','DRY_TL4H','DRY_NEST'].forEach(k => {
+  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_SP','DRY_BRK4H','DRY_VWAP4H','DRY_VWAP6H','DRY_TL4H','DRY_NEST','DRY_FIB_GP','DRY_COMM7'].forEach(k => {
     const el = document.getElementById('tm' + k);
     if (!el) return;
     el.className = 'flt-btn' + (k === m ? (k.startsWith('LIVE') ? ' active' : (k === 'ALL' ? ' active-all' : ' active-dry')) : '');
@@ -1222,7 +1441,7 @@ function renderTrades() {
 
 function setLogFilter(f, rerender = true) {
   logFilter = f;
-  ['ALL','LIVE','SP','BRK4H','VWAP4H','VWAP6H','TL4H','NEST','TRAIL','WARN'].forEach(k => {
+  ['ALL','LIVE','SP','BRK4H','VWAP4H','VWAP6H','TL4H','NEST','FIB_GP','COMM7','TRAIL','WARN'].forEach(k => {
     const el = document.getElementById('lg' + k);
     if (el) el.className = 'flt-btn' + (k === f ? ' active-all' : '');
   });
@@ -1246,6 +1465,8 @@ function renderLogs() {
     if (logFilter === 'VWAP6H') return et.includes('VWAP6H');
     if (logFilter === 'TL4H') return et.includes('TL4H');
     if (logFilter === 'NEST') return et.includes('NEST');
+    if (logFilter === 'FIB_GP') return et.includes('FIB_GP');
+    if (logFilter === 'COMM7') return et.includes('COMM7');
     if (logFilter === 'TRAIL') return et.includes('SL') || et.includes('TRAIL') || et.includes('CHAND');
     if (logFilter === 'WARN') return lv === 'WARN' || lv === 'ERROR' || et.includes('ERR') || et.includes('VETO') || et.includes('FAIL');
     return true;
@@ -1343,6 +1564,10 @@ function renderAssets(assets) {
       nCellHtml = `<td class="l ${a.tl4h_dist_pct < 0 ? 'r' : 'g'}">4H Line <span class="m">${Number(a.tl4h_dist_pct)>=0?'+':''}${Number(a.tl4h_dist_pct).toFixed(1)}%</span></td>`;
     } else if (focusedLane === 'DRY_NEST' && a.nest_dist_pct != null) {
       nCellHtml = `<td class="l ${a.nest_dist_pct < 0 ? 'r' : 'g'}">Wedge <span class="m">${Number(a.nest_dist_pct)>=0?'+':''}${Number(a.nest_dist_pct).toFixed(1)}%</span></td>`;
+    } else if (focusedLane === 'DRY_FIB_GP' && a.fib_gp_dist_pct != null) {
+      nCellHtml = `<td class="l ${a.fib_gp_dist_pct < 0 ? 'r' : 'g'}">Fib E233 <span class="m">${Number(a.fib_gp_dist_pct)>=0?'+':''}${Number(a.fib_gp_dist_pct).toFixed(1)}%</span></td>`;
+    } else if (focusedLane === 'DRY_COMM7' && a.comm7_dist_pct != null) {
+      nCellHtml = `<td class="l ${a.comm7_dist_pct < 0 ? 'r' : 'g'}">Com E233 <span class="m">${Number(a.comm7_dist_pct)>=0?'+':''}${Number(a.comm7_dist_pct).toFixed(1)}%</span></td>`;
     } else if (a.sp_ema1597_dist_pct != null) {
       const sd = Number(a.sp_ema1597_dist_pct);
       const sRdy = btcSp != null && Number(btcSp) <= -5.0 && sd < 0;
@@ -1421,19 +1646,34 @@ async function refresh(force = false) {
   inFlight = true;
   let ok = false;
   try {
-    const [st, sg, lg, pf] = await Promise.all([
+    const nowMs = Date.now();
+    const needBaskets = !Object.keys(lastBaskets).length || (nowMs - lastBasketsFetchedAt) > 60000;
+    const reqs = [
       fetchJson('/api/status'),
       fetchJson('/api/signals?limit=500'),
       fetchJson('/api/logs'),
       fetchJson('/api/performance'),
-    ]);
+    ];
+    if (needBaskets) reqs.push(fetchJson('/api/alpha-baskets').catch(() => null));
+    if (!lastSim5k) reqs.push(fetchJson('/api/equity-curve-5k').catch(() => null));
+    const resps = await Promise.all(reqs);
+    const [st, sg, lg, pf] = resps;
+    let rIdx = 4;
+    const ab = needBaskets ? resps[rIdx++] : null;
+    const s5k = (!lastSim5k) ? resps[rIdx++] : null;
+    if (ab && ab.baskets) {
+      lastBaskets = ab.baskets;
+      lastBasketsFetchedAt = nowMs;
+    }
+    if (s5k && s5k.ok) lastSim5k = s5k;
     ok = true;
     lastState = st;
     lastPerf = pf || { lanes: {}, order: [] };
     lastTrades = sg.trades || [];
     lastLogs = lg.logs || [];
 
-    const uiSig = `${st.cycle_count}|${st.last_cycle_utc}|${st.summary?.live_open_r}|${st.summary?.live_remaining_risk_usd}|${st.summary?.sp_ema1597_open_r}|${st.summary?.sp_ema1597_open_count}|${st.summary?.brk4h_open_r}|${st.summary?.brk4h_open_count}|${st.brk4h_status?.watches_active ?? 0}|${st.summary?.vwap4h_open_r}|${st.summary?.vwap4h_open_count}|${st.vwap4h_status?.watches_active ?? 0}|${st.summary?.vwap6h_open_r}|${st.summary?.vwap6h_open_count}|${st.vwap6h_status?.watches_active ?? 0}|${st.summary?.tl4h_open_r}|${st.summary?.tl4h_open_count}|${st.tl4h_status?.watches_active ?? 0}|${st.summary?.nest4h1h_open_r}|${st.summary?.nest4h1h_open_count}|${st.nest4h1h_status?.watches_active ?? 0}|${st.sp_ema1597_status?.watches_active ?? 0}|${lastTrades.length}|${lastLogs[0]?.id ?? 0}|${st.delta_exec_enabled}|${st.mt5_exec_enabled}|${st.live_ledger?.weighted_r}|${st.live_ledger?.unrec}|${st.legend_health?.updated_ts ?? 0}|${st.trail_status?.delta_last_sync_ts ?? 0}|${st.trail_status?.mt5_last_sync_ts ?? 0}|${pf?.total_rows ?? 0}`;
+    const p5k = st.paper_5k || {};
+    const uiSig = `${st.cycle_count}|${st.last_cycle_utc}|${st.summary?.live_open_r}|${st.summary?.live_remaining_risk_usd}|${st.summary?.sp_ema1597_open_r}|${st.summary?.sp_ema1597_open_count}|${st.summary?.brk4h_open_r}|${st.summary?.brk4h_open_count}|${st.brk4h_status?.watches_active ?? 0}|${st.summary?.vwap4h_open_r}|${st.summary?.vwap4h_open_count}|${st.vwap4h_status?.watches_active ?? 0}|${st.summary?.vwap6h_open_r}|${st.summary?.vwap6h_open_count}|${st.vwap6h_status?.watches_active ?? 0}|${st.summary?.tl4h_open_r}|${st.summary?.tl4h_open_count}|${st.tl4h_status?.watches_active ?? 0}|${st.summary?.nest4h1h_open_r}|${st.summary?.nest4h1h_open_count}|${st.nest4h1h_status?.watches_active ?? 0}|${st.summary?.fib_gp_open_r}|${st.summary?.fib_gp_open_count}|${st.fib_gp_status?.watches_active ?? 0}|${st.summary?.comm7_open_r}|${st.summary?.comm7_open_count}|${st.comm7_status?.watches_active ?? 0}|${st.sp_ema1597_status?.watches_active ?? 0}|${p5k.equity_usd}|${p5k.active_heat_pct}|${p5k.booster_mult}|${p5k.recycled_be_cnt}|${lastTrades.length}|${lastLogs[0]?.id ?? 0}|${st.delta_exec_enabled}|${st.mt5_exec_enabled}|${st.live_ledger?.weighted_r}|${st.live_ledger?.unrec}|${st.legend_health?.updated_ts ?? 0}|${st.trail_status?.delta_last_sync_ts ?? 0}|${st.trail_status?.mt5_last_sync_ts ?? 0}|${pf?.total_rows ?? 0}|${Object.keys(lastBaskets).length}|${Boolean(lastSim5k)}`;
     const cycTxt = st.cycle_count > 0
       ? `#${st.cycle_count} · ${st.last_cycle_utc.slice(11,19)}Z${(st.gap_total || 0) ? ' · Gaps ' + st.gap_total : ''}${st.last_poll_err_count ? ' · Err ' + st.last_poll_err_count : ''}`
       : `Warming ${st.assets_live}/${st.assets_total}...`;
@@ -1504,6 +1744,29 @@ async function refresh(force = false) {
       cbEl.textContent = fm ? 'Caps FREE_M' : 'Caps STRICT';
       cbEl.className = 'chip';
     }
+    const p5El = document.getElementById('paper5kBadge');
+    if (p5El) {
+      const eq5 = Number(p5k.equity_usd ?? 5000);
+      const ht5 = Number(p5k.active_heat_pct ?? 0);
+      const bm5 = Number(p5k.booster_mult ?? 1.5);
+      p5El.textContent = `$5K Paper $${eq5.toFixed(0)} · Ht ${ht5.toFixed(1)}% · ${bm5.toFixed(2)}x`;
+      p5El.className = 'chip' + (p5k.dd_shield_active ? ' a' : '');
+    }
+    const k5Eq = document.getElementById('k5kEq');
+    if (k5Eq) {
+      const eq5 = Number(p5k.equity_usd ?? 5000);
+      const rp5 = Number(p5k.return_pct ?? 0);
+      k5Eq.textContent = `$${eq5.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})} (${rp5>=0?'+':''}${rp5.toFixed(2)}%)`;
+      k5Eq.className = 'val ' + (rp5 >= 0 ? 'g' : 'r');
+    }
+    const k5Ht = document.getElementById('k5kHeat');
+    if (k5Ht) {
+      k5Ht.textContent = `${fNum(p5k.active_heat_pct ?? 0, 2)}% / ${fNum(p5k.max_heat_pct ?? 4.5, 1)}% (${p5k.recycled_be_cnt ?? 0} BE free)`;
+    }
+    const k5Bs = document.getElementById('k5kBoost');
+    if (k5Bs) {
+      k5Bs.textContent = `${fNum(p5k.booster_mult ?? 1.5, 2)}x · $${fNum(p5k.next_risk_usd ?? 60, 2)} (${p5k.bar_entries_4h ?? 0}/${p5k.max_per_bar ?? 2} bar)`;
+    }
 
     const bd = document.getElementById('btnDelta');
     bd.textContent = `Delta India: ${st.delta_exec_enabled ? 'LIVE ON' : 'DRY'}`;
@@ -1515,11 +1778,11 @@ async function refresh(force = false) {
     const ph = st.portfolio_headline;
     if (ph && ph.bf39_v6_elite) {
       const b6 = ph.bf39_v6_elite;
-      document.getElementById('kBtMakerLbl').textContent = 'BF32 V6 Equity';
-      document.getElementById('kBtOosLbl').textContent = 'MDD / Prop @2.5%';
-      document.getElementById('kBtMaker').textContent = `+${b6.am_ret_pct}% (Sh ${Number(b6.sh_ex).toFixed(2)})`;
-      document.getElementById('kBtOos').textContent = `${b6.am_mdd_pct}% / P1 ${b6.p1_pass_pct}%`;
-      document.getElementById('btWin').textContent = `${ph.window} · BF32 V6 · 6/6 Q+ · Calmar ${b6.calmar} · P2 ${b6.p2_pass_pct}% (BrS ${b6.br_stat_pct}%)`;
+      document.getElementById('kBtMakerLbl').textContent = 'V6 + Comm7 Backtest';
+      document.getElementById('kBtOosLbl').textContent = 'Prop Pass / Breach @3.2%';
+      document.getElementById('kBtMaker').textContent = `Sh 3.03 (OOS 3.31)`;
+      document.getElementById('kBtOos').textContent = `P1 73.5% · Br 0.66%`;
+      document.getElementById('btWin').textContent = `${ph.window} · BF39 (32 Crypto + 7 Comm) · DSR 81% · V7 Fib Calmar 10.22 (DD -2.38 wR) · V6 base: Sh ${Number(b6.sh_ex).toFixed(2)}, P1 ${b6.p1_pass_pct}%`;
     } else if (ph && ph.prop_safe_4l) {
       const p4 = ph.prop_safe_4l;
       document.getElementById('kBtMakerLbl').textContent = '542D 4L Prop-Safe';

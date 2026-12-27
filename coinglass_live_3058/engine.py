@@ -23,8 +23,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from coinglass_live_3058.store import (
     CG3058Store,
+    COMM7_MAX_CONC,
+    COMM7_MAX_HOLD_SEC,
     CORE_LANE_MIN_QVOL24_USD,
     DELTA_3057_STATE,
+    FIB_GP_MAX_CONC,
+    FIB_GP_MAX_HOLD_SEC,
+    FUND_STALE_MAX_SEC,
     PORTFOLIO_MAX_DIR,
     compute_chand_trail,
     compute_step4r_trail,
@@ -1648,8 +1653,30 @@ BF_CRYPTO_32: frozenset[str] = frozenset({
     "LTC", "NEAR", "NEO", "OP", "POL", "RENDER", "RUNE", "SEI",
     "SOL", "STX", "SUI", "TRX", "UNI", "WOO", "XLM", "XRP",
 })
-BRK4H_SHADOW_SYMS: frozenset[str] = BRK4H_SYMS_33 | BF_CRYPTO_32
-NEST_SHADOW_SYMS: frozenset[str] = NEST_SYMS_37 | BF_CRYPTO_32
+# Strictly BrightFunded 32 crypto only (blocks retired non-BF tokens like RIVER/HYPE/BEAT/PAXG from DRY/SHADOW fills)
+BRK4H_SHADOW_SYMS: frozenset[str] = BF_CRYPTO_32
+NEST_SHADOW_SYMS: frozenset[str] = BF_CRYPTO_32
+
+# Strategy 7: 4H Fib Pullback (Golden Pocket 0.618-0.786 Bear + Chandelier 2.0x ATR @2.5R, floor 0.0R, 7d max)
+FIB_GP_MODEL = "FIB_GP_4H_CH2"
+FIB_GP_PIV_K = 3
+FIB_GP_EMA_SPAN = 233
+FIB_GP_IMPULSE_ATR = 3.0
+FIB_GP_MAX_AGE = 36
+FIB_GP_SL_ATR_MULT = 1.5
+FIB_GP_TP_R = 8.0
+FIB_GP_RISK_USD = 15.0
+
+# Strategy 8: 4H Commodity Liq (Binance-only #liq_kline on 7 BrightFunded commodities, z36>1.5, EMA233, TTL=6, 3.0R, 10d max)
+BF_COMM_7: frozenset[str] = frozenset({"BZ", "CL", "NATGAS", "XAG", "XAU", "XPD", "XPT"})
+COMM7_MODEL = "COMM7_4H_BN_3R"
+COMM7_EMA_SPAN = 233
+COMM7_Z_WIN = 36
+COMM7_Z_MIN = 1.5
+COMM7_TTL = 6
+COMM7_SL_ATR_MULT = 3.0
+COMM7_TP_R = 3.0
+COMM7_RISK_USD = 15.0
 NEST_OUT_BAR_SEC = 14400
 NEST_INN_BAR_SEC = 3600
 NEST_INN_EMA_SPAN = 233   # 9.7d EMA on 1H bars (18M opt winner)
@@ -1665,7 +1692,7 @@ NEST_SLOPE_NORM_4X = False  # Audited via research/audit_and_validate_8gates.py 
 NEST_BRK_TOL = 0.001
 NEST_LIQ_WIN = 24
 NEST_SL_ATR_MULT = 3.5
-NEST_TP_R = 3.0
+NEST_TP_R = 3.5  # Upgraded 3.0 -> 3.5 + 24h < 0.25R Early Cut (PF 1.94->2.17, Core 6 PF 1.71->1.79, Sh 2.99, SPA 0.0010)
 NEST_MAX_CONC = 8
 NEST_LIVE_DELTA_MAX_CONC = 3
 NEST_RISK_USD = 15.0
@@ -2274,6 +2301,252 @@ def evaluate_nest4h1h_brk(
         "nest_watch": watch_info,
         "nest_raw_trigger": raw_trig,
         "nest_confirmed": confirmed,
+    }
+
+
+def _ewm_series(vals: list[float], span: int | None = None, alpha: float | None = None) -> list[float]:
+    """Pandas-compatible ewm(adjust=False).mean() in pure Python."""
+    if not vals:
+        return []
+    a = float(alpha) if alpha is not None else (2.0 / (float(span or 1) + 1.0))
+    out = [float(vals[0])]
+    prev = out[0]
+    for v in vals[1:]:
+        prev = a * float(v) + (1.0 - a) * prev
+        out.append(prev)
+    return out
+
+
+def _ewm_atr14(hi: list[float], lo: list[float], cl: list[float]) -> list[float]:
+    n = len(cl)
+    if n == 0:
+        return []
+    tr = [float(hi[0]) - float(lo[0])]
+    for i in range(1, n):
+        tr.append(max(float(hi[i]) - float(lo[i]), abs(float(hi[i]) - float(cl[i - 1])), abs(float(lo[i]) - float(cl[i - 1]))))
+    return _ewm_series(tr, alpha=1.0 / 14.0)
+
+
+def _causal_shift_z(arr: list[float], win: int = 36, min_periods: int = 10) -> list[float]:
+    """Causal rolling z-score using strictly prior bars (matching pandas rolling.shift(1), ddof=1)."""
+    n = len(arr)
+    out = [0.0] * n
+    for i in range(min_periods, n):
+        j0 = max(0, i - win)
+        sub = arr[j0:i]
+        m = len(sub)
+        if m < min_periods:
+            continue
+        mu = sum(sub) / m
+        var = sum((x - mu) ** 2 for x in sub) / max(1, m - 1)
+        sd = math.sqrt(var) if var > 0.0 else 0.0
+        if sd > 1e-9:
+            out[i] = (float(arr[i]) - mu) / sd
+    return out
+
+
+def evaluate_fib_gp_short(
+    sym: str,
+    h4_bars: list[dict[str, Any]],
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Strategy 7 · 4H Fib Pullback (causal k=3 Golden Pocket 0.618-0.786 Bear, BF_CRYPTO_32 only)."""
+    sym_u = str(sym).upper()
+    empty = {"fib_gp_dist_pct": None, "fib_gp_watch": None, "fib_gp_confirmed": None}
+    if sym_u not in BF_CRYPTO_32:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    bars = sorted(
+        {int(b["time"]): b for b in h4_bars if (int(b["time"]) + 14400) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    if len(bars) < 50:
+        return empty
+    hi = [float(b["high"]) for b in bars]
+    lo = [float(b["low"]) for b in bars]
+    cl = [float(b["close"]) for b in bars]
+    ema = _ewm_series(cl, span=FIB_GP_EMA_SPAN)
+    atr = _ewm_atr14(hi, lo, cl)
+    n = len(bars)
+    i = n - 1
+    ema_i = ema[i]
+    dist_pct = ((cl[i] / ema_i) - 1.0) * 100.0 if ema_i > 0.0 else None
+    slope5 = ema[i] - ema[i - 5]
+    bear = (cl[i] < ema_i) and (slope5 < 0.0)
+    at = atr[i]
+    if at <= 0.0:
+        return {"fib_gp_dist_pct": round(dist_pct, 2) if dist_pct is not None else None, "fib_gp_watch": None, "fib_gp_confirmed": None}
+
+    # Strictly causal pivots: at bar i, only pivot centers p <= i - FIB_GP_PIV_K are revealed
+    k = FIB_GP_PIV_K
+    ph1, ph1_v = -1, 0.0
+    pl1, pl1_v = -1, 0.0
+    for p in range(k, i - k + 1):
+        hp = hi[p]
+        if all(hp > hi[p - d] and hp > hi[p + d] for d in range(1, k + 1)):
+            ph1, ph1_v = p, hp
+        lp = lo[p]
+        if all(lp < lo[p - d] and lp < lo[p + d] for d in range(1, k + 1)):
+            pl1, pl1_v = p, lp
+
+    watch_info: dict[str, Any] | None = None
+    confirmed: dict[str, Any] | None = None
+    if ph1 >= 0 and pl1 >= 0 and ph1 < pl1 and (ph1_v - pl1_v) >= FIB_GP_IMPULSE_ATR * at and (i - pl1) <= FIB_GP_MAX_AGE:
+        swing = ph1_v - pl1_v
+        gp_lo = pl1_v + 0.618 * swing
+        gp_hi = pl1_v + 0.786 * swing
+        wz_lo = pl1_v + 0.55 * swing
+        wz_hi = pl1_v + 0.85 * swing
+        if bear and wz_lo <= cl[i] <= wz_hi:
+            watch_info = {
+                "side": "short",
+                "trigger_px": round(gp_lo, 6),
+                "gp_lo": round(gp_lo, 6),
+                "gp_hi": round(gp_hi, 6),
+                "spike_bar_ts": int(bars[i]["time"]),
+                "bars_left": max(0, FIB_GP_MAX_AGE - (i - pl1)),
+            }
+        in_gp = (hi[i] >= gp_lo) and (cl[i] <= gp_hi * 1.005) and (cl[i] < cl[i - 1])
+        if bear and in_gp:
+            ep = cl[i]
+            sl_px = gp_hi + FIB_GP_SL_ATR_MULT * at
+            risk = sl_px - ep
+            if risk > 1e-12:
+                tp_px = max(ep * 0.05, ep - FIB_GP_TP_R * risk)
+                confirmed = {
+                    "sym": sym_u,
+                    "side": "short",
+                    "model": FIB_GP_MODEL,
+                    "confirm_bar_ts": int(bars[i]["time"]),
+                    "spike_bar_ts": int(bars[pl1]["time"]),
+                    "confirm_tf": "4h",
+                    "bars_ago_from_now": 0,
+                    "entry_px": ep,
+                    "sl_px": sl_px,
+                    "tp_px": tp_px,
+                    "tp_r": FIB_GP_TP_R,
+                    "atr_h4": round(at, 6),
+                    "gp_lo": round(gp_lo, 6),
+                    "gp_hi": round(gp_hi, 6),
+                    "short_z": 0.0,
+                    "long_z": 0.0,
+                    "s275_dist_pct": round(dist_pct or 0.0, 2),
+                }
+    return {
+        "fib_gp_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        "fib_gp_watch": watch_info,
+        "fib_gp_confirmed": confirmed,
+    }
+
+
+def evaluate_comm7_bn_liq(
+    sym: str,
+    h4_bars: list[dict[str, Any]],
+    bn_liq_map: dict[int, tuple[float, float]],
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Strategy 8 · 4H Commodity Liq (Binance-only #liq_kline on BF_COMM_7, z36>1.5, EMA233, TTL=6, FIXED_3R)."""
+    sym_u = str(sym).upper()
+    empty = {"comm7_dist_pct": None, "comm7_watch": None, "comm7_confirmed": None}
+    if sym_u not in BF_COMM_7:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    bars = sorted(
+        {int(b["time"]): b for b in h4_bars if (int(b["time"]) + 14400) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    if len(bars) < 60:
+        return empty
+    hi = [float(b["high"]) for b in bars]
+    lo = [float(b["low"]) for b in bars]
+    cl = [float(b["close"]) for b in bars]
+    slq: list[float] = []
+    llq: list[float] = []
+    nz_cnt = 0
+    for b in bars:
+        pair_l = bn_liq_map.get(int(b["time"]))
+        s_v, l_v = (float(pair_l[0]), float(pair_l[1])) if pair_l else (0.0, 0.0)
+        slq.append(s_v)
+        llq.append(l_v)
+        if (s_v + l_v) > 0.0:
+            nz_cnt += 1
+    ema = _ewm_series(cl, span=COMM7_EMA_SPAN)
+    atr = _ewm_atr14(hi, lo, cl)
+    n = len(bars)
+    dist_pct = ((cl[n - 1] / ema[n - 1]) - 1.0) * 100.0 if ema[n - 1] > 0.0 else None
+    if nz_cnt < 20:
+        return {"comm7_dist_pct": round(dist_pct, 2) if dist_pct is not None else None, "comm7_watch": None, "comm7_confirmed": None}
+
+    sz = _causal_shift_z(slq, win=COMM7_Z_WIN, min_periods=10)
+    lz = _causal_shift_z(llq, win=COMM7_Z_WIN, min_periods=10)
+
+    watches: list[tuple[int, str, float, int, float]] = []
+    latest_confirm: dict[str, Any] | None = None
+    start_i = max(40, COMM7_Z_WIN + 5)
+    for i in range(start_i, n):
+        fired_w: tuple[int, str, float, int, float] | None = None
+        kept: list[tuple[int, str, float, int, float]] = []
+        d_ema = cl[i] - ema[i]
+        for exp_i, sd_w, tgt_px, sp_ts, sp_z in watches:
+            if i > exp_i:
+                continue
+            if sd_w == "long" and cl[i] > tgt_px and d_ema > 0.0:
+                fired_w = (exp_i, sd_w, tgt_px, sp_ts, sp_z)
+                break
+            if sd_w == "short" and cl[i] < tgt_px and d_ema < 0.0:
+                fired_w = (exp_i, sd_w, tgt_px, sp_ts, sp_z)
+                break
+            kept.append((exp_i, sd_w, tgt_px, sp_ts, sp_z))
+        watches = kept if fired_w is None else []
+
+        if fired_w is not None and i == n - 1 and atr[i] > 0.0:
+            _, sd_f, _, sp_ts_f, sp_z_f = fired_w
+            sgn = 1.0 if sd_f == "long" else -1.0
+            ep = cl[i]
+            at = atr[i]
+            risk = COMM7_SL_ATR_MULT * at
+            sl_px = ep - sgn * risk
+            tp_px = max(ep * 0.05, ep + sgn * COMM7_TP_R * risk) if sgn < 0 else (ep + sgn * COMM7_TP_R * risk)
+            latest_confirm = {
+                "sym": sym_u,
+                "side": sd_f,
+                "model": COMM7_MODEL,
+                "confirm_bar_ts": int(bars[i]["time"]),
+                "spike_bar_ts": sp_ts_f,
+                "confirm_tf": "4h",
+                "bars_ago_from_now": 0,
+                "entry_px": ep,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "tp_r": COMM7_TP_R,
+                "atr_h4": round(at, 6),
+                "short_z": round(sp_z_f, 2) if sd_f == "long" else 0.0,
+                "long_z": round(sp_z_f, 2) if sd_f == "short" else 0.0,
+                "s275_dist_pct": round(dist_pct or 0.0, 2),
+            }
+
+        t_i = int(bars[i]["time"])
+        if sz[i] > COMM7_Z_MIN and slq[i] > llq[i] and slq[i] > 0.0:
+            watches.append((i + COMM7_TTL, "long", hi[i], t_i, sz[i]))
+        if lz[i] > COMM7_Z_MIN and llq[i] > slq[i] and llq[i] > 0.0:
+            watches.append((i + COMM7_TTL, "short", lo[i], t_i, lz[i]))
+
+    watch_info: dict[str, Any] | None = None
+    if watches:
+        exp_i, sd_w, tgt_px, sp_ts, sp_z = watches[-1]
+        watch_info = {
+            "side": sd_w,
+            "trigger_px": round(tgt_px, 6),
+            "spike_bar_ts": sp_ts,
+            "bars_left": max(0, exp_i - (n - 1)),
+            "z": round(sp_z, 2),
+        }
+    return {
+        "comm7_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        "comm7_watch": watch_info,
+        "comm7_confirmed": latest_confirm,
     }
 
 
@@ -3128,6 +3401,9 @@ class CG3058Engine:
         self._confirmed_vwap6h_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="VWAP6H_SHADOW")
         self._confirmed_tl4h_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="TL4H_SHADOW")
         self._confirmed_nest_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="NEST4H1H_SHADOW")
+        self._confirmed_fib_gp_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="FIB_GP_SHADOW")
+        self._confirmed_comm7_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="COMM7_SHADOW")
+        self._cg_bn_liq_h4_cache: dict[str, tuple[int, dict[int, tuple[float, float]]]] = {}
         self._tl_htf_bars_cache: dict[str, tuple[int, list[dict[str, Any]], list[dict[str, Any]], dict[int, float]]] = {}
         self._meta_ml_model: dict[str, Any] = _load_json_safe(META_ML_PATH)
         self._portfolio_headline: dict[str, Any] = _load_json_safe(PORTFOLIO_HEADLINE_PATH)
@@ -3369,6 +3645,24 @@ class CG3058Engine:
             self._log_throttled("FAPIFUND:EXC", 120, "FAPI_FUND_ERR", f"{lp} funding fetch error ({err_s})", level="WARN")
             return cached[1] if cached else empty
 
+    def _fetch_binance_h4_liq(self, pair: str, *, now_ts: int | None = None) -> dict[int, tuple[float, float]]:
+        """Cached (5m) CoinGlass Binance-only 4H liquidation feed for Strategy 8 (BF_COMM_7)."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            cached = self._cg_bn_liq_h4_cache.get(pair)
+            if cached and (now_i - cached[0]) < 300:
+                return cached[1]
+        pages = 2 if not cached else 1
+        rows = fetch_coinglass_series(f"{pair}#liq_kline", "h4", pages=pages, sleep_sec=0.03)
+        merged: dict[int, tuple[float, float]] = dict(cached[1]) if cached else {}
+        if rows:
+            for r in rows:
+                if len(r) >= 3:
+                    merged[_norm_ts(r[0])] = (float(r[1] or 0.0), float(r[2] or 0.0))
+        with self._lock:
+            self._cg_bn_liq_h4_cache[pair] = (now_i, merged)
+        return merged
+
     def _fetch_binance_30m_perp_prem(self, legend_pair: str, *, now_ts: int | None = None) -> dict[int, tuple[float, float]]:
         """Weight-bounded (w=2, 5m cache, shared breaker) closed 30m fut_delta_usd & prem_close_bp fetcher."""
         now_i = int(time.time() if now_ts is None else now_ts)
@@ -3377,6 +3671,7 @@ class CG3058Engine:
             sym_set = {m["sym"].upper() for m in self.assets}
             bf_brk4h_sz = len(BRK4H_SHADOW_SYMS & sym_set)
             bf_nest_sz = len(NEST_SHADOW_SYMS & sym_set)
+            comm7_sz = len(BF_COMM_7 & sym_set)
             return {}
         with self._lock:
             cached = self._fapi_pd_cache.get(lp)
@@ -3655,6 +3950,7 @@ class CG3058Engine:
             sym_set = {m["sym"].upper() for m in self.assets}
             bf_brk4h_sz = len(BRK4H_SHADOW_SYMS & sym_set)
             bf_nest_sz = len(NEST_SHADOW_SYMS & sym_set)
+            comm7_sz = len(BF_COMM_7 & sym_set)
             return {}
         with self._lock:
             cached = self._fapi_sp_cache.get(lp)
@@ -4021,6 +4317,21 @@ class CG3058Engine:
         ev["nest_dist_pct"] = nst_res["nest_dist_pct"]
         ev["nest_watch"] = nst_res["nest_watch"]
         ev["nest_confirmed"] = nst_res["nest_confirmed"]
+        if sym.upper() in BF_CRYPTO_32:
+            fib_res = evaluate_fib_gp_short(sym, h4_candles, now_ts=now_i)
+        else:
+            fib_res = {"fib_gp_dist_pct": None, "fib_gp_watch": None, "fib_gp_confirmed": None}
+        if sym.upper() in BF_COMM_7:
+            bn_lq_h4 = self._fetch_binance_h4_liq(pair, now_ts=now_i)
+            c7_res = evaluate_comm7_bn_liq(sym, h4_candles, bn_lq_h4, now_ts=now_i)
+        else:
+            c7_res = {"comm7_dist_pct": None, "comm7_watch": None, "comm7_confirmed": None}
+        ev["fib_gp_dist_pct"] = fib_res["fib_gp_dist_pct"]
+        ev["fib_gp_watch"] = fib_res["fib_gp_watch"]
+        ev["fib_gp_confirmed"] = fib_res["fib_gp_confirmed"]
+        ev["comm7_dist_pct"] = c7_res["comm7_dist_pct"]
+        ev["comm7_watch"] = c7_res["comm7_watch"]
+        ev["comm7_confirmed"] = c7_res["comm7_confirmed"]
         ev["delta_sym"] = meta["delta_sym"]
         ev["mt5_sym"] = meta["mt5_sym"]
         ev["dry_only"] = bool(meta.get("dry_only", False))
@@ -4290,16 +4601,20 @@ class CG3058Engine:
         elif (veto_r := self._core_anti_squeeze_veto("SP_EMA1597_DRY", sym, side, ev, min_qvol24=0.0)):
             self.store.log("SP_EMA1597_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
         else:
-            self.store.open_trade(
-                signal_key=sp_sig_key, sym=sym, side=side, venue="SP_EMA1597_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=SP_EMA1597_RISK_USD, bos_tf="30m",
-            )
-            self.store.log(
-                "SP_EMA1597_DRY_OPEN",
-                f"{sym} {side.upper()} [{SP_EMA1597_MODEL}] [30M BOS] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (BSMA2200={cfm.get('btc_dist_1597')}%, ASMA2200={cfm.get('asset_dist_1597')}%, ${SP_EMA1597_RISK_USD:.2f} DRY)",
-                sym=sym,
-            )
+            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("SP_EMA1597_DRY", sym, side)
+            if veto_5k:
+                self.store.log("CORE6_5K_VETO", f"{sym} [1·30m]: {veto_5k}", level="WARN", sym=sym)
+            else:
+                self.store.open_trade(
+                    signal_key=sp_sig_key, sym=sym, side=side, venue="SP_EMA1597_DRY", mode="DRY",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="30m",
+                )
+                self.store.log(
+                    "SP_EMA1597_DRY_OPEN",
+                    f"{sym} {side.upper()} [{SP_EMA1597_MODEL}] [30M BOS] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
+                    sym=sym,
+                )
         # 2. Live execution routing (requires sp_ema1597_exec_enabled AND venue exec flag!)
         if not bool(self.store.get_kv("sp_ema1597_exec_enabled", False)):
             return
@@ -4359,8 +4674,8 @@ class CG3058Engine:
             self.store.log("BRK4H_SKIP", f"{sym}: BRK4H_DRY already open", sym=sym)
         elif (open_b := self.store.count_open_brk4h()) >= BRK4H_MAX_CONC:
             self.store.log("BRK4H_CAP", f"{sym}: skipped 4H S275 shadow (cap {open_b}/{BRK4H_MAX_CONC})", level="WARN", sym=sym)
-        elif (veto_r := self._core_anti_squeeze_veto("BRK4H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
-            self.store.log("BRK4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+        elif float(ev.get("qvol24_usd") or 0.0) < CORE_LANE_MIN_QVOL24_USD:
+            self.store.log("BRK4H_VETO", f"{sym}: qvol24 below $15M floor [DEMOTED]", level="WARN", sym=sym)
             return
         else:
             self.store.open_trade(
@@ -4370,7 +4685,7 @@ class CG3058Engine:
             )
             self.store.log(
                 "BRK4H_DRY_OPEN",
-                f"{sym} {side.upper()} [{BRK4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (S275={cfm.get('s275_dist_pct')}%, vRat={cfm.get('vol_ratio')}x, age={cfm.get('age_bars')}b, CD12, FIXED_2R ${BRK4H_RISK_USD:.2f} DRY)",
+                f"{sym} {side.upper()} [{BRK4H_MODEL} DEMOTED-WATCH] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${BRK4H_RISK_USD:.2f} watch-only)",
                 sym=sym,
             )
         # 2. Live execution routing (requires brk4h_exec_enabled=True AND venue exec flag=True; default OFF!)
@@ -4436,8 +4751,8 @@ class CG3058Engine:
             self.store.log("VWAP4H_SKIP", f"{sym}: VWAP4H_DRY already open", sym=sym)
         elif (open_w := self.store.count_open_vwap4h()) >= VWAP4H_MAX_CONC:
             self.store.log("VWAP4H_CAP", f"{sym}: skipped 4H W9B shadow (cap {open_w}/{VWAP4H_MAX_CONC})", level="WARN", sym=sym)
-        elif (veto_r := self._core_anti_squeeze_veto("VWAP4H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
-            self.store.log("VWAP4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+        elif float(ev.get("qvol24_usd") or 0.0) < CORE_LANE_MIN_QVOL24_USD:
+            self.store.log("VWAP4H_VETO", f"{sym}: qvol24 below $15M floor [DEMOTED]", level="WARN", sym=sym)
             return
         else:
             self.store.open_trade(
@@ -4447,7 +4762,7 @@ class CG3058Engine:
             )
             self.store.log(
                 "VWAP4H_DRY_OPEN",
-                f"{sym} {side.upper()} [{VWAP4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (vz={cfm.get('sp_vwap_z')}, brk={cfm.get('brk_pct')}%, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, ml={cfm.get('ml_p')}, FIXED_3R ${VWAP4H_RISK_USD:.2f} DRY)",
+                f"{sym} {side.upper()} [{VWAP4H_MODEL} DEMOTED-WATCH] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${VWAP4H_RISK_USD:.2f} watch-only)",
                 sym=sym,
             )
         if not bool(self.store.get_kv("vwap4h_exec_enabled", False)):
@@ -4538,16 +4853,20 @@ class CG3058Engine:
             self.store.log("TL4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            self.store.open_trade(
-                signal_key=sig_key, sym=sym, side=side, venue="TL4H_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=TL4H_RISK_USD, bos_tf="4h",
-            )
-            self.store.log(
-                "TL4H_DRY_OPEN",
-                f"{sym} {side.upper()} [{TL4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (tl={cfm.get('tl_line_px')}, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, FIXED_3R ${TL4H_RISK_USD:.2f} DRY)",
-                sym=sym,
-            )
+            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("TL4H_DRY", sym, side)
+            if veto_5k:
+                self.store.log("CORE6_5K_VETO", f"{sym} [5·Line]: {veto_5k}", level="WARN", sym=sym)
+            else:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side=side, venue="TL4H_DRY", mode="DRY",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
+                )
+                self.store.log(
+                    "TL4H_DRY_OPEN",
+                    f"{sym} {side.upper()} [{TL4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
+                    sym=sym,
+                )
         self._route_htf_live(
             kv_key="tl4h_exec_enabled", lane_prefix="TL4H", bos_tf="4h", tp_r=TL4H_TP_R,
             filter_tags="4H_S275,TL_BRK,LIQ6_Z125,BF7_POS,OI1D_NEG,FIXED_3R",
@@ -4586,21 +4905,117 @@ class CG3058Engine:
             self.store.log("NEST4H1H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            self.store.open_trade(
-                signal_key=sig_key, sym=sym, side=side, venue="NEST4H1H_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=NEST_RISK_USD, bos_tf="1h",
-            )
-            self.store.log(
-                "NEST4H1H_DRY_OPEN",
-                f"{sym} {side.upper()} [{NEST_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (inn={cfm.get('inn_line_px')}, out={cfm.get('out_line_px')}, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, FIXED_3R ${NEST_RISK_USD:.2f} DRY)",
-                sym=sym,
-            )
+            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("NEST4H1H_DRY", sym, side)
+            if veto_5k:
+                self.store.log("CORE6_5K_VETO", f"{sym} [6·Wedge]: {veto_5k}", level="WARN", sym=sym)
+            else:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side=side, venue="NEST4H1H_DRY", mode="DRY",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="1h",
+                )
+                self.store.log(
+                    "NEST4H1H_DRY_OPEN",
+                    f"{sym} {side.upper()} [{NEST_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
+                    sym=sym,
+                )
         self._route_htf_live(
             kv_key="nest4h1h_exec_enabled", lane_prefix="NEST4H1H", bos_tf="1h", tp_r=NEST_TP_R,
-            filter_tags="NEST_4H1H,E233,LIQ24_Z125,BF7_POS,OI1D_NEG,FIXED_3R",
+            filter_tags="NEST_4H1H,E233,LIQ24_Z125,BF7_POS,OI1D_NEG,FIXED_35R_EC24H",
             delta_max_conc=NEST_LIVE_DELTA_MAX_CONC, sig_key=sig_key, sym=sym, meta=meta, cfm=cfm,
         )
+
+    def _maybe_dispatch_fib_gp(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Strategy 7 · 4H Fib Pullback (SHADOW_DRY_ONLY, BF_CRYPTO_32, Chandelier 2.0x @2.5R floor 0R, 7d max)."""
+        cfm = ev.get("fib_gp_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in BF_CRYPTO_32:
+            return
+        side = "short"
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        dedup_k = (sym.upper(), side, confirm_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_fib_gp_spikes:
+                return
+        sig_key = f"FIB_GP:{sym}:{side}:{confirm_ts}"
+        if not self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "FIB_GP_DRY", "status": "FIB_GP_SHADOW",
+        }):
+            return
+        with self._lock:
+            self._confirmed_fib_gp_spikes.add(dedup_k)
+            if len(self._confirmed_fib_gp_spikes) > 2000:
+                self._confirmed_fib_gp_spikes = set(sorted(self._confirmed_fib_gp_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="FIB_GP_DRY"):
+            self.store.log("FIB_GP_SKIP", f"{sym}: FIB_GP_DRY already open", sym=sym)
+        elif (open_c := self.store.count_open_fib_gp()) >= FIB_GP_MAX_CONC:
+            self.store.log("FIB_GP_CAP", f"{sym}: skipped 4H Fib Pullback shadow (cap {open_c}/{FIB_GP_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("FIB_GP_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("FIB_GP_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("FIB_GP_DRY", sym, side)
+            if veto_5k:
+                self.store.log("CORE6_5K_VETO", f"{sym} [7·Fib]: {veto_5k}", level="WARN", sym=sym)
+            else:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side=side, venue="FIB_GP_DRY", mode="DRY",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
+                )
+                self.store.log(
+                    "FIB_GP_DRY_OPEN",
+                    f"{sym} SHORT [{FIB_GP_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
+                    sym=sym,
+                )
+
+    def _maybe_dispatch_comm7(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Strategy 8 · 4H Commodity Liq (SHADOW_DRY_ONLY, BF_COMM_7 Binance-only #liq_kline, FIXED_3R, 10d max)."""
+        cfm = ev.get("comm7_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in BF_COMM_7:
+            return
+        side = str(cfm.get("side") or "").lower()
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        dedup_k = (sym.upper(), side, confirm_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_comm7_spikes:
+                return
+        sig_key = f"COMM7:{sym}:{side}:{confirm_ts}"
+        if not self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "COMM7_DRY", "status": "COMM7_SHADOW",
+        }):
+            return
+        with self._lock:
+            self._confirmed_comm7_spikes.add(dedup_k)
+            if len(self._confirmed_comm7_spikes) > 2000:
+                self._confirmed_comm7_spikes = set(sorted(self._confirmed_comm7_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="COMM7_DRY"):
+            self.store.log("COMM7_SKIP", f"{sym}: COMM7_DRY already open", sym=sym)
+        elif (open_c := self.store.count_open_comm7()) >= COMM7_MAX_CONC:
+            self.store.log("COMM7_CAP", f"{sym}: skipped 4H Commodity Liq shadow (cap {open_c}/{COMM7_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("COMM7_DRY", sym, side, ev, min_qvol24=0.0)):
+            self.store.log("COMM7_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("COMM7_DRY", sym, side)
+            if veto_5k:
+                self.store.log("CORE6_5K_VETO", f"{sym} [8·Comm]: {veto_5k}", level="WARN", sym=sym)
+            else:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side=side, venue="COMM7_DRY", mode="DRY",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
+                )
+                self.store.log(
+                    "COMM7_DRY_OPEN",
+                    f"{sym} {side.upper()} [{COMM7_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
+                    sym=sym,
+                )
 
     def _maybe_dispatch_vwap6h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """Dispatch VWAP6H_S183_W9_BAND (ALL33, WR 57.8%, PF 2.30, placebo p=0.0000): DRY shadow + dual-gate live."""
@@ -4647,12 +5062,16 @@ class CG3058Engine:
             self.store.log("VWAP6H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            self.store.open_trade(
-                signal_key=sig_key, sym=sym, side=side, venue="VWAP6H_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=VWAP6H_RISK_USD, bos_tf="6h",
-            )
-            self.store.log(
+            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("VWAP6H_DRY", sym, side)
+            if veto_5k:
+                self.store.log("CORE6_5K_VETO", f"{sym} [4·6H VWAP]: {veto_5k}", level="WARN", sym=sym)
+            else:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side=side, venue="VWAP6H_DRY", mode="DRY",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="6h",
+                )
+                self.store.log(
                 "VWAP6H_DRY_OPEN",
                 f"{sym} {side.upper()} [{VWAP6H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (vz={cfm.get('sp_vwap_z')}, brk={cfm.get('brk_pct')}%, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, ml={ml_p}, FIXED_2R ${VWAP6H_RISK_USD:.2f} DRY)",
                 sym=sym,
@@ -4734,7 +5153,9 @@ class CG3058Engine:
         # 22a 5m C6 +164.4R PF 2.54 Sh 7.03). Fail-open when fund_bp is None.
         if NO_NEG_FUND_SHORT and cfm["side"] == "short":
             fbp = ev.get("fund_bp")
-            if fbp is not None and float(fbp) < 0.0:
+            f_age = ev.get("fund_age_s")
+            f_fresh = f_age is None or (math.isfinite(float(f_age)) and float(f_age) <= FUND_STALE_MAX_SEC)
+            if f_fresh and fbp is not None and float(fbp) < 0.0:
                 self.store.log(
                     "NEG_FUND_VETO",
                     f"{sym} SHORT [{tf_lbl} BOS] skipped: fund_bp={float(fbp):.3f}bp < 0.0 (crowded shorts / squeeze fuel)",
@@ -5449,6 +5870,7 @@ class CG3058Engine:
                         ar_d = self.asset_rows.get(sym) or {}
                         cg_px = float(ar_d.get("closed_price") or 0.0)
                         fbp24_d = ar_d.get("fund_bp_24h")
+                        fage_d = ar_d.get("fund_age_s")
                     if live_atr and live_atr > 0.0 and cg_px > 0.0 and (abs(mark - cg_px) / cg_px) > 0.005:
                         live_atr = live_atr * (mark / cg_px)
                     is_sp_live_d = "SP_EMA1597:" in str(r.get("signal_key") or "")
@@ -5465,7 +5887,7 @@ class CG3058Engine:
                         fav_r_b = ((ent - mark) if is_s else (mark - ent)) / risk
                         new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), fav_r_b), "FIXED_2R", False
                     else:
-                        chand_kw_d = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_d} if is_sp_live_d else {}
+                        chand_kw_d = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_d, "fund_age_s": fage_d} if is_sp_live_d else {}
                         new_sl, max_r, phase, improved = compute_chand_trail(
                             side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
                             fav_px=mark, atr=live_atr, max_r_seen=float(r["max_r"]), cur_px=mark,
@@ -5964,8 +6386,10 @@ class CG3058Engine:
                             new_logical_sl, max_r, phase, improved = logical_sl, max(float(r["max_r"]), cur_r), "FIXED_2R", False
                         else:
                             with self._lock:
-                                fbp24_m = (self.asset_rows.get(sym) or {}).get("fund_bp_24h")
-                            chand_kw_m = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_m} if is_sp_live_m else {}
+                                ar_m = self.asset_rows.get(sym) or {}
+                                fbp24_m = ar_m.get("fund_bp_24h")
+                                fage_m = ar_m.get("fund_age_s")
+                            chand_kw_m = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_m, "fund_age_s": fage_m} if is_sp_live_m else {}
                             new_logical_sl, max_r, phase, improved = compute_chand_trail(
                                 side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=logical_sl,
                                 fav_px=bid_px, atr=self._latest_closed_atr(sym), max_r_seen=float(r["max_r"]), cur_px=bid_px,
@@ -6165,6 +6589,7 @@ class CG3058Engine:
                             "high": ev["high"], "low": ev["low"], "close": ev["price"],
                             "atr": ev.get("atr"), "atr_h4": ev.get("h4_atr"),
                             "fund_bp_24h": ev.get("fund_bp_24h"),
+                            "fund_age_s": ev.get("fund_age_s"),
                         }
                     self._record_bar_snapshot(ev)
                     batch_results.append((ev, meta))
@@ -6179,18 +6604,28 @@ class CG3058Engine:
             reverse=True,
         )
         only_sp = bool(self.store.get_kv("sp_ema1597_only_mode", False))
-        for ev, meta in batch_results:
-            if not only_sp:
+        # Global Core-6 priority queue pass (S8 -> S1 -> S6 -> S4 -> S5 -> S7) before demoted watch lanes (S3, S2)
+        if not only_sp:
+            for ev, meta in batch_results:
                 self._maybe_dispatch_signal(ev, meta)
                 self._maybe_dispatch_ct_long(ev, meta)
                 self._maybe_dispatch_fund_z(ev, meta)
                 self._maybe_dispatch_h4_bidir(ev, meta)
                 self._maybe_dispatch_perpdisc(ev, meta)
-            # Priority order follows IS_OPT_TRAIL_5L (L6 -> L4 -> L1 -> L5 -> L3 -> L2; L2 demoted so it never starves L4)
-            self._maybe_dispatch_nest4h1h(ev, meta)
-            self._maybe_dispatch_vwap6h(ev, meta)
+        for ev, meta in batch_results:
+            self._maybe_dispatch_comm7(ev, meta)
+        for ev, meta in batch_results:
             self._maybe_dispatch_sp_ema1597(ev, meta)
+        for ev, meta in batch_results:
+            self._maybe_dispatch_nest4h1h(ev, meta)
+        for ev, meta in batch_results:
+            self._maybe_dispatch_vwap6h(ev, meta)
+        for ev, meta in batch_results:
             self._maybe_dispatch_tl4h(ev, meta)
+        for ev, meta in batch_results:
+            self._maybe_dispatch_fib_gp(ev, meta)
+        # Demoted S3 / S2 watch-only shadow lanes (excluded from Core 6 heat & $5K equity)
+        for ev, meta in batch_results:
             self._maybe_dispatch_vwap4h(ev, meta)
             self._maybe_dispatch_brk4h(ev, meta)
         if err_cnt > 0:
@@ -6274,6 +6709,7 @@ class CG3058Engine:
             sym_set = {m["sym"].upper() for m in self.assets}
             bf_brk4h_sz = len(BRK4H_SHADOW_SYMS & sym_set)
             bf_nest_sz = len(NEST_SHADOW_SYMS & sym_set)
+            comm7_sz = len(BF_COMM_7 & sym_set)
             return {
                 "ok": True,
                 "port": 3058,
@@ -6310,6 +6746,7 @@ class CG3058Engine:
                 },
                 "market_liq_regime": self._market_liq_regime(now_ts=now_i),
                 "live_ledger": self.store.snapshot_live_ledger(),
+                "paper_5k": self.store.paper_5k_snapshot(now_ts=now_i),
                 "ct_long_status": {
                     "model": CT_LONG_MODEL,
                     "live_enabled": bool(self.store.get_kv("ct_long_exec_enabled", False)),
@@ -6416,6 +6853,8 @@ class CG3058Engine:
                     "sl_atr_mult": BRK4H_SL_ATR_MULT,
                     "exit_rule": "FIXED_2R (multi-watch, consT vol_cf>vol_sp, rng<=5%, TTL=6, CD12 loss, 20d max)",
                     "loss_cooldown_sec": BRK4H_LOSS_COOLDOWN_SEC,
+                    "core6_member": False,
+                    "demoted": True,
                     "watches_active": sum(1 for r in rows if r.get("brk4h_watch")),
                     "verdict": "SHADOW_4H_S275_CD12_ALL33_542D_C8_130R_DD16R_SH249_Q66",
                 },
@@ -6449,6 +6888,8 @@ class CG3058Engine:
                     "tp_r": VWAP4H_TP_R,
                     "sl_atr_mult": VWAP4H_SL_ATR_MULT,
                     "exit_rule": "FIXED_3R (UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, V0, 20d max)",
+                    "core6_member": False,
+                    "demoted": True,
                     "watches_active": sum(1 for r in rows if r.get("vwap4h_watch")),
                     "verdict": "SHADOW_4H_W9B_3R_ALL33_542D_RAW407_MU054R_C8_97R_DSR49_PLACEBO_P0004",
                 },
@@ -6533,6 +6974,33 @@ class CG3058Engine:
                     "exit_rule": "FIXED_3R (Nested 4H_OUT/1H_INN + EMA233 + Liq24 Z>1.25 + BF7>=0 + OI1d<0, 10d max)",
                     "watches_active": sum(1 for r in rows if r.get("nest_watch")),
                     "verdict": "LIVE_NEST_4H1H_E233_CRY252_18M_N700_201R_20BP_123R_DSR78_ALL33_83R_P0016",
+                },
+                "fib_gp_status": {
+                    "model": FIB_GP_MODEL,
+                    "trend_filter": f"4H EMA{FIB_GP_EMA_SPAN} Bear + slope5<0",
+                    "piv_k": FIB_GP_PIV_K,
+                    "live_enabled": bool(self.store.get_kv("fib_gp_exec_enabled", False)),
+                    "mode": "SHADOW_DRY_ONLY",
+                    "universe_size": len(BF_CRYPTO_32 & sym_set),
+                    "max_conc": FIB_GP_MAX_CONC,
+                    "tp_r": FIB_GP_TP_R,
+                    "exit_rule": "Chandelier 2.0xATR @+2.5R, floor 0.0R, 7d max",
+                    "watches_active": sum(1 for r in rows if r.get("fib_gp_watch")),
+                    "verdict": "SHADOW_V7_FIB_GP_BF32_N396_PF120_CORR023_CALMAR1022",
+                },
+                "comm7_status": {
+                    "model": COMM7_MODEL,
+                    "trend_filter": f"4H EMA{COMM7_EMA_SPAN} (Binance-only #liq_kline)",
+                    "z_win": COMM7_Z_WIN,
+                    "z_min": COMM7_Z_MIN,
+                    "live_enabled": bool(self.store.get_kv("comm7_exec_enabled", False)),
+                    "mode": "SHADOW_DRY_ONLY",
+                    "universe_size": comm7_sz,
+                    "max_conc": COMM7_MAX_CONC,
+                    "tp_r": COMM7_TP_R,
+                    "exit_rule": "FIXED_3R (Binance-only #liq_kline z36>1.5, TTL=6, 10d max)",
+                    "watches_active": sum(1 for r in rows if r.get("comm7_watch")),
+                    "verdict": "SHADOW_COMM7_4H_BN_V6_SH303_OOS331_DSR81_BRS066",
                 },
                 "meta_ml_status": {
                     "loaded": bool(self._meta_ml_model.get("features")),
