@@ -72,7 +72,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                 self._json(200, {"ok": True, **(engine.backtest_summary or {})})
                 return
             if path == "/api/equity-curve":
-                ec_p = Path(__file__).resolve().parents[1] / "historical_data" / "coinglass_real_90d" / "equity_curve.json"
+                ec_p = Path(__file__).resolve().parent / "data" / "runtime" / "equity_curve.json"
                 if ec_p.exists():
                     self._json(200, {"ok": True, **json.loads(ec_p.read_text(encoding="utf-8"))})
                 else:
@@ -91,10 +91,10 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                     return
                 venue = str(body.get("venue") or "").lower()
                 enabled = bool(body.get("enabled"))
-                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc"):
+                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h"):
                     self._json(400, {"ok": False, "error": "invalid_venue"})
                     return
-                if enabled and not bool(body.get("confirm")):
+                if enabled and venue != "sp_ema1597_only" and not bool(body.get("confirm")):
                     self._json(400, {"ok": False, "error": "confirm_required"})
                     return
                 key = {
@@ -104,9 +104,19 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                     "fund_z": "fund_z_exec_enabled",
                     "h4_bidir": "h4_bidir_exec_enabled",
                     "perpdisc": "perpdisc_exec_enabled",
+                    "sp_ema1597": "sp_ema1597_exec_enabled",
+                    "sp_ema1597_only": "sp_ema1597_only_mode",
+                    "brk4h": "brk4h_exec_enabled",
+                    "vwap4h": "vwap4h_exec_enabled",
+                    "vwap6h": "vwap6h_exec_enabled",
+                    "tl4h": "tl4h_exec_enabled",
+                    "nest4h1h": "nest4h1h_exec_enabled",
                 }[venue]
                 store.set_kv(key, enabled)
-                store.log("TOGGLE", f"{venue.upper()} execution set to {'ON (LIVE)' if enabled else 'OFF (DRY)'}")
+                if venue == "sp_ema1597_only":
+                    store.log("TOGGLE", f"SP_EMA1597_ONLY mode set to {'ON (new entries limited to SP-1597 DRY; open SL/trails protected)' if enabled else 'OFF (all lanes active)'}")
+                else:
+                    store.log("TOGGLE", f"{venue.upper()} execution set to {'ON (LIVE)' if enabled else 'OFF (DRY)'}")
                 self._json(200, {"ok": True, "venue": venue, "enabled": enabled})
                 return
             self._json(404, {"ok": False, "error": "not_found"})
@@ -114,7 +124,21 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
     return Handler
 
 
+def _ensure_headless_stdio(log_path: Path | None = None) -> None:
+    """Ensure pythonw.exe / hidden WMI launches write stdout/stderr safely without allocating a console."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    target = log_path or (Path(__file__).resolve().parent / "data" / "cg3058_server.log")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(target, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = fh
+    if sys.stderr is None:
+        sys.stderr = fh
+
+
 def main() -> None:
+    _ensure_headless_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=3058)
     ap.add_argument("--interval", type=float, default=5.0)

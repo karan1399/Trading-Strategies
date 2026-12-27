@@ -6,6 +6,10 @@ your Antigravity agent. Everything is live Coinglass API data — zero mock
 values.
 
 
+## Mandatory Always-On Plugins (Every Reply)
+
+Load and apply `caveman`, `coderabbit`, `context7`, `rtk`, `harness-antigravity`, and `gravitas-native` on every reply (`verification-before-completion` before any done claim; report `USED` vs `LOADED/N/A` honestly, never fabricate calls).
+
 ## ⚠️ READ FIRST — tricouncil & document authority
 
 Three agents share this repo: **Arena.ai** (analysis/tooling), **GLM** (independent challenge),

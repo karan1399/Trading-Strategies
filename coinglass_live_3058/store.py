@@ -12,7 +12,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = Path(__file__).resolve().parent / "data" / "cg3058.db"
 TERMINAL_3057_DB = REPO_ROOT / "engine" / "data" / "live_trades.db"
-DELTA_3057_STATE = REPO_ROOT / "historical_data" / "delta_exchange" / "state" / "delta_z2_state.json"
+DELTA_3057_STATE = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "delta_z2_state.json"
 
 
 STEP4R_RUNGS: tuple[tuple[float, float], ...] = ((3.5, 2.50), (2.5, 1.50), (2.0, 0.35))
@@ -24,9 +24,27 @@ CHAND_FLOOR_R = 0.35
 CHAND_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.75, 0.05), (1.50, -0.50))
 H4_SHORT_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.50, 0.05),)
 H4_BIDIR_MAX_HOLD_SEC = 180 * 14400
+SP_EMA1597_MAX_HOLD_SEC = 5 * 86400
+SP_EMA1597_MAX_CONC = 6
+SP_EMA1597_FLOOR_R = 0.50
+BRK4H_MAX_HOLD_SEC = 120 * 14400
+BRK4H_MAX_CONC = 8
+VWAP4H_MAX_HOLD_SEC = 120 * 14400
+VWAP4H_MAX_CONC = 8
+VWAP6H_MAX_HOLD_SEC = 80 * 21600
+VWAP6H_MAX_CONC = 8
+TL4H_MAX_HOLD_SEC = 120 * 14400
+TL4H_MAX_CONC = 8
+NEST4H1H_MAX_HOLD_SEC = 240 * 3600
+NEST4H1H_MAX_CONC = 8
+CORE_SHADOW_VENUES: tuple[str, ...] = (
+    "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
+)
+PORTFOLIO_MAX_DIR = 10
+CORE_LANE_MIN_QVOL24_USD = 15_000_000.0
 CT_LONG_RUNGS: tuple[tuple[float, float], ...] = ((1.0, 0.05),)
 CT_LONG_MAX_HOLD_SEC = 12 * 3600
-SHADOW_VENUES: tuple[str, ...] = ("CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY")
+SHADOW_VENUES: tuple[str, ...] = ("CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY", "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY")
 FUND_Z_MAX_CONC = 6
 H4_BIDIR_MAX_CONC = 6
 PERPDISC_MAX_CONC = 6
@@ -143,6 +161,47 @@ def compute_chand_trail(
         return cand, max_r, f"LOCK_{cand_lock_r:.2f}R", True
     ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else f"LOCK_{floor_r:.2f}R"
     return float(sl_cur), max_r, ph, False
+
+
+def compute_user_trail(
+    *,
+    side: str,
+    entry_px: float,
+    sl_orig: float,
+    sl_cur: float,
+    fav_px: float,
+    max_r_seen: float = 0.0,
+    cur_px: float | None = None,
+) -> tuple[float, float, str, bool]:
+    """USER_TRAIL monotonic ratchet for SP_EMA1597_DRY (+1.5R->+0.50R, >=2.0R->max(0.50, max_r-0.50)).
+
+    Never widens SL and never crosses cur_px.
+    """
+    risk = abs(float(entry_px) - float(sl_orig))
+    if risk <= 1e-12:
+        return float(sl_cur), float(max_r_seen), "INITIAL", False
+    is_s = str(side).lower() in ("short", "sell", "0")
+    sgn = -1.0 if is_s else 1.0
+    fav_r = ((float(entry_px) - float(fav_px)) if is_s else (float(fav_px) - float(entry_px))) / risk
+    max_r = max(float(max_r_seen), fav_r)
+    lock_r: float | None = None
+    if max_r >= 2.0:
+        lock_r = max(0.50, max_r - 0.50)
+    elif max_r >= 1.5:
+        lock_r = 0.50
+    phase = f"LOCK_{lock_r:.2f}R" if lock_r is not None else "INITIAL"
+    new_sl = float(sl_cur)
+    improved = False
+    if lock_r is not None:
+        cand = float(entry_px) + sgn * lock_r * risk
+        tighter = (cand < float(sl_cur) - 1e-12) if is_s else (cand > float(sl_cur) + 1e-12)
+        safe_side = True
+        if cur_px is not None and float(cur_px) > 0.0:
+            safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
+        if tighter and safe_side:
+            new_sl = cand
+            improved = True
+    return new_sl, max_r, phase, improved
 
 
 def compute_ct_long_trail(
@@ -314,6 +373,20 @@ class CG3058Store:
                 self.set_kv("h4_bidir_exec_enabled", False)
             if self.get_kv("perpdisc_exec_enabled", None) is None:
                 self.set_kv("perpdisc_exec_enabled", False)
+            if self.get_kv("sp_ema1597_exec_enabled", None) is None:
+                self.set_kv("sp_ema1597_exec_enabled", False)
+            if self.get_kv("sp_ema1597_only_mode", None) is None:
+                self.set_kv("sp_ema1597_only_mode", False)
+            if self.get_kv("brk4h_exec_enabled", None) is None:
+                self.set_kv("brk4h_exec_enabled", False)
+            if self.get_kv("vwap4h_exec_enabled", None) is None:
+                self.set_kv("vwap4h_exec_enabled", False)
+            if self.get_kv("vwap6h_exec_enabled", None) is None:
+                self.set_kv("vwap6h_exec_enabled", False)
+            if self.get_kv("tl4h_exec_enabled", None) is None:
+                self.set_kv("tl4h_exec_enabled", False)
+            if self.get_kv("nest4h1h_exec_enabled", None) is None:
+                self.set_kv("nest4h1h_exec_enabled", False)
             self._conn.commit()
 
     def get_kv(self, key: str, default: Any = None) -> Any:
@@ -531,6 +604,12 @@ class CG3058Store:
                     continue
                 is_ct = str(r["venue"] or "") == "CT_LONG_DRY"
                 is_h4 = str(r["venue"] or "") == "H4_BIDIR_DRY"
+                is_sp = str(r["venue"] or "") == "SP_EMA1597_DRY"
+                is_brk4h = str(r["venue"] or "") == "BRK4H_DRY"
+                is_vwap4h = str(r["venue"] or "") == "VWAP4H_DRY"
+                is_vwap6h = str(r["venue"] or "") == "VWAP6H_DRY"
+                is_tl4h = str(r["venue"] or "") == "TL4H_DRY"
+                is_nest = str(r["venue"] or "") == "NEST4H1H_DRY"
                 bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
                 ent = float(r["entry_px"])
                 sl_orig = float(r["sl_orig"])
@@ -579,8 +658,61 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
+                if is_sp and (now_i - int(r["opened_ts"] or now_i)) >= SP_EMA1597_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='SP_TIME_5D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_brk4h and (now_i - int(r["opened_ts"] or now_i)) >= BRK4H_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='BRK4H_TIME_20D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_vwap4h and (now_i - int(r["opened_ts"] or now_i)) >= VWAP4H_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='VWAP4H_TIME_20D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_vwap6h and (now_i - int(r["opened_ts"] or now_i)) >= VWAP6H_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='VWAP6H_TIME_20D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_tl4h and (now_i - int(r["opened_ts"] or now_i)) >= TL4H_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='TL4H_TIME_20D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_nest and (now_i - int(r["opened_ts"] or now_i)) >= NEST4H1H_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='NEST4H1H_TIME_10D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
                 fav_px = bl if is_s else bh
-                if is_ct:
+                if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest:
+                    fav_r = ((ent - fav_px) if is_s else (fav_px - ent)) / risk
+                    new_sl = sl_cur
+                    max_r = max(float(r["max_r"]), fav_r)
+                    phase = "FIXED_3R" if (is_vwap4h or is_tl4h or is_nest) else "FIXED_2R"
+                elif is_ct:
                     new_sl, max_r, phase, _ = compute_ct_long_trail(
                         entry_px=ent,
                         sl_orig=sl_orig,
@@ -588,6 +720,19 @@ class CG3058Store:
                         fav_px=fav_px,
                         max_r_seen=float(r["max_r"]),
                         cur_px=last_c,
+                    )
+                elif is_sp:
+                    new_sl, max_r, phase, _ = compute_chand_trail(
+                        side=r["side"],
+                        entry_px=ent,
+                        sl_orig=sl_orig,
+                        sl_cur=sl_cur,
+                        fav_px=fav_px,
+                        atr=px_info.get("atr"),
+                        max_r_seen=float(r["max_r"]),
+                        cur_px=last_c,
+                        floor_r=SP_EMA1597_FLOOR_R,
+                        pre_rungs=(),
                     )
                 else:
                     live_atr = (px_info.get("atr_h4") or px_info.get("atr")) if is_h4 else px_info.get("atr")
@@ -656,6 +801,29 @@ class CG3058Store:
                 ).fetchone()
             return row is not None
 
+    def has_open_core_sym(self, sym: str, *, exclude_venue: str | None = None) -> str | None:
+        """Return venue name if sym already has an OPEN trade across L1..L6 core shadow lanes."""
+        venues = tuple(v for v in CORE_SHADOW_VENUES if v != exclude_venue)
+        if not venues:
+            return None
+        ph = ",".join("?" for _ in venues)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT venue FROM trades WHERE sym = ? AND status = 'OPEN' AND venue IN ({ph}) LIMIT 1",
+                (sym.upper(), *venues),
+            ).fetchone()
+            return str(row[0]) if row else None
+
+    def count_open_core_side(self, side: str) -> int:
+        """Count OPEN core shadow trades (L1..L6) currently open in the given direction ('long'/'short')."""
+        ph = ",".join("?" for _ in CORE_SHADOW_VENUES)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) FROM trades WHERE status = 'OPEN' AND side = ? AND venue IN ({ph})",
+                (str(side).lower(), *CORE_SHADOW_VENUES),
+            ).fetchone()
+            return int(row[0] or 0)
+
     def _count_open_venue(self, venue: str) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -675,6 +843,33 @@ class CG3058Store:
 
     def count_open_perpdisc(self) -> int:
         return self._count_open_venue("PERPDISC_DRY")
+
+    def count_open_sp_ema1597(self) -> int:
+        return self._count_open_venue("SP_EMA1597_DRY")
+
+    def count_open_brk4h(self) -> int:
+        return self._count_open_venue("BRK4H_DRY")
+
+    def count_open_vwap4h(self) -> int:
+        return self._count_open_venue("VWAP4H_DRY")
+
+    def count_open_vwap6h(self) -> int:
+        return self._count_open_venue("VWAP6H_DRY")
+
+    def count_open_tl4h(self) -> int:
+        return self._count_open_venue("TL4H_DRY")
+
+    def count_open_nest4h1h(self) -> int:
+        return self._count_open_venue("NEST4H1H_DRY")
+
+    def last_closed_loss_ts(self, sym: str, venue: str) -> int | None:
+        """Return most recent closed realized_r <= 0 timestamp for (sym, venue), or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(closed_ts) FROM trades WHERE sym=? AND venue=? AND status='CLOSED' AND realized_r <= 0.0 AND COALESCE(exit_reason,'') NOT LIKE 'CANCELLED%' AND COALESCE(exit_reason,'') != 'LIMIT_EXPIRED'",
+                (str(sym).upper(), str(venue)),
+            ).fetchone()
+        return int(row[0]) if (row and row[0] is not None) else None
 
     def snapshot_summary(self) -> dict[str, Any]:
         """Lightweight SQL-only summary for /api/status (avoids loading signals/trades/events rows)."""
@@ -723,7 +918,43 @@ class CG3058Store:
                     COALESCE(SUM(CASE WHEN status='OPEN' AND venue='PERPDISC_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
                     SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN 1 ELSE 0 END),
                     COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN realized_r ELSE 0.0 END), 0.0),
-                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN realized_usd ELSE 0.0 END), 0.0)
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='PERPDISC_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='SP_EMA1597_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='SP_EMA1597_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='SP_EMA1597_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='SP_EMA1597_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='SP_EMA1597_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='SP_EMA1597_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='BRK4H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='BRK4H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='BRK4H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='BRK4H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='BRK4H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='BRK4H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='VWAP4H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='VWAP4H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='VWAP4H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='VWAP4H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='VWAP4H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='VWAP4H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='VWAP6H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='VWAP6H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='VWAP6H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='VWAP6H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='VWAP6H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='VWAP6H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='TL4H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='TL4H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='TL4H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='TL4H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='TL4H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='TL4H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='OPEN' AND venue='NEST4H1H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='NEST4H1H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='OPEN' AND venue='NEST4H1H_DRY' THEN realized_usd ELSE 0.0 END), 0.0),
+                    SUM(CASE WHEN status='CLOSED' AND venue='NEST4H1H_DRY' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='NEST4H1H_DRY' THEN realized_r ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN status='CLOSED' AND venue='NEST4H1H_DRY' THEN realized_usd ELSE 0.0 END), 0.0)
                 FROM trades
                 """
             ).fetchone()
@@ -789,6 +1020,42 @@ class CG3058Store:
             "perpdisc_closed_count": int(agg[37] or 0),
             "perpdisc_closed_r": round(float(agg[38] or 0.0), 2),
             "perpdisc_closed_usd": round(float(agg[39] or 0.0), 2),
+            "sp_ema1597_open_count": int(agg[40] or 0),
+            "sp_ema1597_open_r": round(float(agg[41] or 0.0), 2),
+            "sp_ema1597_open_usd": round(float(agg[42] or 0.0), 2),
+            "sp_ema1597_closed_count": int(agg[43] or 0),
+            "sp_ema1597_closed_r": round(float(agg[44] or 0.0), 2),
+            "sp_ema1597_closed_usd": round(float(agg[45] or 0.0), 2),
+            "brk4h_open_count": int(agg[46] or 0),
+            "brk4h_open_r": round(float(agg[47] or 0.0), 2),
+            "brk4h_open_usd": round(float(agg[48] or 0.0), 2),
+            "brk4h_closed_count": int(agg[49] or 0),
+            "brk4h_closed_r": round(float(agg[50] or 0.0), 2),
+            "brk4h_closed_usd": round(float(agg[51] or 0.0), 2),
+            "vwap4h_open_count": int(agg[52] or 0),
+            "vwap4h_open_r": round(float(agg[53] or 0.0), 2),
+            "vwap4h_open_usd": round(float(agg[54] or 0.0), 2),
+            "vwap4h_closed_count": int(agg[55] or 0),
+            "vwap4h_closed_r": round(float(agg[56] or 0.0), 2),
+            "vwap4h_closed_usd": round(float(agg[57] or 0.0), 2),
+            "vwap6h_open_count": int(agg[58] or 0),
+            "vwap6h_open_r": round(float(agg[59] or 0.0), 2),
+            "vwap6h_open_usd": round(float(agg[60] or 0.0), 2),
+            "vwap6h_closed_count": int(agg[61] or 0),
+            "vwap6h_closed_r": round(float(agg[62] or 0.0), 2),
+            "vwap6h_closed_usd": round(float(agg[63] or 0.0), 2),
+            "tl4h_open_count": int(agg[64] or 0),
+            "tl4h_open_r": round(float(agg[65] or 0.0), 2),
+            "tl4h_open_usd": round(float(agg[66] or 0.0), 2),
+            "tl4h_closed_count": int(agg[67] or 0),
+            "tl4h_closed_r": round(float(agg[68] or 0.0), 2),
+            "tl4h_closed_usd": round(float(agg[69] or 0.0), 2),
+            "nest4h1h_open_count": int(agg[70] or 0),
+            "nest4h1h_open_r": round(float(agg[71] or 0.0), 2),
+            "nest4h1h_open_usd": round(float(agg[72] or 0.0), 2),
+            "nest4h1h_closed_count": int(agg[73] or 0),
+            "nest4h1h_closed_r": round(float(agg[74] or 0.0), 2),
+            "nest4h1h_closed_usd": round(float(agg[75] or 0.0), 2),
             "signals_total": sig_total,
         }
 
@@ -911,6 +1178,12 @@ class CG3058Store:
         dry_fz = [r for r in rows if r.get("venue") == "FUND_Z_DRY"]
         dry_h4 = [r for r in rows if r.get("venue") == "H4_BIDIR_DRY"]
         dry_pd = [r for r in rows if r.get("venue") == "PERPDISC_DRY"]
+        dry_sp = [r for r in rows if r.get("venue") == "SP_EMA1597_DRY"]
+        dry_brk4h = [r for r in rows if r.get("venue") == "BRK4H_DRY"]
+        dry_vwap4h = [r for r in rows if r.get("venue") == "VWAP4H_DRY"]
+        dry_vwap6h = [r for r in rows if r.get("venue") == "VWAP6H_DRY"]
+        dry_tl4h = [r for r in rows if r.get("venue") == "TL4H_DRY"]
+        dry_nest = [r for r in rows if r.get("venue") == "NEST4H1H_DRY"]
 
         lanes = [
             _calc_lane("LIVE_TOTAL", "LIVE · Total", "LIVE", live_all),
@@ -918,6 +1191,12 @@ class CG3058Store:
             _calc_lane("LIVE_MT5", "LIVE · MT5 GUI", "LIVE", live_mt5),
             _calc_lane("DRY_TOTAL", "DRY · Total (All Sim)", "DRY", dry_all),
             _calc_lane("DRY_CHAMP", "DRY · Champion C", "DRY", dry_champ),
+            _calc_lane("DRY_SP", "DRY · SP-SMA2200", "DRY", dry_sp),
+            _calc_lane("DRY_BRK4H", "DRY · 4H-S275", "DRY", dry_brk4h),
+            _calc_lane("DRY_VWAP4H", "DRY · 4H-W9B (3R)", "DRY", dry_vwap4h),
+            _calc_lane("DRY_VWAP6H", "DRY · 6H-W9B (2R)", "DRY", dry_vwap6h),
+            _calc_lane("DRY_TL4H", "DRY · 4H-TL-BRK (3R)", "DRY", dry_tl4h),
+            _calc_lane("DRY_NEST", "DRY · NEST-4H1H (3R)", "DRY", dry_nest),
             _calc_lane("DRY_H4", "DRY · H4-Bidir", "DRY", dry_h4),
             _calc_lane("DRY_PD", "DRY · PerpDisc", "DRY", dry_pd),
             _calc_lane("DRY_CT", "DRY · CT-Long", "DRY", dry_ct),

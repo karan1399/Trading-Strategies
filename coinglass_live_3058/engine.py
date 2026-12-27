@@ -21,7 +21,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from coinglass_live_3058.store import CG3058Store, DELTA_3057_STATE, compute_chand_trail, compute_step4r_trail
+from coinglass_live_3058.store import (
+    CG3058Store,
+    CORE_LANE_MIN_QVOL24_USD,
+    DELTA_3057_STATE,
+    PORTFOLIO_MAX_DIR,
+    compute_chand_trail,
+    compute_step4r_trail,
+)
 from liquidation_terminal.engine import liq_z2_tracker as lz
 from liquidation_terminal.engine.z2_live_executor import (
     _detect_broker_clock_offset_sec,
@@ -31,9 +38,10 @@ from liquidation_terminal.engine.z2_live_executor import (
 from liquidation_terminal.engine.z2_scores import posmed_log1p_z, posmed_modz_log1p
 from scripts.cg_legend_cdp_pull import fetch_coinglass_series
 
-DATA_DIR = REPO_ROOT / "historical_data" / "coinglass_real_90d"
+DATA_DIR = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime"
 SUMMARY_PATH = DATA_DIR / "backtest_summary.json"
 LEGEND_HEALTH_PATH = DATA_DIR / "legend_health.json"
+CRYPTOHFT_DIR = REPO_ROOT / "historical_data" / "cryptohft_agg_liq"
 NARRATIVE_PATH = REPO_ROOT / "data" / "macro_narrative.json"
 NARRATIVE_MAX_AGE_SEC = 8 * 3600
 
@@ -261,7 +269,7 @@ FACTOR_TWIN_GROUPS: dict[str, tuple[str, ...]] = {
     "GOLD": ("XAU", "PAXG"),
     "OIL": ("CL", "BZ"),
 }
-SNAPSHOT_DIR = REPO_ROOT / "historical_data" / "stopmap_live"
+SNAPSHOT_DIR = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "stopmap_live"
 
 
 def factor_twin_siblings(sym: str) -> tuple[str, ...]:
@@ -1534,6 +1542,1413 @@ def evaluate_perpdisc_short(
     }
 
 
+SP_EMA1597_MODEL = "SP_SMA2200_30M_BOS_OI"
+SP_SMA_SPAN = 2200  # 45.8d exact equal-weighted arithmetic SMA (zero seed drift)
+SP_EMA1597_SYMS_25: frozenset[str] = frozenset({
+    # OV19 (19 original Spot+Fut+OI validated crypto assets)
+    "AAVE", "ADA", "AVAX", "BCH", "BNB", "BTC", "DOGE", "DOT", "ETH", "FIL",
+    "LINK", "LTC", "NEAR", "SOL", "TRX", "UNI", "XLM", "XRP", "ZEC",
+    # +6 Binance Vision real-OI promoted EXTRA14 (n>=15, PF>=1.40, 20bp>0, OO>0)
+    "ARB", "ETC", "INJ", "OP", "SEI", "SUI",
+})
+SP_EMA1597_SYMS_19 = SP_EMA1597_SYMS_25  # backward-compatible alias
+SP_EMA1597_MAX_CONC = 8
+SP_LIVE_DELTA_MAX_CONC = 4  # protects ~$30 Delta India wallet (₹60-₹70/trade, maker-first)
+SP_LIVE_MT5_SYMS: frozenset[str] = frozenset({"BTC", "ETH", "XLM"})  # tight-spread MT5 only (XRP 37bp/ADA 293bp/LTC 302bp excluded)
+SP_EMA1597_RISK_USD = 15.0
+SP_EMA1597_LIQZ_MIN = 1.75
+SP_EMA1597_TTL = 12
+SP_EMA1597_SHORT_BTC_MAX = -5.0
+SP_EMA1597_SHORT_WICK_MIN = 0.35
+SP_EMA1597_SHORT_OI_CF_MAX = -0.5
+SP_EMA1597_LONG_BTC_MIN = 0.5
+SP_EMA1597_LONG_ASSET_MIN = 0.5
+SP_EMA1597_LONG_RSI_MIN = 52.0
+SP_EMA1597_LONG_OI_CF_MIN = 0.0
+SP_EMA1597_TP_R = 8.0
+SP_EMA1597_SEED_TS = 1717200000  # 2024-06-01T00:00:00Z
+
+# 4H S275 Multi-Watch Liq Breakout (ALL33, 542d: RawN=1029, RawMu=+0.231R, PF=1.43, C8=+114.5R, Sh8=+2.21, DSR33=22.7%)
+# Default SHADOW_DRY_ONLY (brk4h_exec_enabled=False); operator may arm live after forward OOS review.
+BRK4H_MODEL = "BRK4H_S275_4H_MULTIWATCH"
+BRK4H_SYMS_33: frozenset[str] = SP_EMA1597_SYMS_25 | frozenset({
+    "APT", "GTC", "HBAR", "LDO", "ONDO", "STRK", "TAO", "TIA",
+})
+BRK4H_SMA_SPAN = 275  # 45.8d on 4H bars
+BRK4H_Z_WIN = 36      # 6d on 4H bars
+BRK4H_Z_MIN = 1.25
+BRK4H_TTL = 6         # 24h on 4H bars
+BRK4H_MAX_RNG_PCT = 5.0
+BRK4H_SL_ATR_MULT = 3.5
+BRK4H_TP_R = 2.0
+BRK4H_MAX_CONC = 8
+BRK4H_LIVE_DELTA_MAX_CONC = 3
+BRK4H_RISK_USD = 15.0
+BRK4H_BAR_SEC = 14400
+BRK4H_MAX_HOLD_SEC = 120 * 14400  # 20d
+BRK4H_LOSS_COOLDOWN_SEC = 12 * 3600  # Sym LOSS 12h cooldown (542d: +114.5R->+130.0R, DD -23.9->-16.7R, Sh8 2.21->2.49, 6/6 Q+)
+
+# Lane L3b: VWAP4H_S275_W9_BAND (ALL33 542d: RawN=430, mu=+0.456R, PF 2.05, C8=+83.5R, ALL33=+196.1R, DSR33=36.0%, exact placebo p=0.0000, cSP=+0.208)
+VWAP4H_MODEL = "VWAP4H_S275_W9_BAND"
+VWAP4H_SYMS_33: frozenset[str] = BRK4H_SYMS_33
+VWAP4H_SMA_SPAN = 275
+VWAP4H_Z_WIN = 36
+VWAP4H_Z_MIN = 1.25
+VWAP4H_TTL = 6
+VWAP4H_MAX_RNG_PCT = 5.0
+VWAP4H_VZ_MIN = 1.0
+VWAP4H_VZ_MAX = 2.5
+VWAP4H_BRK_MIN_PCT = 0.25
+VWAP4H_BRK_MAX_PCT = 1.50
+VWAP4H_SL_ATR_MULT = 3.5
+VWAP4H_TP_R = 3.0  # Upgraded FIXED_2R -> FIXED_3R (542d: +83.5R->+97.0R, DD -17.6->-16.1R, DSR33 36.0%->49.0%, placebo p=0.0040)
+VWAP4H_MAX_CONC = 8
+VWAP4H_LIVE_DELTA_MAX_CONC = 3
+VWAP4H_RISK_USD = 15.0
+VWAP4H_MAX_HOLD_SEC = 120 * 14400  # 20d
+
+# Lane L4: VWAP6H_S183_W9_BAND (ALL33 542d: RawN=275, WR 57.8%, PF 2.30, C8=+76.1R, DD -14.3R, Sh 2.21, DSR33=33.5%, exact placebo p=0.0000!)
+VWAP6H_MODEL = "VWAP6H_S183_W9_BAND"
+VWAP6H_BAR_SEC = 21600
+VWAP6H_MULT = 12
+VWAP6H_SMA_SPAN = 183  # 45.8d on 6H bars
+VWAP6H_Z_WIN = 24      # 6d on 6H bars
+VWAP6H_TP_R = 2.0
+VWAP6H_MAX_CONC = 8
+VWAP6H_LIVE_DELTA_MAX_CONC = 3
+VWAP6H_RISK_USD = 15.0
+VWAP6H_MAX_HOLD_SEC = 80 * 21600  # 20d
+
+# Lane L5: TL4H_S275_4H_LIQ6_W9_3R (ALL33 542d: N=400, WR 53.0%, PF 2.20, C8 +101.1R, 20bp +84.6R, DD -17.3R, Sh 2.30, placebo p=0.0040)
+TL4H_MODEL = "TL4H_S275_4H_LIQ6_W9_3R"
+TL4H_BAR_SEC = 14400
+TL4H_SMA_SPAN = 275
+TL4H_Z_WIN = 36
+TL4H_Z_MIN = 1.25
+TL4H_PIV_K = 3
+TL4H_MIN_SEP = 4
+TL4H_MAX_AGE = 140
+TL4H_BRK_TOL = 0.001
+TL4H_LIQ_WIN = 6
+TL4H_SL_ATR_MULT = 3.5
+TL4H_TP_R = 3.0
+TL4H_MAX_CONC = 8
+TL4H_LIVE_DELTA_MAX_CONC = 3
+TL4H_RISK_USD = 15.0
+
+# Lane L6: NEST4H1H_E233_LIQ24_W9_3R (18M ALL33: +82.5R, 20bp +62.9R, DSR 48.2% | CRY252 E233: N=700, +201.9R, 20bp +122.7R, DSR 77.8%, placebo p=0.0160)
+NEST_MODEL = "NEST4H1H_E233_LIQ24_W9_3R"
+NEST_SYMS_37: frozenset[str] = BRK4H_SYMS_33 | frozenset({"HYPE", "RIVER", "BEAT", "PAXG"})
+# Strict BrightFunded 32 crypto universe for L2-L6 SHADOW_DRY_ONLY evaluation (keeps L1/BRK4H_SYMS_33/NEST_SYMS_37 backward-compat intact)
+BF_CRYPTO_32: frozenset[str] = frozenset({
+    "AAVE", "ADA", "ALGO", "APT", "ARB", "BNB", "BTC", "CRV",
+    "DASH", "DOGE", "DOT", "ETH", "FIL", "INJ", "LDO", "LINK",
+    "LTC", "NEAR", "NEO", "OP", "POL", "RENDER", "RUNE", "SEI",
+    "SOL", "STX", "SUI", "TRX", "UNI", "WOO", "XLM", "XRP",
+})
+BRK4H_SHADOW_SYMS: frozenset[str] = BRK4H_SYMS_33 | BF_CRYPTO_32
+NEST_SHADOW_SYMS: frozenset[str] = NEST_SYMS_37 | BF_CRYPTO_32
+NEST_OUT_BAR_SEC = 14400
+NEST_INN_BAR_SEC = 3600
+NEST_INN_EMA_SPAN = 233   # 9.7d EMA on 1H bars (18M opt winner)
+NEST_INN_SMA_SPAN = NEST_INN_EMA_SPAN  # backward-compatible alias
+NEST_INN_Z_WIN = 144      # 6d on 1H bars
+NEST_Z_MIN = 1.25
+NEST_PIV_K = 3
+NEST_MIN_SEP = 4
+NEST_OUT_MAX_AGE = 160
+NEST_INN_MAX_AGE = 140
+NEST_STEEP_MULT = 1.5
+NEST_SLOPE_NORM_4X = False  # Audited via research/audit_and_validate_8gates.py before toggling live parity
+NEST_BRK_TOL = 0.001
+NEST_LIQ_WIN = 24
+NEST_SL_ATR_MULT = 3.5
+NEST_TP_R = 3.0
+NEST_MAX_CONC = 8
+NEST_LIVE_DELTA_MAX_CONC = 3
+NEST_RISK_USD = 15.0
+
+META_ML_PATH = Path(__file__).resolve().parent / "data" / "meta_ml_model.json"
+PORTFOLIO_HEADLINE_PATH = Path(__file__).resolve().parent / "data" / "portfolio_headline.json"
+
+
+def _load_json_safe(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        return {}
+
+
+def _score_meta_lr(model: dict[str, Any], feat_map: dict[str, float | None]) -> tuple[float | None, float | None]:
+    """Pure-Python zero-dep logistic meta-scorer (META_LR_V1, WF OOS AUC 0.5455, 30-shuffle p=0.0000)."""
+    feats = model.get("features") or []
+    meds = model.get("medians") or []
+    means = model.get("means") or []
+    stds = model.get("stds") or []
+    coefs = model.get("coefs") or []
+    if not feats or len(coefs) != len(feats):
+        return None, None
+    z = float(model.get("intercept") or 0.0)
+    for i, fn in enumerate(feats):
+        v = feat_map.get(fn)
+        x = float(v) if (v is not None and math.isfinite(float(v))) else float(meds[i])
+        sd = float(stds[i]) if float(stds[i]) > 1e-12 else 1.0
+        z += ((x - float(means[i])) / sd) * float(coefs[i])
+    z = max(-20.0, min(20.0, z))
+    prob = 1.0 / (1.0 + math.exp(-z))
+    mult = max(0.25, min(1.50, 1.0 + 3.0 * (prob - 0.46)))
+    return round(prob, 4), round(mult, 2)
+
+
+def _resample_m30_to_tf(closed_m30: list[dict[str, Any]], bar_sec: int, cnt_req: int) -> list[dict[str, Any]]:
+    """Aggregate complete closed 30m bars into closed HTF bars (4H: cnt==8, 6H: cnt==12)."""
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    for c in closed_m30:
+        t = int(c["time"])
+        b = (t // bar_sec) * bar_sec
+        buckets.setdefault(b, []).append(c)
+    out: list[dict[str, Any]] = []
+    for b in sorted(buckets):
+        grp = sorted(buckets[b], key=lambda x: int(x["time"]))
+        if len(grp) != cnt_req:
+            continue
+        out.append({
+            "time": b,
+            "open": float(grp[0]["open"]),
+            "high": max(float(x["high"]) for x in grp),
+            "low": min(float(x["low"]) for x in grp),
+            "close": float(grp[-1]["close"]),
+            "qvol": sum(float(x.get("qvol") or 0.0) for x in grp),
+            "short_liq": sum(float(x.get("short_liq") or 0.0) for x in grp),
+            "long_liq": sum(float(x.get("long_liq") or 0.0) for x in grp),
+        })
+    return out
+
+
+def evaluate_vwap_htf_w9b(
+    sym: str,
+    candles_m30: list[dict[str, Any]],
+    hist_m30_closes: dict[int, float] | None = None,
+    *,
+    bar_sec: int,
+    cnt_req: int,
+    sma_span: int,
+    z_win: int,
+    tp_r: float,
+    key_prefix: str,
+    btc_fcvd7d_pct: float | None = None,
+    oi_c1d_pct: float | None = None,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Generic causal HTF W9B evaluator (shared 1:1 across 4H S275 3R & 6H S183 2R!)."""
+    sym_u = str(sym).upper()
+    empty = {f"{key_prefix}_dist_pct": None, f"{key_prefix}_vz": None, f"{key_prefix}_watch": None, f"{key_prefix}_raw_trigger": None, f"{key_prefix}_confirmed": None}
+    if sym_u not in BRK4H_SHADOW_SYMS:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    closed_m30 = sorted(
+        {int(c["time"]): c for c in candles_m30 if (int(c["time"]) + 1800) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    bars = [b for b in _resample_m30_to_tf(closed_m30, bar_sec, cnt_req) if (int(b["time"]) + bar_sec) <= now_i]
+    if len(bars) < 20:
+        return empty
+    closes_map: dict[int, float] = {}
+    if hist_m30_closes:
+        for t30 in sorted(hist_m30_closes):
+            if (int(t30) + 1800) <= now_i:
+                bh = (int(t30) // bar_sec) * bar_sec
+                if (bh + bar_sec) <= now_i and float(hist_m30_closes[t30]) > 0.0:
+                    closes_map[bh] = float(hist_m30_closes[t30])
+    live_ts = {int(b["time"]) for b in bars}
+    for b in bars:
+        closes_map[int(b["time"])] = float(b["close"])
+    sma_map: dict[int, float] = {}
+    ts_s = sorted(closes_map)
+    if len(ts_s) >= sma_span:
+        vals = [closes_map[t] for t in ts_s]
+        run = sum(vals[:sma_span])
+        if ts_s[sma_span - 1] in live_ts:
+            sma_map[ts_s[sma_span - 1]] = run / sma_span
+        for idx_s in range(sma_span, len(vals)):
+            run += vals[idx_s] - vals[idx_s - sma_span]
+            ti = ts_s[idx_s]
+            if ti in live_ts:
+                sma_map[ti] = run / sma_span
+    n = len(bars)
+    hi = [float(b["high"]) for b in bars]
+    lo = [float(b["low"]) for b in bars]
+    cl = [float(b["close"]) for b in bars]
+    slq = [float(b["short_liq"]) for b in bars]
+    llq = [float(b["long_liq"]) for b in bars]
+    atr = _atr14_series(hi, lo, cl)
+    vz_arr = _compute_h4_utc_vwap_z(bars)
+    last_t = int(bars[-1]["time"])
+    last_sma = sma_map.get(last_t)
+    dist_pct = ((cl[-1] / last_sma) - 1.0) * 100.0 if (last_sma is not None and last_sma > 0.0) else None
+    last_vz = vz_arr[-1]
+
+    def _lz(arr: list[float], idx: int) -> float | None:
+        val = arr[idx]
+        if val <= 0.0: return None
+        hist = arr[max(0, idx - z_win):idx]
+        if sum(1 for x in hist if x > 0.0) < 10: return None
+        return posmed_log1p_z(hist, val, win=z_win)
+
+    watches: list[dict[str, Any]] = []
+    latest_confirm = latest_raw = None
+    for i in range(max(14, n - 24), n):
+        cur_t = int(bars[i]["time"])
+        triggered: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        for w in watches:
+            if i - w["sp_i"] > VWAP4H_TTL: continue
+            sd_ = w["side"]
+            if sd_ == "long":
+                if cl[i] < w["lo"]: continue
+                dp = (cl[i] - w["hi"]) / max(1e-12, w["hi"]) * 100.0
+            else:
+                if cl[i] > w["hi"]: continue
+                dp = (w["lo"] - cl[i]) / max(1e-12, w["lo"]) * 100.0
+            if VWAP4H_BRK_MIN_PCT < dp <= VWAP4H_BRK_MAX_PCT:
+                triggered.append({**w, "brk_pct": dp})
+            elif dp <= VWAP4H_BRK_MIN_PCT:
+                kept.append(w)
+        watches = kept
+        if triggered and atr[i] > 0.0 and cur_t in sma_map and sma_map[cur_t] > 0.0:
+            triggered.sort(key=lambda z: z["sp_i"], reverse=True)
+            bar_dist = ((cl[i] / sma_map[cur_t]) - 1.0) * 100.0
+            for w in triggered:
+                sd_ = w["side"]; sgn = 1.0 if sd_ == "long" else -1.0
+                if sgn * bar_dist < 0.0: continue
+                ep = cl[i]; at = atr[i]; risk = VWAP4H_SL_ATR_MULT * at
+                if risk <= 1e-12: continue
+                sl_px = ep - sgn * risk
+                tp_px = max(ep * 0.05, ep + sgn * tp_r * risk) if sgn < 0 else (ep + sgn * tp_r * risk)
+                cand = {
+                    "sym": sym_u, "side": sd_, "confirm_bar_ts": cur_t,
+                    "spike_bar_ts": int(bars[w["sp_i"]]["time"]),
+                    "confirm_tf": f"{bar_sec // 3600}h", "bars_ago_from_now": (n - 1) - i,
+                    "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": tp_r,
+                    "short_z": float(w["z"]) if sd_ == "long" else 0.0,
+                    "long_z": float(w["z"]) if sd_ == "short" else 0.0,
+                    "short_liq_usd": float(w["liq_usd"]) if sd_ == "long" else 0.0,
+                    "long_liq_usd": float(w["liq_usd"]) if sd_ == "short" else 0.0,
+                    "s275_dist_pct": round(bar_dist, 2),
+                    "sp_vwap_z": round(float(w["vz"]), 2),
+                    "brk_pct": round(float(w["brk_pct"]), 3),
+                    "age_bars": i - w["sp_i"],
+                    "atr_h4": round(at, 6),
+                }
+                if i == n - 1:
+                    latest_raw = cand
+                    bf_ok = (btc_fcvd7d_pct is not None and math.isfinite(btc_fcvd7d_pct) and (sgn * btc_fcvd7d_pct) >= 0.0)
+                    oi_ok = (oi_c1d_pct is not None and math.isfinite(oi_c1d_pct) and oi_c1d_pct < 0.0)
+                    if bf_ok and oi_ok:
+                        cand["btc_fcvd7d_pct"] = round(float(btc_fcvd7d_pct), 2)
+                        cand["oi_c1d_pct"] = round(float(oi_c1d_pct), 2)
+                        latest_confirm = cand
+                break
+        vzi = vz_arr[i]
+        if vzi is None or not math.isfinite(vzi) or cur_t not in sma_map or sma_map[cur_t] <= 0.0: continue
+        bd_sp = ((cl[i] / sma_map[cur_t]) - 1.0) * 100.0
+        for sd_, arr, opp, z_arr in (("long", slq, llq, slq), ("short", llq, slq, llq)):
+            if arr[i] <= opp[i]: continue
+            zv = _lz(z_arr, i)
+            if zv is None or zv <= VWAP4H_Z_MIN: continue
+            if sd_ == "long" and not (VWAP4H_VZ_MIN <= vzi < VWAP4H_VZ_MAX and bd_sp >= 0.0): continue
+            if sd_ == "short" and not (-VWAP4H_VZ_MAX < vzi <= -VWAP4H_VZ_MIN and bd_sp <= 0.0): continue
+            rng = hi[i] - lo[i]
+            if rng <= 1e-12: continue
+            base = lo[i] if sd_ == "long" else hi[i]
+            if (rng / max(1e-12, base) * 100.0) <= VWAP4H_MAX_RNG_PCT:
+                watches.append({"side": sd_, "sp_i": i, "hi": hi[i], "lo": lo[i], "z": float(zv), "vz": float(vzi), "liq_usd": float(arr[i])})
+    active_watch = None
+    if watches:
+        nw = max(watches, key=lambda z: z["sp_i"])
+        active_watch = {
+            "side": nw["side"], "trigger_px": nw["hi"] if nw["side"] == "long" else nw["lo"],
+            "spike_bar_ts": int(bars[nw["sp_i"]]["time"]), "bars_left": max(0, VWAP4H_TTL - ((n - 1) - nw["sp_i"])),
+            "z": round(float(nw["z"]), 2), "vz": round(float(nw["vz"]), 2), "watches_cnt": len(watches),
+        }
+    return {
+        f"{key_prefix}_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        f"{key_prefix}_vz": round(float(last_vz), 2) if (last_vz is not None and math.isfinite(last_vz)) else None,
+        f"{key_prefix}_watch": active_watch,
+        f"{key_prefix}_raw_trigger": latest_raw,
+        f"{key_prefix}_confirmed": latest_confirm if (latest_confirm and latest_confirm["bars_ago_from_now"] == 0) else None,
+    }
+
+
+def _resample_m30_to_h4(closed_m30: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate complete closed 30m bars (cnt == 8) into closed 4H OHLC + qvol + liq bars."""
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    for c in closed_m30:
+        t = int(c["time"])
+        b = (t // BRK4H_BAR_SEC) * BRK4H_BAR_SEC
+        buckets.setdefault(b, []).append(c)
+    out: list[dict[str, Any]] = []
+    for b in sorted(buckets):
+        grp = sorted(buckets[b], key=lambda x: int(x["time"]))
+        if len(grp) != 8:
+            continue
+        out.append({
+            "time": b,
+            "open": float(grp[0]["open"]),
+            "high": max(float(x["high"]) for x in grp),
+            "low": min(float(x["low"]) for x in grp),
+            "close": float(grp[-1]["close"]),
+            "qvol": sum(float(x.get("qvol") or 0.0) for x in grp),
+            "short_liq": sum(float(x.get("short_liq") or 0.0) for x in grp),
+            "long_liq": sum(float(x.get("long_liq") or 0.0) for x in grp),
+        })
+    return out
+
+
+def _build_htf_sma_map(
+    bars: list[dict[str, Any]],
+    *,
+    bar_sec: int,
+    sma_span: int,
+    hist_m30_closes: dict[int, float] | None = None,
+    hist_htf_closes: dict[int, float] | None = None,
+    now_ts: int,
+) -> dict[int, float]:
+    """Compute exact causal SMA(sma_span) on closed HTF bars seeded from 30m/HTF historical closes."""
+    closes_map: dict[int, float] = {}
+    if hist_htf_closes:
+        for th, cv in hist_htf_closes.items():
+            th_i = (int(th) // bar_sec) * bar_sec
+            if (th_i + bar_sec) <= now_ts and float(cv) > 0.0:
+                closes_map[th_i] = float(cv)
+    if hist_m30_closes:
+        for t30 in sorted(hist_m30_closes):
+            if (int(t30) + 1800) <= now_ts:
+                bh = (int(t30) // bar_sec) * bar_sec
+                if (bh + bar_sec) <= now_ts and float(hist_m30_closes[t30]) > 0.0:
+                    closes_map[bh] = float(hist_m30_closes[t30])
+    live_ts = {int(b["time"]) for b in bars}
+    for b in bars:
+        closes_map[int(b["time"])] = float(b["close"])
+    ts_s = sorted(closes_map)
+    sma_map: dict[int, float] = {}
+    if len(ts_s) >= sma_span:
+        vals = [closes_map[t] for t in ts_s]
+        run = sum(vals[:sma_span])
+        if ts_s[sma_span - 1] in live_ts:
+            sma_map[ts_s[sma_span - 1]] = run / sma_span
+        for idx_s in range(sma_span, len(vals)):
+            run += vals[idx_s] - vals[idx_s - sma_span]
+            ti = ts_s[idx_s]
+            if ti in live_ts:
+                sma_map[ti] = run / sma_span
+    return sma_map
+
+
+def _build_htf_ema_map(
+    bars: list[dict[str, Any]],
+    *,
+    bar_sec: int,
+    ema_span: int,
+    hist_m30_closes: dict[int, float] | None = None,
+    hist_htf_closes: dict[int, float] | None = None,
+    now_ts: int,
+) -> dict[int, float]:
+    """Compute exact causal EMA(ema_span) on closed HTF bars matching research `_dist_ema`."""
+    closes_map: dict[int, float] = {}
+    if hist_htf_closes:
+        for th, cv in hist_htf_closes.items():
+            th_i = (int(th) // bar_sec) * bar_sec
+            if (th_i + bar_sec) <= now_ts and float(cv) > 0.0:
+                closes_map[th_i] = float(cv)
+    if hist_m30_closes:
+        for t30 in sorted(hist_m30_closes):
+            if (int(t30) + 1800) <= now_ts:
+                bh = (int(t30) // bar_sec) * bar_sec
+                if (bh + bar_sec) <= now_ts and float(hist_m30_closes[t30]) > 0.0:
+                    closes_map[bh] = float(hist_m30_closes[t30])
+    live_ts = {int(b["time"]) for b in bars}
+    for b in bars:
+        closes_map[int(b["time"])] = float(b["close"])
+    ts_s = sorted(closes_map)
+    ema_map: dict[int, float] = {}
+    if not ts_s:
+        return ema_map
+    a = 2.0 / (ema_span + 1.0)
+    e = float(closes_map[ts_s[0]])
+    min_i = max(15, ema_span // 2)
+    for idx_s in range(1, len(ts_s)):
+        e = a * float(closes_map[ts_s[idx_s]]) + (1.0 - a) * e
+        ti = ts_s[idx_s]
+        if idx_s >= min_i and e > 0.0 and ti in live_ts:
+            ema_map[ti] = e
+    return ema_map
+
+
+def _build_tl_state(
+    bars: list[dict[str, Any]],
+    *,
+    piv_k: int = 3,
+    min_sep: int = 4,
+    max_age: int = 140,
+) -> list[dict[str, float] | None]:
+    """Causal trendline channel state (upper/lower projection + %-slope per bar) for each bar."""
+    n = len(bars)
+    out: list[dict[str, float] | None] = [None] * n
+    if n < 2 * piv_k + min_sep + 2:
+        return out
+    hi = [float(b["high"]) for b in bars]
+    lo = [float(b["low"]) for b in bars]
+    cl = [float(b["close"]) for b in bars]
+    ph_list: list[tuple[int, int, float]] = []
+    pl_list: list[tuple[int, int, float]] = []
+    for p in range(piv_k, n - piv_k):
+        win_h = hi[p - piv_k:p + piv_k + 1]
+        mx = max(win_h)
+        if math.isfinite(hi[p]) and hi[p] == mx and sum(1 for v in win_h if v == mx) == 1:
+            ph_list.append((p + piv_k, p, hi[p]))
+        win_l = lo[p - piv_k:p + piv_k + 1]
+        mn = min(win_l)
+        if math.isfinite(lo[p]) and lo[p] == mn and sum(1 for v in win_l if v == mn) == 1:
+            pl_list.append((p + piv_k, p, lo[p]))
+    hi_ptr = lo_ptr = 0
+    kh: list[tuple[int, float]] = []
+    kl: list[tuple[int, float]] = []
+    for i in range(n):
+        while hi_ptr < len(ph_list) and ph_list[hi_ptr][0] <= i:
+            kh.append((ph_list[hi_ptr][1], ph_list[hi_ptr][2]))
+            hi_ptr += 1
+        while lo_ptr < len(pl_list) and pl_list[lo_ptr][0] <= i:
+            kl.append((pl_list[lo_ptr][1], pl_list[lo_ptr][2]))
+            lo_ptr += 1
+        if len(kh) < 2 or len(kl) < 2:
+            continue
+        ph1, h1 = kh[-2]; ph2, h2 = kh[-1]
+        pl1, l1 = kl[-2]; pl2, l2 = kl[-1]
+        if (ph2 - ph1) < min_sep or (pl2 - pl1) < min_sep:
+            continue
+        if (i - ph1) > max_age or (i - pl1) > max_age:
+            continue
+        mh = (h2 - h1) / float(ph2 - ph1)
+        ml = (l2 - l1) / float(pl2 - pl1)
+        ui = h2 + mh * float(i - ph2)
+        li = l2 + ml * float(i - pl2)
+        px = cl[i]
+        if li < ui and px > 0.0:
+            wp = (ui - li) / px * 100.0
+            if 0.6 <= wp <= 35.0:
+                out[i] = {"u": ui, "l": li, "s_hi": mh / px * 100.0, "s_lo": ml / px * 100.0}
+    return out
+
+
+def _max_liq_z_window(
+    slq: list[float],
+    llq: list[float],
+    idx: int,
+    z_win: int,
+    liq_win: int,
+) -> tuple[float, float, float]:
+    """Return (max_z, max_short_z, max_long_z) over trailing liq_win bars ending at idx."""
+    mx_s = 0.0
+    mx_l = 0.0
+    i0 = max(10, idx - liq_win + 1)
+    for j in range(i0, idx + 1):
+        hs = slq[max(0, j - z_win):j]
+        if slq[j] > 0.0 and sum(1 for x in hs if x > 0.0) >= 10:
+            zs = posmed_log1p_z(hs, slq[j], win=z_win)
+            if math.isfinite(zs) and zs > mx_s:
+                mx_s = zs
+        hl = llq[max(0, j - z_win):j]
+        if llq[j] > 0.0 and sum(1 for x in hl if x > 0.0) >= 10:
+            zl = posmed_log1p_z(hl, llq[j], win=z_win)
+            if math.isfinite(zl) and zl > mx_l:
+                mx_l = zl
+    return max(mx_s, mx_l), mx_s, mx_l
+
+
+def evaluate_tl4h_brk(
+    sym: str,
+    candles_m30: list[dict[str, Any]],
+    hist_m30_closes: dict[int, float] | None = None,
+    *,
+    h4_bars_override: list[dict[str, Any]] | None = None,
+    btc_fcvd7d_pct: float | None = None,
+    oi_c1d_pct: float | None = None,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Causal 4H->4H Structural Trendline Breakout + Liq6 + W9 + FIXED_3R (542d ALL33: +101.1R, p=0.0040)."""
+    sym_u = str(sym).upper()
+    empty = {"tl4h_dist_pct": None, "tl4h_watch": None, "tl4h_raw_trigger": None, "tl4h_confirmed": None}
+    if sym_u not in BRK4H_SHADOW_SYMS:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    if h4_bars_override is not None:
+        h4_bars = sorted(
+            {int(b["time"]): b for b in h4_bars_override if (int(b["time"]) + TL4H_BAR_SEC) <= now_i}.values(),
+            key=lambda x: int(x["time"]),
+        )
+    else:
+        closed_m30 = sorted(
+            {int(c["time"]): c for c in candles_m30 if (int(c["time"]) + 1800) <= now_i}.values(),
+            key=lambda x: int(x["time"]),
+        )
+        h4_bars = [b for b in _resample_m30_to_h4(closed_m30) if (int(b["time"]) + TL4H_BAR_SEC) <= now_i]
+    if len(h4_bars) < 20:
+        return empty
+
+    sma_map = _build_htf_sma_map(h4_bars, bar_sec=TL4H_BAR_SEC, sma_span=TL4H_SMA_SPAN, hist_m30_closes=hist_m30_closes, now_ts=now_i)
+    tl_states = _build_tl_state(h4_bars, piv_k=TL4H_PIV_K, min_sep=TL4H_MIN_SEP, max_age=TL4H_MAX_AGE)
+    n = len(h4_bars)
+    hi = [float(b["high"]) for b in h4_bars]
+    lo = [float(b["low"]) for b in h4_bars]
+    cl = [float(b["close"]) for b in h4_bars]
+    slq = [float(b.get("short_liq") or 0.0) for b in h4_bars]
+    llq = [float(b.get("long_liq") or 0.0) for b in h4_bars]
+    atr = _atr14_series(hi, lo, cl)
+
+    last_t = int(h4_bars[-1]["time"])
+    last_sma = sma_map.get(last_t)
+    dist_pct = ((cl[-1] / last_sma) - 1.0) * 100.0 if (last_sma is not None and last_sma > 0.0) else None
+
+    i = n - 1
+    st_cur = tl_states[i]
+    st_prev = tl_states[i - 1] if i >= 1 else None
+    watch_info: dict[str, Any] | None = None
+    if st_cur is not None and dist_pct is not None:
+        if st_cur["s_hi"] < -1e-4 and dist_pct >= 0.0:
+            watch_info = {"side": "long", "trigger_px": round(st_cur["u"] * (1.0 + TL4H_BRK_TOL), 6), "spike_bar_ts": last_t, "bars_left": None, "line_pct": round((st_cur["u"] / cl[-1] - 1.0) * 100.0, 2)}
+        elif st_cur["s_lo"] > 1e-4 and dist_pct <= 0.0:
+            watch_info = {"side": "short", "trigger_px": round(st_cur["l"] * (1.0 - TL4H_BRK_TOL), 6), "spike_bar_ts": last_t, "bars_left": None, "line_pct": round((cl[-1] / st_cur["l"] - 1.0) * 100.0, 2)}
+
+    raw_trig: dict[str, Any] | None = None
+    confirmed: dict[str, Any] | None = None
+    if st_cur is not None and st_prev is not None and atr[i] > 0.0 and last_sma is not None and last_sma > 0.0:
+        fire_side: str | None = None
+        if st_cur["s_hi"] < -1e-4 and cl[i] > st_cur["u"] * (1.0 + TL4H_BRK_TOL) and cl[i - 1] <= st_prev["u"] * (1.0 + TL4H_BRK_TOL) and cl[i] >= last_sma:
+            fire_side = "long"
+        elif st_cur["s_lo"] > 1e-4 and cl[i] < st_cur["l"] * (1.0 - TL4H_BRK_TOL) and cl[i - 1] >= st_prev["l"] * (1.0 - TL4H_BRK_TOL) and cl[i] <= last_sma:
+            fire_side = "short"
+        if fire_side is not None:
+            mxz, mxs, mxl = _max_liq_z_window(slq, llq, i, TL4H_Z_WIN, TL4H_LIQ_WIN)
+            if mxz > TL4H_Z_MIN:
+                sgn = 1.0 if fire_side == "long" else -1.0
+                ep = cl[i]
+                at = atr[i]
+                risk = TL4H_SL_ATR_MULT * at
+                sl_px = ep - sgn * risk
+                tp_px = max(ep * 0.05, ep + sgn * TL4H_TP_R * risk) if sgn < 0 else (ep + sgn * TL4H_TP_R * risk)
+                cand = {
+                    "sym": sym_u, "side": fire_side, "confirm_bar_ts": last_t, "spike_bar_ts": last_t,
+                    "confirm_tf": "4h", "bars_ago_from_now": 0, "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": TL4H_TP_R,
+                    "short_z": round(mxs, 2), "long_z": round(mxl, 2),
+                    "tl_line_px": round(st_cur["u"] if fire_side == "long" else st_cur["l"], 6),
+                    "s275_dist_pct": round(dist_pct or 0.0, 2), "atr_h4": round(at, 6),
+                }
+                raw_trig = cand
+                bf_ok = (btc_fcvd7d_pct is not None and math.isfinite(btc_fcvd7d_pct) and (sgn * btc_fcvd7d_pct) >= 0.0)
+                oi_ok = (oi_c1d_pct is not None and math.isfinite(oi_c1d_pct) and oi_c1d_pct < 0.0)
+                if bf_ok and oi_ok:
+                    cand["btc_fcvd7d_pct"] = round(float(btc_fcvd7d_pct), 2)
+                    cand["oi_c1d_pct"] = round(float(oi_c1d_pct), 2)
+                    confirmed = cand
+    return {
+        "tl4h_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        "tl4h_watch": watch_info,
+        "tl4h_raw_trigger": raw_trig,
+        "tl4h_confirmed": confirmed,
+    }
+
+
+def evaluate_nest4h1h_brk(
+    sym: str,
+    candles_m30: list[dict[str, Any]],
+    hist_m30_closes: dict[int, float] | None = None,
+    *,
+    h4_bars_override: list[dict[str, Any]] | None = None,
+    h1_bars_override: list[dict[str, Any]] | None = None,
+    hist_1h_closes: dict[int, float] | None = None,
+    btc_fcvd7d_pct: float | None = None,
+    oi_c1d_pct: float | None = None,
+    norm_slope_4x: bool = NEST_SLOPE_NORM_4X,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    sym_u = str(sym).upper()
+    empty = {"nest_dist_pct": None, "nest_watch": None, "nest_raw_trigger": None, "nest_confirmed": None}
+    if sym_u not in NEST_SHADOW_SYMS:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    closed_m30 = sorted(
+        {int(c["time"]): c for c in candles_m30 if (int(c["time"]) + 1800) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    h4_bars = sorted(
+        {int(b["time"]): b for b in (h4_bars_override if h4_bars_override is not None else _resample_m30_to_h4(closed_m30)) if (int(b["time"]) + NEST_OUT_BAR_SEC) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    h1_bars = sorted(
+        {int(b["time"]): b for b in (h1_bars_override if h1_bars_override is not None else _resample_m30_to_tf(closed_m30, NEST_INN_BAR_SEC, 2)) if (int(b["time"]) + NEST_INN_BAR_SEC) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    if len(h4_bars) < 20 or len(h1_bars) < 30:
+        return empty
+
+    sma_map = _build_htf_ema_map(h1_bars, bar_sec=NEST_INN_BAR_SEC, ema_span=NEST_INN_EMA_SPAN, hist_m30_closes=hist_m30_closes, hist_htf_closes=hist_1h_closes, now_ts=now_i)
+    tl_out = _build_tl_state(h4_bars, piv_k=NEST_PIV_K, min_sep=NEST_MIN_SEP, max_age=NEST_OUT_MAX_AGE)
+    tl_inn = _build_tl_state(h1_bars, piv_k=NEST_PIV_K, min_sep=NEST_MIN_SEP, max_age=NEST_INN_MAX_AGE)
+    ni = len(h1_bars)
+    hi = [float(b["high"]) for b in h1_bars]
+    lo = [float(b["low"]) for b in h1_bars]
+    cl = [float(b["close"]) for b in h1_bars]
+    slq = [float(b.get("short_liq") or 0.0) for b in h1_bars]
+    llq = [float(b.get("long_liq") or 0.0) for b in h1_bars]
+    atr = _atr14_series(hi, lo, cl)
+
+    i = ni - 1
+    cur_t = int(h1_bars[i]["time"])
+    cur_close_t = cur_t + NEST_INN_BAR_SEC
+    last_sma = sma_map.get(cur_t)
+    dist_pct = ((cl[i] / last_sma) - 1.0) * 100.0 if (last_sma is not None and last_sma > 0.0) else None
+
+    ko = -1
+    for j in range(len(h4_bars) - 1, -1, -1):
+        if (int(h4_bars[j]["time"]) + NEST_OUT_BAR_SEC) <= cur_close_t:
+            ko = j
+            break
+    so = tl_out[ko] if ko >= 0 else None
+    si = tl_inn[i]
+    sip = tl_inn[i - 1] if i >= 1 else None
+
+    nested_ok = bool(so is not None and si is not None and si["l"] > so["l"] * 0.995 and si["u"] < so["u"] * 1.005)
+    slope_scale = 0.25 if norm_slope_4x else 1.0
+    watch_info: dict[str, Any] | None = None
+    if nested_ok and dist_pct is not None and so is not None and si is not None:
+        so_lo_r = max(0.0025 if norm_slope_4x else 0.01, abs(so["s_lo"]) * slope_scale)
+        so_hi_r = max(0.0025 if norm_slope_4x else 0.01, abs(so["s_hi"]) * slope_scale)
+        if si["s_lo"] > 0.0 and si["s_lo"] >= NEST_STEEP_MULT * so_lo_r and cl[i] < so["u"] and dist_pct <= 0.0:
+            watch_info = {"side": "short", "trigger_px": round(si["l"] * (1.0 - NEST_BRK_TOL), 6), "spike_bar_ts": cur_t, "bars_left": None, "steep_x": round(si["s_lo"] / so_lo_r, 1)}
+        elif si["s_hi"] < 0.0 and abs(si["s_hi"]) >= NEST_STEEP_MULT * so_hi_r and cl[i] > so["l"] and dist_pct >= 0.0:
+            watch_info = {"side": "long", "trigger_px": round(si["u"] * (1.0 + NEST_BRK_TOL), 6), "spike_bar_ts": cur_t, "bars_left": None, "steep_x": round(abs(si["s_hi"]) / so_hi_r, 1)}
+
+    raw_trig: dict[str, Any] | None = None
+    confirmed: dict[str, Any] | None = None
+    if nested_ok and so is not None and si is not None and sip is not None and atr[i] > 0.0 and last_sma is not None and last_sma > 0.0:
+        so_lo_r = max(0.0025 if norm_slope_4x else 0.01, abs(so["s_lo"]) * slope_scale)
+        so_hi_r = max(0.0025 if norm_slope_4x else 0.01, abs(so["s_hi"]) * slope_scale)
+        fire_side: str | None = None
+        if (si["s_lo"] > 0.0 and si["s_lo"] >= NEST_STEEP_MULT * so_lo_r
+                and cl[i] < si["l"] * (1.0 - NEST_BRK_TOL) and cl[i - 1] >= sip["l"] * (1.0 - NEST_BRK_TOL)
+                and cl[i] < so["u"] and cl[i] <= last_sma):
+            fire_side = "short"
+        elif (si["s_hi"] < 0.0 and abs(si["s_hi"]) >= NEST_STEEP_MULT * so_hi_r
+              and cl[i] > si["u"] * (1.0 + NEST_BRK_TOL) and cl[i - 1] <= sip["u"] * (1.0 + NEST_BRK_TOL)
+              and cl[i] > so["l"] and cl[i] >= last_sma):
+            fire_side = "long"
+        if fire_side is not None:
+            mxz, mxs, mxl = _max_liq_z_window(slq, llq, i, NEST_INN_Z_WIN, NEST_LIQ_WIN)
+            if mxz > NEST_Z_MIN:
+                sgn = 1.0 if fire_side == "long" else -1.0
+                ep = cl[i]
+                at = atr[i]
+                risk = NEST_SL_ATR_MULT * at
+                sl_px = ep - sgn * risk
+                tp_px = max(ep * 0.05, ep + sgn * NEST_TP_R * risk) if sgn < 0 else (ep + sgn * NEST_TP_R * risk)
+                cand = {
+                    "sym": sym_u, "side": fire_side, "confirm_bar_ts": cur_t, "spike_bar_ts": cur_t,
+                    "confirm_tf": "1h", "bars_ago_from_now": 0, "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": NEST_TP_R,
+                    "short_z": round(mxs, 2), "long_z": round(mxl, 2),
+                    "inn_line_px": round(si["u"] if fire_side == "long" else si["l"], 6),
+                    "out_line_px": round(so["u"] if fire_side == "short" else so["l"], 6),
+                    "s1100_dist_pct": round(dist_pct or 0.0, 2), "atr_1h": round(at, 6),
+                }
+                raw_trig = cand
+                bf_ok = (btc_fcvd7d_pct is not None and math.isfinite(btc_fcvd7d_pct) and (sgn * btc_fcvd7d_pct) >= 0.0)
+                oi_ok = (oi_c1d_pct is not None and math.isfinite(oi_c1d_pct) and oi_c1d_pct < 0.0)
+                if bf_ok and oi_ok:
+                    cand["btc_fcvd7d_pct"] = round(float(btc_fcvd7d_pct), 2)
+                    cand["oi_c1d_pct"] = round(float(oi_c1d_pct), 2)
+                    confirmed = cand
+    return {
+        "nest_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        "nest_watch": watch_info,
+        "nest_raw_trigger": raw_trig,
+        "nest_confirmed": confirmed,
+    }
+
+
+def evaluate_brk4h_s275(
+    sym: str,
+    candles_m30: list[dict[str, Any]],
+    hist_m30_closes: dict[int, float] | None = None,
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Causal 4H S275 multi-watch liquidation breakout evaluator (1:1 parity with audit_4h_slotfree_multiwatch.py).
+
+    Rules:
+      - 4H bars resampled strictly from complete (cnt==8) closed 30m bars.
+      - Yellow (long): short_liq_z(36) > 1.25 & short_liq > long_liq & rng <= 5%, close > spike_high.
+      - Blue (short):  long_liq_z(36) > 1.25  & long_liq > short_liq & rng <= 5%, close < spike_low.
+      - Multi-watch (TTL=6, consT): tracks ALL active spikes; invalidates on opposite close;
+        CONSUMES/drops a watch if broken with qvol <= spike_qvol.
+      - Fires when qvol > spike_qvol AND close >= SMA(275) (long) / close <= SMA(275) (short).
+      - SL = max(|entry - spike_ext|, 3.5 * ATR14_4H), TP = FIXED_2R (no Chandelier trailing).
+    """
+    sym_u = str(sym).upper()
+    if sym_u not in BRK4H_SHADOW_SYMS:
+        return {"brk4h_dist_pct": None, "brk4h_watch": None, "brk4h_confirmed": None}
+    now_i = int(time.time() if now_ts is None else now_ts)
+    closed_m30 = sorted(
+        {int(c["time"]): c for c in candles_m30 if (int(c["time"]) + 1800) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    h4_bars = [b for b in _resample_m30_to_h4(closed_m30) if (int(b["time"]) + BRK4H_BAR_SEC) <= now_i]
+    if len(h4_bars) < 20:
+        return {"brk4h_dist_pct": None, "brk4h_watch": None, "brk4h_confirmed": None}
+
+    # Build exact 4H SMA(275) from historical 30m closes merged with live closed 4H closes
+    h4_closes_map: dict[int, float] = {}
+    if hist_m30_closes:
+        for t30 in sorted(hist_m30_closes):
+            if (int(t30) + 1800) <= now_i:
+                b4 = (int(t30) // BRK4H_BAR_SEC) * BRK4H_BAR_SEC
+                if (b4 + BRK4H_BAR_SEC) <= now_i and float(hist_m30_closes[t30]) > 0.0:
+                    h4_closes_map[b4] = float(hist_m30_closes[t30])
+    live_h4_ts = {int(b["time"]) for b in h4_bars}
+    for b in h4_bars:
+        h4_closes_map[int(b["time"])] = float(b["close"])
+    sma_map: dict[int, float] = {}
+    ts_s = sorted(h4_closes_map)
+    if len(ts_s) >= BRK4H_SMA_SPAN:
+        vals = [h4_closes_map[t] for t in ts_s]
+        run = sum(vals[:BRK4H_SMA_SPAN])
+        if ts_s[BRK4H_SMA_SPAN - 1] in live_h4_ts:
+            sma_map[ts_s[BRK4H_SMA_SPAN - 1]] = run / BRK4H_SMA_SPAN
+        for idx_s in range(BRK4H_SMA_SPAN, len(vals)):
+            run += vals[idx_s] - vals[idx_s - BRK4H_SMA_SPAN]
+            ti = ts_s[idx_s]
+            if ti in live_h4_ts:
+                sma_map[ti] = run / BRK4H_SMA_SPAN
+
+    n = len(h4_bars)
+    hi = [float(b["high"]) for b in h4_bars]
+    lo = [float(b["low"]) for b in h4_bars]
+    cl = [float(b["close"]) for b in h4_bars]
+    qv = [float(b["qvol"]) for b in h4_bars]
+    slq = [float(b["short_liq"]) for b in h4_bars]
+    llq = [float(b["long_liq"]) for b in h4_bars]
+    atr = _atr14_series(hi, lo, cl)
+
+    last_t = int(h4_bars[-1]["time"])
+    last_sma = sma_map.get(last_t)
+    dist_pct = ((cl[-1] / last_sma) - 1.0) * 100.0 if (last_sma is not None and last_sma > 0.0) else None
+
+    def _h4_liq_z(arr: list[float], idx: int) -> float | None:
+        val = arr[idx]
+        if val <= 0.0:
+            return None
+        hist = arr[max(0, idx - BRK4H_Z_WIN):idx]
+        if sum(1 for x in hist if x > 0.0) < 10:
+            return None
+        return posmed_log1p_z(hist, val, win=BRK4H_Z_WIN)
+
+    # Replay multi-watch state over trailing 24 closed 4H bars (warm enough for TTL=6)
+    watches: list[dict[str, Any]] = []
+    latest_confirm: dict[str, Any] | None = None
+    start_i = max(14, n - 24)
+    for i in range(start_i, n):
+        cur_t = int(h4_bars[i]["time"])
+        triggered: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        for w in watches:
+            if i - w["sp_i"] > BRK4H_TTL:
+                continue
+            sd_ = w["side"]
+            if sd_ == "long":
+                if cl[i] < w["lo"]:
+                    continue
+                broke = cl[i] > w["hi"]
+            else:
+                if cl[i] > w["hi"]:
+                    continue
+                broke = cl[i] < w["lo"]
+            if broke:
+                # consT: consume/drop weak-volume break; keep only strong-volume break for trigger check
+                if qv[i] > w["vol"]:
+                    triggered.append(w)
+            else:
+                kept.append(w)
+        watches = kept
+
+        if triggered and atr[i] > 0.0 and cur_t in sma_map and sma_map[cur_t] > 0.0:
+            triggered.sort(key=lambda z: z["sp_i"], reverse=True)  # newest tie-breaker
+            bar_dist = ((cl[i] / sma_map[cur_t]) - 1.0) * 100.0
+            for w in triggered:
+                sd_ = w["side"]
+                sgn = 1.0 if sd_ == "long" else -1.0
+                if sgn * bar_dist < 0.0:
+                    continue
+                ep = cl[i]
+                at = atr[i]
+                slp = w["lo"] if sd_ == "long" else w["hi"]
+                risk = max((ep - slp) * sgn, BRK4H_SL_ATR_MULT * at)
+                if risk <= 1e-12:
+                    continue
+                sl_px = ep - sgn * risk
+                tp_px = max(ep * 0.05, ep + sgn * BRK4H_TP_R * risk) if sgn < 0 else (ep + sgn * BRK4H_TP_R * risk)
+                latest_confirm = {
+                    "sym": sym_u, "side": sd_, "confirm_bar_ts": cur_t,
+                    "spike_bar_ts": int(h4_bars[w["sp_i"]]["time"]),
+                    "confirm_tf": "4h", "bars_ago_from_now": (n - 1) - i,
+                    "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": BRK4H_TP_R,
+                    "short_z": float(w["z"]) if sd_ == "long" else 0.0,
+                    "long_z": float(w["z"]) if sd_ == "short" else 0.0,
+                    "short_liq_usd": float(w["liq_usd"]) if sd_ == "long" else 0.0,
+                    "long_liq_usd": float(w["liq_usd"]) if sd_ == "short" else 0.0,
+                    "vol_ratio": round(qv[i] / max(1e-9, w["vol"]), 2),
+                    "s275_dist_pct": round(bar_dist, 2),
+                    "age_bars": i - w["sp_i"],
+                    "atr_h4": round(at, 6),
+                }
+                break
+
+        for sd_, arr, opp, z_arr in (("long", slq, llq, slq), ("short", llq, slq, llq)):
+            if arr[i] <= opp[i]:
+                continue
+            zv = _h4_liq_z(z_arr, i)
+            if zv is None or zv <= BRK4H_Z_MIN:
+                continue
+            rng = hi[i] - lo[i]
+            if rng <= 1e-12:
+                continue
+            base = lo[i] if sd_ == "long" else hi[i]
+            if (rng / max(1e-12, base) * 100.0) <= BRK4H_MAX_RNG_PCT:
+                watches.append({
+                    "side": sd_, "sp_i": i, "hi": hi[i], "lo": lo[i],
+                    "vol": qv[i], "z": float(zv), "liq_usd": float(arr[i]),
+                })
+
+    active_watch = None
+    if watches:
+        newest = max(watches, key=lambda z: z["sp_i"])
+        active_watch = {
+            "side": newest["side"],
+            "trigger_px": newest["hi"] if newest["side"] == "long" else newest["lo"],
+            "spike_bar_ts": int(h4_bars[newest["sp_i"]]["time"]),
+            "bars_left": max(0, BRK4H_TTL - ((n - 1) - newest["sp_i"])),
+            "z": round(float(newest["z"]), 2),
+            "spike_qvol": round(float(newest["vol"]), 0),
+            "watches_cnt": len(watches),
+        }
+    return {
+        "brk4h_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        "brk4h_watch": active_watch,
+        "brk4h_confirmed": latest_confirm if (latest_confirm and latest_confirm["bars_ago_from_now"] == 0) else None,
+    }
+
+
+def _compute_h4_utc_vwap_z(h4_bars: list[dict[str, Any]]) -> list[float | None]:
+    """Exact causal UTC-day anchored VWAP Z-score over closed 4H bars (parity with rea_vwap_sd_liq_breakout_360.py)."""
+    out: list[float | None] = []
+    cum_v = cum_pv = cum_p2v = 0.0
+    prev_d = -1
+    for b in h4_bars:
+        d = int(b["time"]) // 86400
+        if d != prev_d:
+            cum_v = cum_pv = cum_p2v = 0.0
+            prev_d = d
+        hi, lo, cl, qv = float(b["high"]), float(b["low"]), float(b["close"]), float(b.get("qvol") or 0.0)
+        tp = (hi + lo + cl) / 3.0
+        v = (qv / tp) if (tp > 0.0 and qv > 0.0) else 0.0
+        cum_v += v
+        cum_pv += tp * v
+        cum_p2v += tp * tp * v
+        if cum_v > 0.0:
+            mu = cum_pv / cum_v
+            var = max(0.0, (cum_p2v / cum_v) - mu * mu)
+            sd = math.sqrt(var)
+            out.append(((cl - mu) / sd) if sd > 1e-12 else 0.0)
+        else:
+            out.append(None)
+    return out
+
+
+def evaluate_vwap4h_w9b(
+    sym: str,
+    candles_m30: list[dict[str, Any]],
+    hist_m30_closes: dict[int, float] | None = None,
+    *,
+    btc_fcvd7d_pct: float | None = None,
+    oi_c1d_pct: float | None = None,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Causal 4H S275 + UTC VWAP [1.0,2.5)SD + BAND [0.25%,1.50%] + B_F7>=0 + OI1d<0 (1:1 parity with run_w9_exact)."""
+    sym_u = str(sym).upper()
+    if sym_u not in BRK4H_SHADOW_SYMS:
+        return {"vwap4h_dist_pct": None, "vwap4h_vz": None, "vwap4h_watch": None, "vwap4h_confirmed": None}
+    now_i = int(time.time() if now_ts is None else now_ts)
+    closed_m30 = sorted(
+        {int(c["time"]): c for c in candles_m30 if (int(c["time"]) + 1800) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    h4_bars = [b for b in _resample_m30_to_h4(closed_m30) if (int(b["time"]) + BRK4H_BAR_SEC) <= now_i]
+    if len(h4_bars) < 20:
+        return {"vwap4h_dist_pct": None, "vwap4h_vz": None, "vwap4h_watch": None, "vwap4h_confirmed": None}
+
+    h4_closes_map: dict[int, float] = {}
+    if hist_m30_closes:
+        for t30 in sorted(hist_m30_closes):
+            if (int(t30) + 1800) <= now_i:
+                b4 = (int(t30) // BRK4H_BAR_SEC) * BRK4H_BAR_SEC
+                if (b4 + BRK4H_BAR_SEC) <= now_i and float(hist_m30_closes[t30]) > 0.0:
+                    h4_closes_map[b4] = float(hist_m30_closes[t30])
+    live_h4_ts = {int(b["time"]) for b in h4_bars}
+    for b in h4_bars:
+        h4_closes_map[int(b["time"])] = float(b["close"])
+    sma_map: dict[int, float] = {}
+    ts_s = sorted(h4_closes_map)
+    if len(ts_s) >= VWAP4H_SMA_SPAN:
+        vals = [h4_closes_map[t] for t in ts_s]
+        run = sum(vals[:VWAP4H_SMA_SPAN])
+        if ts_s[VWAP4H_SMA_SPAN - 1] in live_h4_ts:
+            sma_map[ts_s[VWAP4H_SMA_SPAN - 1]] = run / VWAP4H_SMA_SPAN
+        for idx_s in range(VWAP4H_SMA_SPAN, len(vals)):
+            run += vals[idx_s] - vals[idx_s - VWAP4H_SMA_SPAN]
+            ti = ts_s[idx_s]
+            if ti in live_h4_ts:
+                sma_map[ti] = run / VWAP4H_SMA_SPAN
+
+    n = len(h4_bars)
+    hi = [float(b["high"]) for b in h4_bars]
+    lo = [float(b["low"]) for b in h4_bars]
+    cl = [float(b["close"]) for b in h4_bars]
+    slq = [float(b["short_liq"]) for b in h4_bars]
+    llq = [float(b["long_liq"]) for b in h4_bars]
+    atr = _atr14_series(hi, lo, cl)
+    vz_arr = _compute_h4_utc_vwap_z(h4_bars)
+
+    last_t = int(h4_bars[-1]["time"])
+    last_sma = sma_map.get(last_t)
+    dist_pct = ((cl[-1] / last_sma) - 1.0) * 100.0 if (last_sma is not None and last_sma > 0.0) else None
+    last_vz = vz_arr[-1]
+
+    def _h4_liq_z(arr: list[float], idx: int) -> float | None:
+        val = arr[idx]
+        if val <= 0.0:
+            return None
+        hist = arr[max(0, idx - VWAP4H_Z_WIN):idx]
+        if sum(1 for x in hist if x > 0.0) < 10:
+            return None
+        return posmed_log1p_z(hist, val, win=VWAP4H_Z_WIN)
+
+    watches: list[dict[str, Any]] = []
+    latest_confirm: dict[str, Any] | None = None
+    latest_raw_trigger: dict[str, Any] | None = None
+    start_i = max(14, n - 24)
+    for i in range(start_i, n):
+        cur_t = int(h4_bars[i]["time"])
+        triggered: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        for w in watches:
+            if i - w["sp_i"] > VWAP4H_TTL:
+                continue
+            sd_ = w["side"]
+            if sd_ == "long":
+                if cl[i] < w["lo"]:
+                    continue
+                dp = (cl[i] - w["hi"]) / max(1e-12, w["hi"]) * 100.0
+            else:
+                if cl[i] > w["hi"]:
+                    continue
+                dp = (w["lo"] - cl[i]) / max(1e-12, w["lo"]) * 100.0
+            # Keep watch alive ONLY on shallow poke (<=0.25%); drop overextended bar (>1.50%) to match research parity
+            if VWAP4H_BRK_MIN_PCT < dp <= VWAP4H_BRK_MAX_PCT:
+                triggered.append({**w, "brk_pct": dp})
+            elif dp <= VWAP4H_BRK_MIN_PCT:
+                kept.append(w)
+        watches = kept
+
+        if triggered and atr[i] > 0.0 and cur_t in sma_map and sma_map[cur_t] > 0.0:
+            triggered.sort(key=lambda z: z["sp_i"], reverse=True)
+            bar_dist = ((cl[i] / sma_map[cur_t]) - 1.0) * 100.0
+            for w in triggered:
+                sd_ = w["side"]
+                sgn = 1.0 if sd_ == "long" else -1.0
+                if sgn * bar_dist < 0.0:
+                    continue
+                ep = cl[i]
+                at = atr[i]
+                risk = VWAP4H_SL_ATR_MULT * at
+                if risk <= 1e-12:
+                    continue
+                sl_px = ep - sgn * risk
+                tp_px = max(ep * 0.05, ep + sgn * VWAP4H_TP_R * risk) if sgn < 0 else (ep + sgn * VWAP4H_TP_R * risk)
+                cand = {
+                    "sym": sym_u, "side": sd_, "confirm_bar_ts": cur_t,
+                    "spike_bar_ts": int(h4_bars[w["sp_i"]]["time"]),
+                    "confirm_tf": "4h", "bars_ago_from_now": (n - 1) - i,
+                    "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": VWAP4H_TP_R,
+                    "short_z": float(w["z"]) if sd_ == "long" else 0.0,
+                    "long_z": float(w["z"]) if sd_ == "short" else 0.0,
+                    "short_liq_usd": float(w["liq_usd"]) if sd_ == "long" else 0.0,
+                    "long_liq_usd": float(w["liq_usd"]) if sd_ == "short" else 0.0,
+                    "s275_dist_pct": round(bar_dist, 2),
+                    "sp_vwap_z": round(float(w["vz"]), 2),
+                    "brk_pct": round(float(w["brk_pct"]), 3),
+                    "age_bars": i - w["sp_i"],
+                    "atr_h4": round(at, 6),
+                }
+                if i == n - 1:
+                    latest_raw_trigger = cand
+                    # Fail-closed macro/OI gates: BTC 7d Futures CVD aligned >=0 AND asset 24h OI change < 0
+                    bf_ok = (btc_fcvd7d_pct is not None and math.isfinite(btc_fcvd7d_pct) and (sgn * btc_fcvd7d_pct) >= 0.0)
+                    oi_ok = (oi_c1d_pct is not None and math.isfinite(oi_c1d_pct) and oi_c1d_pct < 0.0)
+                    if bf_ok and oi_ok:
+                        cand["btc_fcvd7d_pct"] = round(float(btc_fcvd7d_pct), 2)
+                        cand["oi_c1d_pct"] = round(float(oi_c1d_pct), 2)
+                        latest_confirm = cand
+                break
+
+        vzi = vz_arr[i]
+        if vzi is None or not math.isfinite(vzi) or cur_t not in sma_map or sma_map[cur_t] <= 0.0:
+            continue
+        bar_dist_sp = ((cl[i] / sma_map[cur_t]) - 1.0) * 100.0
+        for sd_, arr, opp, z_arr in (("long", slq, llq, slq), ("short", llq, slq, llq)):
+            if arr[i] <= opp[i]:
+                continue
+            zv = _h4_liq_z(z_arr, i)
+            if zv is None or zv <= VWAP4H_Z_MIN:
+                continue
+            if sd_ == "long" and not (VWAP4H_VZ_MIN <= vzi < VWAP4H_VZ_MAX and bar_dist_sp >= 0.0):
+                continue
+            if sd_ == "short" and not (-VWAP4H_VZ_MAX < vzi <= -VWAP4H_VZ_MIN and bar_dist_sp <= 0.0):
+                continue
+            rng = hi[i] - lo[i]
+            if rng <= 1e-12:
+                continue
+            base = lo[i] if sd_ == "long" else hi[i]
+            if (rng / max(1e-12, base) * 100.0) <= VWAP4H_MAX_RNG_PCT:
+                watches.append({
+                    "side": sd_, "sp_i": i, "hi": hi[i], "lo": lo[i],
+                    "z": float(zv), "vz": float(vzi), "liq_usd": float(arr[i]),
+                })
+
+    active_watch = None
+    if watches:
+        newest = max(watches, key=lambda z: z["sp_i"])
+        active_watch = {
+            "side": newest["side"],
+            "trigger_px": newest["hi"] if newest["side"] == "long" else newest["lo"],
+            "spike_bar_ts": int(h4_bars[newest["sp_i"]]["time"]),
+            "bars_left": max(0, VWAP4H_TTL - ((n - 1) - newest["sp_i"])),
+            "z": round(float(newest["z"]), 2),
+            "vz": round(float(newest["vz"]), 2),
+            "watches_cnt": len(watches),
+        }
+    return {
+        "vwap4h_dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+        "vwap4h_vz": round(float(last_vz), 2) if (last_vz is not None and math.isfinite(last_vz)) else None,
+        "vwap4h_watch": active_watch,
+        "vwap4h_raw_trigger": latest_raw_trigger,
+        "vwap4h_confirmed": latest_confirm if (latest_confirm and latest_confirm["bars_ago_from_now"] == 0) else None,
+    }
+
+
+def _rsi14_series(cl: list[float]) -> list[float]:
+    n = len(cl)
+    if n == 0:
+        return []
+    a = 1.0 / 14.0
+    ag = 0.0
+    al = 0.0
+    out = [50.0] * n
+    for i in range(1, n):
+        d = float(cl[i]) - float(cl[i - 1])
+        g = d if d > 0.0 else 0.0
+        lo_v = -d if d < 0.0 else 0.0
+        ag = a * g + (1.0 - a) * ag
+        al = a * lo_v + (1.0 - a) * al
+        out[i] = 100.0 if al <= 1e-12 else (100.0 - 100.0 / (1.0 + ag / al))
+    return out
+
+
+def compute_sma_seeded(
+    closed_cs: list[dict[str, Any]],
+    *,
+    span: int = SP_SMA_SPAN,
+    hist_closes: dict[int, float] | None = None,
+) -> dict[int, float]:
+    """Causal exact arithmetic SMA(span) on closed 30m bars (hist_closes merged with live closed_cs)."""
+    if span <= 0:
+        return {}
+    merged: dict[int, float] = {}
+    if hist_closes:
+        for k, v in hist_closes.items():
+            fv = float(v)
+            if fv > 0.0:
+                merged[int(k)] = fv
+    live_ts: set[int] = set()
+    for c in closed_cs:
+        t = int(c["time"])
+        cv = float(c["close"])
+        if cv > 0.0:
+            merged[t] = cv
+            live_ts.add(t)
+    if len(merged) < span:
+        return {}
+    ts_s = sorted(merged)
+    vals = [merged[t] for t in ts_s]
+    out: dict[int, float] = {}
+    run = sum(vals[:span])
+    if ts_s[span - 1] in live_ts:
+        out[ts_s[span - 1]] = run / span
+    for i in range(span, len(vals)):
+        run += vals[i] - vals[i - span]
+        ti = ts_s[i]
+        if ti in live_ts:
+            out[ti] = run / span
+    return out
+
+
+def compute_ema1597_seeded(
+    closed_cs: list[dict[str, Any]],
+    *,
+    seed_ts: int = 0,
+    seed_ema: float | None = None,
+) -> dict[int, float]:
+    """Causal 30m EMA(1597) continuation from optional (seed_ts, seed_ema) checkpoint."""
+    out: dict[int, float] = {}
+    a = 2.0 / 1598.0
+    if seed_ema is not None and float(seed_ema) > 0.0:
+        e_run = float(seed_ema)
+        if seed_ts > 0:
+            out[int(seed_ts)] = e_run
+        for c in closed_cs:
+            t = int(c["time"])
+            if t <= int(seed_ts):
+                continue
+            e_run = a * float(c["close"]) + (1.0 - a) * e_run
+            out[t] = e_run
+        return out
+    if len(closed_cs) < 200:
+        return out
+    e_run = float(closed_cs[0]["close"])
+    out[int(closed_cs[0]["time"])] = e_run
+    for c in closed_cs[1:]:
+        e_run = a * float(c["close"]) + (1.0 - a) * e_run
+        out[int(c["time"])] = e_run
+    return out
+
+
+def _recent_sp_liq_z(closed: list[dict[str, Any]], i: int) -> tuple[float | None, float | None]:
+    hist_s = [float(closed[k].get("short_liq") or 0.0) for k in range(max(0, i - 288), i)]
+    hist_l = [float(closed[k].get("long_liq") or 0.0) for k in range(max(0, i - 288), i)]
+    sv = float(closed[i].get("short_liq") or 0.0)
+    lv = float(closed[i].get("long_liq") or 0.0)
+    sz = posmed_log1p_z(hist_s, sv, win=288) if (sv > 0.0 and sum(1 for x in hist_s if x > 0.0) >= 10) else None
+    lz = posmed_log1p_z(hist_l, lv, win=288) if (lv > 0.0 and sum(1 for x in hist_l if x > 0.0) >= 10) else None
+    return sz, lz
+
+
+def evaluate_sp_ema1597_pre(
+    sym: str,
+    candles: list[dict[str, Any]],
+    *,
+    now_ts: int | None = None,
+) -> list[int]:
+    """Zero-network pre-screen: true only for validated 19 crypto assets with LiqZ>1.75 in trailing 13 closed 30m bars."""
+    sym_u = str(sym).upper()
+    if sym_u not in SP_EMA1597_SYMS_19:
+        return []
+    now_i = int(time.time() if now_ts is None else now_ts)
+    closed = sorted(
+        {int(c["time"]): c for c in candles if (int(c["time"]) + 1800) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    n = len(closed)
+    if n < 30:
+        return []
+    hits: list[int] = []
+    start_idx = max(12, n - (SP_EMA1597_TTL + 2))
+    for i in range(start_idx, n):
+        sz, lz = _recent_sp_liq_z(closed, i)
+        if (sz is not None and sz > SP_EMA1597_LIQZ_MIN) or (lz is not None and lz > SP_EMA1597_LIQZ_MIN):
+            hits.append(int(closed[i]["time"]))
+    return hits
+
+
+def evaluate_sp_ema1597_30m(
+    sym: str,
+    candles: list[dict[str, Any]],
+    ctx_m30_map: dict[int, dict[str, float]],
+    asset_ema_map: dict[int, float],
+    btc_ema_dist_map: dict[int, float],
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Zero-lookahead SP_EMA1597_30M_BOS evaluator (19 validated liquid Spot+Fut+OI crypto assets ONLY).
+
+    SHORT: short_liq_z>1.75, fd4h>0, sd4h<0, prem_bp<0, upw>=0.35 + 30m BOS (<spike_low, TTL=12),
+           confirm-bar btc_dist_ema1597 <= -5.0% & asset_dist_ema1597 < 0.0%.
+    LONG : long_liq_z>1.75, rsi14>52, oi_chg4>0, sp_imb1>fu_imb1 + 30m BOS (>spike_high, TTL=12),
+           confirm-bar btc_dist_ema1597 > +0.5% & asset_dist_ema1597 > +0.5%.
+    SL   : max(3.0*ATR30, structural extreme +/- 0.25*ATR30); TP = 8.0R (CHAND_3.25ATR_TP8 exit in store.py).
+    """
+    sym_u = str(sym).upper()
+    if sym_u not in SP_EMA1597_SYMS_19:
+        return {"sp_ema1597_dist_pct": None, "sp_watch": None, "sp_confirmed": None}
+    now_i = int(time.time() if now_ts is None else now_ts)
+    closed = sorted(
+        {int(c["time"]): c for c in candles if (int(c["time"]) + 1800) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    n = len(closed)
+    if n < 30:
+        return {"sp_ema1597_dist_pct": None, "sp_watch": None, "sp_confirmed": None}
+    last_t = int(closed[-1]["time"])
+    last_c = float(closed[-1]["close"])
+    last_e = asset_ema_map.get(last_t)
+    last_dist = ((last_c / float(last_e) - 1.0) * 100.0) if (last_e and float(last_e) > 0.0) else None
+    if not ctx_m30_map or not asset_ema_map or not btc_ema_dist_map:
+        return {
+            "sp_ema1597_dist_pct": round(last_dist, 2) if last_dist is not None else None,
+            "sp_watch": None,
+            "sp_confirmed": None,
+        }
+
+    hi_arr = [float(c["high"]) for c in closed]
+    lo_arr = [float(c["low"]) for c in closed]
+    cl_arr = [float(c["close"]) for c in closed]
+    atrs = _atr14_series(hi_arr, lo_arr, cl_arr)
+    rsis = _rsi14_series(cl_arr)
+
+    watch_s: dict[str, Any] | None = None
+    watch_l: dict[str, Any] | None = None
+    latest_confirm: dict[str, Any] | None = None
+    start_idx = max(12, n - (SP_EMA1597_TTL + 4))
+
+    for i in range(start_idx, n):
+        c = closed[i]
+        t = int(c["time"])
+        op_i, hi_i, lo_i, cl_i = float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])
+        atr = float(atrs[i]) if i < len(atrs) else 0.0
+        if atr <= 0.0:
+            continue
+
+        # Check armed SHORT watch BOS
+        if watch_s is not None:
+            watch_s["ext"] = max(float(watch_s["ext"]), hi_i)
+            if (i - int(watch_s["idx"])) > SP_EMA1597_TTL:
+                watch_s = None
+            elif cl_i < float(watch_s["low"]):
+                b_dist = btc_ema_dist_map.get(t)
+                a_ema = asset_ema_map.get(t)
+                a_dist = ((cl_i / float(a_ema) - 1.0) * 100.0) if (a_ema and float(a_ema) > 0.0) else None
+                cf_ctx = ctx_m30_map.get(t) or {}
+                oi_cf = cf_ctx.get("oi_chg4")
+                if (
+                    b_dist is not None and a_dist is not None
+                    and float(b_dist) <= SP_EMA1597_SHORT_BTC_MAX and float(a_dist) < 0.0
+                    and oi_cf is not None and float(oi_cf) <= SP_EMA1597_SHORT_OI_CF_MAX
+                ):
+                    sl_dist = max(3.0 * atr, (float(watch_s["ext"]) + 0.25 * atr) - cl_i)
+                    hr_utc = (t % 86400) // 3600
+                    latest_confirm = {
+                        "sym": sym_u, "side": "short", "model": SP_EMA1597_MODEL,
+                        "confirm_tf": "30m", "confirm_bar_ts": t, "spike_bar_ts": int(watch_s["ts"]),
+                        "entry_px": cl_i, "sl_px": cl_i + sl_dist, "tp_px": max(cl_i * 0.05, cl_i - SP_EMA1597_TP_R * sl_dist),
+                        "atr": atr, "short_z": float(watch_s["z"]), "short_modz": 0.0,
+                        "short_liq_usd": float(watch_s["liq_usd"]), "cusum_up": 0.0,
+                        "btc_dist_1597": round(float(b_dist), 2), "asset_dist_1597": round(float(a_dist), 2),
+                        "oi_chg4_cf": round(float(oi_cf), 2),
+                        "prem_bp": watch_s.get("prem_bp"), "is_ny_session": 14 <= hr_utc < 21,
+                        "session_mult": 1.0, "tp_r": SP_EMA1597_TP_R, "bars_ago_from_now": (n - 1) - i,
+                    }
+                watch_s = None
+
+        # Check armed LONG watch BOS
+        if watch_l is not None:
+            watch_l["ext"] = min(float(watch_l["ext"]), lo_i)
+            if (i - int(watch_l["idx"])) > SP_EMA1597_TTL:
+                watch_l = None
+            elif cl_i > float(watch_l["high"]):
+                b_dist = btc_ema_dist_map.get(t)
+                a_ema = asset_ema_map.get(t)
+                a_dist = ((cl_i / float(a_ema) - 1.0) * 100.0) if (a_ema and float(a_ema) > 0.0) else None
+                cf_ctx = ctx_m30_map.get(t) or {}
+                oi_cf = cf_ctx.get("oi_chg4")
+                if (
+                    b_dist is not None and a_dist is not None
+                    and float(b_dist) > SP_EMA1597_LONG_BTC_MIN and float(a_dist) > SP_EMA1597_LONG_ASSET_MIN
+                    and oi_cf is not None and float(oi_cf) >= SP_EMA1597_LONG_OI_CF_MIN
+                ):
+                    sl_dist = max(3.0 * atr, cl_i - (float(watch_l["ext"]) - 0.25 * atr))
+                    hr_utc = (t % 86400) // 3600
+                    latest_confirm = {
+                        "sym": sym_u, "side": "long", "model": SP_EMA1597_MODEL,
+                        "confirm_tf": "30m", "confirm_bar_ts": t, "spike_bar_ts": int(watch_l["ts"]),
+                        "entry_px": cl_i, "sl_px": max(cl_i * 0.05, cl_i - sl_dist), "tp_px": cl_i + SP_EMA1597_TP_R * sl_dist,
+                        "atr": atr, "short_z": 0.0, "short_modz": 0.0,
+                        "short_liq_usd": float(watch_l["liq_usd"]), "cusum_up": 0.0,
+                        "btc_dist_1597": round(float(b_dist), 2), "asset_dist_1597": round(float(a_dist), 2),
+                        "oi_chg4": watch_l.get("oi_chg4"), "oi_chg4_cf": round(float(oi_cf), 2), "rsi14": watch_l.get("rsi14"),
+                        "is_ny_session": 14 <= hr_utc < 21, "session_mult": 1.0,
+                        "tp_r": SP_EMA1597_TP_R, "bars_ago_from_now": (n - 1) - i,
+                    }
+                watch_l = None
+
+        # Arm new spikes on bar i (causal only)
+        ctx = ctx_m30_map.get(t)
+        if not ctx:
+            continue
+        sz, lz = _recent_sp_liq_z(closed, i)
+        rng = max(1e-12, hi_i - lo_i)
+        upw = (hi_i - max(op_i, cl_i)) / rng
+        if (
+            watch_s is None and sz is not None and sz > SP_EMA1597_LIQZ_MIN
+            and float(ctx.get("fd4h") or 0.0) > 0.0
+            and float(ctx.get("sd4h") or 0.0) < 0.0
+            and ctx.get("prem_bp") is not None and float(ctx["prem_bp"]) < 0.0
+            and upw >= SP_EMA1597_SHORT_WICK_MIN
+        ):
+            watch_s = {
+                "idx": i, "ts": t, "high": hi_i, "low": lo_i, "ext": hi_i, "z": round(float(sz), 2),
+                "liq_usd": round(float(c.get("short_liq") or 0.0), 0), "prem_bp": round(float(ctx["prem_bp"]), 2),
+            }
+        sp_imb1 = ctx.get("sp_imb1")
+        fu_imb1 = ctx.get("fu_imb1")
+        oi_chg4 = ctx.get("oi_chg4")
+        if (
+            watch_l is None and lz is not None and lz > SP_EMA1597_LIQZ_MIN
+            and float(rsis[i]) > SP_EMA1597_LONG_RSI_MIN
+            and oi_chg4 is not None and float(oi_chg4) > 0.0
+            and sp_imb1 is not None and fu_imb1 is not None and float(sp_imb1) > float(fu_imb1)
+        ):
+            watch_l = {
+                "idx": i, "ts": t, "high": hi_i, "low": lo_i, "ext": lo_i, "z": round(float(lz), 2),
+                "liq_usd": round(float(c.get("long_liq") or 0.0), 0),
+                "oi_chg4": round(float(oi_chg4), 2), "rsi14": round(float(rsis[i]), 1),
+            }
+
+    active_w = watch_s or watch_l
+    side_w = "short" if watch_s is not None else ("long" if watch_l is not None else None)
+    return {
+        "sp_ema1597_dist_pct": round(last_dist, 2) if last_dist is not None else None,
+        "sp_watch": (
+            {
+                "side": side_w, "model": SP_EMA1597_MODEL, "confirm_tf": "30m",
+                "spike_ts": active_w["ts"],
+                "spike_utc": datetime.fromtimestamp(active_w["ts"], tz=timezone.utc).strftime("%H:%M"),
+                "trigger_px": active_w["low"] if side_w == "short" else active_w["high"],
+                "z": active_w["z"],
+                "bars_left": max(0, SP_EMA1597_TTL - ((n - 1) - int(active_w["idx"]))),
+            }
+            if active_w is not None
+            else None
+        ),
+        "sp_confirmed": latest_confirm if (latest_confirm and latest_confirm["bars_ago_from_now"] == 0) else None,
+    }
+
+
 def _fmt_delta_err(resp: Any) -> str:
     """Extract redacted, actionable Delta API error summary (HTTP status, error.code, client_ip)."""
     if not isinstance(resp, dict):
@@ -1705,10 +3120,27 @@ class CG3058Engine:
         self._confirmed_fz_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="FUND_Z_SHADOW")
         self._confirmed_h4_bars: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="H4_BIDIR_SHADOW")
         self._confirmed_pd_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="PERPDISC_SHADOW")
+        self._confirmed_sp_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="SP_EMA1597_SHADOW")
+        self._confirmed_brk4h_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="BRK4H_SHADOW")
+        self._confirmed_vwap4h_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="VWAP4H_SHADOW")
+        self._confirmed_vwap6h_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="VWAP6H_SHADOW")
+        self._confirmed_tl4h_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="TL4H_SHADOW")
+        self._confirmed_nest_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="NEST4H1H_SHADOW")
+        self._tl_htf_bars_cache: dict[str, tuple[int, list[dict[str, Any]], list[dict[str, Any]], dict[int, float]]] = {}
+        self._meta_ml_model: dict[str, Any] = _load_json_safe(META_ML_PATH)
+        self._portfolio_headline: dict[str, Any] = _load_json_safe(PORTFOLIO_HEADLINE_PATH)
+        self._fapi_w9_btc_cache: tuple[int, float | None] = (0, None)
+        self._fapi_w9_oi_cache: dict[str, tuple[int, float | None]] = {}
         self._btc_h4_bull_ts: set[int] = set()
+        self._sp_ema1597_seed: dict[str, tuple[int, float]] = {}
+        self._sp_sma_hist: dict[str, tuple[int, dict[int, float]]] = {}
+        self._sp_btc_dist_map: dict[int, float] = {}
         self._fapi_pd_cache: dict[str, tuple[int, dict[int, tuple[float, float]]]] = {}
         self._fapi_pd_polls: int = 0
         self._fapi_pd_last_err: str = ""
+        self._fapi_sp_cache: dict[str, tuple[int, dict[int, dict[str, float]]]] = {}
+        self._fapi_sp_polls: int = 0
+        self._fapi_sp_last_err: str = ""
         self._trail_status: dict[str, Any] = {
             "rule": "CHAND_3.25ATR",
             "rungs": "start 2.0R · 3.25×ATR14 · minStep 0.15R · floor +0.35R",
@@ -1756,7 +3188,7 @@ class CG3058Engine:
         for s in syms:
             m = per_map.get(s) or {}
             cg_pair = m.get("cg_pair") or (f"Binance_{s}USDT" if s != "XAU" else "Binance_XAUUSDT")
-            ltag = "TX" if s in tx_set else ("VJ" if s in vj_set else ("L3" if s in l3_set else ""))
+            ltag = "TX" if s in tx_set else ("VJ" if s in vj_set else ("L3" if s in l3_set else "BF"))
             d_sym = m["delta_sym"] if "delta_sym" in m else (f"{s}USD" if s not in ("XAU", "XAG") else ("XAUTUSD" if s == "XAU" else "SILVERUSD"))
             self.assets.append({
                 "sym": s,
@@ -1767,12 +3199,17 @@ class CG3058Engine:
                 "mt5_sym": m.get("mt5_sym"),
                 "dry_only": bool(m.get("dry_only", False)),
             })
-            p30 = DATA_DIR / f"{s}_m30.parquet"
-            p4 = DATA_DIR / f"{s}_h4.parquet"
-            if p30.exists() and p4.exists():
+            p30 = next((c for c in (CRYPTOHFT_DIR / "30M" / f"{s}.parquet", CRYPTOHFT_DIR / f"{s}_m30.parquet", DATA_DIR / f"{s}_m30.parquet") if c.exists()), None)
+            p4 = next((c for c in (CRYPTOHFT_DIR / "4H" / f"{s}.parquet", DATA_DIR / f"{s}_h4.parquet") if c.exists()), None)
+            if p30 is not None:
                 try:
-                    df30 = pd.read_parquet(p30).tail(900)
-                    df4 = pd.read_parquet(p4)
+                    df30_full = pd.read_parquet(p30)
+                    df30 = df30_full.tail(900)
+                    if p4 is not None:
+                        df4 = pd.read_parquet(p4)
+                    else:
+                        t4 = (df30_full["ts"].astype("int64") // 14400) * 14400
+                        df4 = df30_full.assign(_t4=t4).groupby("_t4", as_index=False).agg(ts=("_t4", "first"), close=("close", "last")).sort_values("ts")
                     cs = [
                         {
                             "time": int(r.ts), "open": float(r.open), "high": float(r.high),
@@ -1803,6 +3240,17 @@ class CG3058Engine:
                     ev["h4_confirmed"] = None
                     ev["pd_watch"] = None
                     ev["pd_confirmed"] = None
+                    ev["brk4h_dist_pct"] = None
+                    ev["brk4h_watch"] = None
+                    ev["brk4h_confirmed"] = None
+                    ev["vwap4h_dist_pct"] = None
+                    ev["vwap4h_vz"] = None
+                    ev["vwap4h_watch"] = None
+                    ev["vwap4h_confirmed"] = None
+                    ev["vwap6h_dist_pct"] = None
+                    ev["vwap6h_vz"] = None
+                    ev["vwap6h_watch"] = None
+                    ev["vwap6h_confirmed"] = None
                     ev["prem_bp"] = None
                     ev["fut_delta_usd"] = None
                     ev["delta_sym"] = self.assets[-1]["delta_sym"]
@@ -1924,6 +3372,9 @@ class CG3058Engine:
         now_i = int(time.time() if now_ts is None else now_ts)
         lp = str(legend_pair or "").upper().strip()
         if not lp:
+            sym_set = {m["sym"].upper() for m in self.assets}
+            bf_brk4h_sz = len(BRK4H_SHADOW_SYMS & sym_set)
+            bf_nest_sz = len(NEST_SHADOW_SYMS & sym_set)
             return {}
         with self._lock:
             cached = self._fapi_pd_cache.get(lp)
@@ -1970,6 +3421,330 @@ class CG3058Engine:
         except Exception as exc:
             with self._lock:
                 self._fapi_pd_last_err = f"{lp}:{(str(exc).strip() or type(exc).__name__)[:60]}"
+            return cached[1] if cached else {}
+
+    def _load_sp_ema1597_seed(self, sym: str) -> tuple[int, float]:
+        """Lazily seed 30m EMA(1597) from BF_5M >= 2024-06-01 (matches ab_ema1597_vs_ema233.py)."""
+        sym_u = str(sym).upper()
+        with self._lock:
+            hit = self._sp_ema1597_seed.get(sym_u)
+            if hit is not None:
+                return hit
+        seed = (0, 0.0)
+        try:
+            pq_p = CRYPTOHFT_DIR / "5M" / f"{sym_u}.parquet"
+            cg_p = next((c for c in (CRYPTOHFT_DIR / "30M" / f"{sym_u}.parquet", CRYPTOHFT_DIR / f"{sym_u}_m30.parquet") if c.exists()), CRYPTOHFT_DIR / f"{sym_u}_m30.parquet")
+            if pq_p.exists():
+                import pandas as pd
+                df5 = pd.read_parquet(pq_p, columns=["ts", "close"]).sort_values("ts").drop_duplicates("ts")
+                df5 = df5[df5["ts"] >= SP_EMA1597_SEED_TS]
+                if not df5.empty:
+                    df5["t30"] = (df5["ts"].astype("int64") // 1800) * 1800
+                    gb = df5.groupby("t30", as_index=False)["close"].last().sort_values("t30")
+                    cl_vals = gb["close"].astype(float).tolist()
+                    ts_vals = gb["t30"].astype("int64").tolist()
+                    if cl_vals:
+                        a = 2.0 / 1598.0
+                        e_run = cl_vals[0]
+                        for cv in cl_vals[1:]:
+                            e_run = a * cv + (1.0 - a) * e_run
+                        seed = (int(ts_vals[-1]), float(e_run))
+            elif cg_p.exists():
+                # 542d = 26,025 bars (>16x EMA1597 span -> <1e-14 initial decay error) for promoted EXTRA14 assets
+                import pandas as pd
+                dfc = pd.read_parquet(cg_p, columns=["ts", "close"]).sort_values("ts").drop_duplicates("ts")
+                if len(dfc) >= 2000:
+                    cl_vals = dfc["close"].astype(float).tolist()
+                    ts_vals = dfc["ts"].astype("int64").tolist()
+                    a = 2.0 / 1598.0
+                    e_run = cl_vals[0]
+                    for cv in cl_vals[1:]:
+                        e_run = a * cv + (1.0 - a) * e_run
+                    seed = (int(ts_vals[-1]), float(e_run))
+        except Exception:
+            seed = (0, 0.0)
+        with self._lock:
+            self._sp_ema1597_seed[sym_u] = seed
+        return seed
+
+    def _fetch_binance_4h_w9_ctx(self, legend_pair: str, *, now_ts: int | None = None) -> tuple[float | None, float | None]:
+        """Weight-bounded (15m TTL, shared breaker) BTC 7d 4H Futures CVD% and asset 24h OI% for VWAP4H_S275_W9_BAND."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        lp = str(legend_pair or "").upper().strip()
+        hdrs = {"User-Agent": "cg3058/1.0"}
+        btc_f7: float | None = None
+        with self._lock:
+            bc_ts, bc_val = self._fapi_w9_btc_cache
+            oi_cached = self._fapi_w9_oi_cache.get(lp)
+            brk_active = now_i < self._fapi_5m_breaker_until
+        if (now_i - bc_ts) < 900:
+            btc_f7 = bc_val
+        elif brk_active:
+            btc_f7 = bc_val
+        else:
+            try:
+                u_b = "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=4h&limit=50"
+                with urllib.request.urlopen(urllib.request.Request(u_b, headers=hdrs), timeout=5.0) as r:
+                    raw = json.loads(r.read().decode("utf-8"))
+                closed = [x for x in raw if isinstance(x, list) and len(x) >= 11 and (int(x[0]) // 1000 + BRK4H_BAR_SEC) <= now_i]
+                tail = closed[-42:]  # exact 7d = 42 closed 4H bars
+                if len(tail) >= 11:
+                    s_fd = sum(2.0 * float(x[10]) - float(x[7]) for x in tail)
+                    s_qv = sum(float(x[7]) for x in tail)
+                    if s_qv > 0.0:
+                        btc_f7 = (s_fd / s_qv) * 100.0
+                with self._lock:
+                    self._fapi_w9_btc_cache = (now_i, btc_f7)
+            except urllib.error.HTTPError as he:
+                if he.code in (418, 429):
+                    with self._lock:
+                        self._fapi_5m_breaker_until = now_i + FAPI_5M_BREAKER_SEC
+                btc_f7 = bc_val
+            except Exception:
+                btc_f7 = bc_val
+
+        oi_1d: float | None = None
+        if not lp:
+            return btc_f7, None
+        if oi_cached and (now_i - oi_cached[0]) < 900:
+            oi_1d = oi_cached[1]
+        elif brk_active:
+            oi_1d = oi_cached[1] if oi_cached else None
+        else:
+            try:
+                u_oi = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={lp}&period=4h&limit=10"
+                with urllib.request.urlopen(urllib.request.Request(u_oi, headers=hdrs), timeout=5.0) as r2:
+                    raw_oi = json.loads(r2.read().decode("utf-8"))
+                ois = [float(x["sumOpenInterestValue"]) for x in raw_oi if isinstance(x, dict) and x.get("sumOpenInterestValue") and (int(x["timestamp"]) // 1000) <= now_i]
+                if len(ois) >= 7 and ois[-7] > 0.0:
+                    oi_1d = (ois[-1] / ois[-7] - 1.0) * 100.0  # exact 24h = 6 x 4H bars
+                with self._lock:
+                    self._fapi_w9_oi_cache[lp] = (now_i, oi_1d)
+            except urllib.error.HTTPError as he:
+                if he.code in (418, 429):
+                    with self._lock:
+                        self._fapi_5m_breaker_until = now_i + FAPI_5M_BREAKER_SEC
+                oi_1d = oi_cached[1] if oi_cached else None
+            except Exception:
+                oi_1d = oi_cached[1] if oi_cached else None
+        return btc_f7, oi_1d
+
+    def _load_sp_sma_hist(self, sym: str, legend_pair: str = "", *, now_ts: int | None = None) -> dict[int, float]:
+        """Lazily load last ~2,600 closed 30m closes from CG parquet + bounded fapi gap bridge for exact SMA(2200)."""
+        sym_u = str(sym).upper()
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            cached = self._sp_sma_hist.get(sym_u)
+            breaker_until = self._fapi_5m_breaker_until
+        last_fetch = cached[0] if cached else 0
+        hist: dict[int, float] = dict(cached[1]) if cached else {}
+        if not hist:
+            try:
+                cg_p = next((c for c in (CRYPTOHFT_DIR / "30M" / f"{sym_u}.parquet", CRYPTOHFT_DIR / f"{sym_u}_m30.parquet") if c.exists()), CRYPTOHFT_DIR / f"{sym_u}_m30.parquet")
+                if cg_p.exists():
+                    import pandas as pd
+                    dfc = pd.read_parquet(cg_p, columns=["ts", "close"]).sort_values("ts").drop_duplicates("ts").tail(2600)
+                    for tv, cv in zip(dfc["ts"].astype("int64").tolist(), dfc["close"].astype(float).tolist()):
+                        if cv > 0.0 and (tv + 1800) <= now_i:
+                            hist[int(tv)] = float(cv)
+            except Exception:
+                pass
+        max_t = max(hist) if hist else 0
+        gap_bars = ((now_i - max_t) // 1800) if max_t > 0 else 1000
+        lp = str(legend_pair or "").upper().strip()
+        if lp and gap_bars >= 2 and (last_fetch == 0 or (now_i - last_fetch) >= 900) and now_i >= breaker_until:
+            lim = min(1000, max(50, gap_bars + 5))
+            try:
+                url = f"https://fapi.binance.com/fapi/v1/klines?symbol={lp}&interval=30m&limit={lim}"
+                req = urllib.request.Request(url, headers={"User-Agent": "cg3058/1.0"})
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                if isinstance(raw, list):
+                    for row in raw:
+                        if isinstance(row, list) and len(row) >= 5:
+                            t = int(row[0]) // 1000
+                            cv = float(row[4])
+                            if cv > 0.0 and (t + 1800) <= now_i:
+                                hist[t] = cv
+                last_fetch = now_i
+            except urllib.error.HTTPError as he:
+                if he.code in (418, 429):
+                    with self._lock:
+                        self._fapi_5m_breaker_until = now_i + 60
+                last_fetch = now_i
+            except Exception:
+                last_fetch = now_i
+        if len(hist) > 3000:
+            keep = sorted(hist)[-3000:]
+            hist = {t: hist[t] for t in keep}
+        with self._lock:
+            self._sp_sma_hist[sym_u] = (last_fetch, hist)
+        return hist
+
+    def _load_tl_htf_bars(
+        self,
+        sym: str,
+        cur_cs: list[dict[str, Any]],
+        *,
+        now_ts: int | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[int, float]]:
+        """Lazily load historical 4H/1H liquidation+OHLCV bars from parquet and overlay live closed 30m bars."""
+        sym_u = str(sym).upper()
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            cached = self._tl_htf_bars_cache.get(sym_u)
+        if not cached:
+            h4_map: dict[int, dict[str, Any]] = {}
+            h1_map: dict[int, dict[str, Any]] = {}
+            h1_cl: dict[int, float] = {}
+            try:
+                import pandas as pd
+                p4 = CRYPTOHFT_DIR / "4H" / f"{sym_u}.parquet"
+                if p4.exists():
+                    df4 = pd.read_parquet(p4, columns=["ts", "open", "high", "low", "close", "qvol", "short_liq_usd", "long_liq_usd"]).sort_values("ts").drop_duplicates("ts").tail(220)
+                    for r in df4.itertuples(index=False):
+                        t4 = int(r.ts)
+                        if (t4 + TL4H_BAR_SEC) <= now_i and float(r.close) > 0.0:
+                            h4_map[t4] = {
+                                "time": t4, "open": float(r.open), "high": float(r.high), "low": float(r.low), "close": float(r.close),
+                                "qvol": float(r.qvol or 0.0), "short_liq": float(r.short_liq_usd or 0.0), "long_liq": float(r.long_liq_usd or 0.0),
+                            }
+                p1 = CRYPTOHFT_DIR / "1H" / f"{sym_u}.parquet"
+                if p1.exists():
+                    df1 = pd.read_parquet(p1, columns=["ts", "open", "high", "low", "close", "qvol", "short_liq_usd", "long_liq_usd"]).sort_values("ts").drop_duplicates("ts").tail(1200)
+                    for r in df1.itertuples(index=False):
+                        t1 = int(r.ts)
+                        if (t1 + NEST_INN_BAR_SEC) <= now_i and float(r.close) > 0.0:
+                            h1_cl[t1] = float(r.close)
+                    for r in df1.tail(220).itertuples(index=False):
+                        t1 = int(r.ts)
+                        if (t1 + NEST_INN_BAR_SEC) <= now_i and float(r.close) > 0.0:
+                            h1_map[t1] = {
+                                "time": t1, "open": float(r.open), "high": float(r.high), "low": float(r.low), "close": float(r.close),
+                                "qvol": float(r.qvol or 0.0), "short_liq": float(r.short_liq_usd or 0.0), "long_liq": float(r.long_liq_usd or 0.0),
+                            }
+            except Exception:
+                pass
+            h4_seed = [h4_map[t] for t in sorted(h4_map)]
+            h1_seed = [h1_map[t] for t in sorted(h1_map)]
+            with self._lock:
+                self._tl_htf_bars_cache[sym_u] = (now_i, h4_seed, h1_seed, h1_cl)
+        else:
+            _, h4_seed, h1_seed, h1_cl = cached
+        closed_m30 = sorted(
+            {int(c["time"]): c for c in cur_cs if (int(c["time"]) + 1800) <= now_i}.values(),
+            key=lambda x: int(x["time"]),
+        )
+        m4 = {int(b["time"]): b for b in h4_seed if (int(b["time"]) + TL4H_BAR_SEC) <= now_i}
+        for b in _resample_m30_to_h4(closed_m30):
+            if (int(b["time"]) + TL4H_BAR_SEC) <= now_i:
+                m4[int(b["time"])] = b
+        m1 = {int(b["time"]): b for b in h1_seed if (int(b["time"]) + NEST_INN_BAR_SEC) <= now_i}
+        for b in _resample_m30_to_tf(closed_m30, NEST_INN_BAR_SEC, 2):
+            if (int(b["time"]) + NEST_INN_BAR_SEC) <= now_i:
+                m1[int(b["time"])] = b
+        return [m4[t] for t in sorted(m4)][-240:], [m1[t] for t in sorted(m1)][-240:], h1_cl
+
+    def _fetch_binance_30m_sp_ctx(self, legend_pair: str, *, now_ts: int | None = None) -> dict[int, dict[str, float]]:
+        """Weight-bounded (5m cache, shared breaker) closed 30m Spot+Fut+Prem+OI fetcher for SP_EMA1597_DRY."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        lp = str(legend_pair or "").upper().strip()
+        if not lp:
+            sym_set = {m["sym"].upper() for m in self.assets}
+            bf_brk4h_sz = len(BRK4H_SHADOW_SYMS & sym_set)
+            bf_nest_sz = len(NEST_SHADOW_SYMS & sym_set)
+            return {}
+        with self._lock:
+            cached = self._fapi_sp_cache.get(lp)
+            if cached and (now_i - cached[0]) < 300:
+                return cached[1]
+            if now_i < self._fapi_5m_breaker_until:
+                return cached[1] if cached else {}
+        try:
+            u_fk = f"https://fapi.binance.com/fapi/v1/klines?symbol={lp}&interval=30m&limit=40"
+            u_sk = f"https://api.binance.com/api/v3/klines?symbol={lp}&interval=30m&limit=40"
+            u_pr = f"https://fapi.binance.com/fapi/v1/premiumIndexKlines?symbol={lp}&interval=30m&limit=40"
+            u_oi = f"https://fapi.binance.com/futures/data/openInterestHist?symbol={lp}&period=30m&limit=40"
+            hdrs = {"User-Agent": "cg3058/1.0"}
+            with urllib.request.urlopen(urllib.request.Request(u_fk, headers=hdrs), timeout=5.0) as r1:
+                raw_fk = json.loads(r1.read().decode("utf-8"))
+            with urllib.request.urlopen(urllib.request.Request(u_sk, headers=hdrs), timeout=5.0) as r2:
+                raw_sk = json.loads(r2.read().decode("utf-8"))
+            with urllib.request.urlopen(urllib.request.Request(u_pr, headers=hdrs), timeout=5.0) as r3:
+                raw_pr = json.loads(r3.read().decode("utf-8"))
+            with urllib.request.urlopen(urllib.request.Request(u_oi, headers=hdrs), timeout=5.0) as r4:
+                raw_oi = json.loads(r4.read().decode("utf-8"))
+            if not all(isinstance(x, list) for x in (raw_fk, raw_sk, raw_pr, raw_oi)):
+                return cached[1] if cached else {}
+            fut_d: dict[int, float] = {}
+            fu_imb: dict[int, float] = {}
+            for r in raw_fk:
+                if isinstance(r, list) and len(r) >= 11:
+                    t = int(r[0]) // 1000
+                    if (t + 1800) > now_i:
+                        continue
+                    qv, tbv = float(r[7]), float(r[10])
+                    fut_d[t] = 2.0 * tbv - qv
+                    if qv > 0.0:
+                        fu_imb[t] = (2.0 * tbv - qv) / qv
+            spot_d: dict[int, float] = {}
+            sp_imb: dict[int, float] = {}
+            for r in raw_sk:
+                if isinstance(r, list) and len(r) >= 11:
+                    t = int(r[0]) // 1000
+                    if (t + 1800) > now_i:
+                        continue
+                    qv, tbv = float(r[7]), float(r[10])
+                    spot_d[t] = 2.0 * tbv - qv
+                    if qv > 0.0:
+                        sp_imb[t] = (2.0 * tbv - qv) / qv
+            prem_map = {
+                int(r[0]) // 1000: float(r[4]) * 10000.0
+                for r in raw_pr
+                if isinstance(r, list) and len(r) >= 5 and (int(r[0]) // 1000 + 1800) <= now_i
+            }
+            oi_map = {
+                int(x["timestamp"]) // 1000: float(x["sumOpenInterestValue"])
+                for x in raw_oi
+                if isinstance(x, dict) and "timestamp" in x and "sumOpenInterestValue" in x
+            }
+            ts_sorted = sorted(fut_d.keys())
+            out: dict[int, dict[str, float]] = {}
+            for idx, t in enumerate(ts_sorted):
+                win = ts_sorted[max(0, idx - 7):idx + 1]
+                fd_win = [fut_d[k] for k in win if k in fut_d]
+                sd_win = [spot_d[k] for k in win if k in spot_d]
+                oi_prev = oi_map.get(t - 4 * 1800)
+                oi_cur = oi_map.get(t)
+                rec: dict[str, float] = {}
+                if len(fd_win) >= 4:
+                    rec["fd4h"] = sum(fd_win)
+                if len(sd_win) >= 4:
+                    rec["sd4h"] = sum(sd_win)
+                if t in prem_map:
+                    rec["prem_bp"] = prem_map[t]
+                if t in fu_imb:
+                    rec["fu_imb1"] = fu_imb[t]
+                if t in sp_imb:
+                    rec["sp_imb1"] = sp_imb[t]
+                if oi_cur and oi_prev and oi_prev > 0.0:
+                    rec["oi_chg4"] = (oi_cur / oi_prev - 1.0) * 100.0
+                out[t] = rec
+            with self._lock:
+                self._fapi_sp_cache[lp] = (now_i, out)
+                self._fapi_sp_polls += 1
+                self._fapi_sp_last_err = ""
+            return out
+        except urllib.error.HTTPError as exc:
+            err_s = f"HTTP_{exc.code}"
+            with self._lock:
+                self._fapi_sp_last_err = f"{lp}:{err_s}"
+                if exc.code in (418, 429):
+                    self._fapi_5m_breaker_until = now_i + FAPI_5M_BREAKER_SEC
+            return cached[1] if cached else {}
+        except Exception as exc:
+            with self._lock:
+                self._fapi_sp_last_err = f"{lp}:{(str(exc).strip() or type(exc).__name__)[:60]}"
             return cached[1] if cached else {}
 
     def _refresh_asset_live(self, meta: dict[str, Any]) -> dict[str, Any]:
@@ -2153,10 +3928,96 @@ class CG3058Engine:
                         cfm_pd5["prem_bp"] = pw["prem_bp"]
                         cfm_pd5["fut_delta_usd"] = pw["fut_delta_usd"]
                         pd_res["pd_confirmed"] = cfm_pd5
+        closed_qv = sorted(
+            {int(c["time"]): c for c in cur_cs if (int(c["time"]) + 1800) <= now_i}.values(),
+            key=lambda x: int(x["time"]),
+        )[-48:]
+        ev["qvol24_usd"] = sum(max(0.0, float(c.get("qvol") or 0.0)) for c in closed_qv) if len(closed_qv) >= 16 else 0.0
         ev["prem_bp"] = pd_res["prem_bp"]
         ev["fut_delta_usd"] = pd_res["fut_delta_usd"]
         ev["pd_watch"] = pd_res["pd_watch"]
         ev["pd_confirmed"] = pd_res["pd_confirmed"]
+        if sym.upper() in SP_EMA1597_SYMS_19:
+            closed_sp = sorted(
+                {int(c["time"]): c for c in cur_cs if (int(c["time"]) + 1800) <= now_i}.values(),
+                key=lambda x: int(x["time"]),
+            )
+            hist_sp = self._load_sp_sma_hist(sym, meta["legend_pair"], now_ts=now_i)
+            sp_ema_map = compute_sma_seeded(closed_sp, span=SP_SMA_SPAN, hist_closes=hist_sp)
+            if sym.upper() == "BTC" and sp_ema_map:
+                b_dmap = {
+                    int(c["time"]): ((float(c["close"]) / float(sp_ema_map[int(c["time"])]) - 1.0) * 100.0)
+                    for c in closed_sp
+                    if int(c["time"]) in sp_ema_map and sp_ema_map[int(c["time"])] > 0.0
+                }
+                with self._lock:
+                    self._sp_btc_dist_map = b_dmap
+            with self._lock:
+                btc_dmap_copy = dict(self._sp_btc_dist_map)
+            sp_hits = evaluate_sp_ema1597_pre(sym, cur_cs, now_ts=now_i)
+            sp_ctx = self._fetch_binance_30m_sp_ctx(meta["legend_pair"], now_ts=now_i) if sp_hits else {}
+            sp_res = evaluate_sp_ema1597_30m(sym, cur_cs, sp_ctx, sp_ema_map, btc_dmap_copy, now_ts=now_i)
+        else:
+            sp_res = {"sp_ema1597_dist_pct": None, "sp_watch": None, "sp_confirmed": None}
+        ev["sp_ema1597_dist_pct"] = sp_res["sp_ema1597_dist_pct"]
+        ev["sp_watch"] = sp_res["sp_watch"]
+        ev["sp_confirmed"] = sp_res["sp_confirmed"]
+        if sym.upper() in BRK4H_SHADOW_SYMS:
+            hist_4h = self._load_sp_sma_hist(sym, meta["legend_pair"], now_ts=now_i)
+            b4_res = evaluate_brk4h_s275(sym, cur_cs, hist_4h, now_ts=now_i)
+            # Pre-check VWAP4H_W9B without HTTP; only fetch BTC 7d CVD + OI1d when a raw breakout trigger actually fires!
+            w9_pre = evaluate_vwap4h_w9b(sym, cur_cs, hist_4h, now_ts=now_i)
+            if w9_pre.get("vwap4h_raw_trigger"):
+                bf7, oi1d = self._fetch_binance_4h_w9_ctx(meta["legend_pair"], now_ts=now_i)
+                w9_res = evaluate_vwap4h_w9b(sym, cur_cs, hist_4h, btc_fcvd7d_pct=bf7, oi_c1d_pct=oi1d, now_ts=now_i)
+            else:
+                w9_res = w9_pre
+            w6_pre = evaluate_vwap_htf_w9b(sym, cur_cs, hist_4h, bar_sec=VWAP6H_BAR_SEC, cnt_req=VWAP6H_MULT, sma_span=VWAP6H_SMA_SPAN, z_win=VWAP6H_Z_WIN, tp_r=VWAP6H_TP_R, key_prefix="vwap6h", now_ts=now_i)
+            if w6_pre.get("vwap6h_raw_trigger"):
+                bf7_6, oi1d_6 = self._fetch_binance_4h_w9_ctx(meta["legend_pair"], now_ts=now_i)
+                w6_res = evaluate_vwap_htf_w9b(sym, cur_cs, hist_4h, bar_sec=VWAP6H_BAR_SEC, cnt_req=VWAP6H_MULT, sma_span=VWAP6H_SMA_SPAN, z_win=VWAP6H_Z_WIN, tp_r=VWAP6H_TP_R, key_prefix="vwap6h", btc_fcvd7d_pct=bf7_6, oi_c1d_pct=oi1d_6, now_ts=now_i)
+            else:
+                w6_res = w6_pre
+            h4_tl, h1_tl, h1_cl = self._load_tl_htf_bars(sym, cur_cs, now_ts=now_i)
+            tl4_pre = evaluate_tl4h_brk(sym, cur_cs, hist_4h, h4_bars_override=h4_tl if h4_tl else None, now_ts=now_i)
+            if tl4_pre.get("tl4h_raw_trigger"):
+                bf7_t, oi1d_t = self._fetch_binance_4h_w9_ctx(meta["legend_pair"], now_ts=now_i)
+                tl4_res = evaluate_tl4h_brk(sym, cur_cs, hist_4h, h4_bars_override=h4_tl if h4_tl else None, btc_fcvd7d_pct=bf7_t, oi_c1d_pct=oi1d_t, now_ts=now_i)
+            else:
+                tl4_res = tl4_pre
+        else:
+            b4_res = {"brk4h_dist_pct": None, "brk4h_watch": None, "brk4h_confirmed": None}
+            w9_res = {"vwap4h_dist_pct": None, "vwap4h_vz": None, "vwap4h_watch": None, "vwap4h_confirmed": None}
+            w6_res = {"vwap6h_dist_pct": None, "vwap6h_vz": None, "vwap6h_watch": None, "vwap6h_confirmed": None}
+            tl4_res = {"tl4h_dist_pct": None, "tl4h_watch": None, "tl4h_confirmed": None}
+        if sym.upper() in NEST_SHADOW_SYMS:
+            hist_n = self._load_sp_sma_hist(sym, meta["legend_pair"], now_ts=now_i)
+            h4_tl_n, h1_tl_n, h1_cl_n = self._load_tl_htf_bars(sym, cur_cs, now_ts=now_i)
+            nst_pre = evaluate_nest4h1h_brk(sym, cur_cs, hist_n, h4_bars_override=h4_tl_n if h4_tl_n else None, h1_bars_override=h1_tl_n if h1_tl_n else None, hist_1h_closes=h1_cl_n, now_ts=now_i)
+            if nst_pre.get("nest_raw_trigger"):
+                bf7_n, oi1d_n = self._fetch_binance_4h_w9_ctx(meta["legend_pair"], now_ts=now_i)
+                nst_res = evaluate_nest4h1h_brk(sym, cur_cs, hist_n, h4_bars_override=h4_tl_n if h4_tl_n else None, h1_bars_override=h1_tl_n if h1_tl_n else None, hist_1h_closes=h1_cl_n, btc_fcvd7d_pct=bf7_n, oi_c1d_pct=oi1d_n, now_ts=now_i)
+            else:
+                nst_res = nst_pre
+        else:
+            nst_res = {"nest_dist_pct": None, "nest_watch": None, "nest_confirmed": None}
+        ev["brk4h_dist_pct"] = b4_res["brk4h_dist_pct"]
+        ev["brk4h_watch"] = b4_res["brk4h_watch"]
+        ev["brk4h_confirmed"] = b4_res["brk4h_confirmed"]
+        ev["vwap4h_dist_pct"] = w9_res["vwap4h_dist_pct"]
+        ev["vwap4h_vz"] = w9_res["vwap4h_vz"]
+        ev["vwap4h_watch"] = w9_res["vwap4h_watch"]
+        ev["vwap4h_confirmed"] = w9_res["vwap4h_confirmed"]
+        ev["vwap6h_dist_pct"] = w6_res["vwap6h_dist_pct"]
+        ev["vwap6h_vz"] = w6_res["vwap6h_vz"]
+        ev["vwap6h_watch"] = w6_res["vwap6h_watch"]
+        ev["vwap6h_confirmed"] = w6_res["vwap6h_confirmed"]
+        ev["tl4h_dist_pct"] = tl4_res["tl4h_dist_pct"]
+        ev["tl4h_watch"] = tl4_res["tl4h_watch"]
+        ev["tl4h_confirmed"] = tl4_res["tl4h_confirmed"]
+        ev["nest_dist_pct"] = nst_res["nest_dist_pct"]
+        ev["nest_watch"] = nst_res["nest_watch"]
+        ev["nest_confirmed"] = nst_res["nest_confirmed"]
         ev["delta_sym"] = meta["delta_sym"]
         ev["mt5_sym"] = meta["mt5_sym"]
         ev["dry_only"] = bool(meta.get("dry_only", False))
@@ -2368,6 +4229,448 @@ class CG3058Engine:
                 f"{sym}: perpdisc_exec_enabled=True requested, held DRY-only pending >=30-60d forward OOS verification",
                 level="WARN", sym=sym,
             )
+
+    def _core_anti_squeeze_veto(
+        self,
+        venue: str,
+        sym: str,
+        side: str,
+        ev: dict[str, Any],
+        *,
+        min_qvol24: float = 0.0,
+    ) -> str | None:
+        """Cross-lane same-symbol dedup + global MAX_DIR=10 + L2-L6 24h qvol floor."""
+        if min_qvol24 > 0.0:
+            qv24 = float(ev.get("qvol24_usd") or 0.0)
+            if qv24 < min_qvol24:
+                return f"qvol24 ${qv24/1e6:.1f}M < ${min_qvol24/1e6:.0f}M floor"
+        other_v = self.store.has_open_core_sym(sym, exclude_venue=venue)
+        if other_v:
+            return f"cross-lane dedup ({sym} already OPEN on {other_v})"
+        n_dir = self.store.count_open_core_side(side)
+        if n_dir >= PORTFOLIO_MAX_DIR:
+            return f"global MAX_DIR {side.upper()} cap ({n_dir}/{PORTFOLIO_MAX_DIR})"
+        return None
+
+    def _maybe_dispatch_sp_ema1597(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Dispatch SP_SMA2200_30M_BOS_OI (25 validated crypto assets): DRY shadow + gated LIVE Delta/MT5."""
+        cfm = ev.get("sp_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in SP_EMA1597_SYMS_19:
+            return
+        side = str(cfm.get("side") or "").lower()
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        spike_ts = int(cfm.get("spike_bar_ts") or confirm_ts)
+        sp_key_dedup = (sym.upper(), side, spike_ts)
+        with self._lock:
+            if sp_key_dedup in self._confirmed_sp_spikes:
+                return
+        sp_sig_key = f"SP_EMA1597:{sym}:{side}:{confirm_ts}"
+        is_new = self.store.record_signal_if_new({
+            **cfm, "signal_key": sp_sig_key, "sym": sym, "venue_plan": "SP_EMA1597_DRY", "status": "SP_EMA1597_SHADOW",
+        })
+        if not is_new:
+            return
+        with self._lock:
+            self._confirmed_sp_spikes.add(sp_key_dedup)
+            if len(self._confirmed_sp_spikes) > 2000:
+                self._confirmed_sp_spikes = set(sorted(self._confirmed_sp_spikes, key=lambda x: x[2])[-1500:])
+        # 1. Always track C8 DRY shadow parity lane
+        if self.store.has_open_trade_for_sym(sym, venue="SP_EMA1597_DRY"):
+            self.store.log("SP_EMA1597_SKIP", f"{sym}: SP_EMA1597_DRY already open", sym=sym)
+        elif (twin := self._has_open_factor_twin(sym, "SP_EMA1597_DRY")):
+            self.store.log("SP_EMA1597_TWIN_SKIP", f"{sym}: blocked by open factor-twin {twin} on SP_EMA1597_DRY", level="WARN", sym=sym)
+        elif (open_sp := self.store.count_open_sp_ema1597()) >= SP_EMA1597_MAX_CONC:
+            self.store.log("SP_EMA1597_CAP", f"{sym}: skipped SP_EMA1597 shadow (cap {open_sp}/{SP_EMA1597_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("SP_EMA1597_DRY", sym, side, ev, min_qvol24=0.0)):
+            self.store.log("SP_EMA1597_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+        else:
+            self.store.open_trade(
+                signal_key=sp_sig_key, sym=sym, side=side, venue="SP_EMA1597_DRY", mode="DRY",
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                risk_usd=SP_EMA1597_RISK_USD, bos_tf="30m",
+            )
+            self.store.log(
+                "SP_EMA1597_DRY_OPEN",
+                f"{sym} {side.upper()} [{SP_EMA1597_MODEL}] [30M BOS] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (BSMA2200={cfm.get('btc_dist_1597')}%, ASMA2200={cfm.get('asset_dist_1597')}%, ${SP_EMA1597_RISK_USD:.2f} DRY)",
+                sym=sym,
+            )
+        # 2. Live execution routing (requires sp_ema1597_exec_enabled AND venue exec flag!)
+        if not bool(self.store.get_kv("sp_ema1597_exec_enabled", False)):
+            return
+        cfm_live = {
+            **cfm,
+            "bos_tf": "30m",
+            "bos_bars": max(0, (confirm_ts - spike_ts) // 1800),
+            "tp_r": float(cfm.get("tp_r") or SP_EMA1597_TP_R),
+            "size_mult": 1.0,
+            "filter_tags": "SMA2200,PURE_OI,CHAND325_TP8",
+        }
+        delta_sym = meta.get("delta_sym")
+        if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
+            open_d_sp = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "SP_EMA1597:" in str(r.get("signal_key") or ""))
+            if open_d_sp >= SP_LIVE_DELTA_MAX_CONC:
+                self.store.log("SP_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_sp}/{SP_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
+            else:
+                self._dispatch_delta(sp_sig_key, sym, str(delta_sym), cfm_live)
+        mt5_sym = meta.get("mt5_sym")
+        if mt5_sym and str(sym).upper() in SP_LIVE_MT5_SYMS and bool(self.store.get_kv("mt5_exec_enabled", False)):
+            self._dispatch_mt5_gui(sp_sig_key, sym, str(mt5_sym), cfm_live)
+
+    def _maybe_dispatch_brk4h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Dispatch BRK4H_S275_4H_MULTIWATCH (ALL33): DRY shadow always + gated LIVE Delta/MT5 (default OFF)."""
+        cfm = ev.get("brk4h_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in BRK4H_SHADOW_SYMS:
+            return
+        side = str(cfm.get("side") or "").lower()
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        spike_ts = int(cfm.get("spike_bar_ts") or confirm_ts)
+        dedup_k = (sym.upper(), side, spike_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_brk4h_spikes:
+                return
+        sig_key = f"BRK4H:{sym}:{side}:{confirm_ts}"
+        is_new = self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "BRK4H_DRY", "status": "BRK4H_SHADOW",
+        })
+        if not is_new:
+            return
+        with self._lock:
+            self._confirmed_brk4h_spikes.add(dedup_k)
+            if len(self._confirmed_brk4h_spikes) > 2000:
+                self._confirmed_brk4h_spikes = set(sorted(self._confirmed_brk4h_spikes, key=lambda x: x[2])[-1500:])
+        # 1. Always track DRY shadow lane (Sym LOSS 12h cooldown, max 1 open per asset, C8 global cap, FIXED_2R)
+        now_cd = int(time.time())
+        last_loss_ts = self.store.last_closed_loss_ts(sym, "BRK4H_DRY")
+        in_cooldown = (last_loss_ts is not None and (now_cd - last_loss_ts) < BRK4H_LOSS_COOLDOWN_SEC)
+        if in_cooldown:
+            rem_h = max(0.0, (BRK4H_LOSS_COOLDOWN_SEC - (now_cd - int(last_loss_ts or 0))) / 3600.0)
+            self.store.log("BRK4H_COOLDOWN", f"{sym}: skipped 4H S275 (Sym LOSS 12h cooldown, {rem_h:.1f}h left)", sym=sym)
+            return
+        if self.store.has_open_trade_for_sym(sym, venue="BRK4H_DRY"):
+            self.store.log("BRK4H_SKIP", f"{sym}: BRK4H_DRY already open", sym=sym)
+        elif (open_b := self.store.count_open_brk4h()) >= BRK4H_MAX_CONC:
+            self.store.log("BRK4H_CAP", f"{sym}: skipped 4H S275 shadow (cap {open_b}/{BRK4H_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("BRK4H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("BRK4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            self.store.open_trade(
+                signal_key=sig_key, sym=sym, side=side, venue="BRK4H_DRY", mode="DRY",
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                risk_usd=BRK4H_RISK_USD, bos_tf="4h",
+            )
+            self.store.log(
+                "BRK4H_DRY_OPEN",
+                f"{sym} {side.upper()} [{BRK4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (S275={cfm.get('s275_dist_pct')}%, vRat={cfm.get('vol_ratio')}x, age={cfm.get('age_bars')}b, CD12, FIXED_2R ${BRK4H_RISK_USD:.2f} DRY)",
+                sym=sym,
+            )
+        # 2. Live execution routing (requires brk4h_exec_enabled=True AND venue exec flag=True; default OFF!)
+        if not bool(self.store.get_kv("brk4h_exec_enabled", False)):
+            return
+        cfm_live = {
+            **cfm,
+            "bos_tf": "4h",
+            "bos_bars": int(cfm.get("age_bars") or 0),
+            "tp_r": float(cfm.get("tp_r") or BRK4H_TP_R),
+            "size_mult": 1.0,
+            "filter_tags": "4H_S275,VOL_GT_SP,CONST,CD12,FIXED_2R",
+        }
+        delta_sym = meta.get("delta_sym")
+        if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
+            open_d_b = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "BRK4H:" in str(r.get("signal_key") or ""))
+            if open_d_b >= BRK4H_LIVE_DELTA_MAX_CONC:
+                self.store.log("BRK4H_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_b}/{BRK4H_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
+            else:
+                self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
+        mt5_sym = meta.get("mt5_sym")
+        if mt5_sym and str(sym).upper() in SP_LIVE_MT5_SYMS and bool(self.store.get_kv("mt5_exec_enabled", False)):
+            self._dispatch_mt5_gui(sig_key, sym, str(mt5_sym), cfm_live)
+
+    def _maybe_dispatch_vwap4h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Dispatch VWAP4H_S275_W9_BAND (ALL33, p=0.0000): DRY shadow always + gated LIVE Delta/MT5 (default OFF)."""
+        cfm = ev.get("vwap4h_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in BRK4H_SHADOW_SYMS:
+            return
+        side = str(cfm.get("side") or "").lower()
+        sgn = 1.0 if side == "long" else -1.0
+        ml_p, ml_m = _score_meta_lr(self._meta_ml_model, {
+            "is_short": float(side == "short"),
+            "z6": cfm.get("short_z") if side == "long" else cfm.get("long_z"),
+            "age": cfm.get("age_bars"),
+            "brk_pct": cfm.get("brk_pct"),
+            "vz_sp_al": (sgn * float(cfm["sp_vwap_z"])) if cfm.get("sp_vwap_z") is not None else None,
+            "b_fcvd7d_al": (sgn * float(cfm["btc_fcvd7d_pct"])) if cfm.get("btc_fcvd7d_pct") is not None else None,
+            "oi_c1d": cfm.get("oi_c1d_pct"),
+            "a_ma_al": (sgn * float(cfm["s275_dist_pct"])) if cfm.get("s275_dist_pct") is not None else None,
+        })
+        cfm = {**cfm, "ml_p": ml_p, "ml_mult": ml_m}
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        spike_ts = int(cfm.get("spike_bar_ts") or confirm_ts)
+        dedup_k = (sym.upper(), side, spike_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_vwap4h_spikes:
+                return
+        sig_key = f"VWAP4H:{sym}:{side}:{confirm_ts}"
+        is_new = self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "VWAP4H_DRY", "status": "VWAP4H_SHADOW",
+        })
+        if not is_new:
+            return
+        with self._lock:
+            self._confirmed_vwap4h_spikes.add(dedup_k)
+            if len(self._confirmed_vwap4h_spikes) > 2000:
+                self._confirmed_vwap4h_spikes = set(sorted(self._confirmed_vwap4h_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="VWAP4H_DRY"):
+            self.store.log("VWAP4H_SKIP", f"{sym}: VWAP4H_DRY already open", sym=sym)
+        elif (open_w := self.store.count_open_vwap4h()) >= VWAP4H_MAX_CONC:
+            self.store.log("VWAP4H_CAP", f"{sym}: skipped 4H W9B shadow (cap {open_w}/{VWAP4H_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("VWAP4H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("VWAP4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            self.store.open_trade(
+                signal_key=sig_key, sym=sym, side=side, venue="VWAP4H_DRY", mode="DRY",
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                risk_usd=VWAP4H_RISK_USD, bos_tf="4h",
+            )
+            self.store.log(
+                "VWAP4H_DRY_OPEN",
+                f"{sym} {side.upper()} [{VWAP4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (vz={cfm.get('sp_vwap_z')}, brk={cfm.get('brk_pct')}%, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, ml={cfm.get('ml_p')}, FIXED_3R ${VWAP4H_RISK_USD:.2f} DRY)",
+                sym=sym,
+            )
+        if not bool(self.store.get_kv("vwap4h_exec_enabled", False)):
+            return
+        cfm_live = {
+            **cfm,
+            "bos_tf": "4h",
+            "bos_bars": int(cfm.get("age_bars") or 0),
+            "tp_r": float(cfm.get("tp_r") or VWAP4H_TP_R),
+            "size_mult": 1.0,
+            "filter_tags": "4H_S275,VWAP_1_2.5,BAND_0.25_1.5,BF7_POS,OI1D_NEG,FIXED_3R",
+        }
+        delta_sym = meta.get("delta_sym")
+        if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
+            open_d_w = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "VWAP4H:" in str(r.get("signal_key") or ""))
+            if open_d_w >= VWAP4H_LIVE_DELTA_MAX_CONC:
+                self.store.log("VWAP4H_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_w}/{VWAP4H_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
+            else:
+                self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
+        mt5_sym = meta.get("mt5_sym")
+        if mt5_sym and str(sym).upper() in SP_LIVE_MT5_SYMS and bool(self.store.get_kv("mt5_exec_enabled", False)):
+            self._dispatch_mt5_gui(sig_key, sym, str(mt5_sym), cfm_live)
+
+    def _route_htf_live(
+        self,
+        *,
+        kv_key: str,
+        lane_prefix: str,
+        bos_tf: str,
+        tp_r: float,
+        filter_tags: str,
+        delta_max_conc: int,
+        sig_key: str,
+        sym: str,
+        meta: dict[str, Any],
+        cfm: dict[str, Any],
+    ) -> None:
+        if not bool(self.store.get_kv(kv_key, False)):
+            return
+        cfm_live = {
+            **cfm,
+            "bos_tf": bos_tf,
+            "bos_bars": int(cfm.get("age_bars") or 0),
+            "tp_r": float(cfm.get("tp_r") or tp_r),
+            "size_mult": 1.0,
+            "filter_tags": filter_tags,
+        }
+        delta_sym = meta.get("delta_sym")
+        if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
+            open_d = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if f"{lane_prefix}:" in str(r.get("signal_key") or ""))
+            if open_d >= delta_max_conc:
+                self.store.log(f"{lane_prefix}_DELTA_CAP", f"{sym}: skipped live Delta ({open_d}/{delta_max_conc})", level="WARN", sym=sym)
+            else:
+                self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
+        mt5_sym = meta.get("mt5_sym")
+        if mt5_sym and str(sym).upper() in SP_LIVE_MT5_SYMS and bool(self.store.get_kv("mt5_exec_enabled", False)):
+            self._dispatch_mt5_gui(sig_key, sym, str(mt5_sym), cfm_live)
+
+    def _maybe_dispatch_tl4h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Dispatch TL4H_S275_4H_LIQ6_W9_3R (ALL33 542d +101.1R, PF 2.20, placebo p=0.0040): DRY shadow + gated live."""
+        cfm = ev.get("tl4h_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in BRK4H_SHADOW_SYMS:
+            return
+        side = str(cfm.get("side") or "").lower()
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        dedup_k = (sym.upper(), side, confirm_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_tl4h_spikes:
+                return
+        sig_key = f"TL4H:{sym}:{side}:{confirm_ts}"
+        is_new = self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "TL4H_DRY", "status": "TL4H_SHADOW",
+        })
+        if not is_new:
+            return
+        with self._lock:
+            self._confirmed_tl4h_spikes.add(dedup_k)
+            if len(self._confirmed_tl4h_spikes) > 2000:
+                self._confirmed_tl4h_spikes = set(sorted(self._confirmed_tl4h_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="TL4H_DRY"):
+            self.store.log("TL4H_SKIP", f"{sym}: TL4H_DRY already open", sym=sym)
+        elif (open_c := self.store.count_open_tl4h()) >= TL4H_MAX_CONC:
+            self.store.log("TL4H_CAP", f"{sym}: skipped 4H-TL-BRK shadow (cap {open_c}/{TL4H_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("TL4H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("TL4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            self.store.open_trade(
+                signal_key=sig_key, sym=sym, side=side, venue="TL4H_DRY", mode="DRY",
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                risk_usd=TL4H_RISK_USD, bos_tf="4h",
+            )
+            self.store.log(
+                "TL4H_DRY_OPEN",
+                f"{sym} {side.upper()} [{TL4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (tl={cfm.get('tl_line_px')}, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, FIXED_3R ${TL4H_RISK_USD:.2f} DRY)",
+                sym=sym,
+            )
+        self._route_htf_live(
+            kv_key="tl4h_exec_enabled", lane_prefix="TL4H", bos_tf="4h", tp_r=TL4H_TP_R,
+            filter_tags="4H_S275,TL_BRK,LIQ6_Z125,BF7_POS,OI1D_NEG,FIXED_3R",
+            delta_max_conc=TL4H_LIVE_DELTA_MAX_CONC, sig_key=sig_key, sym=sym, meta=meta, cfm=cfm,
+        )
+
+    def _maybe_dispatch_nest4h1h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Dispatch NEST4H1H_E233_LIQ24_W9_3R (CRY37 / E233 + Liq24 + W9 + FIXED_3R): DRY shadow + gated live."""
+        cfm = ev.get("nest_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in NEST_SHADOW_SYMS:
+            return
+        side = str(cfm.get("side") or "").lower()
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        dedup_k = (sym.upper(), side, confirm_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_nest_spikes:
+                return
+        sig_key = f"NEST4H1H:{sym}:{side}:{confirm_ts}"
+        is_new = self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "NEST4H1H_DRY", "status": "NEST4H1H_SHADOW",
+        })
+        if not is_new:
+            return
+        with self._lock:
+            self._confirmed_nest_spikes.add(dedup_k)
+            if len(self._confirmed_nest_spikes) > 2000:
+                self._confirmed_nest_spikes = set(sorted(self._confirmed_nest_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="NEST4H1H_DRY"):
+            self.store.log("NEST4H1H_SKIP", f"{sym}: NEST4H1H_DRY already open", sym=sym)
+        elif (open_c := self.store.count_open_nest4h1h()) >= NEST_MAX_CONC:
+            self.store.log("NEST4H1H_CAP", f"{sym}: skipped NEST-4H1H shadow (cap {open_c}/{NEST_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("NEST4H1H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("NEST4H1H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            self.store.open_trade(
+                signal_key=sig_key, sym=sym, side=side, venue="NEST4H1H_DRY", mode="DRY",
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                risk_usd=NEST_RISK_USD, bos_tf="1h",
+            )
+            self.store.log(
+                "NEST4H1H_DRY_OPEN",
+                f"{sym} {side.upper()} [{NEST_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (inn={cfm.get('inn_line_px')}, out={cfm.get('out_line_px')}, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, FIXED_3R ${NEST_RISK_USD:.2f} DRY)",
+                sym=sym,
+            )
+        self._route_htf_live(
+            kv_key="nest4h1h_exec_enabled", lane_prefix="NEST4H1H", bos_tf="1h", tp_r=NEST_TP_R,
+            filter_tags="NEST_4H1H,E233,LIQ24_Z125,BF7_POS,OI1D_NEG,FIXED_3R",
+            delta_max_conc=NEST_LIVE_DELTA_MAX_CONC, sig_key=sig_key, sym=sym, meta=meta, cfm=cfm,
+        )
+
+    def _maybe_dispatch_vwap6h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Dispatch VWAP6H_S183_W9_BAND (ALL33, WR 57.8%, PF 2.30, placebo p=0.0000): DRY shadow + dual-gate live."""
+        cfm = ev.get("vwap6h_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        if str(sym).upper() not in BRK4H_SHADOW_SYMS:
+            return
+        side = str(cfm.get("side") or "").lower()
+        sgn = 1.0 if side == "long" else -1.0
+        ml_p, ml_m = _score_meta_lr(self._meta_ml_model, {
+            "is_short": float(side == "short"),
+            "z6": cfm.get("short_z") if side == "long" else cfm.get("long_z"),
+            "age": cfm.get("age_bars"),
+            "brk_pct": cfm.get("brk_pct"),
+            "vz_sp_al": (sgn * float(cfm["sp_vwap_z"])) if cfm.get("sp_vwap_z") is not None else None,
+            "b_fcvd7d_al": (sgn * float(cfm["btc_fcvd7d_pct"])) if cfm.get("btc_fcvd7d_pct") is not None else None,
+            "oi_c1d": cfm.get("oi_c1d_pct"),
+            "a_ma_al": (sgn * float(cfm["s275_dist_pct"])) if cfm.get("s275_dist_pct") is not None else None,
+        })
+        cfm = {**cfm, "ml_p": ml_p, "ml_mult": ml_m}
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        spike_ts = int(cfm.get("spike_bar_ts") or confirm_ts)
+        dedup_k = (sym.upper(), side, spike_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_vwap6h_spikes:
+                return
+        sig_key = f"VWAP6H:{sym}:{side}:{confirm_ts}"
+        is_new = self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "VWAP6H_DRY", "status": "VWAP6H_SHADOW",
+        })
+        if not is_new:
+            return
+        with self._lock:
+            self._confirmed_vwap6h_spikes.add(dedup_k)
+            if len(self._confirmed_vwap6h_spikes) > 2000:
+                self._confirmed_vwap6h_spikes = set(sorted(self._confirmed_vwap6h_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="VWAP6H_DRY"):
+            self.store.log("VWAP6H_SKIP", f"{sym}: VWAP6H_DRY already open", sym=sym)
+        elif (open_w := self.store.count_open_vwap6h()) >= VWAP6H_MAX_CONC:
+            self.store.log("VWAP6H_CAP", f"{sym}: skipped 6H W9B shadow (cap {open_w}/{VWAP6H_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("VWAP6H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("VWAP6H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            return
+        else:
+            self.store.open_trade(
+                signal_key=sig_key, sym=sym, side=side, venue="VWAP6H_DRY", mode="DRY",
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                risk_usd=VWAP6H_RISK_USD, bos_tf="6h",
+            )
+            self.store.log(
+                "VWAP6H_DRY_OPEN",
+                f"{sym} {side.upper()} [{VWAP6H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (vz={cfm.get('sp_vwap_z')}, brk={cfm.get('brk_pct')}%, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, ml={ml_p}, FIXED_2R ${VWAP6H_RISK_USD:.2f} DRY)",
+                sym=sym,
+            )
+        if not bool(self.store.get_kv("vwap6h_exec_enabled", False)):
+            return
+        cfm_live = {
+            **cfm, "bos_tf": "6h", "bos_bars": int(cfm.get("age_bars") or 0),
+            "tp_r": float(cfm.get("tp_r") or VWAP6H_TP_R), "size_mult": 1.0,
+            "filter_tags": "6H_S183,VWAP_1_2.5,BAND_0.25_1.5,BF7_POS,OI1D_NEG,FIXED_2R",
+        }
+        delta_sym = meta.get("delta_sym")
+        if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
+            open_d_w6 = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "VWAP6H:" in str(r.get("signal_key") or ""))
+            if open_d_w6 >= VWAP6H_LIVE_DELTA_MAX_CONC:
+                self.store.log("VWAP6H_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_w6}/{VWAP6H_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
+            else:
+                self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
+        mt5_sym = meta.get("mt5_sym")
+        if mt5_sym and str(sym).upper() in SP_LIVE_MT5_SYMS and bool(self.store.get_kv("mt5_exec_enabled", False)):
+            self._dispatch_mt5_gui(sig_key, sym, str(mt5_sym), cfm_live)
 
     def _maybe_dispatch_signal(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         veto = ev.get("last_veto")
@@ -3143,10 +5446,26 @@ class CG3058Engine:
                         cg_px = float((self.asset_rows.get(sym) or {}).get("closed_price") or 0.0)
                     if live_atr and live_atr > 0.0 and cg_px > 0.0 and (abs(mark - cg_px) / cg_px) > 0.005:
                         live_atr = live_atr * (mark / cg_px)
-                    new_sl, max_r, phase, improved = compute_chand_trail(
-                        side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
-                        fav_px=mark, atr=live_atr, max_r_seen=float(r["max_r"]), cur_px=mark,
-                    )
+                    is_sp_live_d = "SP_EMA1597:" in str(r.get("signal_key") or "")
+                    is_brk4h_live_d = "BRK4H:" in str(r.get("signal_key") or "")
+                    is_vwap4h_live_d = "VWAP4H:" in str(r.get("signal_key") or "")
+                    is_vwap6h_live_d = "VWAP6H:" in str(r.get("signal_key") or "")
+                    if is_sp_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= 5 * 86400:
+                        self._log_throttled(f"SP_D_5D:{tid}", 3600, "SP_LIVE_TIME_5D", f"{delta_sym} SP_SMA2200 live trade open >=5d (manual/trail review; no auto market close)", level="WARN", sym=sym)
+                    if is_brk4h_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= BRK4H_MAX_HOLD_SEC:
+                        self._log_throttled(f"B4_D_20D:{tid}", 3600, "BRK4H_LIVE_TIME_20D", f"{delta_sym} 4H S275 live trade open >=20d (manual review)", level="WARN", sym=sym)
+                    if (is_vwap4h_live_d or is_vwap6h_live_d) and (now_i - int(r.get("opened_ts") or now_i)) >= VWAP4H_MAX_HOLD_SEC:
+                        self._log_throttled(f"W9_D_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{delta_sym} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
+                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
+                        fav_r_b = ((ent - mark) if is_s else (mark - ent)) / risk
+                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), fav_r_b), "FIXED_2R", False
+                    else:
+                        chand_kw_d = {"floor_r": 0.50, "pre_rungs": ()} if is_sp_live_d else {}
+                        new_sl, max_r, phase, improved = compute_chand_trail(
+                            side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
+                            fav_px=mark, atr=live_atr, max_r_seen=float(r["max_r"]), cur_px=mark,
+                            **chand_kw_d,
+                        )
                     final_sl = ex_sl
                     final_phase = str(r.get("trail_phase") or "INITIAL")
                     if final_phase in ("LIMIT_OPEN", "SL_MISSING"):
@@ -3626,10 +5945,25 @@ class CG3058Engine:
                         cur_r = ((bid_px - ent) * sgn) / risk
                         cur_usd = float(getattr(pos, "profit", cur_r * risk_usd) or 0.0)
                         srv_sl = float(getattr(pos, "sl", 0.0) or 0.0)
-                        new_logical_sl, max_r, phase, improved = compute_chand_trail(
-                            side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=logical_sl,
-                            fav_px=bid_px, atr=self._latest_closed_atr(sym), max_r_seen=float(r["max_r"]), cur_px=bid_px,
-                        )
+                        is_sp_live_m = "SP_EMA1597:" in str(r.get("signal_key") or "")
+                        is_brk4h_live_m = "BRK4H:" in str(r.get("signal_key") or "")
+                        is_vwap4h_live_m = "VWAP4H:" in str(r.get("signal_key") or "")
+                        is_vwap6h_live_m = "VWAP6H:" in str(r.get("signal_key") or "")
+                        if is_sp_live_m and (now_i - int(r.get("opened_ts") or now_i)) >= 5 * 86400:
+                            self._log_throttled(f"SP_M_5D:{tid}", 3600, "SP_LIVE_TIME_5D", f"{pos.symbol} SP_SMA2200 live trade open >=5d (manual/trail review; no auto market close)", level="WARN", sym=sym)
+                        if is_brk4h_live_m and (now_i - int(r.get("opened_ts") or now_i)) >= BRK4H_MAX_HOLD_SEC:
+                            self._log_throttled(f"B4_M_20D:{tid}", 3600, "BRK4H_LIVE_TIME_20D", f"{pos.symbol} 4H S275 live trade open >=20d (manual review)", level="WARN", sym=sym)
+                        if (is_vwap4h_live_m or is_vwap6h_live_m) and (now_i - int(r.get("opened_ts") or now_i)) >= VWAP4H_MAX_HOLD_SEC:
+                            self._log_throttled(f"W9_M_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{pos.symbol} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
+                        if is_brk4h_live_m or is_vwap4h_live_m or is_vwap6h_live_m:
+                            new_logical_sl, max_r, phase, improved = logical_sl, max(float(r["max_r"]), cur_r), "FIXED_2R", False
+                        else:
+                            chand_kw_m = {"floor_r": 0.50, "pre_rungs": ()} if is_sp_live_m else {}
+                            new_logical_sl, max_r, phase, improved = compute_chand_trail(
+                                side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=logical_sl,
+                                fav_px=bid_px, atr=self._latest_closed_atr(sym), max_r_seen=float(r["max_r"]), cur_px=bid_px,
+                                **chand_kw_m,
+                            )
                         final_logical = logical_sl
                         final_srv = srv_sl if srv_sl > 0.0 else float(r.get("server_sl") or 0.0)
                         final_phase = str(r.get("trail_phase") or "INITIAL")
@@ -3836,12 +6170,21 @@ class CG3058Engine:
             key=lambda pair: (1 if pair[0].get("confirmed") else 0, *signal_rank_score(pair[0].get("confirmed") or {}, pair[0])),
             reverse=True,
         )
+        only_sp = bool(self.store.get_kv("sp_ema1597_only_mode", False))
         for ev, meta in batch_results:
-            self._maybe_dispatch_signal(ev, meta)
-            self._maybe_dispatch_ct_long(ev, meta)
-            self._maybe_dispatch_fund_z(ev, meta)
-            self._maybe_dispatch_h4_bidir(ev, meta)
-            self._maybe_dispatch_perpdisc(ev, meta)
+            if not only_sp:
+                self._maybe_dispatch_signal(ev, meta)
+                self._maybe_dispatch_ct_long(ev, meta)
+                self._maybe_dispatch_fund_z(ev, meta)
+                self._maybe_dispatch_h4_bidir(ev, meta)
+                self._maybe_dispatch_perpdisc(ev, meta)
+            # Priority order follows IS_OPT_TRAIL_5L (L6 -> L4 -> L1 -> L5 -> L3 -> L2; L2 demoted so it never starves L4)
+            self._maybe_dispatch_nest4h1h(ev, meta)
+            self._maybe_dispatch_vwap6h(ev, meta)
+            self._maybe_dispatch_sp_ema1597(ev, meta)
+            self._maybe_dispatch_tl4h(ev, meta)
+            self._maybe_dispatch_vwap4h(ev, meta)
+            self._maybe_dispatch_brk4h(ev, meta)
         if err_cnt > 0:
             sym_list = ",".join(sorted(poll_err_syms)[:8]) + ("..." if err_cnt > 8 else "")
             self._log_throttled(
@@ -3908,7 +6251,7 @@ class CG3058Engine:
             rows = []
             for m in self.assets:
                 r = dict(self.asset_rows.get(m["sym"]) or {"sym": m["sym"], "state": "PENDING", "delta_sym": m["delta_sym"], "mt5_sym": m["mt5_sym"], "legend_pair": m["legend_pair"]})
-                r["layout_tag"] = m.get("layout_tag") or ""
+                r["layout_tag"] = m.get("layout_tag") or "BF"
                 r["age_sec"] = (now_i - int(r.get("updated_ts") or now_i)) if r.get("updated_ts") else None
                 lp = merged_panes.get(m["legend_pair"])
                 if lp:
@@ -3920,6 +6263,9 @@ class CG3058Engine:
             live_cnt = sum(1 for r in rows if r.get("source") == "COINGLASS_LIVE")
             watch_cnt = sum(1 for r in rows if r.get("state") == "WATCH_ARMED")
             gap_tot = sum(int(r.get("gap_count") or 0) for r in rows)
+            sym_set = {m["sym"].upper() for m in self.assets}
+            bf_brk4h_sz = len(BRK4H_SHADOW_SYMS & sym_set)
+            bf_nest_sz = len(NEST_SHADOW_SYMS & sym_set)
             return {
                 "ok": True,
                 "port": 3058,
@@ -3952,6 +6298,7 @@ class CG3058Engine:
                     "chand_pre_rungs": [[1.75, 0.05], [1.50, -0.50]],
                     "mt5_enforce_equity_cap": bool(self.store.get_kv("mt5_enforce_equity_cap", True)),
                     "enforce_risk_caps": bool(self.store.get_kv("enforce_risk_caps", True)),
+                    "sp_ema1597_only_mode": bool(self.store.get_kv("sp_ema1597_only_mode", False)),
                 },
                 "market_liq_regime": self._market_liq_regime(now_ts=now_i),
                 "live_ledger": self.store.snapshot_live_ledger(),
@@ -4001,6 +6348,193 @@ class CG3058Engine:
                     "watches_active": sum(1 for r in rows if r.get("pd_watch")),
                     "verdict": "SHADOW_REV_105D_OOS35R_PF125",
                 },
+                "sp_ema1597_status": {
+                    "model": SP_EMA1597_MODEL,
+                    "trend_filter": f"SMA{SP_SMA_SPAN} (45.8d)",
+                    "span": SP_SMA_SPAN,
+                    "live_enabled": bool(self.store.get_kv("sp_ema1597_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA+MT5"
+                        if (bool(self.store.get_kv("sp_ema1597_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                        else (
+                            "LIVE_DELTA"
+                            if (bool(self.store.get_kv("sp_ema1597_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                            else (
+                                "LIVE_MT5"
+                                if (bool(self.store.get_kv("sp_ema1597_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                                else "SHADOW_DRY_ONLY"
+                            )
+                        )
+                    ),
+                    "universe_size": len(SP_EMA1597_SYMS_19),
+                    "max_conc": SP_EMA1597_MAX_CONC,
+                    "live_delta_max_conc": SP_LIVE_DELTA_MAX_CONC,
+                    "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
+                    "tp_r": SP_EMA1597_TP_R,
+                    "exit_rule": "CHAND_3.25ATR_TP8 (no 1.5R lock, >=2.0R trail 3.25xATR30, floor +0.50R, 5d alert on live / close on DRY)",
+                    "oi_cf_gate": "S oi_c4_cf<=-0.5% | L oi_c4_cf>=0.0%",
+                    "btc_dist_ema1597_pct": round(self._sp_btc_dist_map[max(self._sp_btc_dist_map)], 2) if self._sp_btc_dist_map else None,
+                    "polls": int(self._fapi_sp_polls),
+                    "last_err": self._fapi_sp_last_err,
+                    "watches_active": sum(1 for r in rows if r.get("sp_watch")),
+                    "verdict": "LIVE_SMA2200_PURE_OI_CHAND8_25A_C8_542D_316R_PF194_DSR95_ALL33_DSR85",
+                },
+                "brk4h_status": {
+                    "model": BRK4H_MODEL,
+                    "trend_filter": f"SMA{BRK4H_SMA_SPAN} (45.8d on 4H)",
+                    "span": BRK4H_SMA_SPAN,
+                    "z_win": BRK4H_Z_WIN,
+                    "z_min": BRK4H_Z_MIN,
+                    "ttl": BRK4H_TTL,
+                    "live_enabled": bool(self.store.get_kv("brk4h_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA+MT5"
+                        if (bool(self.store.get_kv("brk4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                        else (
+                            "LIVE_DELTA"
+                            if (bool(self.store.get_kv("brk4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                            else (
+                                "LIVE_MT5"
+                                if (bool(self.store.get_kv("brk4h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                                else "SHADOW_DRY_ONLY"
+                            )
+                        )
+                    ),
+                    "universe_size": bf_brk4h_sz,
+                    "max_conc": BRK4H_MAX_CONC,
+                    "live_delta_max_conc": BRK4H_LIVE_DELTA_MAX_CONC,
+                    "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
+                    "tp_r": BRK4H_TP_R,
+                    "sl_atr_mult": BRK4H_SL_ATR_MULT,
+                    "exit_rule": "FIXED_2R (multi-watch, consT vol_cf>vol_sp, rng<=5%, TTL=6, CD12 loss, 20d max)",
+                    "loss_cooldown_sec": BRK4H_LOSS_COOLDOWN_SEC,
+                    "watches_active": sum(1 for r in rows if r.get("brk4h_watch")),
+                    "verdict": "SHADOW_4H_S275_CD12_ALL33_542D_C8_130R_DD16R_SH249_Q66",
+                },
+                "vwap4h_status": {
+                    "model": VWAP4H_MODEL,
+                    "trend_filter": f"SMA{VWAP4H_SMA_SPAN} (45.8d on 4H)",
+                    "span": VWAP4H_SMA_SPAN,
+                    "z_win": VWAP4H_Z_WIN,
+                    "z_min": VWAP4H_Z_MIN,
+                    "vwap_band": f"[{VWAP4H_VZ_MIN:.1f},{VWAP4H_VZ_MAX:.1f})SD",
+                    "brk_band_pct": f"[{VWAP4H_BRK_MIN_PCT:.2f}%,{VWAP4H_BRK_MAX_PCT:.2f}%]",
+                    "ttl": VWAP4H_TTL,
+                    "live_enabled": bool(self.store.get_kv("vwap4h_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA+MT5"
+                        if (bool(self.store.get_kv("vwap4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                        else (
+                            "LIVE_DELTA"
+                            if (bool(self.store.get_kv("vwap4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                            else (
+                                "LIVE_MT5"
+                                if (bool(self.store.get_kv("vwap4h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                                else "SHADOW_DRY_ONLY"
+                            )
+                        )
+                    ),
+                    "universe_size": bf_brk4h_sz,
+                    "max_conc": VWAP4H_MAX_CONC,
+                    "live_delta_max_conc": VWAP4H_LIVE_DELTA_MAX_CONC,
+                    "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
+                    "tp_r": VWAP4H_TP_R,
+                    "sl_atr_mult": VWAP4H_SL_ATR_MULT,
+                    "exit_rule": "FIXED_3R (UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, V0, 20d max)",
+                    "watches_active": sum(1 for r in rows if r.get("vwap4h_watch")),
+                    "verdict": "SHADOW_4H_W9B_3R_ALL33_542D_RAW407_MU054R_C8_97R_DSR49_PLACEBO_P0004",
+                },
+                "vwap6h_status": {
+                    "model": VWAP6H_MODEL,
+                    "trend_filter": f"SMA{VWAP6H_SMA_SPAN} (45.8d on 6H)",
+                    "span": VWAP6H_SMA_SPAN,
+                    "z_win": VWAP6H_Z_WIN,
+                    "z_min": VWAP4H_Z_MIN,
+                    "vwap_band": f"[{VWAP4H_VZ_MIN:.1f},{VWAP4H_VZ_MAX:.1f})SD",
+                    "brk_band_pct": f"[{VWAP4H_BRK_MIN_PCT:.2f}%,{VWAP4H_BRK_MAX_PCT:.2f}%]",
+                    "ttl": VWAP4H_TTL,
+                    "live_enabled": bool(self.store.get_kv("vwap6h_exec_enabled", False)),
+                    "mode": "SHADOW_DRY_ONLY" if not bool(self.store.get_kv("vwap6h_exec_enabled", False)) else "LIVE_ARMED",
+                    "universe_size": bf_brk4h_sz,
+                    "max_conc": VWAP6H_MAX_CONC,
+                    "tp_r": VWAP6H_TP_R,
+                    "sl_atr_mult": VWAP4H_SL_ATR_MULT,
+                    "exit_rule": "FIXED_2R (6H UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, V0, 20d max)",
+                    "watches_active": sum(1 for r in rows if r.get("vwap6h_watch")),
+                    "verdict": "SHADOW_6H_W9B_ALL33_542D_RAW275_WR58_PF230_C8_76R_SH221_PLACEBO_P0000",
+                },
+                "tl4h_status": {
+                    "model": TL4H_MODEL,
+                    "trend_filter": f"SMA{TL4H_SMA_SPAN} (45.8d on 4H)",
+                    "piv_k": TL4H_PIV_K,
+                    "min_sep": TL4H_MIN_SEP,
+                    "max_age": TL4H_MAX_AGE,
+                    "liq_win": TL4H_LIQ_WIN,
+                    "z_min": TL4H_Z_MIN,
+                    "live_enabled": bool(self.store.get_kv("tl4h_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA+MT5"
+                        if (bool(self.store.get_kv("tl4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                        else (
+                            "LIVE_DELTA"
+                            if (bool(self.store.get_kv("tl4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                            else (
+                                "LIVE_MT5"
+                                if (bool(self.store.get_kv("tl4h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                                else "SHADOW_DRY_ONLY"
+                            )
+                        )
+                    ),
+                    "universe_size": bf_brk4h_sz,
+                    "max_conc": TL4H_MAX_CONC,
+                    "live_delta_max_conc": TL4H_LIVE_DELTA_MAX_CONC,
+                    "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
+                    "tp_r": TL4H_TP_R,
+                    "sl_atr_mult": TL4H_SL_ATR_MULT,
+                    "exit_rule": "FIXED_3R (4H->4H TL_BRK + Liq6 Z>1.25 + BF7>=0 + OI1d<0, 20d max)",
+                    "watches_active": sum(1 for r in rows if r.get("tl4h_watch")),
+                    "verdict": "LIVE_4H_TL_BRK_ALL33_18M_N215_WR50_PF192_C8_93R_20BP_75R_DSR69_PLACEBO_P0000",
+                },
+                "nest4h1h_status": {
+                    "model": NEST_MODEL,
+                    "trend_filter": f"EMA{NEST_INN_EMA_SPAN} (9.7d on 1H)",
+                    "outer_tf": "4H (piv_k=3, max_age=160)",
+                    "inner_tf": "1H (piv_k=3, max_age=140, steep>=1.5x)",
+                    "liq_win": NEST_LIQ_WIN,
+                    "z_min": NEST_Z_MIN,
+                    "live_enabled": bool(self.store.get_kv("nest4h1h_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA+MT5"
+                        if (bool(self.store.get_kv("nest4h1h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                        else (
+                            "LIVE_DELTA"
+                            if (bool(self.store.get_kv("nest4h1h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                            else (
+                                "LIVE_MT5"
+                                if (bool(self.store.get_kv("nest4h1h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
+                                else "SHADOW_DRY_ONLY"
+                            )
+                        )
+                    ),
+                    "universe_size": bf_nest_sz,
+                    "max_conc": NEST_MAX_CONC,
+                    "live_delta_max_conc": NEST_LIVE_DELTA_MAX_CONC,
+                    "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
+                    "tp_r": NEST_TP_R,
+                    "sl_atr_mult": NEST_SL_ATR_MULT,
+                    "exit_rule": "FIXED_3R (Nested 4H_OUT/1H_INN + EMA233 + Liq24 Z>1.25 + BF7>=0 + OI1d<0, 10d max)",
+                    "watches_active": sum(1 for r in rows if r.get("nest_watch")),
+                    "verdict": "LIVE_NEST_4H1H_E233_CRY252_18M_N700_201R_20BP_123R_DSR78_ALL33_83R_P0016",
+                },
+                "meta_ml_status": {
+                    "loaded": bool(self._meta_ml_model.get("features")),
+                    "name": self._meta_ml_model.get("name", "META_LR_V1"),
+                    "wf_oos_auc_lr": self._meta_ml_model.get("wf_oos_auc_lr"),
+                    "wf_oos_auc_ens": self._meta_ml_model.get("wf_oos_auc_ens"),
+                    "perm_p": 0.0,
+                    "sizing_enabled": False,
+                },
+                "portfolio_headline": self._portfolio_headline,
                 "assets_total": len(rows),
                 "assets_live": live_cnt,
                 "watches_active": watch_cnt,
@@ -4012,6 +6546,70 @@ class CG3058Engine:
                 "backtest_headline": {
                     "window": self.backtest_summary.get("all48_window") or f"{self.backtest_summary.get('window_start_utc','')}..{self.backtest_summary.get('window_end_utc','')}",
                     "live_rule_label": self.backtest_summary.get("live_rule_label"),
+                    "sp_ema1597_522d": {
+                        "window": "2025-07-01..2026-12-25",
+                        "trend_filter": f"SMA{SP_SMA_SPAN} (45.8d)",
+                        "span": SP_SMA_SPAN,
+                        "rule": "25A C8 · SMA2200 (45.8d) · 30m BOS · BASE_EXT25_FL3 · CHAND_3.25_TP8 · PURE_OI",
+                        "universe": 25,
+                        "max_conc": 8,
+                        "n": 644,
+                        "wr": 47.8,
+                        "pf": 1.94,
+                        "tot_r": 316.5,
+                        "tot_r_20bp": 200.1,
+                        "ov25_funded_tot_r": 313.4,
+                        "ov25_funded_20bp_r": 196.9,
+                        "ov25_funded_nwt": 3.34,
+                        "ov25_funded_p": 0.0008,
+                        "ov25_dsr_m400": 94.8,
+                        "mdd": 21.0,
+                        "sharpe": 3.44,
+                        "dsr": 95.5,
+                        "ex_bd": 291.5,
+                        "is_r": 94.1,
+                        "val_r": 41.8,
+                        "oos_r": 183.7,
+                        "dc_r": -3.1,
+                        "m_trials_dsr": 400,
+                        "mc_paths": 20000,
+                        "mc_p_gt0": 100.0,
+                        "mc_dd_p50": -12.0,
+                        "mc_dd_p95": -18.6,
+                        "mc_dd_p99": -23.1,
+                        "mc_blk_p5": 166.0,
+                        "mc_blk_p50": 307.2,
+                        "mc_blk_p95": 473.4,
+                        "mc_stress_p5": 62.4,
+                        "mc_streak_p95": 13,
+                        "m_pos": "15/18",
+                        "loao_min": 290.4,
+                        "p_gt_e1597_tot": 94.8,
+                        "p_gt_e1597_sh": 93.2,
+                        "p_gt_e1597_dd": 62.6,
+                        "all33_funded_n": 782,
+                        "all33_funded_wr": 45.1,
+                        "all33_funded_pf": 1.71,
+                        "all33_funded_tot_r": 309.5,
+                        "all33_funded_20bp_r": 171.0,
+                        "all33_funded_dd": -29.2,
+                        "all33_funded_sh": 3.10,
+                        "all33_funded_nwt": 3.10,
+                        "all33_funded_p": 0.0019,
+                        "all33_dsr_m400": 85.2,
+                        "all33_dsr_m1000": 75.2,
+                        "all33_q_pos": "6/6",
+                        "all33_b60_pos": "9/9",
+                        "all33_r90_pos_pct": 94.0,
+                        "all33_ex_2026q3_r": 223.4,
+                        "all33_placebo_p": 0.0,
+                        "ov19_5m_exact_r": 238.0,
+                        "ov19_30m_r": 233.7,
+                        "lookahead_trunc_max_diff": 0.0,
+                        "prop_5k_note": "Prior EMA1597 25A run: 0.5%=94.8%, 1.0%+CB3=82.9% (not re-run on SMA2200)",
+                        "corr_crypto_indices": 0.069,
+                        "valvah_note": "C2 tick-exact VAL/VAH +215.4R (PF 1.92, DD -14.3R, P>HL=74.3%) deferred; 1m-kline proxy failed (+184.1R, PF 1.75)",
+                    },
                     "parity_542d": {
                         "window": "2025-07-01..2026-12-25",
                         "rule": "MKT24<=+0.30 + SOFT3_FL25",
@@ -4020,6 +6618,15 @@ class CG3058Engine:
                         "base_10bp": {"n": 1117, "wr": 35.0, "tot_r": 17.1, "pf": 1.02, "mdd": 110.9, "dsr": 0.03},
                         "c6_90d_10bp": {"n": 165, "wr": 53.3, "tot_r": 102.1, "pf": 2.70, "mdd": 10.0, "dsr": 0.83},
                         "c6_90d_20bp": {"n": 165, "wr": 53.3, "tot_r": 95.1, "pf": 2.49, "mdd": 10.7, "dsr": 0.75},
+                    },
+                    "sp_ema1597_pure_oi": {
+                        "window": "2025-07-01..2026-12-25",
+                        "rule": "30m EMA1597 + 6D LiqZ>1.75 + TTL=12 + PURE_OI (S oi_c4_cf<=-0.5% | L oi_c4_cf>=0.0%) + CHAND_3.25ATR_TP8",
+                        "universe": 19,
+                        "c6_522d_5m_chand8_10bp": {"n": 463, "wr": 47.7, "tot_r": 178.8, "pf": 1.67, "mdd": 24.5, "ex_bd": 157.9, "dsr_m100": 0.783, "p_vs_user_trail": 0.971},
+                        "c6_522d_5m_chand8_20bp": {"n": 463, "wr": 47.7, "tot_r": 137.3, "pf": 1.67},
+                        "c6_542d_30m_utr_10bp": {"n": 521, "wr": 52.2, "tot_r": 152.0, "pf": 1.55, "mdd": 19.1, "dc_r": -6.9, "dsr_m250": 0.522},
+                        "c6_542d_30m_utr_20bp": {"n": 521, "wr": 52.2, "tot_r": 104.7, "pf": 1.55},
                     },
                     "all48_live_z175_cap6": self.backtest_summary.get("all48_live_z175_cap6"),
                     "all48_live_z175_unlim": self.backtest_summary.get("all48_live_z175_unlim"),

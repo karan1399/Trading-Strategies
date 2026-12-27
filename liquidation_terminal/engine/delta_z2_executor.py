@@ -34,12 +34,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from historical_data.paths import DELTA_DIR, delta_state_path  # noqa: E402
 from liquidation_terminal.engine.z2_live_executor import compute_z2_runner_trail_sl  # noqa: E402
 
-DELTA_PA_PATH = DELTA_DIR / "delta_pa_live_trader.py"
-STATE_PATH = delta_state_path("delta_z2_state.json", DELTA_DIR)
-DRY_STATE_PATH = delta_state_path("delta_z2_dry_state.json", DELTA_DIR)
+RUNTIME_DATA_DIR = ROOT / "coinglass_live_3058" / "data" / "runtime"
+DELTA_PA_PATH = Path(__file__).resolve().parent / "delta_pa_live_trader.py"
+STATE_PATH = RUNTIME_DATA_DIR / "delta_z2_state.json"
+DRY_STATE_PATH = RUNTIME_DATA_DIR / "delta_z2_dry_state.json"
 
 DELTA_SYMBOL_MAP: dict[str, str] = {
     "BTC": "BTCUSD",

@@ -33,8 +33,16 @@ No turn bypasses this identity. Even for code or non-trading questions, the stat
 
 Execute `read_file` on these paths before generating any output:
 
-### 🔧 Engineering, Graph & Verification (Tier 1)
+### 🔧 Mandatory 6 Plugins, Graph & Verification (Tier 1)
 ```
+C:\Users\SIGMA\.gemini\config\plugins\caveman\rules\AGENTS.md
+C:\Users\SIGMA\.gemini\config\plugins\caveman\skills\caveman\SKILL.md
+C:\Users\SIGMA\.gemini\config\plugins\coderabbit\skills\code-review\SKILL.md
+C:\Users\SIGMA\.gemini\config\plugins\context7\skills\context7-mcp\SKILL.md
+C:\Users\SIGMA\.gemini\config\plugins\rtk\rules\AGENTS.md
+C:\Users\SIGMA\.gemini\config\plugins\rtk\skills\rtk\SKILL.md
+C:\Users\SIGMA\.gemini\config\plugins\harness-antigravity\rules\AGENTS.md
+C:\Users\SIGMA\.gemini\config\plugins\gravitas-native\rules\gravitas-invariants.md
 C:\Users\SIGMA\.gemini\config\plugins\gravitas-native\skills\gravitas\SKILL.md
 C:\Users\SIGMA\.gemini\config\skills\graphify\SKILL.md
 C:\Users\SIGMA\.gemini\config\plugins\superpowers\skills\verification-before-completion\SKILL.md

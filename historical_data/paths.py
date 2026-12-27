@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 HISTORICAL_ROOT = Path(__file__).resolve().parent
+CRYPTOHFT_DIR = HISTORICAL_ROOT / "cryptohft_agg_liq"
 MT5_DIR = HISTORICAL_ROOT / "mt5_parquet"
 DELTA_DIR = HISTORICAL_ROOT / "delta_exchange"
 BINANCE_DIR = HISTORICAL_ROOT / "binance_footprint"
@@ -319,3 +320,12 @@ def terminal_dump_path(symbol: str, tf: str, base_dir: Path | None = None, *, fo
     """Return path to canonical upgraded-liq dump under terminal_liq_dump/<TF>/<SYM>.parquet."""
     base = Path(base_dir) if base_dir is not None else TERMINAL_DUMP_DIR
     return _resolve_file(base / canon_tf(tf) / f"{symbol.upper()}.parquet", (), for_write=for_write)
+
+
+def cryptohft_tf_path(symbol: str, tf: str = "5M", base_dir: Path | None = None, *, for_write: bool = False) -> Path:
+    """Return path to unified CryptoHFT+Binance bar parquet under cryptohft_agg_liq/<TF>/<SYM>.parquet."""
+    base = Path(base_dir) if base_dir is not None else CRYPTOHFT_DIR
+    sym = symbol.upper().strip()
+    ct = canon_tf(tf)
+    fallbacks = (base / f"{sym}_m30.parquet",) if ct == "30M" else ()
+    return _resolve_file(base / ct / f"{sym}.parquet", fallbacks, for_write=for_write)

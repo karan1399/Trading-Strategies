@@ -237,7 +237,7 @@ def test_delta_tp_r_6_and_champion_c_vwap_wick_and_step4r(tmp_path: Path) -> Non
     assert 'tp_r=float(cfm.get("tp_r") or 6.0)' in src.read_text(encoding="utf-8")
     idx_html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
     assert "a.short_z > 1.75" in idx_html and "Champion C" in idx_html and "Pure Z&gt;1.75" in idx_html
-    ec_p = Path(__file__).resolve().parents[2] / "historical_data" / "coinglass_real_90d" / "equity_curve.json"
+    ec_p = Path(__file__).resolve().parents[1] / "data" / "runtime" / "equity_curve.json"
     ec = json.loads(ec_p.read_text(encoding="utf-8"))
     assert len(ec.get("points") or []) >= 70 and "eq_m" in ec["points"][0] and "eq_t" in ec["points"][0]
     assert ec["top16_maker"]["tot_r"] == 354.12
@@ -666,7 +666,7 @@ def test_delta_leverage_endpoint_fix_liq_guard_and_history_pnl(tmp_path: Path) -
     for rel in (
         "coinglass_live_3058/engine.py",
         "liquidation_terminal/engine/delta_z2_executor.py",
-        "historical_data/delta_exchange/delta_pa_live_trader.py",
+        "liquidation_terminal/engine/delta_pa_live_trader.py",
     ):
         txt = (root / rel).read_text(encoding="utf-8")
         assert '"/v2/orders/leverage"' not in txt, f"legacy broken leverage endpoint remains in {rel}"
@@ -2529,6 +2529,743 @@ def test_h4_bidir_and_perpdisc_bidirectional_shadow_sleeves(tmp_path: Path) -> N
         assert dispatched == []
     finally:
         st.close()
+
+
+def test_sp_ema1597_dry_shadow_lane(tmp_path: Path) -> None:
+    """Zero-lookahead SP_EMA1597_30M_BOS (19 validated crypto only), USER_TRAIL, store/API isolation."""
+    from coinglass_live_3058.engine import (
+        SP_EMA1597_MODEL,
+        SP_EMA1597_SYMS_19,
+        compute_ema1597_seeded,
+        evaluate_sp_ema1597_pre,
+        evaluate_sp_ema1597_30m,
+    )
+    from coinglass_live_3058.store import SP_EMA1597_MAX_HOLD_SEC, compute_user_trail
+
+    # 1. USER_TRAIL exact math (long & short, monotonic, safe-side)
+    sl, mr, ph, imp = compute_user_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=90.0, fav_px=114.0, cur_px=113.0)
+    assert sl == 90.0 and ph == "INITIAL" and imp is False and abs(mr - 1.4) < 1e-6
+    sl, mr, ph, imp = compute_user_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=90.0, fav_px=116.0, max_r_seen=mr, cur_px=115.0)
+    assert abs(sl - 105.0) < 1e-6 and ph == "LOCK_0.50R" and imp is True
+    sl, mr, ph, imp = compute_user_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=sl, fav_px=126.0, max_r_seen=mr, cur_px=125.0)
+    assert abs(sl - 121.0) < 1e-6 and ph == "LOCK_2.10R" and imp is True
+    # Pullback must NEVER widen SL
+    sl2, mr2, _, imp2 = compute_user_trail(side="long", entry_px=100.0, sl_orig=90.0, sl_cur=sl, fav_px=118.0, max_r_seen=mr, cur_px=117.0)
+    assert sl2 == sl and imp2 is False and abs(mr2 - 2.6) < 1e-6
+    # Short symmetry + safe-side guard
+    sls, _, phs, imps = compute_user_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=84.0, cur_px=85.0)
+    assert abs(sls - 95.0) < 1e-6 and phs == "LOCK_0.50R" and imps is True
+    sls_blk, _, _, imps_blk = compute_user_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=84.0, cur_px=96.0)
+    assert sls_blk == 110.0 and imps_blk is False
+
+    # 2. Universe guard: exactly 25 validated crypto assets (OV19 + 6 real-OI promoted); APT/CL/XAU excluded
+    assert len(SP_EMA1597_SYMS_19) == 25
+    assert "BTC" in SP_EMA1597_SYMS_19 and "ETH" in SP_EMA1597_SYMS_19
+    for ns in ("SUI", "ARB", "INJ", "SEI", "OP", "ETC"):
+        assert ns in SP_EMA1597_SYMS_19
+    assert "APT" not in SP_EMA1597_SYMS_19 and "CL" not in SP_EMA1597_SYMS_19 and "XAU" not in SP_EMA1597_SYMS_19
+
+    # Build 60 closed 30m bars with valid liquidation baseline
+    now_ts = 1798210000
+    last_open = (now_ts // 1800) * 1800 - 1800
+    base = last_open - 59 * 1800
+
+    # 2a. SHORT setup (spike at bar 58, BOS close below spike low at bar 59)
+    cs_s = []
+    for k in range(60):
+        t = base + k * 1800
+        if k == 58:
+            # Upper wick = (105 - 101) / (105 - 99) = 0.667 >= 0.35
+            cs_s.append({"time": t, "open": 100.0, "high": 105.0, "low": 99.0, "close": 101.0, "short_liq": 5_000_000.0, "long_liq": 1000.0})
+        elif k == 59:
+            cs_s.append({"time": t, "open": 100.5, "high": 101.0, "low": 98.0, "close": 98.5, "short_liq": 50_000.0, "long_liq": 1000.0})
+        else:
+            cs_s.append({"time": t, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "short_liq": 100_000.0 + (k % 5) * 10_000.0, "long_liq": 100_000.0 + (k % 5) * 10_000.0})
+    t_sp = base + 58 * 1800
+    t_cf = base + 59 * 1800
+    assert evaluate_sp_ema1597_pre("APT", cs_s, now_ts=now_ts) == []
+    assert evaluate_sp_ema1597_pre("CL", cs_s, now_ts=now_ts) == []
+    assert t_sp in evaluate_sp_ema1597_pre("BTC", cs_s, now_ts=now_ts)
+
+    ctx_s = {t_sp: {"fd4h": 1e6, "sd4h": -5e5, "prem_bp": -3.0}, t_cf: {"oi_chg4": -0.8}}
+    ema_s = compute_ema1597_seeded(cs_s, seed_ts=base - 1800, seed_ema=110.0)
+    res_s = evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s, ema_s, {t_cf: -6.0}, now_ts=now_ts)
+    cs_ok = res_s["sp_confirmed"]
+    assert cs_ok is not None and cs_ok["side"] == "short" and cs_ok["model"] == SP_EMA1597_MODEL
+    assert cs_ok["bars_ago_from_now"] == 0 and cs_ok["tp_r"] == 8.0 and cs_ok["oi_chg4_cf"] == -0.8
+    assert abs((cs_ok["entry_px"] - cs_ok["tp_px"]) / (cs_ok["sl_px"] - cs_ok["entry_px"]) - 8.0) < 1e-6
+
+    # Reject short if confirm-bar OI is NOT flushing (oi_chg4 > -0.5%)
+    ctx_s_bad_oi = {t_sp: {"fd4h": 1e6, "sd4h": -5e5, "prem_bp": -3.0}, t_cf: {"oi_chg4": 0.2}}
+    assert evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s_bad_oi, ema_s, {t_cf: -6.0}, now_ts=now_ts)["sp_confirmed"] is None
+    # Reject short if BTC is NOT <= -5% below EMA1597
+    res_s_blk = evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s, ema_s, {t_cf: -4.2}, now_ts=now_ts)
+    assert res_s_blk["sp_confirmed"] is None
+
+    # 2b. LONG setup (uptrend so RSI>52; spike at bar 58, BOS close above spike high at bar 59)
+    cs_l = []
+    for k in range(60):
+        t = base + k * 1800
+        px = 100.0 + k * 0.6
+        if k == 58:
+            cs_l.append({"time": t, "open": px, "high": px + 1.0, "low": px - 3.0, "close": px - 0.5, "short_liq": 10_000.0, "long_liq": 5_000_000.0})
+        elif k == 59:
+            cs_l.append({"time": t, "open": px, "high": px + 2.5, "low": px - 0.5, "close": px + 2.0, "short_liq": 10_000.0, "long_liq": 50_000.0})
+        else:
+            cs_l.append({"time": t, "open": px - 0.3, "high": px + 0.5, "low": px - 0.6, "close": px, "short_liq": 100_000.0 + (k % 5) * 10_000.0, "long_liq": 100_000.0 + (k % 5) * 10_000.0})
+    ema_l = compute_ema1597_seeded(cs_l, seed_ts=base - 1800, seed_ema=90.0)
+    ctx_l_ok = {t_sp: {"oi_chg4": 1.2, "sp_imb1": 0.08, "fu_imb1": -0.04}, t_cf: {"oi_chg4": 0.4}}
+    res_l = evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_ok, ema_l, {t_cf: 2.0}, now_ts=now_ts)
+    assert res_l["sp_confirmed"] is not None and res_l["sp_confirmed"]["side"] == "long" and res_l["sp_confirmed"]["oi_chg4_cf"] == 0.4
+    # Reject BTC-13:00-like conditions: neg oi_chg4 at spike, neg oi_chg4 at confirm, or BTC below EMA1597
+    ctx_l_bad_oi = {t_sp: {"oi_chg4": -0.5, "sp_imb1": 0.08, "fu_imb1": -0.04}, t_cf: {"oi_chg4": 0.4}}
+    ctx_l_bad_cf_oi = {t_sp: {"oi_chg4": 1.2, "sp_imb1": 0.08, "fu_imb1": -0.04}, t_cf: {"oi_chg4": -0.3}}
+    assert evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_bad_oi, ema_l, {t_cf: 2.0}, now_ts=now_ts)["sp_confirmed"] is None
+    assert evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_bad_cf_oi, ema_l, {t_cf: 2.0}, now_ts=now_ts)["sp_confirmed"] is None
+    assert evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_ok, ema_l, {t_cf: -4.4}, now_ts=now_ts)["sp_confirmed"] is None
+
+    # 3. Store isolation + fail-closed KV + USER_TRAIL + SP_TIME_5D + /api/toggle confirm
+    st = CG3058Store(tmp_path / "cg_sp1597.db")
+    try:
+        assert st.get_kv("sp_ema1597_exec_enabled") is False
+        assert st.get_kv("sp_ema1597_only_mode") is False
+        eng = CG3058Engine(st, summary_path=tmp_path / "none_sp.json")
+        dispatched: list[str] = []
+        eng._dispatch_delta = lambda *a, **kw: dispatched.append("D")  # type: ignore[method-assign]
+        eng._dispatch_mt5_gui = lambda *a, **kw: dispatched.append("M")  # type: ignore[method-assign]
+
+        st.open_trade(signal_key="CHAMP:BTC:short:1", sym="BTC", side="short", venue="DRY", mode="DRY", entry_px=50000.0, sl_px=51000.0, tp_px=44000.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="SP_EMA1597:ETH:long:1", sym="ETH", side="long", venue="SP_EMA1597_DRY", mode="DRY", entry_px=100.0, sl_px=90.0, tp_px=180.0, risk_usd=15.0, opened_ts=1000)
+        st.open_trade(signal_key="SP_EMA1597:SOL:short:1", sym="SOL", side="short", venue="SP_EMA1597_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=20.0, risk_usd=15.0, opened_ts=1000)
+
+        # CHAND_3.25_TP8: NO early 1.5R choke! At +1.6R, stays INITIAL (sl=90.0)
+        st.update_open_trades_step3({"ETH": {"high": 116.0, "low": 99.0, "close": 115.0, "atr": 2.0}}, now_ts=5000)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["ETH"]["trail_phase"] == "INITIAL" and abs(by_sym["ETH"]["sl_cur"] - 90.0) < 1e-6
+
+        # At +2.8R (best=128.0, atr=2.0 -> 128 - 3.25*2 = 121.5 = +2.15R > floor +0.50R)
+        st.update_open_trades_step3({"ETH": {"high": 128.0, "low": 114.0, "close": 127.0, "atr": 2.0}}, now_ts=9000)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["ETH"]["trail_phase"] == "LOCK_2.15R" and abs(by_sym["ETH"]["sl_cur"] - 121.5) < 1e-6
+
+        # Floor +0.50R check on wide ATR short: best=78.0 (+2.2R), atr=6.0 -> 78+19.5=97.5 > floor 95.0 -> locks 95.0!
+        st.update_open_trades_step3({"SOL": {"high": 102.0, "low": 78.0, "close": 80.0, "atr": 6.0}}, now_ts=9500)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["SOL"]["trail_phase"] == "LOCK_0.50R" and abs(by_sym["SOL"]["sl_cur"] - 95.0) < 1e-6
+
+        st.update_open_trades_step3({"SOL": {"high": 94.0, "low": 82.0, "close": 86.0, "atr": 6.0}}, now_ts=1000 + SP_EMA1597_MAX_HOLD_SEC + 10)
+        by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_sym["SOL"]["status"] == "CLOSED" and by_sym["SOL"]["exit_reason"] == "SP_TIME_5D"
+
+        sm = st.snapshot_summary()
+        assert sm["open_count"] == 1 and sm["dry_open_count"] == 1
+        assert sm["sp_ema1597_open_count"] == 1 and sm["sp_ema1597_closed_count"] == 1
+        perf = st.snapshot_strategy_perf()
+        assert "DRY_SP" in perf["lanes"] and perf["lanes"]["DRY_SP"]["open_cnt"] == 1 and perf["lanes"]["DRY_SP"]["closed_cnt"] == 1
+        assert "sp_ema1597_status" in eng.status_payload()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req_no = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "sp_ema1597", "enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(req_no, timeout=5)
+                raise AssertionError("expected HTTP 400 without confirm=true")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+            req_ok = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "sp_ema1597", "enabled": True, "confirm": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req_ok, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+            # sp_ema1597_only toggles WITHOUT confirm and reflects in status_payload
+            req_only = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "sp_ema1597_only", "enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req_only, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+            assert eng.status_payload()["rules_status"]["sp_ema1597_only_mode"] is True
+            sp_hd = eng.status_payload()["backtest_headline"]["sp_ema1597_522d"]
+            assert sp_hd["span"] == 2200 and sp_hd["trend_filter"] == "SMA2200 (45.8d)"
+            assert sp_hd["tot_r"] == 316.5 and sp_hd["pf"] == 1.94 and sp_hd["tot_r_20bp"] == 200.1
+            assert sp_hd["universe"] == 25 and sp_hd["max_conc"] == 8
+            assert sp_hd["mc_p_gt0"] == 100.0 and sp_hd["mc_dd_p95"] == -18.6
+            assert sp_hd["all33_funded_tot_r"] == 309.5 and sp_hd["all33_dsr_m400"] == 85.2
+            # Verify compute_sma_seeded exact arithmetic mean, live override, and fail-closed < span
+            from coinglass_live_3058.engine import compute_sma_seeded
+            assert compute_sma_seeded([{"time": 1800, "close": 100.0}], span=5) == {}
+            sma_out = compute_sma_seeded(
+                [{"time": 7200, "close": 20.0}, {"time": 9000, "close": 30.0}],
+                span=4,
+                hist_closes={1800: 10.0, 3600: 10.0, 5400: 10.0, 7200: 999.0},
+            )
+            assert abs(sma_out[7200] - 12.5) < 1e-9 and abs(sma_out[9000] - 17.5) < 1e-9
+            req_only_off = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "sp_ema1597_only", "enabled": False}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req_only_off, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["enabled"] is False
+            assert eng.status_payload()["rules_status"]["sp_ema1597_only_mode"] is False
+        finally:
+            srv.shutdown()
+        assert dispatched == []
+        # Verify live routing fires ONLY when BOTH sp_ema1597_exec_enabled AND venue exec flag are True,
+        # and MT5 excludes wide-spread crypto (e.g., ADA/LTC/XRP) while allowing BTC/ETH/XLM!
+        st.set_kv("sp_ema1597_exec_enabled", True)
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("mt5_exec_enabled", True)
+        ev_live_btc = {"sp_confirmed": {**cs_ok, "bars_ago_from_now": 0, "confirm_bar_ts": t_cf + 3600, "spike_bar_ts": t_sp + 3600}}
+        eng._maybe_dispatch_sp_ema1597(ev_live_btc, {"sym": "BTC", "delta_sym": "BTCUSD", "mt5_sym": "BTCUSD"})
+        assert dispatched == ["D", "M"]
+        ev_live_ada = {"sp_confirmed": {**cs_ok, "sym": "ADA", "bars_ago_from_now": 0, "confirm_bar_ts": t_cf + 7200, "spike_bar_ts": t_sp + 7200}}
+        eng._maybe_dispatch_sp_ema1597(ev_live_ada, {"sym": "ADA", "delta_sym": "ADAUSD", "mt5_sym": "ADAUSD"})
+        assert dispatched == ["D", "M", "D"]  # ADA blocked on MT5 (293bp spread)
+    finally:
+        st.close()
+
+
+def test_brk4h_s275_multiwatch_store_and_dual_gate(tmp_path: Path) -> None:
+    """BRK4H_S275_4H_MULTIWATCH: consT drops weak-vol break, fires vol>sp with 3.5xATR/FIXED_2R, dual-gate live."""
+    from coinglass_live_3058.engine import (
+        BRK4H_BAR_SEC,
+        BRK4H_SYMS_33,
+        evaluate_brk4h_s275,
+    )
+    from coinglass_live_3058.store import BRK4H_MAX_HOLD_SEC
+
+    assert len(BRK4H_SYMS_33) == 33
+    assert "BTC" in BRK4H_SYMS_33 and "TAO" in BRK4H_SYMS_33 and "TIA" in BRK4H_SYMS_33
+
+    # Build 45 closed 4H bars (360 closed 30m bars) on BTC: gentle downtrend <= SMA275
+    t0 = 1760000000 - (1760000000 % BRK4H_BAR_SEC)
+    candles_m30 = []
+    hist_m30 = {}
+    # Seed 280 prior 4H bars at close=200.0 so SMA275 ~ 200.0 while price trades near 100.0 (short ready!)
+    for k in range(280):
+        tb = t0 - (280 - k) * BRK4H_BAR_SEC
+        for s_i in range(8):
+            hist_m30[tb + s_i * 1800] = 200.0
+
+    def _add_h4(b_idx: int, o: float, h: float, lo: float, c: float, qv: float, slq: float, llq: float) -> None:
+        tb = t0 + b_idx * BRK4H_BAR_SEC
+        for s_i in range(8):
+            candles_m30.append({
+                "time": tb + s_i * 1800,
+                "open": o if s_i == 0 else c,
+                "high": h if s_i == 0 else max(o, c),
+                "low": lo if s_i == 0 else min(o, c),
+                "close": c,
+                "qvol": qv / 8.0,
+                "short_liq": slq / 8.0,
+                "long_liq": llq / 8.0,
+            })
+
+    for b in range(42):
+        # Moderate baseline long liquidations so z36 has nonzero MAD
+        ll_base = 100_000.0 + (b % 5) * 20_000.0
+        _add_h4(b, 100.0, 101.0, 99.0, 100.0, 1_000_000.0, 10_000.0, ll_base)
+
+    # Bar 42: blue spike (long_liq huge, range=2% <=5%, vol=2M)
+    _add_h4(42, 100.0, 100.5, 98.5, 99.0, 2_000_000.0, 10_000.0, 5_000_000.0)
+    # Bar 43: breaks BELOW 98.5 BUT with WEAK volume (1.5M <= 2.0M) -> consT MUST consume & NOT fire!
+    _add_h4(43, 99.0, 99.2, 97.5, 98.0, 1_500_000.0, 10_000.0, 120_000.0)
+    now_43 = t0 + 44 * BRK4H_BAR_SEC
+    res_weak = evaluate_brk4h_s275("BTC", candles_m30, hist_m30, now_ts=now_43)
+    assert res_weak["brk4h_confirmed"] is None
+    assert res_weak["brk4h_watch"] is None  # consT dropped the weak-broken watch!
+
+    # Bar 44: second blue spike (range=2%, vol=2M), Bar 45: breaks BELOW 97.0 with HIGHER volume (3.0M > 2.0M)!
+    _add_h4(44, 98.0, 98.5, 96.5, 97.0, 2_000_000.0, 10_000.0, 6_000_000.0)
+    _add_h4(45, 97.0, 97.2, 95.5, 96.0, 3_000_000.0, 10_000.0, 150_000.0)
+    now_45 = t0 + 46 * BRK4H_BAR_SEC
+    res_ok = evaluate_brk4h_s275("BTC", candles_m30, hist_m30, now_ts=now_45)
+    cfm = res_ok["brk4h_confirmed"]
+    assert cfm is not None and cfm["side"] == "short" and cfm["vol_ratio"] == 1.5
+    assert cfm["s275_dist_pct"] < 0.0 and cfm["tp_r"] == 2.0
+    # Risk >= 3.5 * ATR14_4H and TP is exact 2.0R
+    risk = cfm["sl_px"] - cfm["entry_px"]
+    assert risk >= 3.5 * cfm["atr_h4"] - 1e-6
+    assert abs((cfm["entry_px"] - cfm["tp_px"]) - 2.0 * risk) < 1e-6
+
+    # Verify Store: FIXED_2R (NO Chandelier trail!), TP hit, 20d time-stop, summary/perf lanes, dual-gate live
+    st = CG3058Store(db_path=tmp_path / "b4.db")
+    eng = CG3058Engine(st)
+    dispatched: list[str] = []
+    eng._dispatch_delta = lambda *a, **k: dispatched.append("D")  # type: ignore[method-assign]
+    eng._dispatch_mt5_gui = lambda *a, **k: dispatched.append("M")  # type: ignore[method-assign]
+    try:
+        assert st.get_kv("brk4h_exec_enabled") is False
+        st.open_trade(
+            signal_key="BRK4H:ETH:long:1000", sym="ETH", side="long", venue="BRK4H_DRY", mode="DRY",
+            entry_px=100.0, sl_px=90.0, tp_px=120.0, risk_usd=15.0, opened_ts=1000, bos_tf="4h",
+        )
+        st.open_trade(
+            signal_key="BRK4H:SOL:short:1000", sym="SOL", side="short", venue="BRK4H_DRY", mode="DRY",
+            entry_px=100.0, sl_px=110.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000, bos_tf="4h",
+        )
+        # Move ETH to +1.8R (118.0) -> FIXED_2R must NOT trail SL above 90.0!
+        st.update_open_trades_step3({"ETH": {"high": 118.0, "low": 98.0, "close": 116.0, "atr": 1.0}}, now_ts=5000)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["ETH"]["sl_cur"] == 90.0 and by_s["ETH"]["trail_phase"] == "FIXED_2R"
+        # Hit exact TP 2.0R (120.0)
+        st.update_open_trades_step3({"ETH": {"high": 120.5, "low": 115.0, "close": 120.0, "atr": 1.0}}, now_ts=6000)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["ETH"]["status"] == "CLOSED" and abs(by_s["ETH"]["realized_r"] - 2.0) < 1e-6
+        # Time-stop SOL at >=20d
+        st.update_open_trades_step3({"SOL": {"high": 102.0, "low": 95.0, "close": 96.0, "atr": 2.0}}, now_ts=1000 + BRK4H_MAX_HOLD_SEC + 5)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["SOL"]["status"] == "CLOSED" and by_s["SOL"]["exit_reason"] == "BRK4H_TIME_20D"
+        sm = st.snapshot_summary()
+        assert sm["brk4h_open_count"] == 0 and sm["brk4h_closed_count"] == 2
+        assert "DRY_BRK4H" in st.snapshot_strategy_perf()["lanes"]
+        assert "brk4h_status" in eng.status_payload()
+
+        # Shadow dispatch does NOT fire live when brk4h_exec_enabled is False
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("mt5_exec_enabled", True)
+        eng._maybe_dispatch_brk4h({"qvol24_usd": 50_000_000.0, "brk4h_confirmed": cfm}, {"sym": "BTC", "delta_sym": "BTCUSD", "mt5_sym": "BTCUSD"})
+        assert dispatched == [] and st.count_open_brk4h() == 1
+
+        # Toggle via HTTP API requires confirm=true
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req_no = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "brk4h", "enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(req_no, timeout=5)
+                raise AssertionError("expected 400 without confirm=true")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+            req_ok = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "brk4h", "enabled": True, "confirm": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req_ok, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+        finally:
+            srv.shutdown()
+
+        # Armed live dispatches D+M for BTC, D-only for ADA
+        cfm2 = {**cfm, "confirm_bar_ts": cfm["confirm_bar_ts"] + BRK4H_BAR_SEC, "spike_bar_ts": cfm["spike_bar_ts"] + BRK4H_BAR_SEC}
+        eng._maybe_dispatch_brk4h({"brk4h_confirmed": cfm2}, {"sym": "BTC", "delta_sym": "BTCUSD", "mt5_sym": "BTCUSD"})
+        assert dispatched == ["D", "M"]
+        cfm3 = {**cfm, "sym": "ADA", "confirm_bar_ts": cfm["confirm_bar_ts"] + 2 * BRK4H_BAR_SEC, "spike_bar_ts": cfm["spike_bar_ts"] + 2 * BRK4H_BAR_SEC}
+        eng._maybe_dispatch_brk4h({"qvol24_usd": 50_000_000.0, "brk4h_confirmed": cfm3}, {"sym": "ADA", "delta_sym": "ADAUSD", "mt5_sym": "ADAUSD"})
+        assert dispatched == ["D", "M", "D"]
+    finally:
+        st.close()
+
+
+def test_vwap4h_w9b_and_brk4h_cd12_cooldown(tmp_path: Path) -> None:
+    """VWAP4H_S275_W9_BAND: UTC VWAP[1,2.5)SD + BAND[0.25,1.50]% + BF7>=0 + OI1d<0 + FIXED_2R + BRK4H CD12."""
+    from coinglass_live_3058.engine import (
+        BRK4H_BAR_SEC,
+        BRK4H_LOSS_COOLDOWN_SEC,
+        _compute_h4_utc_vwap_z,
+        evaluate_vwap4h_w9b,
+    )
+    from coinglass_live_3058.store import VWAP4H_MAX_HOLD_SEC
+
+    # Day-aligned timestamp (00:00 UTC) so UTC VWAP resets cleanly on day boundaries
+    t0 = (1760000000 // 86400) * 86400
+    candles_m30 = []
+    hist_m30 = {}
+    for k in range(280):
+        tb = t0 - (280 - k) * BRK4H_BAR_SEC
+        for s_i in range(8):
+            hist_m30[tb + s_i * 1800] = 200.0  # SMA275 ~ 200 -> price ~100 is short-eligible
+
+    def _add_h4(b_idx: int, o: float, h: float, lo: float, c: float, qv: float, slq: float, llq: float) -> None:
+        tb = t0 + b_idx * BRK4H_BAR_SEC
+        for s_i in range(8):
+            candles_m30.append({
+                "time": tb + s_i * 1800,
+                "open": o if s_i == 0 else c,
+                "high": h if s_i == 0 else max(o, c),
+                "low": lo if s_i == 0 else min(o, c),
+                "close": c,
+                "qvol": qv / 8.0,
+                "short_liq": slq / 8.0,
+                "long_liq": llq / 8.0,
+            })
+
+    # 7 full days = 42 bars near 100.0
+    for b in range(42):
+        ll_base = 100_000.0 + (b % 5) * 20_000.0
+        _add_h4(b, 100.0, 101.0, 99.0, 100.0, 1_000_000.0, 10_000.0, ll_base)
+    # Day 7 (b=42..45): build UTC VWAP around 100, then b=43 drops to 98.0 (vz in (-2.5,-1.0]!) with huge blue liq
+    _add_h4(42, 100.0, 100.5, 99.5, 100.0, 1_000_000.0, 10_000.0, 100_000.0)
+    _add_h4(43, 100.0, 100.2, 98.0, 98.1, 1_000_000.0, 10_000.0, 5_000_000.0)
+    # Check UTC VWAP z at b=43
+    h4_tmp = [{"time": t0 + i * BRK4H_BAR_SEC, "high": 100.5 if i == 42 else 100.2, "low": 99.5 if i == 42 else 98.0, "close": 100.0 if i == 42 else 98.1, "qvol": 1_000_000.0} for i in (42, 43)]
+    vz_check = _compute_h4_utc_vwap_z(h4_tmp)
+    assert -2.5 < vz_check[-1] <= -1.0
+
+    # b=44: shallow poke close=97.90 (0.10% < 0.25%) -> MUST NOT fire & MUST keep watch alive!
+    _add_h4(44, 98.1, 98.3, 97.7, 97.9, 1_000_000.0, 10_000.0, 100_000.0)
+    now_44 = t0 + 45 * BRK4H_BAR_SEC
+    r_poke = evaluate_vwap4h_w9b("BTC", candles_m30, hist_m30, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-2.0, now_ts=now_44)
+    assert r_poke["vwap4h_raw_trigger"] is None and r_poke["vwap4h_watch"] is not None
+
+    # b=45: clean breakdown close=97.40 (0.61% in (0.25%, 1.50%])
+    _add_h4(45, 97.9, 98.0, 97.2, 97.4, 1_000_000.0, 10_000.0, 100_000.0)
+    now_45 = t0 + 46 * BRK4H_BAR_SEC
+    # Without macro/OI gates -> raw trigger present, confirmed None (fail-closed!)
+    r_nogate = evaluate_vwap4h_w9b("BTC", candles_m30, hist_m30, now_ts=now_45)
+    assert r_nogate["vwap4h_raw_trigger"] is not None and r_nogate["vwap4h_confirmed"] is None
+    # Misaligned BF7 (+0.5% on short) -> blocked!
+    r_badbf = evaluate_vwap4h_w9b("BTC", candles_m30, hist_m30, btc_fcvd7d_pct=0.5, oi_c1d_pct=-2.0, now_ts=now_45)
+    assert r_badbf["vwap4h_confirmed"] is None
+    # Rising OI (+1.0%) -> blocked!
+    r_badoi = evaluate_vwap4h_w9b("BTC", candles_m30, hist_m30, btc_fcvd7d_pct=-1.5, oi_c1d_pct=1.0, now_ts=now_45)
+    assert r_badoi["vwap4h_confirmed"] is None
+    # Valid BF7<0 (aligned short) & OI1d<0 -> CONFIRMED!
+    r_ok = evaluate_vwap4h_w9b("BTC", candles_m30, hist_m30, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-2.0, now_ts=now_45)
+    cfm = r_ok["vwap4h_confirmed"]
+    assert cfm is not None and cfm["side"] == "short" and cfm["tp_r"] == 3.0
+    assert 0.25 < cfm["brk_pct"] <= 1.50
+
+    # Overshoot drop parity: if b=44 closes at 96.0 (2.04% > 1.50%), watch MUST be dropped (no stale trigger on b=45!)
+    cs_ovr = [dict(c) for c in candles_m30]
+    b44_t0 = t0 + 44 * BRK4H_BAR_SEC
+    for c_ in cs_ovr:
+        if b44_t0 <= c_["time"] < b44_t0 + BRK4H_BAR_SEC:
+            c_["close"] = 96.0
+            c_["low"] = 95.8
+    r_ovr = evaluate_vwap4h_w9b("BTC", cs_ovr, hist_m30, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-2.0, now_ts=now_45)
+    assert r_ovr["vwap4h_raw_trigger"] is None and r_ovr["vwap4h_confirmed"] is None
+
+    st = CG3058Store(db_path=tmp_path / "w9.db")
+    eng = CG3058Engine(st)
+    dispatched: list[str] = []
+    eng._dispatch_delta = lambda *a, **k: dispatched.append("D")  # type: ignore[method-assign]
+    try:
+        assert st.get_kv("vwap4h_exec_enabled") is False
+        # Test VWAP4H_DRY FIXED_3R & 20d time-stop
+        st.open_trade(
+            signal_key="VWAP4H:ETH:short:1000", sym="ETH", side="short", venue="VWAP4H_DRY", mode="DRY",
+            entry_px=100.0, sl_px=110.0, tp_px=70.0, risk_usd=15.0, opened_ts=1000, bos_tf="4h",
+        )
+        st.update_open_trades_step3({"ETH": {"high": 101.0, "low": 82.0, "close": 84.0, "atr": 1.0}}, now_ts=2000)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["ETH"]["sl_cur"] == 110.0 and by_s["ETH"]["trail_phase"] == "FIXED_3R"
+        st.update_open_trades_step3({"ETH": {"high": 101.0, "low": 82.0, "close": 85.0, "atr": 1.0}}, now_ts=1000 + VWAP4H_MAX_HOLD_SEC + 5)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["ETH"]["exit_reason"] == "VWAP4H_TIME_20D"
+        assert "DRY_VWAP4H" in st.snapshot_strategy_perf()["lanes"]
+        assert st.snapshot_summary()["vwap4h_closed_count"] == 1
+        assert "vwap4h_status" in eng.status_payload()
+
+        # Dual-gate live check
+        st.set_kv("delta_exec_enabled", True)
+        eng._maybe_dispatch_vwap4h({"qvol24_usd": 50_000_000.0, "vwap4h_confirmed": cfm}, {"sym": "BTC", "delta_sym": "BTCUSD", "mt5_sym": "BTCUSD"})
+        assert dispatched == [] and st.count_open_vwap4h() == 1
+
+        # Toggle via HTTP API requires confirm=true
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req_no = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "vwap4h", "enabled": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(req_no, timeout=5)
+                raise AssertionError("expected 400 without confirm=true")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+            req_ok = urllib.request.Request(f"http://127.0.0.1:{port}/api/toggle", data=json.dumps({"venue": "vwap4h", "enabled": True, "confirm": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req_ok, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8"))["enabled"] is True
+        finally:
+            srv.shutdown()
+
+        # BRK4H Sym LOSS 12h cooldown: record a closed loss 1h ago -> MUST skip!
+        now_i = int(time.time())
+        st.open_trade(
+            signal_key="BRK4H:SOL:short:900", sym="SOL", side="short", venue="BRK4H_DRY", mode="DRY",
+            entry_px=100.0, sl_px=110.0, tp_px=80.0, risk_usd=15.0, opened_ts=now_i - 7200, bos_tf="4h",
+        )
+        st.update_open_trades_step3({"SOL": {"high": 111.0, "low": 99.0, "close": 110.0, "atr": 1.0}}, now_ts=now_i - 3600)
+        assert st.last_closed_loss_ts("SOL", "BRK4H_DRY") is not None
+        assert (now_i - st.last_closed_loss_ts("SOL", "BRK4H_DRY")) < BRK4H_LOSS_COOLDOWN_SEC
+        eng._maybe_dispatch_brk4h(
+            {"brk4h_confirmed": {**cfm, "sym": "SOL", "confirm_bar_ts": now_i, "spike_bar_ts": now_i - BRK4H_BAR_SEC}},
+            {"sym": "SOL", "delta_sym": "SOLUSD", "mt5_sym": None},
+        )
+        assert not st.has_open_trade_for_sym("SOL", venue="BRK4H_DRY")
+    finally:
+        st.close()
+
+
+def test_vwap6h_w9b_and_meta_ml_and_headline(tmp_path: Path) -> None:
+    """VWAP6H_S183_W9_BAND store/toggle + pure-Python META_LR_V1 scorer + dynamic portfolio_headline.json."""
+    from coinglass_live_3058.engine import META_ML_PATH, PORTFOLIO_HEADLINE_PATH, _load_json_safe, _score_meta_lr
+    from coinglass_live_3058.store import VWAP6H_MAX_HOLD_SEC
+
+    ml_m = _load_json_safe(META_ML_PATH)
+    assert ml_m.get("features") and ml_m.get("wf_oos_auc_lr", 0.0) >= 0.54
+    p, mult = _score_meta_lr(ml_m, {"is_short": 1.0, "z6": 2.5, "z3": 0.5, "dp7_al": 0.2, "fcvd7d_al": 2.0, "brk_pct": 0.6})
+    assert p is not None and 0.0 < p < 1.0 and 0.25 <= mult <= 1.50
+
+    ph = _load_json_safe(PORTFOLIO_HEADLINE_PATH)
+    assert ph.get("prop_safe_4l", {}).get("sharpe", 0.0) >= 3.5
+
+    st = CG3058Store(db_path=tmp_path / "w6.db")
+    eng = CG3058Engine(st)
+    try:
+        assert st.get_kv("vwap6h_exec_enabled") is False
+        st.open_trade(
+            signal_key="VWAP6H:BTC:short:1000", sym="BTC", side="short", venue="VWAP6H_DRY", mode="DRY",
+            entry_px=100.0, sl_px=110.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000, bos_tf="6h",
+        )
+        st.update_open_trades_step3({"BTC": {"high": 101.0, "low": 82.0, "close": 85.0, "atr": 1.0}}, now_ts=1000 + VWAP6H_MAX_HOLD_SEC + 5)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["BTC"]["exit_reason"] == "VWAP6H_TIME_20D"
+        assert "DRY_VWAP6H" in st.snapshot_strategy_perf()["lanes"]
+        sp = eng.status_payload()
+        assert "vwap6h_status" in sp and sp["meta_ml_status"]["loaded"] is True
+        assert sp["portfolio_headline"]["prop_safe_4l"]["end_eq_5k"] > 10000
+    finally:
+        st.close()
+
+
+def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
+    """Strategies 5 (4H-TL-BRK) & 6 (NEST-4H1H): causal triggers, fail-closed W9, store isolation & UI inspector."""
+    from coinglass_live_3058.engine import evaluate_nest4h1h_brk, evaluate_tl4h_brk
+    from coinglass_live_3058.store import NEST4H1H_MAX_HOLD_SEC, TL4H_MAX_HOLD_SEC
+
+    # Synthetic 4H bars forming two true piv_k=3 rising swing lows (p=10: 95.0, p=20: 98.0 -> slope +0.3/bar -> i=43: 104.9, i=44: 105.2)
+    base_t = 1700000000 - (1700000000 % 14400)
+    h4_bars = []
+    hist_m30 = {}
+    for idx in range(45):
+        t = base_t + idx * 14400
+        for s30 in range(8):
+            hist_m30[t + s30 * 1800] = 200.0
+        cl = 107.0 if idx < 44 else 95.0  # idx=43 close 107.0 >= 104.9*0.999, idx=44 close 95.0 < 105.2*0.999
+        hi = 109.0 if idx < 44 else 96.0
+        lo = 104.0 if idx < 44 else 94.0
+        if idx == 8:
+            hi = 122.0
+        elif idx == 18:
+            hi = 119.0
+        elif idx == 10:
+            lo = 95.0
+        elif idx == 20:
+            lo = 98.0
+        llq = 5_000_000.0 if idx == 44 else (100_000.0 + (idx % 5) * 10_000.0)
+        h4_bars.append({"time": t, "open": cl + 0.5, "high": hi, "low": lo, "close": cl, "qvol": 1e7, "short_liq": 50_000.0, "long_liq": llq})
+    # Extend synthetic hist back >275 bars so SMA275 computes cleanly (>200 vs ~100)
+    for pre in range(1, 290):
+        t_pre = base_t - pre * 14400
+        hist_m30[t_pre] = 200.0
+    now_4h = base_t + 44 * 14400 + 14405
+
+    tl_raw = evaluate_tl4h_brk("ETH", [], hist_m30, h4_bars_override=h4_bars, now_ts=now_4h)
+    assert tl_raw["tl4h_raw_trigger"] is not None
+    assert tl_raw["tl4h_confirmed"] is None  # fail-closed without W9
+    tl_ok = evaluate_tl4h_brk("ETH", [], hist_m30, h4_bars_override=h4_bars, btc_fcvd7d_pct=-1.2, oi_c1d_pct=-0.8, now_ts=now_4h)
+    assert tl_ok["tl4h_confirmed"] is not None
+    assert tl_ok["tl4h_confirmed"]["side"] == "short" and tl_ok["tl4h_confirmed"]["tp_r"] == 3.0
+
+    # Synthetic Nested 4H outer (width ~22% in [0.6,35]%) + 1H steep rising inner wedge breakdown
+    h4_out = []
+    for j in range(40):
+        t4 = base_t + j * 14400
+        lo4 = 90.0
+        hi4 = 114.0
+        if j == 6:
+            hi4 = 118.0
+        elif j == 16:
+            hi4 = 117.0
+        elif j == 8:
+            lo4 = 87.0
+        elif j == 18:
+            lo4 = 87.5
+        h4_out.append({"time": t4, "open": 100.0, "high": hi4, "low": lo4, "close": 100.0, "qvol": 1e7, "short_liq": 1e4, "long_liq": 1e4})
+
+    h1_base = base_t + 24 * 14400
+    h1_inn = []
+    hist_1h = {h1_base - p * 3600: 200.0 for p in range(1, 1150)}
+    for j in range(60):
+        t1 = h1_base + j * 3600
+        hist_1h[t1] = 200.0
+        # p=10:92, p=20:96 => slope=+0.4/bar => j=58: 111.2, j=59: 111.6; cl=113 < uo & j=59 cl=95
+        cl1 = 113.0 if j < 59 else 95.0
+        hi1 = 113.5 if j < 59 else 96.0
+        lo1 = 109.0 if j < 59 else 94.0
+        if j == 8:
+            hi1 = 116.5
+        elif j == 18:
+            hi1 = 115.8
+        elif j == 10:
+            lo1 = 92.0
+        elif j == 20:
+            lo1 = 96.0
+        llq1 = 4_000_000.0 if j == 59 else (50_000.0 + (j % 7) * 5_000.0)
+        h1_inn.append({"time": t1, "open": cl1 + 0.3, "high": hi1, "low": lo1, "close": cl1, "qvol": 5e6, "short_liq": 2e4, "long_liq": llq1})
+    now_1h = h1_base + 59 * 3600 + 3605
+    nst_raw = evaluate_nest4h1h_brk("ETH", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, now_ts=now_1h)
+    assert nst_raw["nest_raw_trigger"] is not None
+    assert nst_raw["nest_confirmed"] is None
+    nst_ok = evaluate_nest4h1h_brk("ETH", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
+    assert nst_ok["nest_confirmed"] is not None
+    assert nst_ok["nest_confirmed"]["side"] == "short" and nst_ok["nest_confirmed"]["tp_r"] == 3.0
+
+    st = CG3058Store(db_path=tmp_path / "tl_nest.db")
+    eng = CG3058Engine(st)
+    try:
+        assert st.get_kv("tl4h_exec_enabled") is False
+        assert st.get_kv("nest4h1h_exec_enabled") is False
+        st.open_trade(signal_key="TL4H:ETH:short:1000", sym="ETH", side="short", venue="TL4H_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=70.0, risk_usd=15.0, opened_ts=1000, bos_tf="4h")
+        st.open_trade(signal_key="NEST4H1H:SOL:short:1000", sym="SOL", side="short", venue="NEST4H1H_DRY", mode="DRY", entry_px=100.0, sl_px=110.0, tp_px=70.0, risk_usd=15.0, opened_ts=1000, bos_tf="1h")
+        st.update_open_trades_step3({"SOL": {"high": 102.0, "low": 88.0, "close": 90.0, "atr": 1.0}}, now_ts=1000 + NEST4H1H_MAX_HOLD_SEC + 5)
+        st.update_open_trades_step3({"ETH": {"high": 102.0, "low": 88.0, "close": 90.0, "atr": 1.0}}, now_ts=1000 + TL4H_MAX_HOLD_SEC + 5)
+        by_s = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
+        assert by_s["ETH"]["exit_reason"] == "TL4H_TIME_20D"
+        assert by_s["SOL"]["exit_reason"] == "NEST4H1H_TIME_10D"
+        perf = st.snapshot_strategy_perf()
+        assert "DRY_TL4H" in perf["lanes"] and "DRY_NEST" in perf["lanes"]
+        sp = eng.status_payload()
+        assert sp["tl4h_status"]["mode"] == "SHADOW_DRY_ONLY"
+        assert sp["nest4h1h_status"]["mode"] == "SHADOW_DRY_ONLY"
+    finally:
+        st.close()
+
+    html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    for tok in ("6 STRATEGIES", "DRY_TL4H", "DRY_NEST", "strategyInspector", "Strategy Performance", "Strategy Rules", "SHADOW · LIVE RULE"):
+        assert tok in html
+
+    # Verify L6 EMA233 upgrade math parity (`2/(span+1)` recursion), HYPE 37A inclusion, TradFi exclusion, and L5/L6 live routing
+    from coinglass_live_3058.engine import NEST_SYMS_37, _build_htf_ema_map
+    assert "HYPE" in NEST_SYMS_37 and "NVDA" not in NEST_SYMS_37 and "XAU" not in NEST_SYMS_37
+    h1_bars_p = [{"time": h1_base + idx * 3600, "close": 100.0 + 0.5 * idx} for idx in range(300)]
+    ema_live = _build_htf_ema_map(h1_bars_p, bar_sec=3600, ema_span=233, now_ts=h1_base + 301 * 3600)
+    a_ref = 2.0 / (233 + 1.0)
+    e_ref = float(h1_bars_p[0]["close"])
+    for b_p in h1_bars_p[1:]:
+        e_ref = a_ref * float(b_p["close"]) + (1.0 - a_ref) * e_ref
+    last_ts_p = int(h1_bars_p[-1]["time"])
+    assert last_ts_p in ema_live
+    assert abs(ema_live[last_ts_p] - e_ref) < 1e-9
+
+    nst_xau = evaluate_nest4h1h_brk("XAU", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
+    assert nst_xau["nest_confirmed"] is None
+    nst_hype = evaluate_nest4h1h_brk("HYPE", [], None, h4_bars_override=h4_out, h1_bars_override=h1_inn, hist_1h_closes=hist_1h, btc_fcvd7d_pct=-1.5, oi_c1d_pct=-0.6, now_ts=now_1h)
+    assert nst_hype["nest_confirmed"] is not None
+
+    st2 = CG3058Store(db_path=tmp_path / "tl_nest_live.db")
+    eng2 = CG3058Engine(st2)
+    try:
+        st2.set_kv("delta_exec_enabled", True)
+        st2.set_kv("mt5_exec_enabled", True)
+        st2.set_kv("tl4h_exec_enabled", True)
+        st2.set_kv("nest4h1h_exec_enabled", True)
+        sp2 = eng2.status_payload()
+        assert sp2["tl4h_status"]["mode"] == "LIVE_DELTA+MT5"
+        assert sp2["nest4h1h_status"]["mode"] == "LIVE_DELTA+MT5"
+        calls = []
+        eng2._dispatch_delta = lambda sk, sym, dsym, cfm: calls.append(("DELTA", sk, sym, dsym, cfm["tp_r"]))
+        eng2._dispatch_mt5_gui = lambda sk, sym, msym, cfm: calls.append(("MT5", sk, sym, msym, cfm["tp_r"]))
+        meta_eth = {"sym": "ETH", "delta_sym": "ETHUSD", "mt5_sym": "ETHUSD"}
+        ev_mock = {"qvol24_usd": 50_000_000.0, "tl4h_confirmed": dict(tl_ok["tl4h_confirmed"]), "nest_confirmed": dict(nst_ok["nest_confirmed"])}
+        eng2._maybe_dispatch_tl4h(ev_mock, meta_eth)
+        # Cross-lane dedup blocks NEST4H1H on ETH while TL4H_DRY holds ETH open -> dispatch NEST4H1H on BTC (MT5-eligible)
+        ev_btc = {"qvol24_usd": 50_000_000.0, "nest_confirmed": {**nst_ok["nest_confirmed"], "sym": "BTC"}}
+        eng2._maybe_dispatch_nest4h1h(ev_btc, {"sym": "BTC", "delta_sym": "BTCUSD", "mt5_sym": "BTCUSD"})
+        assert len(calls) == 4
+        assert {c[0] for c in calls} == {"DELTA", "MT5"}
+    finally:
+        st2.close()
+
+
+def test_phase1_phase2_parity_and_anti_squeeze_veto(tmp_path: Path) -> None:
+    """Golden-fixture parity tests: dp>1.5% overshoot drop, min_pos=10, CHAND8/6H funding, norm_slope_4x, dedup, MAX_DIR=10, qvol24>=$15M."""
+    import ast
+    import math
+    import numpy as np
+    repo_root = Path(__file__).resolve().parents[2]
+    from coinglass_live_3058.engine import (
+        CORE_LANE_MIN_QVOL24_USD,
+        PORTFOLIO_MAX_DIR,
+        VWAP6H_BAR_SEC,
+        VWAP6H_MULT,
+        VWAP6H_SMA_SPAN,
+        VWAP6H_TP_R,
+        VWAP6H_Z_WIN,
+        evaluate_nest4h1h_brk,
+        evaluate_vwap4h_w9b,
+        evaluate_vwap_htf_w9b,
+    )
+    gr_src = (repo_root / "research" / "goal_revisit_all_ideas_multidim.py").read_text(encoding="utf-8")
+    gr_tree = ast.parse(gr_src)
+    fn_node = next(n for n in gr_tree.body if isinstance(n, ast.FunctionDef) and n.name == "sim_exit_flex")
+    ns_gr: dict[str, object] = {"np": np, "math": math}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "goal_revisit_all_ideas_multidim.py", "exec"), ns_gr)
+    sim_exit_flex = ns_gr["sim_exit_flex"]  # type: ignore[assignment]
+
+    # 1. CHAND8 alias parsing & 6H exact prorated funding (00/08/16Z = 3 events per 24h, not 1)
+    n_b = 12
+    ts_6h = np.array([1704067200 + i * 21600 for i in range(n_b)], dtype=np.int64)  # starts 2024-01-01 00:00Z
+    op = np.full(n_b, 100.0); hi = np.full(n_b, 102.0); lo = np.full(n_b, 99.0); cl = np.full(n_b, 101.0)
+    fbp = np.full(n_b, 10.0)  # +10bp per 8h funding event
+    _, r_c8, _, _ = sim_exit_flex(op, hi, lo, cl, ts_6h, fbp, 0, "long", 90.0, 2.0, "CHAND8", max_bars=8)
+    _, r_c8_exp, _, _ = sim_exit_flex(op, hi, lo, cl, ts_6h, fbp, 0, "long", 90.0, 2.0, "CHAND_3.25_TP8", max_bars=8)
+    assert np.isfinite(r_c8) and abs(r_c8 - r_c8_exp) < 1e-9
+    # Over 8 x 6h bars (48h = 6 funding events at 10bp = 60bp = 0.06R drag on 10% risk vs 0bp funding)
+    fbp0 = np.zeros(n_b, dtype=float)
+    _, r_f0, _, _ = sim_exit_flex(op, hi, lo, cl, ts_6h, fbp0, 0, "long", 90.0, 2.0, "FIXED_3R", max_bars=8)
+    _, r_f10, _, _ = sim_exit_flex(op, hi, lo, cl, ts_6h, fbp, 0, "long", 90.0, 2.0, "FIXED_3R", max_bars=8)
+    assert abs((r_f0 - r_f10) - 0.06) < 0.015  # 6 funding events (~0.06R) vs old 2-event undercount (~0.02R)
+
+    # 2. min_pos=10 enforced in evaluate_vwap4h_w9b & evaluate_vwap_htf_w9b (only 7 positive liq bars -> NO watch/trigger)
+    t0 = 1798000000 - (1798000000 % 14400)
+    cs_m30 = []
+    for h_i in range(40):
+        px = 100.0 - 0.05 * h_i
+        # Only 7 bars have nonzero long_liq before spike bar (must fail min_pos=10!)
+        liq_ok = 100_000.0 if (30 <= h_i <= 36) else 0.0
+        for m in range(8):
+            cs_m30.append({
+                "time": t0 + h_i * 14400 + m * 1800,
+                "open": px + 0.1, "high": px + 0.5, "low": px - 0.5, "close": px,
+                "qvol": 1_000_000.0, "short_liq": 0.0, "long_liq": (2_500_000.0 if h_i == 38 else liq_ok) / 8.0,
+            })
+    r_mp = evaluate_vwap4h_w9b("BTC", cs_m30, None, now_ts=t0 + 40 * 14400 + 10)
+    assert r_mp["vwap4h_raw_trigger"] is None and r_mp["vwap4h_watch"] is None
+    r_mp6 = evaluate_vwap_htf_w9b(
+        "BTC", cs_m30, None,
+        bar_sec=VWAP6H_BAR_SEC, cnt_req=VWAP6H_MULT, sma_span=VWAP6H_SMA_SPAN,
+        z_win=VWAP6H_Z_WIN, tp_r=VWAP6H_TP_R, key_prefix="vwap6h",
+        now_ts=t0 + 40 * 14400 + 10,
+    )
+    assert r_mp6["vwap6h_raw_trigger"] is None and r_mp6["vwap6h_watch"] is None
+
+    # 3. Cross-lane same-symbol dedup, global MAX_DIR=10, and qvol24 >= $15M veto in engine
+    st = CG3058Store(db_path=tmp_path / "anti_sq.db")
+    eng = CG3058Engine(st)
+    try:
+        assert PORTFOLIO_MAX_DIR == 10
+        assert CORE_LANE_MIN_QVOL24_USD == 15_000_000.0
+        # Low qvol veto for L2-L6
+        v_qv = eng._core_anti_squeeze_veto("BRK4H_DRY", "BTC", "short", {"qvol24_usd": 5_000_000.0}, min_qvol24=CORE_LANE_MIN_QVOL24_USD)
+        assert v_qv is not None and "qvol24" in v_qv
+        # Open BTC short on L1 -> L2 cross-lane dedup must veto BTC
+        st.open_trade(signal_key="SP_EMA1597:BTC:short:1", sym="BTC", side="short", venue="SP_EMA1597_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000)
+        assert st.has_open_core_sym("BTC", exclude_venue="BRK4H_DRY") == "SP_EMA1597_DRY"
+        v_dup = eng._core_anti_squeeze_veto("BRK4H_DRY", "BTC", "short", {"qvol24_usd": 80_000_000.0}, min_qvol24=CORE_LANE_MIN_QVOL24_USD)
+        assert v_dup is not None and "cross-lane dedup" in v_dup
+        # Fill 9 more shorts across core lanes (total 10) -> 11th short on new sym vetoed by MAX_DIR=10
+        for idx, s in enumerate(("ETH", "SOL", "XRP", "BNB", "LINK", "ADA", "DOGE", "AVAX", "SUI")):
+            st.open_trade(signal_key=f"BRK4H:{s}:short:{idx+2}", sym=s, side="short", venue="BRK4H_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000 + idx)
+        assert st.count_open_core_side("short") == 10
+        v_dir = eng._core_anti_squeeze_veto("TL4H_DRY", "LTC", "short", {"qvol24_usd": 80_000_000.0}, min_qvol24=CORE_LANE_MIN_QVOL24_USD)
+        assert v_dir is not None and "MAX_DIR" in v_dir
+        # Opposite side (long) has 0 open -> allowed!
+        assert eng._core_anti_squeeze_veto("TL4H_DRY", "LTC", "long", {"qvol24_usd": 80_000_000.0}, min_qvol24=CORE_LANE_MIN_QVOL24_USD) is None
+    finally:
+        st.close()
+
+    # 4. L6 overshoot/norm_slope_4x toggle callable & parity-clean
+    assert evaluate_nest4h1h_brk("ETH", [], None, norm_slope_4x=True, now_ts=t0)["nest_confirmed"] is None
+
+
+
 
 
 
