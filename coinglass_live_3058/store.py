@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -20,6 +21,12 @@ CHAND_ATR_MULT = 3.25
 CHAND_START_R = 2.0
 CHAND_MIN_STEP_R = 0.15
 CHAND_FLOOR_R = 0.35
+# E2_FUND_TIGHT1ATR (BF32 verified across L1/L5/V10): tighten Chandelier from 3.25x to 1.0x ATR when 24h funding crowds against side
+CHAND_FUND_SHORT_MAX_BP = -1.0
+CHAND_FUND_LONG_MIN_BP = 1.8
+CHAND_FUND_START_R = 1.25
+CHAND_FUND_MULT = 1.0
+CHAND_FUND_FLOOR_R = 0.50
 # Pre-Chandelier SL giveback guards (100d 48-asset proof: +784.3R->+789.8R, MDD 44.3->38.7R, PF 2.43->2.53)
 CHAND_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.75, 0.05), (1.50, -0.50))
 H4_SHORT_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.50, 0.05),)
@@ -113,9 +120,12 @@ def compute_chand_trail(
     min_step_r: float = CHAND_MIN_STEP_R,
     floor_r: float = CHAND_FLOOR_R,
     pre_rungs: tuple[tuple[float, float], ...] = CHAND_PRE_RUNGS,
+    fund_bp_24h: float | None = None,
 ) -> tuple[float, float, str, bool]:
     """Statistical Chandelier trail: best_fav -/+ 3.25*ATR14 from +2.0R, floor +0.35R, minStep 0.15R.
 
+    When fund_bp_24h crowds against the trade (Short <-1.0bp or Long >+1.8bp), switches dynamically at +1.25R
+    to E2_FUND_TIGHT1ATR (1.0*ATR, floor +0.50R) without ever loosening SL.
     Keeps 'LOCK_<x.xx>R' phase prefix for SQL live_trailed_count parity. Falls back to STEP_4R if atr<=0.
     Never widens SL and never crosses cur_px.
     """
@@ -132,7 +142,15 @@ def compute_chand_trail(
     fav_r = ((float(entry_px) - float(fav_px)) if is_s else (float(fav_px) - float(entry_px))) / risk
     max_r = max(float(max_r_seen), fav_r)
     cur_lock_r = ((float(sl_cur) - float(entry_px)) * sgn) / risk
-    if max_r < start_r:
+    fund_crowd = (
+        fund_bp_24h is not None
+        and math.isfinite(float(fund_bp_24h))
+        and ((is_s and float(fund_bp_24h) < CHAND_FUND_SHORT_MAX_BP) or ((not is_s) and float(fund_bp_24h) > CHAND_FUND_LONG_MIN_BP))
+    )
+    eff_start_r = min(float(start_r), CHAND_FUND_START_R) if fund_crowd else float(start_r)
+    eff_mult = min(float(mult), CHAND_FUND_MULT) if fund_crowd else float(mult)
+    eff_floor_r = max(float(floor_r), CHAND_FUND_FLOOR_R) if fund_crowd else float(floor_r)
+    if max_r < eff_start_r:
         for trig_r, lck_r in pre_rungs:
             if max_r >= trig_r:
                 cand = float(entry_px) + sgn * lck_r * risk
@@ -148,18 +166,18 @@ def compute_chand_trail(
         ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else (f"CUT_{cur_lock_r:+.2f}R" if cur_lock_r > -0.95 else "INITIAL")
         return float(sl_cur), max_r, ph, False
     best_fav = float(entry_px) + sgn * max_r * risk
-    floor_sl = float(entry_px) + sgn * floor_r * risk
-    ch_sl = best_fav - sgn * float(mult) * float(atr)
+    floor_sl = float(entry_px) + sgn * eff_floor_r * risk
+    ch_sl = best_fav - sgn * eff_mult * float(atr)
     cand = min(ch_sl, floor_sl) if is_s else max(ch_sl, floor_sl)
     cand_lock_r = ((cand - float(entry_px)) * sgn) / risk
     tighter = (cand < float(sl_cur) - 1e-12) if is_s else (cand > float(sl_cur) + 1e-12)
-    step_ok = (cur_lock_r < floor_r - 1e-6) or (((float(sl_cur) - cand) * (-sgn) / risk) >= min_step_r - 1e-9)
+    step_ok = (cur_lock_r < eff_floor_r - 1e-6) or (((float(sl_cur) - cand) * (-sgn) / risk) >= min_step_r - 1e-9)
     safe_side = True
     if cur_px is not None and float(cur_px) > 0.0:
         safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
     if tighter and step_ok and safe_side:
         return cand, max_r, f"LOCK_{cand_lock_r:.2f}R", True
-    ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else f"LOCK_{floor_r:.2f}R"
+    ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else f"LOCK_{eff_floor_r:.2f}R"
     return float(sl_cur), max_r, ph, False
 
 
@@ -733,6 +751,7 @@ class CG3058Store:
                         cur_px=last_c,
                         floor_r=SP_EMA1597_FLOOR_R,
                         pre_rungs=(),
+                        fund_bp_24h=px_info.get("fund_bp_24h"),
                     )
                 else:
                     live_atr = (px_info.get("atr_h4") or px_info.get("atr")) if is_h4 else px_info.get("atr")

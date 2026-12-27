@@ -3265,6 +3265,39 @@ def test_phase1_phase2_parity_and_anti_squeeze_veto(tmp_path: Path) -> None:
     assert evaluate_nest4h1h_brk("ETH", [], None, norm_slope_4x=True, now_ts=t0)["nest_confirmed"] is None
 
 
+def test_e2_funding_tighten_chandelier_runner() -> None:
+    """E2_FUND_TIGHT1ATR: when 24h funding crowds against open trade at >=1.25R, tighten to 1.0xATR floor +0.50R monotonically."""
+    from coinglass_live_3058.store import compute_chand_trail
+
+    # Baseline without crowding (fund_bp_24h=None or mild) at +1.6R stays INITIAL with pre_rungs=()
+    sl0, mr0, ph0, imp0 = compute_chand_trail(
+        side="short", entry_px=100.0, sl_orig=105.0, sl_cur=105.0,
+        fav_px=92.0, atr=2.0, max_r_seen=0.0, cur_px=93.0, floor_r=0.50, pre_rungs=(), fund_bp_24h=None,
+    )
+    assert not imp0 and ph0 == "INITIAL" and abs(sl0 - 105.0) < 1e-9 and abs(mr0 - 1.6) < 1e-9
+
+    # Short + crowded negative 24h funding (-1.5bp < -1.0bp) at +1.6R -> tightens to min(92 + 1.0*2, 100 - 0.5*5 = 97.5) = 94.0 (+1.20R!)
+    sl1, mr1, ph1, imp1 = compute_chand_trail(
+        side="short", entry_px=100.0, sl_orig=105.0, sl_cur=105.0,
+        fav_px=92.0, atr=2.0, max_r_seen=0.0, cur_px=93.0, floor_r=0.50, pre_rungs=(), fund_bp_24h=-1.5,
+    )
+    assert imp1 and ph1 == "LOCK_1.20R" and abs(sl1 - 94.0) < 1e-9 and abs(mr1 - 1.6) < 1e-9
+
+    # Long + crowded positive 24h funding (+2.2bp > +1.8bp) at +1.6R -> max(108 - 2, 102.5) = 106.0 (+1.20R!)
+    sl2, _, ph2, imp2 = compute_chand_trail(
+        side="long", entry_px=100.0, sl_orig=95.0, sl_cur=95.0,
+        fav_px=108.0, atr=2.0, max_r_seen=0.0, cur_px=107.0, floor_r=0.50, pre_rungs=(), fund_bp_24h=2.2,
+    )
+    assert imp2 and ph2 == "LOCK_1.20R" and abs(sl2 - 106.0) < 1e-9
+
+    # Monotonic: if sl_cur is already tighter (93.5 < 94.0), never loosen!
+    sl3, _, _, imp3 = compute_chand_trail(
+        side="short", entry_px=100.0, sl_orig=105.0, sl_cur=93.5,
+        fav_px=92.0, atr=2.0, max_r_seen=1.6, cur_px=92.5, floor_r=0.50, pre_rungs=(), fund_bp_24h=-1.5,
+    )
+    assert not imp3 and abs(sl3 - 93.5) < 1e-9
+
+
 
 
 

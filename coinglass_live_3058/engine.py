@@ -1073,7 +1073,7 @@ def compute_funding_z_metrics(rows: list[dict[str, Any]] | None, *, now_ts: int 
     """
     now_i = int(time.time() if now_ts is None else now_ts)
     if not rows:
-        return {"fund_bp": None, "fund_z_6d": None, "fund_z_14d": None, "fund_age_s": None, "history": []}
+        return {"fund_bp": None, "fund_bp_24h": None, "fund_z_6d": None, "fund_z_14d": None, "fund_age_s": None, "history": []}
     by_ts: dict[int, float] = {}
     for r in rows:
         if not isinstance(r, dict):
@@ -1089,7 +1089,7 @@ def compute_funding_z_metrics(rows: list[dict[str, Any]] | None, *, now_ts: int 
         except Exception:
             continue
     if not by_ts:
-        return {"fund_bp": None, "fund_z_6d": None, "fund_z_14d": None, "fund_age_s": None, "history": []}
+        return {"fund_bp": None, "fund_bp_24h": None, "fund_z_6d": None, "fund_z_14d": None, "fund_age_s": None, "history": []}
     ordered = sorted(by_ts.items(), key=lambda kv: kv[0])
     vals = [kv[1] for kv in ordered]
     history: list[tuple[int, float, float | None, float | None]] = []
@@ -1110,8 +1110,10 @@ def compute_funding_z_metrics(rows: list[dict[str, Any]] | None, *, now_ts: int 
         z14 = _causal_z(idx, FUND_Z_WIN_14D, FUND_Z_MIN_HIST_14D)
         history.append((ts_s, bp, z6, z14))
     last_ts, last_bp, last_z6, last_z14 = history[-1]
+    vals_24h = vals[-3:]
     return {
         "fund_bp": round(last_bp, 4),
+        "fund_bp_24h": round(sum(vals_24h) / len(vals_24h), 4) if vals_24h else None,
         "fund_z_6d": round(last_z6, 2) if last_z6 is not None else None,
         "fund_z_14d": round(last_z14, 2) if last_z14 is not None else None,
         "fund_age_s": max(0, now_i - last_ts),
@@ -3143,7 +3145,7 @@ class CG3058Engine:
         self._fapi_sp_last_err: str = ""
         self._trail_status: dict[str, Any] = {
             "rule": "CHAND_3.25ATR",
-            "rungs": "start 2.0R · 3.25×ATR14 · minStep 0.15R · floor +0.35R",
+            "rungs": "start 2.0R · 3.25×ATR14 · minStep 0.15R · floor +0.35R · E2_FUND_TIGHT1ATR (fbp24<-1/+1.8bp @1.25R)",
             "benchmark": "CHAND_3.25ATR + pre-rungs [1.50->-0.50R, 1.75->+0.05R] (legacy STEP_4R baseline: +636.32R PF 2.79)",
             "delta_last_sync_ts": 0,
             "delta_ok": None,
@@ -3322,7 +3324,7 @@ class CG3058Engine:
         """Weight-bounded (w=1, 30m cache, shared 429/418 breaker) Binance Futures funding-rate Z fetcher."""
         now_i = int(time.time() if now_ts is None else now_ts)
         lp = str(legend_pair or "").upper().strip()
-        empty = {"fund_bp": None, "fund_z_6d": None, "fund_z_14d": None, "fund_age_s": None, "history": []}
+        empty = {"fund_bp": None, "fund_bp_24h": None, "fund_z_6d": None, "fund_z_14d": None, "fund_age_s": None, "history": []}
         if not lp:
             return empty
         with self._lock:
@@ -3867,6 +3869,7 @@ class CG3058Engine:
         # Orthogonal shadow telemetry + lane: Binance Futures Funding-Rate Z (6D & 14D, strictly causal, free w=1)
         f_met = self._fetch_binance_funding_metrics(meta["legend_pair"], now_ts=now_i)
         ev["fund_bp"] = f_met.get("fund_bp")
+        ev["fund_bp_24h"] = f_met.get("fund_bp_24h")
         ev["fund_z_6d"] = f_met.get("fund_z_6d")
         ev["fund_z_14d"] = f_met.get("fund_z_14d")
         ev["fund_age_s"] = f_met.get("fund_age_s")
@@ -5443,7 +5446,9 @@ class CG3058Engine:
                         self.store.log("DELTA_FILL_SYNC", f"{delta_sym} limit filled @ {fill_ent:.6g} (db synced)", sym=sym)
                     live_atr = self._latest_closed_atr(sym)
                     with self._lock:
-                        cg_px = float((self.asset_rows.get(sym) or {}).get("closed_price") or 0.0)
+                        ar_d = self.asset_rows.get(sym) or {}
+                        cg_px = float(ar_d.get("closed_price") or 0.0)
+                        fbp24_d = ar_d.get("fund_bp_24h")
                     if live_atr and live_atr > 0.0 and cg_px > 0.0 and (abs(mark - cg_px) / cg_px) > 0.005:
                         live_atr = live_atr * (mark / cg_px)
                     is_sp_live_d = "SP_EMA1597:" in str(r.get("signal_key") or "")
@@ -5460,7 +5465,7 @@ class CG3058Engine:
                         fav_r_b = ((ent - mark) if is_s else (mark - ent)) / risk
                         new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), fav_r_b), "FIXED_2R", False
                     else:
-                        chand_kw_d = {"floor_r": 0.50, "pre_rungs": ()} if is_sp_live_d else {}
+                        chand_kw_d = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_d} if is_sp_live_d else {}
                         new_sl, max_r, phase, improved = compute_chand_trail(
                             side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
                             fav_px=mark, atr=live_atr, max_r_seen=float(r["max_r"]), cur_px=mark,
@@ -5958,7 +5963,9 @@ class CG3058Engine:
                         if is_brk4h_live_m or is_vwap4h_live_m or is_vwap6h_live_m:
                             new_logical_sl, max_r, phase, improved = logical_sl, max(float(r["max_r"]), cur_r), "FIXED_2R", False
                         else:
-                            chand_kw_m = {"floor_r": 0.50, "pre_rungs": ()} if is_sp_live_m else {}
+                            with self._lock:
+                                fbp24_m = (self.asset_rows.get(sym) or {}).get("fund_bp_24h")
+                            chand_kw_m = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_m} if is_sp_live_m else {}
                             new_logical_sl, max_r, phase, improved = compute_chand_trail(
                                 side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=logical_sl,
                                 fav_px=bid_px, atr=self._latest_closed_atr(sym), max_r_seen=float(r["max_r"]), cur_px=bid_px,
@@ -6157,6 +6164,7 @@ class CG3058Engine:
                         prices[meta["sym"]] = {
                             "high": ev["high"], "low": ev["low"], "close": ev["price"],
                             "atr": ev.get("atr"), "atr_h4": ev.get("h4_atr"),
+                            "fund_bp_24h": ev.get("fund_bp_24h"),
                         }
                     self._record_bar_snapshot(ev)
                     batch_results.append((ev, meta))
