@@ -3480,31 +3480,33 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
     assert SP_EMA1597_FLOOR_R == pytest.approx(0.35, abs=1e-9)
     st = CG3058Store(db_path=tmp_path / "p5k.db")
     try:
-        # 1. Fresh $5,000 CFT paper account -> quiet booster = 1.50x -> 0.95% * 1.50 * 1.15 = $81.94
+        # 1. Fresh $5,000 CFT paper account -> Opus P0-1 feasible envelope: 0.45% unit, 3.5% heat, 12 max open, 4 max dir
         snap0 = st.paper_5k_snapshot(now_ts=1_790_000_000)
         assert snap0["start_usd"] == 5000.0
         assert snap0["equity_usd"] == 5000.0
         assert snap0["booster_mult"] == pytest.approx(1.50, abs=1e-6)
         assert snap0["recycled_be_cnt"] == 0
-        assert snap0["batch_id"] == "CORE9_PROP_MAX_5K"
+        assert snap0["batch_id"] == "CORE9_SAFE_045_5K"
         assert snap0["execution_mode"] == "CORE9_PROP_DRY_RUN"
+        assert snap0["base_unit_pct"] == pytest.approx(0.45, abs=1e-6)
+        assert snap0["max_open"] == 12 and snap0["max_dir"] == 4
         assert len(snap0["prop_venues"]) == 9
         assert {"PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY"}.issubset(set(snap0["prop_venues"]))
         r_pb, m_pb, v_pb = st.allocate_core6_paper_risk("PB_SHORT_DRY", "DOGE", "short", now_ts=1_790_000_005)
-        assert v_pb is None and m_pb == pytest.approx(1.50 * 1.15, abs=0.02) and r_pb > 70.0
+        assert v_pb is None and m_pb == pytest.approx(1.50 * 1.15, abs=0.02) and r_pb == pytest.approx(38.81, abs=0.25)
         r_lag, m_lag, v_lag = st.allocate_core6_paper_risk("BTC_LAG_DRY", "ETH", "long", now_ts=1_790_000_006)
         assert v_lag is None and m_lag == pytest.approx(1.50 * 0.55, abs=0.02)
         r_vx, m_vx, v_vx = st.allocate_core6_paper_risk("VOLEXP_DRY", "SOL", "short", now_ts=1_790_000_007)
         assert v_vx is None and m_vx == pytest.approx(1.50 * 0.50, abs=0.02)
         assert snap0["static_floor_usd"] == pytest.approx(4500.0, abs=1e-6)
         assert snap0["daily_lim_pct"] == pytest.approx(5.0, abs=1e-6)
-        assert snap0["max_heat_pct"] == pytest.approx(5.5, abs=1e-6)
+        assert snap0["max_heat_pct"] == pytest.approx(3.5, abs=1e-6)
         assert snap0["phase1_target_usd"] == pytest.approx(5400.0, abs=1e-6)
         assert snap0["phase2_target_usd"] == pytest.approx(5250.0, abs=1e-6)
 
         risk1, mult1, veto1 = st.allocate_core6_paper_risk("COMM7_DRY", "XAU", "short", now_ts=1_790_000_010)
         assert veto1 is None
-        assert risk1 == pytest.approx(81.94, abs=0.25)
+        assert risk1 == pytest.approx(38.81, abs=0.25)
         assert mult1 == pytest.approx(1.50 * 1.15, abs=0.02)
 
         # Open 2 Core-6 trades in same 4H bar -> hits 2/bar cap on 3rd
@@ -3538,16 +3540,16 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
         # F8: total open_cnt=3 (XAU+BTC+ETH) sets booster=1.20x so BE-recycled slots cannot trigger 1.50x late-trend over-betting
         assert snap_be["open_cnt"] == 3 and snap_be["booster_mult"] == pytest.approx(1.20, abs=1e-6)
 
-        # Heat cap guard: fill heat near 5.5% ($275), next trade requiring more than remaining cap is vetoed
-        st.open_trade(signal_key="SIG_H1", mode="DRY", venue="VWAP6H_DRY", sym="LINK", side="short", entry_px=20.0, sl_px=21.0, tp_px=18.0, risk_usd=180.0, opened_ts=next_bar + 20)
+        # Heat cap guard: fill heat near 3.5% ($175), next trade requiring more than remaining cap is vetoed
+        st.open_trade(signal_key="SIG_H1", mode="DRY", venue="VWAP6H_DRY", sym="LINK", side="short", entry_px=20.0, sl_px=21.0, tp_px=18.0, risk_usd=130.0, opened_ts=next_bar + 20)
         r_cap, _, v_cap = st.allocate_core6_paper_risk("TL4H_DRY", "ADA", "short", now_ts=next_bar + 14400)
-        assert r_cap == 0.0 and "Core-6 heat cap" in str(v_cap)
+        assert r_cap == 0.0 and "heat cap" in str(v_cap)
 
-        # F9: PAPER_5K_MAX_OPEN=16 total open cap blocks new dispatch cleanly (4 open + 12 = 16)
-        for k_fill in range(12):
+        # F9: PAPER_5K_MAX_OPEN=12 total open cap blocks new dispatch cleanly (4 open + 8 = 12)
+        for k_fill in range(8):
             st.open_trade(signal_key=f"SIG_MO_{k_fill}", mode="DRY", venue="VWAP6H_DRY", sym=f"SYM{k_fill}", side="short", entry_px=10.0, sl_px=10.5, tp_px=9.0, risk_usd=1.0, opened_ts=next_bar + 30 + k_fill)
         r_mo, _, v_mo = st.allocate_core6_paper_risk("TL4H_DRY", "XRP", "short", now_ts=next_bar + 28800)
-        assert r_mo == 0.0 and "Core-6 max open cap (16/16)" in str(v_mo)
+        assert r_mo == 0.0 and "max open cap (12/12)" in str(v_mo)
 
         # Check cross-lane dedup covers PB_SHORT_DRY inside CORE9_PROP_VENUES
         st.open_trade(signal_key="SIG_PB_DED", mode="DRY", venue="PB_SHORT_DRY", sym="AVAX", side="short", entry_px=30.0, sl_px=32.0, tp_px=25.0, risk_usd=15.0, opened_ts=1_790_000_015)
@@ -3558,7 +3560,7 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
             st._conn.commit()
         # Verify UI HTML contains Paper $5K dashboard hooks, batch label, and Core-9 / Demoted labels
         html = Path("coinglass_live_3058/static/index.html").read_text(encoding="utf-8")
-        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1", "CORE9_PROP_MAX_5K", "CORE6_DRY_V2_DEBIASED", "5 · 6H Line"):
+        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1", "CORE9_SAFE_045_5K", "CORE6_DRY_V2_DEBIASED", "5 · 6H Line"):
             assert tok in html
     finally:
         st.close()
@@ -3588,7 +3590,7 @@ def test_core6_v2_debiased_parity_fixes(tmp_path):
         assert s_d1["daily_open_eq_usd"] == 5000.0
         st.open_trade(signal_key="SIG_DAY", mode="DRY", venue="COMM7_DRY", sym="XAU", side="long", entry_px=2500.0, sl_px=2450.0, tp_px=2650.0, risk_usd=50.0, opened_ts=1_790_000_010)
         with st._lock:
-            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=150.0, realized_r=3.0 WHERE signal_key='SIG_DAY'")
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=150.0, realized_r=3.0, closed_ts=1790000050 WHERE signal_key='SIG_DAY'")
             st._conn.commit()
         s_same = st.paper_5k_snapshot(now_ts=1_790_000_100)
         assert s_same["daily_open_eq_usd"] == 5000.0 and s_same["daily_dd_pct"] == pytest.approx(3.0, abs=1e-6)
@@ -3771,16 +3773,16 @@ def test_codex_audit_p0_p1_fixes(tmp_path: Path) -> None:
         r_ok, _, v_ok = st.allocate_core6_paper_risk("PB_SHORT_DRY", "BTC", "short", now_ts=t0 + 2 * 86400)
         assert v_ok is None and r_ok > 0.0
 
-        # Static headroom clamps allocation when near $4,500 floor
+        # Static headroom clamps allocation when near $4,500 floor (include valid closed_ts per R3!)
         with st._lock:
-            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=-460.0 WHERE signal_key='OPEN_U'")
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=-460.0, closed_ts=? WHERE signal_key='OPEN_U'", (t0 + 2 * 86400,))
             st._conn.commit()
         r_hr, _, v_hr = st.allocate_core6_paper_risk("PB_SHORT_DRY", "ETH", "short", now_ts=t0 + 3 * 86400)
         assert v_hr is None and r_hr <= 40.0 + 1e-6
 
         # $4,450 static breach latches PERMANENTLY even across daily rollover!
         with st._lock:
-            st._conn.execute("UPDATE trades SET realized_usd=-550.0 WHERE signal_key='OPEN_U'")
+            st._conn.execute("UPDATE trades SET realized_usd=-550.0, closed_ts=? WHERE signal_key='OPEN_U'", (t0 + 3 * 86400 + 30,))
             st._conn.commit()
         r_s1, _, v_s1 = st.allocate_core6_paper_risk("PB_SHORT_DRY", "SOL", "short", now_ts=t0 + 3 * 86400 + 60)
         assert r_s1 == 0.0 and "STATIC BREACHED" in str(v_s1)
@@ -3798,23 +3800,75 @@ def test_codex_audit_p0_p1_fixes(tmp_path: Path) -> None:
     mismatch = eng_mod.evaluate_pb_short("ETH", bars, btc_bar_ts=last_ts - 14400, btc_below_ema200=True, now_ts=last_ts + 14500)
     assert mismatch["pb_short_confirmed"] is None
 
-    # 4) _fetch_binance_4h_oi1 strictly matches signal_bar_ts and rejects future/shuffled rows
+    # 4) R6: _fetch_binance_4h_oi1 uses SINGLE frozen bar_open_ts convention (rejects close_ts AND future rows!)
     fake_eng = eng_mod.CG3058Engine.__new__(eng_mod.CG3058Engine)
     fake_eng._lock = __import__("threading").RLock()
     fake_eng._fapi_oi1_cache = {}
     sig_ts = 1_790_000_000
-    # Provide ONLY a future row after sig_ts + 14400 -> must return None (NOT -4.00%!)
+    # Future bucket + close_ts ONLY -> MUST return None (no fallback to close_ts!)
     fake_eng._http_json = lambda url, timeout=6.0: [
-        {"timestamp": (sig_ts + 2 * 14400) * 1000, "sumOpenInterestValue": "1000000"},
-        {"timestamp": (sig_ts + 3 * 14400) * 1000, "sumOpenInterestValue": "960000"},
+        {"timestamp": sig_ts * 1000, "sumOpenInterestValue": "1000000"},
+        {"timestamp": (sig_ts + 14400) * 1000, "sumOpenInterestValue": "960000"},
     ]
     assert fake_eng._fetch_binance_4h_oi1("BTCUSDT", signal_bar_ts=sig_ts, now_ts=sig_ts + 20000) is None
-    # Exact (sig_ts, sig_ts + 14400) shuffled order computes exact -4.0%
+    # Exact (prev_ts, sig_ts) computes exact -4.0%, even with poisoned future bucket present!
     fake_eng._fapi_oi1_cache.clear()
     fake_eng._http_json = lambda url, timeout=6.0: [
-        {"timestamp": (sig_ts + 14400) * 1000, "sumOpenInterestValue": "960000"},
-        {"timestamp": sig_ts * 1000, "sumOpenInterestValue": "1000000"},
+        {"timestamp": sig_ts * 1000, "sumOpenInterestValue": "960000"},
+        {"timestamp": (sig_ts - 14400) * 1000, "sumOpenInterestValue": "1000000"},
+        {"timestamp": (sig_ts + 14400) * 1000, "sumOpenInterestValue": "500000"},
     ]
     assert fake_eng._fetch_binance_4h_oi1("BTCUSDT", signal_bar_ts=sig_ts, now_ts=sig_ts + 20000) == pytest.approx(-4.0, abs=1e-6)
-    _ = SimpleNamespace  # keeps import tidy if extended
+    _ = SimpleNamespace
+
+
+def test_opus_r1_r3_r4_atomic_baseline_and_staleness(tmp_path: Path) -> None:
+    """Lock Opus 5.6 defects R1 (atomic admission), R3 (00:05 UTC balance reconstruction & BASELINE_UNKNOWN), and R4 (UNRESOLVED_MARK)."""
+    from datetime import datetime, timezone
+    from coinglass_live_3058.store import CG3058Store
+
+    st = CG3058Store(db_path=tmp_path / "opus.db")
+    try:
+        # R3: Trade closed at 00:03 UTC (BEFORE 00:05 UTC boundary) must be inside the 00:05 baseline when restarting at 03:00 UTC!
+        b_0005 = int(datetime(2026, 12, 27, 0, 5, tzinfo=timezone.utc).timestamp())
+        t_0003 = b_0005 - 120
+        t_0300 = b_0005 + 3 * 3600
+        st.open_trade(signal_key="R3_PRE", mode="DRY", venue="COMM7_DRY", sym="XAU", side="short", entry_px=2500.0, sl_px=2550.0, tp_px=2350.0, risk_usd=25.0, opened_ts=t_0003 - 3600)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=-125.0, closed_ts=? WHERE signal_key='R3_PRE'", (t_0003,))
+            st._conn.commit()
+        # Close another loss at 00:10 UTC (AFTER 00:05 UTC boundary) -> must NOT shift the 00:05 UTC baseline!
+        st.open_trade(signal_key="R3_POST", mode="DRY", venue="PB_SHORT_DRY", sym="BTC", side="short", entry_px=50000.0, sl_px=51000.0, tp_px=47000.0, risk_usd=25.0, opened_ts=b_0005 + 60)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=-100.0, closed_ts=? WHERE signal_key='R3_POST'", (b_0005 + 300,))
+            st._conn.commit()
+        snap_0300 = st.paper_5k_snapshot(now_ts=t_0300, persist=True)
+        assert snap_0300["daily_open_bal_usd"] == pytest.approx(4875.0, abs=1e-6)  # 5000 - 125 only!
+        assert snap_0300["balance_usd"] == pytest.approx(4775.0, abs=1e-6)
+
+        # R3 fail-closed: closed trade missing closed_ts triggers BASELINE_UNKNOWN veto
+        st.open_trade(signal_key="R3_BAD", mode="DRY", venue="TL4H_DRY", sym="ETH", side="short", entry_px=2000.0, sl_px=2100.0, tp_px=1800.0, risk_usd=20.0, opened_ts=b_0005 + 100)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=-10.0, closed_ts=NULL WHERE signal_key='R3_BAD'")
+            st._conn.commit()
+        ok_b, _, _, v_b = st.admit_and_open_paper_trade(signal_key="R3_TRY", venue="PB_SHORT_DRY", sym="SOL", side="short", entry_px=100.0, sl_px=105.0, tp_px=90.0, now_ts=t_0300, check_stale_marks=False)
+        assert not ok_b and "BASELINE_UNKNOWN" in str(v_b)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET closed_ts=? WHERE signal_key='R3_BAD'", (b_0005 + 600,))
+            st._conn.commit()
+
+        # R4: Frozen mark older than 180s vetoes admission with UNRESOLVED_MARK (fresh 4H bar so bar_entries==0)
+        t_r4 = t_0300 + 14400
+        ok_m, _, _, _ = st.admit_and_open_paper_trade(signal_key="R4_OPEN", venue="PB_SHORT_DRY", sym="ADA", side="short", entry_px=1.0, sl_px=1.05, tp_px=0.9, now_ts=t_r4, check_stale_marks=False)
+        assert ok_m is True
+        ok_s, _, _, v_s = st.admit_and_open_paper_trade(signal_key="R4_NEXT", venue="BTC_LAG_DRY", sym="LINK", side="short", entry_px=10.0, sl_px=10.5, tp_px=9.0, now_ts=t_r4 + 600, check_stale_marks=True)
+        assert not ok_s and "UNRESOLVED_MARK" in str(v_s) and "ADA" in str(v_s)
+
+        # R1: Atomic admit enforces 2/4H bar cap cleanly (1 already open in same 4H bar -> only 1 more allowed!)
+        ok_a1, _, _, v_a1 = st.admit_and_open_paper_trade(signal_key="R1_1", venue="BTC_LAG_DRY", sym="LINK", side="short", entry_px=10.0, sl_px=10.5, tp_px=9.0, now_ts=t_r4 + 30, check_stale_marks=True)
+        ok_a2, _, _, v_a2 = st.admit_and_open_paper_trade(signal_key="R1_2", venue="VOLEXP_DRY", sym="DOT", side="short", entry_px=5.0, sl_px=5.2, tp_px=4.4, now_ts=t_r4 + 40, check_stale_marks=True)
+        assert ok_a1 is True and v_a1 is None
+        assert ok_a2 is False and "4H bar cap" in str(v_a2)
+    finally:
+        st.close()
 

@@ -94,18 +94,19 @@ CORE9_PROP_MULTS: dict[str, float] = {
     "VOLEXP_DRY": 0.50,
 }
 PAPER_5K_START_USD = 5000.0
-PAPER_5K_BASE_UNIT_PCT = 0.0095  # CFT $5K SimplexBest 1.07x DD-Match (0.95% unit, 5.5% heat, 0.00% daily close breach, WorstDay -3.73%)
-PAPER_5K_MAX_HEAT_PCT = 0.055
-PAPER_5K_DAILY_LIM_PCT = 0.05    # CFT 5% live floating equity daily loss from UTC 00:05 baseline
+PAPER_5K_BASE_UNIT_PCT = 0.0045  # Opus P0-1 feasible bound (0.45% unit, 3.5% heat < 5.0% CFT daily wall, 1.43x gap headroom)
+PAPER_5K_MAX_HEAT_PCT = 0.035
+PAPER_5K_DAILY_LIM_PCT = 0.05    # CFT 5% live floating equity daily loss from UTC 00:05 BALANCE baseline
 PAPER_5K_STATIC_DD_PCT = 0.10    # CFT 10% static max loss ($4,500 hard floor on $5,000)
 PAPER_5K_PHASE1_TGT_PCT = 0.08   # CFT P1 +8% ($5,400)
 PAPER_5K_PHASE2_TGT_PCT = 0.05   # CFT P2 +5% ($5,250)
-PAPER_5K_BATCH_ID = "CORE9_PROP_MAX_5K"
+PAPER_5K_BATCH_ID = "CORE9_SAFE_045_5K"
 PAPER_5K_PROP_FIRM = "CFT $5K 2-Phase MT5"
 PAPER_5K_MAX_PER_BAR = 2
-PAPER_5K_MAX_DIR = 5
-PAPER_5K_MAX_OPEN = 16
+PAPER_5K_MAX_DIR = 4
+PAPER_5K_MAX_OPEN = 12
 PAPER_5K_DD_SHIELD_PCT = -0.025
+PAPER_5K_MARK_STALE_SEC = 180    # R4: block admissions when any open Core-9 position lacks fresh mark > 180s
 PORTFOLIO_MAX_DIR = 10
 CORE_LANE_MIN_QVOL24_USD = 15_000_000.0
 CT_LONG_RUNGS: tuple[tuple[float, float], ...] = ((1.0, 0.05),)
@@ -957,6 +958,10 @@ class CG3058Store:
                         (new_sl, round(max_r, 4), round(cur_r, 4), round(cur_usd, 2), phase, now_i, r["id"]),
                     )
                     updated += 1
+                else:
+                    # R4: refresh last_sync_ts even when price/R is unchanged so live marks are never misflagged stale
+                    self._conn.execute("UPDATE trades SET last_sync_ts=? WHERE id=?", (now_i, r["id"]))
+                    updated += 1
             if updated:
                 self._conn.commit()
         return updated
@@ -1028,21 +1033,46 @@ class CG3058Store:
             pass
         return False
 
-    def paper_5k_snapshot(self, *, now_ts: int | None = None, persist: bool = True) -> dict[str, Any]:
-        """Compute live $5,000 Core-9 prop-firm paper state with persistent CFT balance-baseline & breach tracking."""
+    def _compute_paper_5k_snapshot_unlocked(
+        self,
+        *,
+        now_ts: int | None = None,
+        persist: bool = True,
+        check_stale_marks: bool = False,
+        in_tx: bool = False,
+    ) -> dict[str, Any]:
+        """Internal lock-held snapshot with R2 atomic rollover KV, R3 00:05 UTC balance reconstruction & R4 stale mark check."""
         now_i = int(time.time() if now_ts is None else now_ts)
         bar_4h_t0 = (now_i // 14400) * 14400
-        start_usd = float(self.get_kv("paper_5k_start_usd", PAPER_5K_START_USD) or PAPER_5K_START_USD)
-        since_ts = int(self.get_kv("paper_5k_since_ts", 0) or 0)
+
+        def _kv_get(k: str, default: Any = None) -> Any:
+            row = self._conn.execute("SELECT value_json FROM kv WHERE key = ?", (k,)).fetchone()
+            if row is None:
+                return default
+            try:
+                return json.loads(row[0])
+            except Exception:
+                return default
+
+        kv_writes: dict[str, Any] = {}
+        start_usd = float(_kv_get("paper_5k_start_usd", PAPER_5K_START_USD) or PAPER_5K_START_USD)
+        since_ts = int(_kv_get("paper_5k_since_ts", 0) or 0)
         ph = ",".join("?" for _ in CORE9_PROP_VENUES)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT sym, side, venue, entry_px, sl_orig, sl_cur, risk_usd, status, exit_reason, realized_usd, trail_phase, opened_ts FROM trades WHERE venue IN ({ph}) AND opened_ts >= ?",
-                (*CORE9_PROP_VENUES, since_ts),
-            ).fetchall()
+        rows = self._conn.execute(
+            f"SELECT sym, side, venue, entry_px, sl_orig, sl_cur, risk_usd, status, exit_reason, realized_usd, trail_phase, opened_ts, closed_ts, last_sync_ts "
+            f"FROM trades WHERE venue IN ({ph}) AND opened_ts >= ?",
+            (*CORE9_PROP_VENUES, since_ts),
+        ).fetchall()
+
+        day_key = datetime.fromtimestamp(max(0, now_i - 300), tz=timezone.utc).strftime("%Y-%m-%d")
+        day_boundary_ts = int(datetime.strptime(day_key, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()) + 300
+
         closed_usd = 0.0
+        pre_day_closed_usd = 0.0
+        baseline_unknown = False
         open_usd = 0.0
         open_rows = []
+        unresolved_mark_syms: list[str] = []
         bar_entries = 0
         for r in rows:
             er = str(r["exit_reason"] or "").upper()
@@ -1051,33 +1081,39 @@ class CG3058Store:
             if int(r["opened_ts"] or 0) >= bar_4h_t0:
                 bar_entries += 1
             if r["status"] == "CLOSED":
-                closed_usd += float(r["realized_usd"] or 0.0)
+                ru = float(r["realized_usd"] or 0.0)
+                closed_usd += ru
+                cts = int(r["closed_ts"] or 0)
+                if cts <= 0:
+                    baseline_unknown = True
+                elif cts < day_boundary_ts:
+                    pre_day_closed_usd += ru
             elif r["status"] == "OPEN":
                 open_usd += float(r["realized_usd"] or 0.0)
                 open_rows.append(r)
+                if check_stale_marks:
+                    mk_ts = max(int(r["opened_ts"] or 0), int(r["last_sync_ts"] or 0))
+                    if (now_i - mk_ts) > PAPER_5K_MARK_STALE_SEC:
+                        unresolved_mark_syms.append(str(r["sym"] or ""))
+
         bal = start_usd + closed_usd
         eq = bal + open_usd
-        prev_peak = float(self.get_kv("paper_5k_peak_usd", start_usd) or start_usd)
+        prev_peak = float(_kv_get("paper_5k_peak_usd", start_usd) or start_usd)
         peak = max(start_usd, prev_peak, eq)
         if persist and peak > prev_peak + 0.01:
-            self.set_kv("paper_5k_peak_usd", round(peak, 2))
+            kv_writes["paper_5k_peak_usd"] = round(peak, 2)
         dd_pct = ((eq / peak) - 1.0) * 100.0 if peak > 0 else 0.0
         dd_shield = (dd_pct / 100.0) <= PAPER_5K_DD_SHIELD_PCT
 
-        # CFT UTC daily BALANCE baseline (reset at 00:05 UTC; fallback to legacy paper_5k_day_open_eq on first boot)
-        day_key = datetime.fromtimestamp(max(0, now_i - 300), tz=timezone.utc).strftime("%Y-%m-%d")
-        stored_day = str(self.get_kv("paper_5k_day_key", "") or "")
-        stored_d_bal = float(
-            self.get_kv("paper_5k_day_open_bal", self.get_kv("paper_5k_day_open_eq", start_usd)) or start_usd
-        )
-        if stored_day != day_key or stored_d_bal <= 0.0:
-            day_open_bal = bal
-            if persist:
-                self.set_kv("paper_5k_day_key", day_key)
-                self.set_kv("paper_5k_day_open_bal", round(bal, 2))
-                self.set_kv("paper_5k_day_open_eq", round(bal, 2))
-        else:
-            day_open_bal = stored_d_bal
+        # R3: Reconstruct exact 00:05 UTC balance baseline from closed trade history (never post-loss restart bal!)
+        reconstructed_bal = start_usd + pre_day_closed_usd
+        day_open_bal = reconstructed_bal
+        stored_day = str(_kv_get("paper_5k_day_key", "") or "")
+        stored_d_bal = float(_kv_get("paper_5k_day_open_bal", 0.0) or 0.0)
+        if persist and not baseline_unknown and (stored_day != day_key or abs(stored_d_bal - reconstructed_bal) > 0.01):
+            kv_writes["paper_5k_day_key"] = day_key
+            kv_writes["paper_5k_day_open_bal"] = round(reconstructed_bal, 2)
+            kv_writes["paper_5k_day_open_eq"] = round(reconstructed_bal, 2)
 
         static_floor_usd = round(start_usd * (1.0 - PAPER_5K_STATIC_DD_PCT), 2)
         daily_floor_usd = round(day_open_bal * (1.0 - PAPER_5K_DAILY_LIM_PCT), 2)
@@ -1089,28 +1125,46 @@ class CG3058Store:
         static_headroom_usd = max(0.0, eq - static_floor_usd)
 
         # Persistent breach latch: static breach NEVER resets on daily rollover; daily breach latches for current UTC day
-        static_breached = bool(self.get_kv("paper_5k_static_breached", False))
-        daily_breached_day = str(self.get_kv("paper_5k_daily_breached_day", "") or "")
-        breach_reason = str(self.get_kv("paper_5k_breach_reason", "") or "")
+        static_breached = bool(_kv_get("paper_5k_static_breached", False))
+        daily_breached_day = str(_kv_get("paper_5k_daily_breached_day", "") or "")
+        breach_reason = str(_kv_get("paper_5k_breach_reason", "") or "")
         if eq <= static_floor_usd + 1e-9:
             static_breached = True
-            if not breach_reason:
+            if not breach_reason or not breach_reason.startswith("STATIC"):
                 breach_reason = f"STATIC breach: eq ${eq:.2f} <= floor ${static_floor_usd:.2f}"
             if persist:
-                self.set_kv("paper_5k_static_breached", True)
-                self.set_kv("paper_5k_breach_reason", breach_reason)
+                kv_writes["paper_5k_static_breached"] = True
+                kv_writes["paper_5k_breach_reason"] = breach_reason
         daily_breached = (daily_breached_day == day_key)
-        if eq <= daily_floor_usd + 1e-9:
+        if not baseline_unknown and eq <= daily_floor_usd + 1e-9:
             daily_breached = True
             d_rsn = f"DAILY breach ({day_key}): eq ${eq:.2f} <= floor ${daily_floor_usd:.2f} (bal0 ${day_open_bal:.2f})"
             if not breach_reason:
                 breach_reason = d_rsn
             if persist:
-                self.set_kv("paper_5k_daily_breached_day", day_key)
+                kv_writes["paper_5k_daily_breached_day"] = day_key
                 if not static_breached:
-                    self.set_kv("paper_5k_breach_reason", d_rsn)
+                    kv_writes["paper_5k_breach_reason"] = d_rsn
         elif not static_breached and not daily_breached:
             breach_reason = ""
+
+        # R2: Flush ALL KV mutations atomically in ONE transaction (never half-written day_key / baseline / latch!)
+        if persist and kv_writes:
+            if not in_tx:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for k_w, v_w in kv_writes.items():
+                    self._conn.execute(
+                        "INSERT INTO kv(key, value_json, updated_ts) VALUES(?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_ts=excluded.updated_ts",
+                        (k_w, json.dumps(v_w), now_i),
+                    )
+                if not in_tx:
+                    self._conn.commit()
+            except Exception:
+                if not in_tx:
+                    self._conn.rollback()
+                raise
 
         p1_target_usd = round(start_usd * (1.0 + PAPER_5K_PHASE1_TGT_PCT), 2)
         p2_target_usd = round(start_usd * (1.0 + PAPER_5K_PHASE2_TGT_PCT), 2)
@@ -1146,6 +1200,8 @@ class CG3058Store:
         next_risk_usd = min(
             max(1.0, eq) * PAPER_5K_BASE_UNIT_PCT * booster * (0.50 if dd_shield else 1.0),
             max(0.0, max_heat_usd - active_heat_usd),
+            daily_headroom_usd,
+            static_headroom_usd,
         )
         return {
             "start_usd": round(start_usd, 2),
@@ -1167,6 +1223,7 @@ class CG3058Store:
             "bar_entries_4h": bar_entries,
             "max_per_bar": PAPER_5K_MAX_PER_BAR,
             "max_dir": PAPER_5K_MAX_DIR,
+            "max_open": PAPER_5K_MAX_OPEN,
             "short_risk_cnt": short_risk_cnt,
             "long_risk_cnt": long_risk_cnt,
             "daily_limit_usd": daily_limit_usd,
@@ -1178,6 +1235,8 @@ class CG3058Store:
             "static_headroom_usd": round(static_headroom_usd, 2),
             "daily_breached": daily_breached,
             "static_breached": static_breached,
+            "baseline_unknown": baseline_unknown,
+            "unresolved_mark_syms": sorted(set(unresolved_mark_syms)),
             "breach_reason": breach_reason,
             "daily_dd_pct": round(daily_dd_pct, 2),
             "daily_lim_pct": round(PAPER_5K_DAILY_LIM_PCT * 100.0, 1),
@@ -1194,42 +1253,56 @@ class CG3058Store:
             "core6_venues": list(CORE6_VENUES),
             "prop_venues": list(CORE9_PROP_VENUES),
             "prop_mults": dict(CORE9_PROP_MULTS),
-            "simplex_weights": "50% Core6 / 40% PB Short / 5% BTC Lag / 5% Vol Breakdown",
+            "allocation_model": "RISK_MULT_ONLY (signal-freq weighted; not target-budget enforced)",
             "demoted_venues": list(DEMOTED_SHADOW_VENUES),
         }
 
-    def allocate_core6_paper_risk(
+    def paper_5k_snapshot(
         self,
+        *,
+        now_ts: int | None = None,
+        persist: bool = True,
+        check_stale_marks: bool = False,
+    ) -> dict[str, Any]:
+        """Compute live $5,000 Core-9 prop-firm paper state with persistent CFT balance-baseline & breach tracking."""
+        with self._lock:
+            return self._compute_paper_5k_snapshot_unlocked(
+                now_ts=now_ts, persist=persist, check_stale_marks=check_stale_marks, in_tx=False
+            )
+
+    def _eval_paper_admission(
+        self,
+        snap: dict[str, Any],
         venue: str,
         sym: str,
         side: str,
-        *,
-        now_ts: int | None = None,
     ) -> tuple[float, float, str | None]:
-        """Compute dynamic $5K Core-9 prop-firm risk_usd (BE-Slot Recycling + Quiet Booster + Heat/Bar/Dir guards).
-
-        Governs all 9 active prop-firm DRY lanes (CORE9_PROP_VENUES). Does NOT touch LIVE accounts.
-        Returns (risk_usd, total_mult, veto_reason).
-        """
-        if venue not in CORE9_PROP_VENUES:
-            return 15.0, 1.0, None
-        now_i = int(time.time() if now_ts is None else now_ts)
-        snap = self.paper_5k_snapshot(now_ts=now_i, persist=True)
+        if snap.get("baseline_unknown"):
+            return 0.0, 0.0, "BASELINE_UNKNOWN (closed trade missing closed_ts)"
+        if snap.get("unresolved_mark_syms"):
+            syms_s = ",".join(snap["unresolved_mark_syms"][:5])
+            return 0.0, 0.0, f"UNRESOLVED_MARK ({syms_s})"
         if snap["static_breached"]:
             return 0.0, 0.0, f"Core-9 STATIC BREACHED ({snap['breach_reason'] or 'below floor'})"
         if snap["daily_breached"]:
             return 0.0, 0.0, f"Core-9 DAILY BREACHED ({snap['breach_reason'] or 'daily limit'})"
         if snap["open_cnt"] >= PAPER_5K_MAX_OPEN:
-            return 0.0, 0.0, f"Core-6 max open cap ({snap['open_cnt']}/{PAPER_5K_MAX_OPEN})"
+            return 0.0, 0.0, f"Core-9 max open cap ({snap['open_cnt']}/{PAPER_5K_MAX_OPEN})"
         if snap["bar_entries_4h"] >= PAPER_5K_MAX_PER_BAR:
             return 0.0, 0.0, f"4H bar cap ({snap['bar_entries_4h']}/{PAPER_5K_MAX_PER_BAR})"
         s_low = str(side).lower()
         dir_cnt = snap["short_risk_cnt"] if s_low == "short" else snap["long_risk_cnt"]
         if dir_cnt >= PAPER_5K_MAX_DIR:
-            return 0.0, 0.0, f"Core-6 active {s_low.upper()} cap ({dir_cnt}/{PAPER_5K_MAX_DIR})"
-        other_v = self.has_open_core_sym(sym, exclude_venue=venue, venues_override=CORE9_PROP_VENUES)
-        if other_v:
-            return 0.0, 0.0, f"Core-9 dedup ({sym} already OPEN on {other_v})"
+            return 0.0, 0.0, f"Core-9 active {s_low.upper()} cap ({dir_cnt}/{PAPER_5K_MAX_DIR})"
+        all_v = (*CORE9_PROP_VENUES, "DELTA", "MT5_GUI")
+        other_venues = tuple(v for v in all_v if v != venue)
+        ph = ",".join("?" for _ in other_venues)
+        row = self._conn.execute(
+            f"SELECT venue FROM trades WHERE UPPER(sym) = ? AND status = 'OPEN' AND venue IN ({ph}) LIMIT 1",
+            (sym.upper(), *other_venues),
+        ).fetchone()
+        if row:
+            return 0.0, 0.0, f"Core-9 dedup ({sym} already OPEN on {row[0]})"
         eq = max(500.0, float(snap["equity_usd"]))
         lane_m = float(CORE9_PROP_MULTS.get(venue, CORE6_LANE_MULTS.get(venue, 1.0)))
         dd_m = 0.50 if snap["dd_shield_active"] else 1.0
@@ -1245,9 +1318,69 @@ class CG3058Store:
                 return 0.0, 0.0, f"Core-9 daily headroom cap (${rem_daily_usd:.2f} left)"
             if rem_static_usd <= min_usd:
                 return 0.0, 0.0, f"Core-9 static headroom cap (${rem_static_usd:.2f} left)"
-            return 0.0, 0.0, f"Core-6 heat cap ({snap['active_heat_pct']:.2f}%/{snap['max_heat_pct']:.1f}%)"
+            return 0.0, 0.0, f"Core-9 heat cap ({snap['active_heat_pct']:.2f}%/{snap['max_heat_pct']:.1f}%)"
         alloc_usd = round(min(target_usd, rem_usd), 2)
         return alloc_usd, tot_mult, None
+
+    def allocate_core6_paper_risk(
+        self,
+        venue: str,
+        sym: str,
+        side: str,
+        *,
+        now_ts: int | None = None,
+        check_stale_marks: bool = False,
+    ) -> tuple[float, float, str | None]:
+        """Compute dynamic $5K Core-9 prop-firm risk_usd (read/preview helper; prefer admit_and_open_paper_trade for atomic writes)."""
+        if venue not in CORE9_PROP_VENUES:
+            return 15.0, 1.0, None
+        with self._lock:
+            snap = self._compute_paper_5k_snapshot_unlocked(
+                now_ts=now_ts, persist=True, check_stale_marks=check_stale_marks, in_tx=False
+            )
+            return self._eval_paper_admission(snap, venue, sym, side)
+
+    def admit_and_open_paper_trade(
+        self,
+        *,
+        signal_key: str,
+        venue: str,
+        sym: str,
+        side: str,
+        entry_px: float,
+        sl_px: float,
+        tp_px: float,
+        bos_tf: str = "4h",
+        now_ts: int | None = None,
+        check_stale_marks: bool = True,
+    ) -> tuple[bool, float, float, str | None]:
+        """R1: Atomically check caps/breaches/dedup AND insert the DRY trade inside ONE BEGIN IMMEDIATE transaction."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                snap = self._compute_paper_5k_snapshot_unlocked(
+                    now_ts=now_i, persist=True, check_stale_marks=check_stale_marks, in_tx=True
+                )
+                alloc_usd, tot_mult, veto = self._eval_paper_admission(snap, venue, sym, side)
+                if veto:
+                    self._conn.commit()
+                    return False, 0.0, 0.0, veto
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO trades("
+                    "signal_key, sym, side, venue, mode, entry_px, sl_orig, sl_cur, tp_px, risk_usd, max_r, status, opened_ts, "
+                    "trail_phase, last_sync_ts, bos_tf, size_mult"
+                    ") VALUES(?, ?, ?, ?, 'DRY', ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, 'INITIAL', ?, ?, ?)",
+                    (signal_key, sym.upper(), side.lower(), venue, entry_px, sl_px, sl_px, tp_px, alloc_usd, now_i, now_i, bos_tf, tot_mult),
+                )
+                inserted = (cur.rowcount or 0) > 0
+                self._conn.commit()
+                if not inserted:
+                    return False, 0.0, 0.0, f"Duplicate signal_key ({signal_key})"
+                return True, alloc_usd, tot_mult, None
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def _count_open_venue(self, venue: str) -> int:
         with self._lock:

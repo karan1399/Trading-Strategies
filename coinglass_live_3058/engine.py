@@ -4915,15 +4915,14 @@ class CG3058Engine:
         elif side == "short" and (mkt_liq := self._market_liq_regime(confirm_ts=confirm_ts, bar_sec=1800)).get("imb_24h") is not None and float(mkt_liq["imb_24h"]) > MKT_IMB_24H_SHORT_VETO:
             self.store.log("SP_EMA1597_MKT_VETO", f"{sym} SHORT vetoed: mkt_imb_24h={float(mkt_liq['imb_24h']):+.3f} > +{MKT_IMB_24H_SHORT_VETO:.2f} (L1_live_4h_mkt030 parity)", level="WARN", sym=sym)
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("SP_EMA1597_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sp_sig_key, venue="SP_EMA1597_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="30m",
+            )
             if veto_5k:
-                self.store.log("CORE6_5K_VETO", f"{sym} [1·30m]: {veto_5k}", level="WARN", sym=sym)
-            else:
-                self.store.open_trade(
-                    signal_key=sp_sig_key, sym=sym, side=side, venue="SP_EMA1597_DRY", mode="DRY",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="30m",
-                )
+                self.store.log("CORE9_5K_VETO", f"{sym} [1·30m]: {veto_5k}", level="WARN", sym=sym)
+            elif ok_a:
                 self.store.log(
                     "SP_EMA1597_DRY_OPEN",
                     f"{sym} {side.upper()} [{SP_EMA1597_MODEL}] [30M BOS] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
@@ -5167,15 +5166,14 @@ class CG3058Engine:
             self.store.log("TL4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("TL4H_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="TL4H_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="6h",
+            )
             if veto_5k:
-                self.store.log("CORE6_5K_VETO", f"{sym} [5·Line]: {veto_5k}", level="WARN", sym=sym)
-            else:
-                self.store.open_trade(
-                    signal_key=sig_key, sym=sym, side=side, venue="TL4H_DRY", mode="DRY",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="6h",
-                )
+                self.store.log("CORE9_5K_VETO", f"{sym} [5·Line]: {veto_5k}", level="WARN", sym=sym)
+            elif ok_a:
                 self.store.log(
                     "TL4H_DRY_OPEN",
                     f"{sym} {side.upper()} [{TL4H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
@@ -5219,15 +5217,14 @@ class CG3058Engine:
             self.store.log("NEST4H1H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("NEST4H1H_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="NEST4H1H_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="1h",
+            )
             if veto_5k:
-                self.store.log("CORE6_5K_VETO", f"{sym} [6·Wedge]: {veto_5k}", level="WARN", sym=sym)
-            else:
-                self.store.open_trade(
-                    signal_key=sig_key, sym=sym, side=side, venue="NEST4H1H_DRY", mode="DRY",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="1h",
-                )
+                self.store.log("CORE9_5K_VETO", f"{sym} [6·Wedge]: {veto_5k}", level="WARN", sym=sym)
+            elif ok_a:
                 self.store.log(
                     "NEST4H1H_DRY_OPEN",
                     f"{sym} {side.upper()} [{NEST_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
@@ -5270,15 +5267,14 @@ class CG3058Engine:
             self.store.log("FIB_GP_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("FIB_GP_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="FIB_GP_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="4h",
+            )
             if veto_5k:
-                self.store.log("CORE6_5K_VETO", f"{sym} [7·Fib]: {veto_5k}", level="WARN", sym=sym)
-            else:
-                self.store.open_trade(
-                    signal_key=sig_key, sym=sym, side=side, venue="FIB_GP_DRY", mode="DRY",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
-                )
+                self.store.log("CORE9_5K_VETO", f"{sym} [7·Fib]: {veto_5k}", level="WARN", sym=sym)
+            elif ok_a:
                 self.store.log(
                     "FIB_GP_DRY_OPEN",
                     f"{sym} SHORT [{FIB_GP_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
@@ -5292,14 +5288,16 @@ class CG3058Engine:
         signal_bar_ts: int | None = None,
         now_ts: int | None = None,
     ) -> float | None:
-        """Point-in-time cached Binance 4H 1-bar OI % change matched strictly to signal_bar_ts (no future rows)."""
+        """R6: Frozen single Binance 4H openInterestHist convention (timestamp == bar_open_ts, verified live 2026-12-27).
+
+        Strictly requires exact (sig_ts, sig_ts - 14400) buckets; rejects all timestamps > sig_ts.
+        """
         now_i = int(time.time() if now_ts is None else now_ts)
         lp = str(legend_pair).upper().strip()
         if not lp.endswith("USDT") or signal_bar_ts is None:
             return None
         sig_ts = int(signal_bar_ts)
         prev_ts = sig_ts - 14400
-        close_ts = sig_ts + 14400
         ck = (lp, sig_ts)
         with self._lock:
             cached = self._fapi_oi1_cache.get(ck)
@@ -5316,15 +5314,13 @@ class CG3058Engine:
                         continue
                     t_raw = int(row.get("timestamp") or 0)
                     t_s = t_raw // 1000 if t_raw > 10_000_000_000 else t_raw
-                    if t_s <= 0 or t_s > close_ts:
+                    if t_s <= 0 or t_s > sig_ts:
                         continue
                     oi_v = float(row.get("sumOpenInterestValue") or 0.0)
                     if oi_v > 0.0:
                         by_ts[t_s] = oi_v
-                # Binance openInterestHist stamps bar close/open boundaries: accept exact (close_ts, sig_ts) OR (sig_ts, prev_ts)
-                if close_ts in by_ts and sig_ts in by_ts:
-                    val = (by_ts[close_ts] / by_ts[sig_ts] - 1.0) * 100.0
-                elif sig_ts in by_ts and prev_ts in by_ts:
+                # Single frozen convention: Binance openInterestHist stamps bar_open_ts (verified against fapi/v1/klines)
+                if sig_ts in by_ts and prev_ts in by_ts:
                     val = (by_ts[sig_ts] / by_ts[prev_ts] - 1.0) * 100.0
             with self._lock:
                 self._fapi_oi1_cache[ck] = (now_i, val)
@@ -5363,16 +5359,16 @@ class CG3058Engine:
         elif (veto_r := self._core_anti_squeeze_veto("PB_SHORT_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("PB_SHORT_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("PB_SHORT_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="PB_SHORT_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="4h",
+            )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [9·PB Short]: {veto_5k}", level="WARN", sym=sym)
                 return
-            self.store.open_trade(
-                signal_key=sig_key, sym=sym, side=side, venue="PB_SHORT_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
-            )
-            self.store.log("PB_SHORT_DRY_OPEN", f"{sym} SHORT [{PB_SHORT_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
+            if ok_a:
+                self.store.log("PB_SHORT_DRY_OPEN", f"{sym} SHORT [{PB_SHORT_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
 
     def _maybe_dispatch_btc_lag(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """10 · 4H Bitcoin-Led Catch-Up (SHADOW_DRY_ONLY, 31 alts excl BTC, SL 2.0 ATR, TP 3.0R)."""
@@ -5400,16 +5396,16 @@ class CG3058Engine:
         elif (veto_r := self._core_anti_squeeze_veto("BTC_LAG_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("BTC_LAG_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("BTC_LAG_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="BTC_LAG_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="4h",
+            )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [10·BTC Lag]: {veto_5k}", level="WARN", sym=sym)
                 return
-            self.store.open_trade(
-                signal_key=sig_key, sym=sym, side=side, venue="BTC_LAG_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
-            )
-            self.store.log("BTC_LAG_DRY_OPEN", f"{sym} {side.upper()} [{BTC_LAG_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
+            if ok_a:
+                self.store.log("BTC_LAG_DRY_OPEN", f"{sym} {side.upper()} [{BTC_LAG_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
 
     def _maybe_dispatch_volexp(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """11 · 4H High-Volume Red Breakdown (SHADOW_DRY_ONLY, BF32, qvol>2.2x, OI<-1%, SL 2.5 ATR, TP 3.0R)."""
@@ -5437,16 +5433,16 @@ class CG3058Engine:
         elif (veto_r := self._core_anti_squeeze_veto("VOLEXP_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("VOLEXP_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("VOLEXP_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="VOLEXP_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="4h",
+            )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [11·Vol Brk]: {veto_5k}", level="WARN", sym=sym)
                 return
-            self.store.open_trade(
-                signal_key=sig_key, sym=sym, side=side, venue="VOLEXP_DRY", mode="DRY",
-                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
-            )
-            self.store.log("VOLEXP_DRY_OPEN", f"{sym} SHORT [{VOLEXP_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
+            if ok_a:
+                self.store.log("VOLEXP_DRY_OPEN", f"{sym} SHORT [{VOLEXP_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
 
     def _maybe_dispatch_comm7(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """Strategy 8 · 4H Commodity Liq (SHADOW_DRY_ONLY, BF_COMM_7 Binance-only #liq_kline, FIXED_3R, 10d max)."""
@@ -5479,15 +5475,14 @@ class CG3058Engine:
             self.store.log("COMM7_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("COMM7_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="COMM7_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="4h",
+            )
             if veto_5k:
-                self.store.log("CORE6_5K_VETO", f"{sym} [8·Comm]: {veto_5k}", level="WARN", sym=sym)
-            else:
-                self.store.open_trade(
-                    signal_key=sig_key, sym=sym, side=side, venue="COMM7_DRY", mode="DRY",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="4h",
-                )
+                self.store.log("CORE9_5K_VETO", f"{sym} [8·Comm]: {veto_5k}", level="WARN", sym=sym)
+            elif ok_a:
                 self.store.log(
                     "COMM7_DRY_OPEN",
                     f"{sym} {side.upper()} [{COMM7_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
@@ -5539,15 +5534,14 @@ class CG3058Engine:
             self.store.log("VWAP6H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
         else:
-            alloc_usd, tot_mult, veto_5k = self.store.allocate_core6_paper_risk("VWAP6H_DRY", sym, side)
+            ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
+                signal_key=sig_key, venue="VWAP6H_DRY", sym=sym, side=side,
+                entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                bos_tf="6h",
+            )
             if veto_5k:
-                self.store.log("CORE6_5K_VETO", f"{sym} [4·6H VWAP]: {veto_5k}", level="WARN", sym=sym)
-            else:
-                self.store.open_trade(
-                    signal_key=sig_key, sym=sym, side=side, venue="VWAP6H_DRY", mode="DRY",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=alloc_usd, size_mult=tot_mult, bos_tf="6h",
-                )
+                self.store.log("CORE9_5K_VETO", f"{sym} [4·6H VWAP]: {veto_5k}", level="WARN", sym=sym)
+            elif ok_a:
                 self.store.log(
                 "VWAP6H_DRY_OPEN",
                 f"{sym} {side.upper()} [{VWAP6H_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (vz={cfm.get('sp_vwap_z')}, brk={cfm.get('brk_pct')}%, bf7={cfm.get('btc_fcvd7d_pct')}%, oi1d={cfm.get('oi_c1d_pct')}%, ml={ml_p}, FIXED_2R ${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
@@ -6119,16 +6113,18 @@ class CG3058Engine:
                             open_risk += _mt5_loss_usd(mt5, str(ord_p.symbol), o_side, float(ord_p.price_open), o_sl, o_vol, mt5.symbol_info(ord_p.symbol))
                         else:
                             unknown_risk_cnt += 1
-                enforce_cap = bool(self.store.get_kv("mt5_enforce_equity_cap", True))
-                if unknown_risk_cnt > 0 and enforce_cap:
-                    self.store.log("MT5_VETO_UNKNOWN_RISK", f"{sym}: {unknown_risk_cnt} open MT5 pos/order(s) have SL=0 (fail-closed 1% cap)", level="WARN", sym=sym)
+                # R7: SL=0 unknown risk is ALWAYS a hard veto regardless of mt5_enforce_equity_cap mode
+                if unknown_risk_cnt > 0:
+                    self.store.log("MT5_VETO_UNKNOWN_RISK", f"{sym}: {unknown_risk_cnt} open MT5 pos/order(s) have SL=0 (hard fail-closed veto)", level="WARN", sym=sym)
                     return
+                enforce_cap = bool(self.store.get_kv("mt5_enforce_equity_cap", True))
                 if (open_risk + loss_1) > equity * 0.01:
                     if enforce_cap:
                         self.store.log("MT5_VETO_CAP", f"{sym}: open ${open_risk:.2f} + new ${loss_1:.2f} ({size_mode}) > 1% eq ${equity*0.01:.2f}", level="WARN", sym=sym)
                         return
                     self.store.log("MT5_CAP_BYPASSED", f"{sym}: operator free-margin mode (open ${open_risk:.2f} + new ${loss_1:.2f} > 1% eq ${equity*0.01:.2f}, free_margin OK)", level="INFO", sym=sym)
                 trade_expert_e = bool(getattr(ai, "trade_expert", False)) and hasattr(mt5, "order_send")
+                order_send_ms = int(time.time() * 1000)
                 if not trade_expert_e:
                     res = place_market_order_via_gui(
                         symbol=mt5_sym, side=cfm["side"], lots=lots, sl=srv_sl, tp=live_tp,
@@ -6167,6 +6163,7 @@ class CG3058Engine:
                 )
                 if ok:
                     rec_fill = fill_px
+                    rec_phase = "INITIAL"
                     vpid = str(getattr(res, "position", 0) or getattr(res, "order", 0) or "") or None
                     if trade_expert_e and hasattr(mt5, "positions_get"):
                         rb_poss = mt5.positions_get(symbol=mt5_sym) or ()
@@ -6174,8 +6171,14 @@ class CG3058Engine:
                         for rp in rb_poss:
                             if vpid and str(getattr(rp, "ticket", "")) == vpid:
                                 match_p = rp; break
-                        if match_p is None and rb_poss:
-                            match_p = sorted(rb_poss, key=lambda x: int(getattr(x, "time_msc", 0) or getattr(x, "time", 0) or 0))[-1]
+                        if match_p is None:
+                            # R7: Strict match ONLY on (magic==42010, symbol, time_msc >= order_send_ms-2000, volume) — NEVER bind by recency!
+                            for rp in rb_poss:
+                                rp_magic = int(getattr(rp, "magic", -1) or -1)
+                                rp_vol = float(getattr(rp, "volume", 0.0) or 0.0)
+                                rp_ms = int(getattr(rp, "time_msc", 0) or 0) or (int(getattr(rp, "time", 0) or 0) * 1000)
+                                if rp_magic == 42010 and abs(rp_vol - float(lots)) < 1e-6 and rp_ms >= (order_send_ms - 2000):
+                                    match_p = rp; break
                         if match_p is not None:
                             vpid = str(getattr(match_p, "ticket", "") or vpid or "") or None
                             rec_fill = float(getattr(match_p, "price_open", fill_px) or fill_px)
@@ -6183,12 +6186,15 @@ class CG3058Engine:
                             if srv_sl <= 0.0:
                                 self.store.log("MT5_READBACK_NO_SL", f"{sym} {mt5_sym} ticket={vpid} has SL=0 after native order_send!", level="ERROR", sym=sym)
                         else:
-                            self.store.log("MT5_NATIVE_READBACK_UNVERIFIED", f"{sym} {mt5_sym}: fill readback pending for ticket/order={vpid}", level="WARN", sym=sym)
+                            # R7: Leave unmatched fill PENDING_RECONCILE without binding to another position!
+                            vpid = None
+                            rec_phase = "PENDING_RECONCILE"
+                            self.store.log("MT5_NATIVE_READBACK_UNVERIFIED", f"{sym} {mt5_sym}: no exact (magic,time,vol) match -> PENDING_RECONCILE", level="WARN", sym=sym)
                     tk_msc = int(getattr(tk, "time_msc", 0) or 0) or (int(getattr(tk, "time", 0) or 0) * 1000)
                     self.store.open_trade(
                         signal_key=f"MT5:{sig_key}", sym=sym, side=cfm["side"], venue="MT5_GUI", mode="LIVE",
                         entry_px=rec_fill, sl_px=live_sl, tp_px=live_tp, risk_usd=round(loss_1, 4),
-                        venue_pos_id=vpid, trail_phase="INITIAL",
+                        venue_pos_id=vpid, trail_phase=rec_phase,
                         server_sl=srv_sl, entry_spread=round(spread_px, digits),
                         entry_sp_bps=round(sp_bps, 2), sl_armed_tick_msc=tk_msc,
                         bos_tf=cfm.get("bos_tf"), bos_bars=cfm.get("bos_bars"),
@@ -7111,8 +7117,29 @@ class CG3058Engine:
         poll_err_syms: list[str] = []
         poll_err_sample = ""
         batch_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        # R5: Hoist BTC refresh synchronously BEFORE ThreadPoolExecutor so ALL alts see the exact same immutable closed-bar BTC snapshot!
+        btc_meta = next((m for m in self.assets if str(m.get("sym") or "").upper() == "BTC"), None)
+        other_assets = [m for m in self.assets if m is not btc_meta]
+        if btc_meta is not None:
+            try:
+                ev_b = self._refresh_asset_live(btc_meta)
+                with self._lock:
+                    self.asset_rows[btc_meta["sym"]] = ev_b
+                if ev_b.get("price"):
+                    prices[btc_meta["sym"]] = {
+                        "high": ev_b["high"], "low": ev_b["low"], "close": ev_b["price"],
+                        "atr": ev_b.get("atr"), "atr_h4": ev_b.get("h4_atr"),
+                        "fund_bp_24h": ev_b.get("fund_bp_24h"),
+                        "fund_age_s": ev_b.get("fund_age_s"),
+                    }
+                self._record_bar_snapshot(ev_b)
+                batch_results.append((ev_b, btc_meta))
+            except Exception as exc:
+                err_cnt += 1
+                poll_err_syms.append(btc_meta["sym"])
+                poll_err_sample = (str(exc).strip() or type(exc).__name__)[:160]
         with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(self._refresh_asset_live, meta): meta for meta in self.assets}
+            futs = {ex.submit(self._refresh_asset_live, meta): meta for meta in other_assets}
             for fut in as_completed(futs):
                 if self._stop.is_set():
                     return
@@ -7293,7 +7320,7 @@ class CG3058Engine:
                 },
                 "market_liq_regime": self._market_liq_regime(now_ts=now_i),
                 "live_ledger": self.store.snapshot_live_ledger(),
-                "paper_5k": self.store.paper_5k_snapshot(now_ts=now_i),
+                "paper_5k": self.store.paper_5k_snapshot(now_ts=now_i, persist=False, check_stale_marks=True),
                 "ct_long_status": {
                     "model": CT_LONG_MODEL,
                     "live_enabled": bool(self.store.get_kv("ct_long_exec_enabled", False)),
