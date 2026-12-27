@@ -387,7 +387,7 @@
       <span id="mktLiqBadge" class="chip">Liq24: -</span>
       <span id="trailBadge" class="chip">Trail: -</span>
       <span id="capBadge" class="chip">Caps: -</span>
-      <span id="paper5kBadge" class="chip" title="CORE9_SAFE_045_5K (from CORE6_DRY_V2_DEBIASED) · CFT $5K 2-Phase MT5 · Feasible bound: 0.45% unit, 3.5% heat (< 5% daily wall), 12 max open, 4 max dir, 00:05 UTC BALANCE baseline">CFT $5K DRY: -</span>
+      <span id="paper5kBadge" class="chip" title="CORE9_CAP3_045_5K (from CORE6_DRY_V2_DEBIASED) · CFT $5K 2-Phase MT5 · Canonical 1H MTM: 0.45% unit, 3.5% heat (< 5% daily wall), 12 max open, 4 max dir, 3 crypto-beta/dir, 00:05 UTC BALANCE baseline">CFT $5K DRY: -</span>
       <button id="themeBtn" class="theme-btn" onclick="toggleTheme()" title="Switch Dark / Light theme">Light</button>
       <button id="btnDelta" class="tgl" onclick="toggleVenue('delta')" title="Delta India live execution">Delta India: DRY</button>
       <button id="btnMt5" class="tgl" onclick="toggleVenue('mt5')" title="MT5 GUI F9 live execution">MT5 GUI F9: DRY</button>
@@ -408,8 +408,8 @@
   <section class="kpis-5k" aria-label="Core-6 $5,000 CFT Dry-Run Engine">
     <div class="kpi"><div class="lbl">CFT $5K DRY Equity · P1 $5.4K / P2 $5.25K</div><div id="k5kEq" class="val g">$5,000.00 (+0.0%)</div></div>
     <div class="kpi"><div class="lbl">Active Heat (3.5% &lt; 5% wall) / Daily Bal DD (5%)</div><div id="k5kHeat" class="val">0.00% / 3.5% cap</div></div>
-    <div class="kpi"><div class="lbl">Quiet Booster (0.45% unit · 12 open / 4 dir)</div><div id="k5kBoost" class="val">1.50x · $33.75</div></div>
-    <div class="kpi"><div class="lbl">CORE9_SAFE_045_5K · DRY ONLY (No Certified Edge)</div><div id="k5kSim" class="val a">0.45% / 3.5% · 180d OOS needed</div></div>
+    <div class="kpi"><div class="lbl">Quiet Booster (0.45% unit · 12 open / 4 dir / 3 crypto)</div><div id="k5kBoost" class="val">1.50x · $33.75</div></div>
+    <div class="kpi"><div class="lbl">CORE9_CAP3_045_5K · DRY ONLY (DSR564 14.9%)</div><div id="k5kSim" class="val a">$8,593 (+71.9%) · Sh 2.65 · BrD 0</div></div>
   </section>
 
   <section class="arena-grid" aria-label="Live Execution and 8 Core Strategies">
@@ -425,8 +425,8 @@
 
     <div class="arena-col">
       <div class="arena-hdr">
-        <h2><span class="pill-dry">BATCH: CORE9_SAFE_045_5K · 9 DRY LANES</span> Core Portfolio Stack</h2>
-        <span id="drySummarySub" class="sub">Feasible DRY envelope (0.45% unit · 3.5% heat &lt; 5% daily wall · RISK_MULT_ONLY, not 50/40/5/5) + 2 Demoted Watch</span>
+        <h2><span class="pill-dry">BATCH: CORE9_CAP3_045_5K · 9 DRY LANES</span> Core Portfolio Stack</h2>
+        <span id="drySummarySub" class="sub">Canonical 1H MTM DRY (0.45% · 3.5% heat · 3 crypto-beta/dir · RISK_MULT_ONLY) + 2 Demoted Watch</span>
       </div>
       <div id="dryCards" class="strat-cards two-two">
         <div class="m" style="padding:10px">Loading strategy metrics...</div>
@@ -1829,13 +1829,13 @@ async function refresh(force = false) {
     if (ph && ph.core9_upgrade && ph.core9_upgrade.cft_mc_top && ph.core9_upgrade.cft_mc_top.simplex_dd_match) {
       const c9 = ph.core9_upgrade.cft_mc_top.simplex_dd_match;
       if (c9) {
-        document.getElementById('kBtMakerLbl').textContent = 'Core-9 DRY (0.45% / 3.5% Heat)';
-        document.getElementById('kBtOosLbl').textContent = 'Prior 0.95% Ref (No-Go Live)';
-        document.getElementById('kBtMaker').textContent = `RISK_MULT_ONLY · 12 max / 4 dir`;
-        document.getElementById('kBtOos').textContent = `DSR519 17.1% · 180d OOS needed`;
+        document.getElementById('kBtMakerLbl').textContent = 'Canonical 1H MTM (CAP3)';
+        document.getElementById('kBtOosLbl').textContent = 'OOS 250d · DSR564 (DRY ONLY)';
+        document.getElementById('kBtMaker').textContent = `$8,593 (+71.9%) · Sh 2.65`;
+        document.getElementById('kBtOos').textContent = `OOS +27.4% · SPA 0.006 · DSR 14.9%`;
         const k5Sim = document.getElementById('k5kSim');
-        if (k5Sim) k5Sim.textContent = `DRY 0.45% / 3.5% · R1-R7 Fixed`;
-        document.getElementById('btWin').textContent = `CORE9_SAFE_045_5K · CFT $5K DRY ONLY · 0.45% unit, 3.5% heat (<5% daily wall), 00:05 UTC bal baseline · Prior 0.95% ref failed MTM/DSR519 (No-Go Live)`;
+        if (k5Sim) k5Sim.textContent = `CAP3 MDD -8.44% · WD -2.05% · BrD 0`;
+        document.getElementById('btWin').textContent = `CORE9_CAP3_045_5K · CFT $5K DRY ONLY · 0.45% unit, 3.5% heat, 12 open, 4 dir, 3 crypto-beta/dir · 6/6 non-overlap 90d+ · BrD UB95 0.55% · DSR564 14.9% (No-Go Live)`;
       }
     } else if (ph && ph.debiased_core6_cft) {
       const dc = ph.debiased_core6_cft;

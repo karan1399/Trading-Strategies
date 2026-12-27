@@ -3486,10 +3486,10 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
         assert snap0["equity_usd"] == 5000.0
         assert snap0["booster_mult"] == pytest.approx(1.50, abs=1e-6)
         assert snap0["recycled_be_cnt"] == 0
-        assert snap0["batch_id"] == "CORE9_SAFE_045_5K"
+        assert snap0["batch_id"] == "CORE9_CAP3_045_5K"
         assert snap0["execution_mode"] == "CORE9_PROP_DRY_RUN"
         assert snap0["base_unit_pct"] == pytest.approx(0.45, abs=1e-6)
-        assert snap0["max_open"] == 12 and snap0["max_dir"] == 4
+        assert snap0["max_open"] == 12 and snap0["max_dir"] == 4 and snap0["max_crypto_dir"] == 3
         assert len(snap0["prop_venues"]) == 9
         assert {"PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY"}.issubset(set(snap0["prop_venues"]))
         r_pb, m_pb, v_pb = st.allocate_core6_paper_risk("PB_SHORT_DRY", "DOGE", "short", now_ts=1_790_000_005)
@@ -3540,9 +3540,12 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
         # F8: total open_cnt=3 (XAU+BTC+ETH) sets booster=1.20x so BE-recycled slots cannot trigger 1.50x late-trend over-betting
         assert snap_be["open_cnt"] == 3 and snap_be["booster_mult"] == pytest.approx(1.20, abs=1e-6)
 
-        # Heat cap guard: fill heat near 3.5% ($175), next trade requiring more than remaining cap is vetoed
+        # Crypto-beta SHORT cap (3/3): BTC + ETH + LINK already active crypto shorts -> 4th crypto short vetoed!
         st.open_trade(signal_key="SIG_H1", mode="DRY", venue="VWAP6H_DRY", sym="LINK", side="short", entry_px=20.0, sl_px=21.0, tp_px=18.0, risk_usd=130.0, opened_ts=next_bar + 20)
-        r_cap, _, v_cap = st.allocate_core6_paper_risk("TL4H_DRY", "ADA", "short", now_ts=next_bar + 14400)
+        r_cb, _, v_cb = st.allocate_core6_paper_risk("TL4H_DRY", "ADA", "short", now_ts=next_bar + 14400)
+        assert r_cb == 0.0 and "Crypto-beta SHORT cap (3/3)" in str(v_cb)
+        # Heat cap guard: opposite-side crypto LONG bypasses crypto-beta SHORT cap and hits 3.5% ($175) heat cap!
+        r_cap, _, v_cap = st.allocate_core6_paper_risk("TL4H_DRY", "ADA", "long", now_ts=next_bar + 14400)
         assert r_cap == 0.0 and "heat cap" in str(v_cap)
 
         # F9: PAPER_5K_MAX_OPEN=12 total open cap blocks new dispatch cleanly (4 open + 8 = 12)
@@ -3560,7 +3563,7 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
             st._conn.commit()
         # Verify UI HTML contains Paper $5K dashboard hooks, batch label, and Core-9 / Demoted labels
         html = Path("coinglass_live_3058/static/index.html").read_text(encoding="utf-8")
-        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1", "CORE9_SAFE_045_5K", "CORE6_DRY_V2_DEBIASED", "5 · 6H Line"):
+        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1", "CORE9_CAP3_045_5K", "CORE6_DRY_V2_DEBIASED", "5 · 6H Line"):
             assert tok in html
     finally:
         st.close()
@@ -3869,6 +3872,244 @@ def test_opus_r1_r3_r4_atomic_baseline_and_staleness(tmp_path: Path) -> None:
         ok_a2, _, _, v_a2 = st.admit_and_open_paper_trade(signal_key="R1_2", venue="VOLEXP_DRY", sym="DOT", side="short", entry_px=5.0, sl_px=5.2, tp_px=4.4, now_ts=t_r4 + 40, check_stale_marks=True)
         assert ok_a1 is True and v_a1 is None
         assert ok_a2 is False and "4H bar cap" in str(v_a2)
+    finally:
+        st.close()
+
+
+def test_core9_rules_pure_and_store_sync() -> None:
+    """Verify core9_rules is zero-IO single source of truth synced with store.py, incl. max_crypto_dir."""
+    from coinglass_live_3058 import core9_rules as c9r
+    from coinglass_live_3058 import store as st_mod
+
+    assert st_mod.CORE9_PROP_VENUES == c9r.CORE9_PROP_VENUES
+    assert st_mod.CORE9_PROP_MULTS == c9r.CORE9_PROP_MULTS
+    assert st_mod.PAPER_5K_BASE_UNIT_PCT == c9r.DEFAULT_BASE_UNIT_PCT
+    assert st_mod.PAPER_5K_MAX_HEAT_PCT == c9r.DEFAULT_MAX_HEAT_PCT
+    assert st_mod.PAPER_5K_MAX_OPEN == c9r.DEFAULT_MAX_OPEN
+    assert st_mod.PAPER_5K_MAX_DIR == c9r.DEFAULT_MAX_DIR
+    assert st_mod.PAPER_5K_MAX_CRYPTO_DIR == c9r.DEFAULT_MAX_CRYPTO_DIR == 3
+    assert c9r.is_stop_risk_free("short", 100.0, 100.0) is True
+    assert c9r.is_stop_risk_free("short", 100.0, 101.0) is False
+    assert c9r.is_stop_risk_free("long", 100.0, 99.0) is False
+    assert c9r.is_stop_risk_free("long", 100.0, 100.5) is True
+
+    cfg = c9r.RulesConfig(max_crypto_dir=3)
+    ps = c9r.PaperState(
+        balance_usd=5000.0, equity_usd=5000.0, peak_equity_usd=5000.0, day_key="2026-12-27",
+        day_open_ref_usd=5000.0, daily_breached=False, static_breached=False, breach_reason="",
+        open_cnt=3, active_risk_cnt=3, active_heat_usd=60.0, short_risk_cnt=3, long_risk_cnt=0,
+        crypto_short_cnt=3, crypto_long_cnt=0, bar_entries_4h=0, open_syms={"BTC": "PB_SHORT_DRY"},
+    )
+    a_c, _, v_c = c9r.admit(ps, c9r.AdmitIntent(venue="TL4H_DRY", sym="ETH", side="short", is_crypto=True), cfg)
+    assert a_c == 0.0 and "Crypto-beta SHORT cap" in str(v_c)
+    # Commodity lane bypasses crypto-beta cap cleanly
+    a_m, _, v_m = c9r.admit(ps, c9r.AdmitIntent(venue="COMM7_DRY", sym="XAU", side="short", is_crypto=False), cfg)
+    assert a_m > 0.0 and v_m is None
+
+
+def test_opus_r1_two_process_concurrency(tmp_path: Path) -> None:
+    """R1: Two real OS processes hammering admit_and_open_paper_trade simultaneously cannot exceed bar/heat/open caps."""
+    import sqlite3
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "r1_2proc.db"
+    from coinglass_live_3058.store import CG3058Store
+    init_st = CG3058Store(db_path=db_path)
+    init_st.close()
+
+    worker_script = tmp_path / "r1_worker.py"
+    worker_script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from coinglass_live_3058.store import CG3058Store\n"
+        "db = Path(sys.argv[1])\n"
+        "wid = sys.argv[2]\n"
+        "st = CG3058Store(db_path=db)\n"
+        "t0 = 1798329600\n"
+        "try:\n"
+        "    for b in range(10):\n"
+        "        for j in range(4):\n"
+        "            sym = f'S{b}_{wid}_{j}'\n"
+        "            sd = 'short' if (b + j) % 2 == 0 else 'long'\n"
+        "            st.admit_and_open_paper_trade(\n"
+        "                signal_key=f'K_{wid}_{b}_{j}', venue='PB_SHORT_DRY', sym=sym,\n"
+        "                side=sd, entry_px=100.0, sl_px=(105.0 if sd == 'short' else 95.0),\n"
+        "                tp_px=(90.0 if sd == 'short' else 110.0), now_ts=t0 + b * 14400 + j * 10,\n"
+        "                check_stale_marks=False,\n"
+        "            )\n"
+        "finally:\n"
+        "    st.close()\n",
+        encoding="utf-8",
+    )
+    import os
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = {**os.environ, "PYTHONPATH": repo_root}
+    p1 = subprocess.Popen([sys.executable, str(worker_script), str(db_path), "A"], env=env, cwd=repo_root)
+    p2 = subprocess.Popen([sys.executable, str(worker_script), str(db_path), "B"], env=env, cwd=repo_root)
+    assert p1.wait(timeout=30) == 0
+    assert p2.wait(timeout=30) == 0
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT opened_ts, risk_usd FROM trades WHERE status='OPEN'").fetchall()
+        assert len(rows) <= 12, f"open cap violated: {len(rows)}"
+        tot_heat = sum(float(r[1]) for r in rows)
+        assert tot_heat <= 5000.0 * 0.035 + 0.05, f"heat cap violated: {tot_heat}"
+        by_bar: dict[int, int] = {}
+        for ts_o, _ in rows:
+            bk = (int(ts_o) // 14400) * 14400
+            by_bar[bk] = by_bar.get(bk, 0) + 1
+        assert all(c <= 2 for c in by_bar.values()), f"4H bar cap violated: {by_bar}"
+    finally:
+        conn.close()
+
+
+def test_opus_r2_atomic_rollover_kv_rollback(tmp_path: Path) -> None:
+    """R2: Simulated crash mid-rollover rolls back ALL KV writes (never half-written day_key / baseline)."""
+    from datetime import datetime, timezone
+    from coinglass_live_3058.store import CG3058Store
+
+    st = CG3058Store(db_path=tmp_path / "r2_atomic.db")
+    try:
+        b_0005 = int(datetime(2026, 12, 27, 0, 5, tzinfo=timezone.utc).timestamp())
+        # Inject trigger aborting the 3rd KV key ('paper_5k_day_open_eq')
+        with st._lock:
+            st._conn.execute(
+                "CREATE TRIGGER fail_rollover BEFORE INSERT ON kv "
+                "WHEN NEW.key = 'paper_5k_day_open_eq' "
+                "BEGIN SELECT RAISE(ABORT, 'simulated_crash'); END"
+            )
+            st._conn.commit()
+        with pytest.raises(Exception, match="simulated_crash"):
+            st.paper_5k_snapshot(now_ts=b_0005 + 60, persist=True)
+        # Neither day_key nor day_open_bal may be persisted!
+        assert st.get_kv("paper_5k_day_key", None) is None
+        assert st.get_kv("paper_5k_day_open_bal", None) is None
+    finally:
+        st.close()
+
+
+def test_opus_r5_btc_hoisted_order_invariance(tmp_path: Path) -> None:
+    """R5: run_one_cycle() produces identical ETH/SOL BTC-regime context whether BTC is first or last in self.assets."""
+    import threading
+    from coinglass_live_3058 import engine as eng_mod
+    from coinglass_live_3058.store import CG3058Store
+
+    def _run_with_order(syms: list[str]) -> dict[str, Any]:
+        st = CG3058Store(db_path=tmp_path / f"r5_{'_'.join(syms)}.db")
+        try:
+            eng = eng_mod.CG3058Engine.__new__(eng_mod.CG3058Engine)
+            eng._lock = threading.RLock()
+            eng._stop = threading.Event()
+            eng.store = st
+            eng.assets = [{"sym": s} for s in syms]
+            eng.asset_rows = {}
+            eng.cycle_count = 0
+            eng.last_cycle_ms = 0
+            eng.last_poll_err_count = 0
+            eng.last_cycle_utc = ""
+            eng._pending_retries = {}
+            eng._last_delta_sync_ts = 10**12
+            eng._last_mt5_sync_ts = 10**12
+            eng._trail_status = {}
+            eng._btc_h4_by_ts = {}
+            eng._record_bar_snapshot = lambda ev: None
+            for nm in (
+                "_maybe_dispatch_signal", "_maybe_dispatch_ct_long", "_maybe_dispatch_fund_z",
+                "_maybe_dispatch_h4_bidir", "_maybe_dispatch_perpdisc", "_maybe_dispatch_comm7",
+                "_maybe_dispatch_sp_ema1597", "_maybe_dispatch_nest4h1h", "_maybe_dispatch_vwap6h",
+                "_maybe_dispatch_tl4h", "_maybe_dispatch_fib_gp", "_maybe_dispatch_vwap4h",
+                "_maybe_dispatch_brk4h", "_maybe_dispatch_pb_short", "_maybe_dispatch_btc_lag",
+                "_maybe_dispatch_volexp",
+            ):
+                setattr(eng, nm, lambda ev, meta: None)
+            eng._flush_pending_retries = lambda now_ts=None: None
+            eng.sync_live_delta_trails = lambda now_ts=None: None
+            eng.sync_live_mt5_trails = lambda now_ts=None: None
+            seen_by_alt: dict[str, bool | None] = {}
+
+            def _fake_refresh(meta: dict[str, Any]) -> dict[str, Any]:
+                s = meta["sym"]
+                if s == "BTC":
+                    with eng._lock:
+                        eng._btc_h4_by_ts[1798329600] = True
+                else:
+                    with eng._lock:
+                        seen_by_alt[s] = eng._btc_h4_by_ts.get(1798329600)
+                return {"sym": s, "price": 100.0, "high": 101.0, "low": 99.0, "confirmed": None}
+
+            eng._refresh_asset_live = _fake_refresh
+            eng.run_one_cycle()
+            return dict(sorted(seen_by_alt.items()))
+        finally:
+            st.close()
+
+    r_first = _run_with_order(["BTC", "ETH", "SOL"])
+    r_last = _run_with_order(["ETH", "SOL", "BTC"])
+    assert r_first == {"ETH": True, "SOL": True}
+    assert r_last == {"ETH": True, "SOL": True}
+    assert r_first == r_last
+
+
+def test_opus_r7_ticketless_fill_pending_reconcile_and_sl0_hard_veto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R7: (a) SL=0 unknown risk vetoes even in free-margin mode; (b) ticket-less fill stays PENDING_RECONCILE."""
+    import sys
+    import threading
+    import time
+    from types import SimpleNamespace
+    from coinglass_live_3058 import engine as eng_mod
+    from coinglass_live_3058.store import CG3058Store
+
+    st = CG3058Store(db_path=tmp_path / "r7.db")
+    try:
+        eng = eng_mod.CG3058Engine.__new__(eng_mod.CG3058Engine)
+        eng._lock = threading.RLock()
+        eng._mt5_lock = threading.RLock()
+        eng.store = st
+        eng._mt5_clock_ts = int(time.time())
+        eng._mt5_clock_off_sec = 0
+        eng._has_open_factor_twin = lambda sym, venue: None
+        eng._queue_retry = lambda *a, **k: None
+
+        now_i = int(time.time())
+        old_pos = SimpleNamespace(ticket=111, symbol="BTCUSD", type=1, volume=0.01, price_open=95000.0, sl=96000.0, magic=42010, time=now_i - 3600, time_msc=(now_i - 3600) * 1000)
+        sl0_pos = SimpleNamespace(ticket=222, symbol="ETHUSD", type=1, volume=0.01, price_open=3000.0, sl=0.0, magic=0, time=now_i - 3600, time_msc=(now_i - 3600) * 1000)
+        send_calls = []
+
+        def _make_mt5(poss):
+            return SimpleNamespace(
+                TRADE_ACTION_DEAL=1, ORDER_TYPE_SELL=1, ORDER_TYPE_BUY=0, ORDER_TIME_GTC=0,
+                ORDER_FILLING_IOC=1, ORDER_FILLING_FOK=0, ORDER_FILLING_RETURN=2,
+                initialize=lambda: True,
+                account_info=lambda: SimpleNamespace(login=1, equity=5000.0, margin_free=4000.0, trade_expert=True, trade_allowed=True),
+                symbol_info=lambda s: SimpleNamespace(digits=2, point=0.01, trade_tick_size=0.01, trade_tick_value=0.01, volume_min=0.01, volume_max=10.0, volume_step=0.01, filling_mode=2),
+                symbol_info_tick=lambda s: SimpleNamespace(bid=95000.0, ask=95010.0, time=now_i, time_msc=now_i * 1000),
+                order_calc_margin=lambda *a: 100.0,
+                order_calc_profit=lambda ot, sym, vol, p1, p2: -abs(p2 - p1) * vol,
+                positions_get=lambda symbol=None: [p for p in poss if symbol is None or p.symbol == symbol],
+                orders_get=lambda: [],
+                order_send=lambda req: (send_calls.append(req) or SimpleNamespace(retcode=10009, position=0, order=0, comment="ok")),
+            )
+
+        cfm = {"side": "short", "entry_px": 95000.0, "sl_px": 96000.0, "atr": 500.0, "tp_r": 3.0}
+
+        # (a) Free-margin mode (mt5_enforce_equity_cap=False) must STILL hard-veto SL=0!
+        st.set_kv("mt5_enforce_equity_cap", False)
+        monkeypatch.setitem(sys.modules, "MetaTrader5", _make_mt5([sl0_pos]))
+        eng._dispatch_mt5_gui("SIG_R7_SL0", "BTC", "BTCUSD", cfm)
+        assert len(send_calls) == 0
+        with st._lock:
+            ev_types = [r[0] for r in st._conn.execute("SELECT event_type FROM events ORDER BY id DESC LIMIT 5").fetchall()]
+        assert "MT5_VETO_UNKNOWN_RISK" in ev_types
+
+        # (b) Pre-existing position 111 on BTCUSD + ticket-less fill -> PENDING_RECONCILE, venue_pos_id=None!
+        monkeypatch.setitem(sys.modules, "MetaTrader5", _make_mt5([old_pos]))
+        eng._dispatch_mt5_gui("SIG_R7_TICKETLESS", "BTC", "BTCUSD", cfm)
+        assert len(send_calls) == 1
+        with st._lock:
+            row = st._conn.execute("SELECT venue_pos_id, trail_phase FROM trades WHERE signal_key='MT5:SIG_R7_TICKETLESS'").fetchone()
+        assert row is not None and row[0] is None and row[1] == "PENDING_RECONCILE"
     finally:
         st.close()
 

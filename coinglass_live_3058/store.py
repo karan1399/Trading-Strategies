@@ -68,11 +68,10 @@ CORE_SHADOW_VENUES: tuple[str, ...] = (
 CORE6_VENUES: tuple[str, ...] = (
     "COMM7_DRY", "SP_EMA1597_DRY", "NEST4H1H_DRY", "VWAP6H_DRY", "TL4H_DRY", "FIB_GP_DRY",
 )
-# Core 9 Prop-Firm Max-Return Priority Stack (SimplexBest 50% Core6 / 40% PB / 5% BTC Lag / 5% Vol Breakdown @ 1.07x DD-Match)
-CORE9_PROP_VENUES: tuple[str, ...] = (
-    "COMM7_DRY", "SP_EMA1597_DRY", "NEST4H1H_DRY", "VWAP6H_DRY", "TL4H_DRY", "FIB_GP_DRY",
-    "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
-)
+from . import core9_rules as _c9r
+
+# Single source of truth imported from core9_rules.py (zero drift between live :3058 and canonical MTM simulator)
+CORE9_PROP_VENUES: tuple[str, ...] = _c9r.CORE9_PROP_VENUES
 DEMOTED_SHADOW_VENUES: tuple[str, ...] = ("BRK4H_DRY", "VWAP4H_DRY")
 CORE6_LANE_MULTS: dict[str, float] = {
     "COMM7_DRY": 1.15,
@@ -82,31 +81,22 @@ CORE6_LANE_MULTS: dict[str, float] = {
     "TL4H_DRY": 1.00,
     "FIB_GP_DRY": 0.65,
 }
-CORE9_PROP_MULTS: dict[str, float] = {
-    "COMM7_DRY": 1.15,
-    "SP_EMA1597_DRY": 1.15,
-    "NEST4H1H_DRY": 1.10,
-    "VWAP6H_DRY": 1.00,
-    "TL4H_DRY": 1.00,
-    "FIB_GP_DRY": 0.65,
-    "PB_SHORT_DRY": 1.15,
-    "BTC_LAG_DRY": 0.55,
-    "VOLEXP_DRY": 0.50,
-}
+CORE9_PROP_MULTS: dict[str, float] = dict(_c9r.CORE9_PROP_MULTS)
 PAPER_5K_START_USD = 5000.0
-PAPER_5K_BASE_UNIT_PCT = 0.0045  # Opus P0-1 feasible bound (0.45% unit, 3.5% heat < 5.0% CFT daily wall, 1.43x gap headroom)
-PAPER_5K_MAX_HEAT_PCT = 0.035
-PAPER_5K_DAILY_LIM_PCT = 0.05    # CFT 5% live floating equity daily loss from UTC 00:05 BALANCE baseline
-PAPER_5K_STATIC_DD_PCT = 0.10    # CFT 10% static max loss ($4,500 hard floor on $5,000)
+PAPER_5K_BASE_UNIT_PCT = _c9r.DEFAULT_BASE_UNIT_PCT  # Opus P0-1 feasible bound (0.45% unit, 3.5% heat < 5.0% CFT daily wall)
+PAPER_5K_MAX_HEAT_PCT = _c9r.DEFAULT_MAX_HEAT_PCT
+PAPER_5K_DAILY_LIM_PCT = _c9r.DEFAULT_DAILY_LIM_PCT
+PAPER_5K_STATIC_DD_PCT = _c9r.DEFAULT_STATIC_DD_PCT
 PAPER_5K_PHASE1_TGT_PCT = 0.08   # CFT P1 +8% ($5,400)
 PAPER_5K_PHASE2_TGT_PCT = 0.05   # CFT P2 +5% ($5,250)
-PAPER_5K_BATCH_ID = "CORE9_SAFE_045_5K"
+PAPER_5K_BATCH_ID = "CORE9_CAP3_045_5K"
 PAPER_5K_PROP_FIRM = "CFT $5K 2-Phase MT5"
-PAPER_5K_MAX_PER_BAR = 2
-PAPER_5K_MAX_DIR = 4
-PAPER_5K_MAX_OPEN = 12
-PAPER_5K_DD_SHIELD_PCT = -0.025
-PAPER_5K_MARK_STALE_SEC = 180    # R4: block admissions when any open Core-9 position lacks fresh mark > 180s
+PAPER_5K_MAX_PER_BAR = _c9r.DEFAULT_MAX_PER_BAR
+PAPER_5K_MAX_DIR = _c9r.DEFAULT_MAX_DIR
+PAPER_5K_MAX_CRYPTO_DIR = _c9r.DEFAULT_MAX_CRYPTO_DIR
+PAPER_5K_MAX_OPEN = _c9r.DEFAULT_MAX_OPEN
+PAPER_5K_DD_SHIELD_PCT = _c9r.DEFAULT_DD_SHIELD_PCT
+PAPER_5K_MARK_STALE_SEC = _c9r.DEFAULT_MARK_STALE_SEC
 PORTFOLIO_MAX_DIR = 10
 CORE_LANE_MIN_QVOL24_USD = 15_000_000.0
 CT_LONG_RUNGS: tuple[tuple[float, float], ...] = ((1.0, 0.05),)
@@ -1018,20 +1008,11 @@ class CG3058Store:
 
     @staticmethod
     def is_trade_risk_free(row: Any) -> bool:
-        """Return True ONLY when actual sl_cur is locked at/past entry_px (ignores stale trail_phase labels)."""
+        """Delegate to pure core9_rules.is_stop_risk_free (single source of truth; ignores stale phase strings)."""
         try:
-            ent = float(row["entry_px"])
-            slc = float(row["sl_cur"])
-            is_s = str(row["side"] or "").lower() in ("short", "sell", "0")
-            if ent <= 0.0 or slc <= 0.0:
-                return False
-            if is_s and slc <= ent + 1e-12:
-                return True
-            if (not is_s) and slc >= ent - 1e-12:
-                return True
+            return _c9r.is_stop_risk_free(row["side"], float(row["entry_px"]), float(row["sl_cur"]))
         except Exception:
-            pass
-        return False
+            return False
 
     def _compute_paper_5k_snapshot_unlocked(
         self,
@@ -1223,6 +1204,7 @@ class CG3058Store:
             "bar_entries_4h": bar_entries,
             "max_per_bar": PAPER_5K_MAX_PER_BAR,
             "max_dir": PAPER_5K_MAX_DIR,
+            "max_crypto_dir": PAPER_5K_MAX_CRYPTO_DIR,
             "max_open": PAPER_5K_MAX_OPEN,
             "short_risk_cnt": short_risk_cnt,
             "long_risk_cnt": long_risk_cnt,
@@ -1277,50 +1259,53 @@ class CG3058Store:
         sym: str,
         side: str,
     ) -> tuple[float, float, str | None]:
-        if snap.get("baseline_unknown"):
-            return 0.0, 0.0, "BASELINE_UNKNOWN (closed trade missing closed_ts)"
-        if snap.get("unresolved_mark_syms"):
-            syms_s = ",".join(snap["unresolved_mark_syms"][:5])
-            return 0.0, 0.0, f"UNRESOLVED_MARK ({syms_s})"
-        if snap["static_breached"]:
-            return 0.0, 0.0, f"Core-9 STATIC BREACHED ({snap['breach_reason'] or 'below floor'})"
-        if snap["daily_breached"]:
-            return 0.0, 0.0, f"Core-9 DAILY BREACHED ({snap['breach_reason'] or 'daily limit'})"
-        if snap["open_cnt"] >= PAPER_5K_MAX_OPEN:
-            return 0.0, 0.0, f"Core-9 max open cap ({snap['open_cnt']}/{PAPER_5K_MAX_OPEN})"
-        if snap["bar_entries_4h"] >= PAPER_5K_MAX_PER_BAR:
-            return 0.0, 0.0, f"4H bar cap ({snap['bar_entries_4h']}/{PAPER_5K_MAX_PER_BAR})"
-        s_low = str(side).lower()
-        dir_cnt = snap["short_risk_cnt"] if s_low == "short" else snap["long_risk_cnt"]
-        if dir_cnt >= PAPER_5K_MAX_DIR:
-            return 0.0, 0.0, f"Core-9 active {s_low.upper()} cap ({dir_cnt}/{PAPER_5K_MAX_DIR})"
+        """Delegate admission directly to pure core9_rules.admit() (zero drift vs canonical simulator)."""
         all_v = (*CORE9_PROP_VENUES, "DELTA", "MT5_GUI")
-        other_venues = tuple(v for v in all_v if v != venue)
-        ph = ",".join("?" for _ in other_venues)
-        row = self._conn.execute(
-            f"SELECT venue FROM trades WHERE UPPER(sym) = ? AND status = 'OPEN' AND venue IN ({ph}) LIMIT 1",
-            (sym.upper(), *other_venues),
-        ).fetchone()
-        if row:
-            return 0.0, 0.0, f"Core-9 dedup ({sym} already OPEN on {row[0]})"
-        eq = max(500.0, float(snap["equity_usd"]))
-        lane_m = float(CORE9_PROP_MULTS.get(venue, CORE6_LANE_MULTS.get(venue, 1.0)))
-        dd_m = 0.50 if snap["dd_shield_active"] else 1.0
-        tot_mult = round(lane_m * float(snap["booster_mult"]) * dd_m, 3)
-        target_usd = eq * PAPER_5K_BASE_UNIT_PCT * tot_mult
-        rem_heat_usd = max(0.0, float(snap["max_heat_usd"]) - float(snap["active_heat_usd"]))
-        rem_daily_usd = float(snap["daily_headroom_usd"])
-        rem_static_usd = float(snap["static_headroom_usd"])
-        rem_usd = min(rem_heat_usd, rem_daily_usd, rem_static_usd)
-        min_usd = max(10.0, 0.35 * eq * PAPER_5K_BASE_UNIT_PCT)
-        if rem_usd < min_usd:
-            if rem_daily_usd <= min_usd:
-                return 0.0, 0.0, f"Core-9 daily headroom cap (${rem_daily_usd:.2f} left)"
-            if rem_static_usd <= min_usd:
-                return 0.0, 0.0, f"Core-9 static headroom cap (${rem_static_usd:.2f} left)"
-            return 0.0, 0.0, f"Core-9 heat cap ({snap['active_heat_pct']:.2f}%/{snap['max_heat_pct']:.1f}%)"
-        alloc_usd = round(min(target_usd, rem_usd), 2)
-        return alloc_usd, tot_mult, None
+        ph = ",".join("?" for _ in all_v)
+        open_rows = self._conn.execute(
+            f"SELECT UPPER(sym), venue, side, entry_px, sl_cur FROM trades WHERE status = 'OPEN' AND venue IN ({ph})",
+            (*all_v,),
+        ).fetchall()
+        open_syms = {str(r[0]): str(r[1]) for r in open_rows}
+        c_short = sum(1 for r in open_rows if r[1] != "COMM7_DRY" and str(r[2]).lower() in ("short", "sell") and not _c9r.is_stop_risk_free(r[2], float(r[3]), float(r[4])))
+        c_long = sum(1 for r in open_rows if r[1] != "COMM7_DRY" and str(r[2]).lower() not in ("short", "sell") and not _c9r.is_stop_risk_free(r[2], float(r[3]), float(r[4])))
+        cfg = _c9r.RulesConfig(
+            start_usd=float(snap["start_usd"]),
+            base_unit_pct=PAPER_5K_BASE_UNIT_PCT,
+            max_heat_pct=PAPER_5K_MAX_HEAT_PCT,
+            daily_lim_pct=PAPER_5K_DAILY_LIM_PCT,
+            static_dd_pct=PAPER_5K_STATIC_DD_PCT,
+            max_per_bar=PAPER_5K_MAX_PER_BAR,
+            max_dir=PAPER_5K_MAX_DIR,
+            max_crypto_dir=PAPER_5K_MAX_CRYPTO_DIR,
+            max_open=PAPER_5K_MAX_OPEN,
+            dd_shield_pct=PAPER_5K_DD_SHIELD_PCT,
+            mark_stale_sec=PAPER_5K_MARK_STALE_SEC,
+            lane_mults=dict(CORE9_PROP_MULTS),
+            allowed_venues=CORE9_PROP_VENUES,
+        )
+        pstate = _c9r.PaperState(
+            balance_usd=float(snap["balance_usd"]),
+            equity_usd=float(snap["equity_usd"]),
+            peak_equity_usd=float(snap["peak_equity_usd"]),
+            day_key=str(self.get_kv("paper_5k_day_key", "") or ""),
+            day_open_ref_usd=float(snap["daily_open_bal_usd"]),
+            daily_breached=bool(snap["daily_breached"]),
+            static_breached=bool(snap["static_breached"]),
+            breach_reason=str(snap["breach_reason"]),
+            open_cnt=int(snap["open_cnt"]),
+            active_risk_cnt=int(snap["active_risk_cnt"]),
+            active_heat_usd=float(snap["active_heat_usd"]),
+            short_risk_cnt=int(snap["short_risk_cnt"]),
+            long_risk_cnt=int(snap["long_risk_cnt"]),
+            crypto_short_cnt=c_short,
+            crypto_long_cnt=c_long,
+            bar_entries_4h=int(snap["bar_entries_4h"]),
+            open_syms=open_syms,
+            baseline_unknown=bool(snap.get("baseline_unknown")),
+            unresolved_mark_syms=tuple(snap.get("unresolved_mark_syms") or ()),
+        )
+        return _c9r.admit(pstate, _c9r.AdmitIntent(venue=venue, sym=sym, side=side, is_crypto=(venue != "COMM7_DRY")), cfg)
 
     def allocate_core6_paper_risk(
         self,
