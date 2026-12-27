@@ -34,7 +34,7 @@ H4_SHORT_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.50, 0.05),)
 H4_BIDIR_MAX_HOLD_SEC = 180 * 14400
 SP_EMA1597_MAX_HOLD_SEC = 5 * 86400
 SP_EMA1597_MAX_CONC = 6
-SP_EMA1597_FLOOR_R = 0.50
+SP_EMA1597_FLOOR_R = 0.35  # aligned with L1_live_4h_mkt030 backtest floor_r=0.35
 BRK4H_MAX_HOLD_SEC = 120 * 14400
 BRK4H_MAX_CONC = 8
 VWAP4H_MAX_HOLD_SEC = 120 * 14400
@@ -54,13 +54,24 @@ FIB_GP_TRAIL_AT = 2.5
 FIB_GP_FLOOR_R = 0.0
 COMM7_MAX_HOLD_SEC = 60 * 14400    # 10d on 4H bars
 COMM7_MAX_CONC = 6
+PB_SHORT_MAX_HOLD_SEC = 48 * 14400  # 8d on 4H bars (9 · 4H Downtrend Pullback Short)
+PB_SHORT_MAX_CONC = 8
+BTC_LAG_MAX_HOLD_SEC = 36 * 14400   # 6d on 4H bars (10 · 4H Bitcoin-Led Catch-Up)
+BTC_LAG_MAX_CONC = 8
+VOLEXP_MAX_HOLD_SEC = 48 * 14400    # 8d on 4H bars (11 · 4H High-Volume Red Breakdown)
+VOLEXP_MAX_CONC = 8
 CORE_SHADOW_VENUES: tuple[str, ...] = (
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
-    "FIB_GP_DRY", "COMM7_DRY",
+    "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
 )
 # Core 6 priority order (S8 -> S1 -> S6 -> S4 -> S5 -> S7); S2 (BRK4H_DRY) & S3 (VWAP4H_DRY) demoted out of Core 6 heat budget
 CORE6_VENUES: tuple[str, ...] = (
     "COMM7_DRY", "SP_EMA1597_DRY", "NEST4H1H_DRY", "VWAP6H_DRY", "TL4H_DRY", "FIB_GP_DRY",
+)
+# Core 9 Prop-Firm Max-Return Priority Stack (SimplexBest 50% Core6 / 40% PB / 5% BTC Lag / 5% Vol Breakdown @ 1.07x DD-Match)
+CORE9_PROP_VENUES: tuple[str, ...] = (
+    "COMM7_DRY", "SP_EMA1597_DRY", "NEST4H1H_DRY", "VWAP6H_DRY", "TL4H_DRY", "FIB_GP_DRY",
+    "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
 )
 DEMOTED_SHADOW_VENUES: tuple[str, ...] = ("BRK4H_DRY", "VWAP4H_DRY")
 CORE6_LANE_MULTS: dict[str, float] = {
@@ -71,11 +82,29 @@ CORE6_LANE_MULTS: dict[str, float] = {
     "TL4H_DRY": 1.00,
     "FIB_GP_DRY": 0.65,
 }
+CORE9_PROP_MULTS: dict[str, float] = {
+    "COMM7_DRY": 1.15,
+    "SP_EMA1597_DRY": 1.15,
+    "NEST4H1H_DRY": 1.10,
+    "VWAP6H_DRY": 1.00,
+    "TL4H_DRY": 1.00,
+    "FIB_GP_DRY": 0.65,
+    "PB_SHORT_DRY": 1.15,
+    "BTC_LAG_DRY": 0.55,
+    "VOLEXP_DRY": 0.50,
+}
 PAPER_5K_START_USD = 5000.0
-PAPER_5K_BASE_UNIT_PCT = 0.0080
-PAPER_5K_MAX_HEAT_PCT = 0.045
+PAPER_5K_BASE_UNIT_PCT = 0.0095  # CFT $5K SimplexBest 1.07x DD-Match (0.95% unit, 5.5% heat, 0.00% daily close breach, WorstDay -3.73%)
+PAPER_5K_MAX_HEAT_PCT = 0.055
+PAPER_5K_DAILY_LIM_PCT = 0.05    # CFT 5% live floating equity daily loss from UTC 00:05 baseline
+PAPER_5K_STATIC_DD_PCT = 0.10    # CFT 10% static max loss ($4,500 hard floor on $5,000)
+PAPER_5K_PHASE1_TGT_PCT = 0.08   # CFT P1 +8% ($5,400)
+PAPER_5K_PHASE2_TGT_PCT = 0.05   # CFT P2 +5% ($5,250)
+PAPER_5K_BATCH_ID = "CORE9_PROP_MAX_5K"
+PAPER_5K_PROP_FIRM = "CFT $5K 2-Phase MT5"
 PAPER_5K_MAX_PER_BAR = 2
 PAPER_5K_MAX_DIR = 5
+PAPER_5K_MAX_OPEN = 16
 PAPER_5K_DD_SHIELD_PCT = -0.025
 PORTFOLIO_MAX_DIR = 10
 CORE_LANE_MIN_QVOL24_USD = 15_000_000.0
@@ -84,7 +113,7 @@ CT_LONG_MAX_HOLD_SEC = 12 * 3600
 SHADOW_VENUES: tuple[str, ...] = (
     "CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY",
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
-    "FIB_GP_DRY", "COMM7_DRY",
+    "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
 )
 FUND_Z_MAX_CONC = 6
 H4_BIDIR_MAX_CONC = 6
@@ -616,6 +645,15 @@ class CG3058Store:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_orphan_open_trades(self, active_syms: set[str] | frozenset[str]) -> list[dict[str, Any]]:
+        """Return any OPEN trade whose symbol is outside the active terminal universe."""
+        allowed = {str(s).upper() for s in active_syms}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, venue, mode, sym, side, risk_usd FROM trades WHERE status = 'OPEN' ORDER BY id"
+            ).fetchall()
+            return [dict(r) for r in rows if str(r["sym"]).upper() not in allowed]
+
     def update_live_trade_state(self, trade_id: int, **fields: Any) -> None:
         clean = {k: v for k, v in fields.items() if k in _LIVE_TRADE_FIELDS}
         if not clean:
@@ -675,6 +713,9 @@ class CG3058Store:
                 is_nest = str(r["venue"] or "") == "NEST4H1H_DRY"
                 is_fib_gp = str(r["venue"] or "") == "FIB_GP_DRY"
                 is_comm7 = str(r["venue"] or "") == "COMM7_DRY"
+                is_pb_short = str(r["venue"] or "") == "PB_SHORT_DRY"
+                is_btc_lag = str(r["venue"] or "") == "BTC_LAG_DRY"
+                is_volexp = str(r["venue"] or "") == "VOLEXP_DRY"
                 bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
                 ent = float(r["entry_px"])
                 sl_orig = float(r["sl_orig"])
@@ -787,6 +828,30 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
+                if is_pb_short and (now_i - int(r["opened_ts"] or now_i)) >= PB_SHORT_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='PB_SHORT_TIME_8D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_btc_lag and (now_i - int(r["opened_ts"] or now_i)) >= BTC_LAG_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='BTC_LAG_TIME_6D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
+                if is_volexp and (now_i - int(r["opened_ts"] or now_i)) >= VOLEXP_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='VOLEXP_TIME_8D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
                 fav_px = bl if is_s else bh
                 fav_r = ((ent - fav_px) if is_s else (fav_px - ent)) / risk
                 cur_max_r = max(float(r["max_r"]), fav_r)
@@ -805,7 +870,11 @@ class CG3058Store:
                 if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7:
                     new_sl = sl_cur
                     max_r = cur_max_r
-                    phase = "FIXED_35R" if is_nest else ("FIXED_3R" if (is_vwap4h or is_tl4h or is_comm7) else "FIXED_2R")
+                    phase = (
+                        "FIXED_35R" if is_nest
+                        else ("FIXED_25R" if is_tl4h
+                              else ("FIXED_3R" if (is_vwap4h or is_comm7) else "FIXED_2R"))
+                    )
                 elif is_fib_gp:
                     new_sl, max_r, phase, _ = compute_chand_trail(
                         side=r["side"],
@@ -918,7 +987,7 @@ class CG3058Store:
 
     def has_open_core_sym(self, sym: str, *, exclude_venue: str | None = None, venues_override: tuple[str, ...] | None = None) -> str | None:
         """Return venue name if sym already has an OPEN trade across core lanes or LIVE Delta/MT5."""
-        base_venues = CORE6_VENUES if (venues_override is None and exclude_venue in CORE6_VENUES) else (venues_override or CORE_SHADOW_VENUES)
+        base_venues = CORE9_PROP_VENUES if (venues_override is None and exclude_venue in CORE9_PROP_VENUES) else (venues_override or CORE_SHADOW_VENUES)
         all_venues = (*base_venues, "DELTA", "MT5_GUI")
         venues = tuple(v for v in all_venues if v != exclude_venue)
         if not venues:
@@ -944,7 +1013,7 @@ class CG3058Store:
 
     @staticmethod
     def is_trade_risk_free(row: Any) -> bool:
-        """Return True when an OPEN trade has sl_cur locked at/past entry (BE recycled slot -> $0 downside heat)."""
+        """Return True ONLY when actual sl_cur is locked at/past entry_px (ignores stale trail_phase labels)."""
         try:
             ent = float(row["entry_px"])
             slc = float(row["sl_cur"])
@@ -955,24 +1024,21 @@ class CG3058Store:
                 return True
             if (not is_s) and slc >= ent - 1e-12:
                 return True
-            ph = str(row["trail_phase"] or "")
-            if ph.startswith("LOCK_"):
-                return float(ph.replace("LOCK_", "").replace("R", "")) >= 0.0
         except Exception:
             pass
         return False
 
-    def paper_5k_snapshot(self, *, now_ts: int | None = None) -> dict[str, Any]:
-        """Compute live $5,000 Core-6 paper portfolio state: Balance, Equity, Heat%, BE-Recycled slots, Quiet Booster."""
+    def paper_5k_snapshot(self, *, now_ts: int | None = None, persist: bool = True) -> dict[str, Any]:
+        """Compute live $5,000 Core-9 prop-firm paper state with persistent CFT balance-baseline & breach tracking."""
         now_i = int(time.time() if now_ts is None else now_ts)
         bar_4h_t0 = (now_i // 14400) * 14400
         start_usd = float(self.get_kv("paper_5k_start_usd", PAPER_5K_START_USD) or PAPER_5K_START_USD)
         since_ts = int(self.get_kv("paper_5k_since_ts", 0) or 0)
-        ph = ",".join("?" for _ in CORE6_VENUES)
+        ph = ",".join("?" for _ in CORE9_PROP_VENUES)
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT sym, side, venue, entry_px, sl_orig, sl_cur, risk_usd, status, exit_reason, realized_usd, trail_phase, opened_ts FROM trades WHERE venue IN ({ph}) AND opened_ts >= ?",
-                (*CORE6_VENUES, since_ts),
+                (*CORE9_PROP_VENUES, since_ts),
             ).fetchall()
         closed_usd = 0.0
         open_usd = 0.0
@@ -993,10 +1059,61 @@ class CG3058Store:
         eq = bal + open_usd
         prev_peak = float(self.get_kv("paper_5k_peak_usd", start_usd) or start_usd)
         peak = max(start_usd, prev_peak, eq)
-        if peak > prev_peak + 0.01:
+        if persist and peak > prev_peak + 0.01:
             self.set_kv("paper_5k_peak_usd", round(peak, 2))
         dd_pct = ((eq / peak) - 1.0) * 100.0 if peak > 0 else 0.0
         dd_shield = (dd_pct / 100.0) <= PAPER_5K_DD_SHIELD_PCT
+
+        # CFT UTC daily BALANCE baseline (reset at 00:05 UTC; fallback to legacy paper_5k_day_open_eq on first boot)
+        day_key = datetime.fromtimestamp(max(0, now_i - 300), tz=timezone.utc).strftime("%Y-%m-%d")
+        stored_day = str(self.get_kv("paper_5k_day_key", "") or "")
+        stored_d_bal = float(
+            self.get_kv("paper_5k_day_open_bal", self.get_kv("paper_5k_day_open_eq", start_usd)) or start_usd
+        )
+        if stored_day != day_key or stored_d_bal <= 0.0:
+            day_open_bal = bal
+            if persist:
+                self.set_kv("paper_5k_day_key", day_key)
+                self.set_kv("paper_5k_day_open_bal", round(bal, 2))
+                self.set_kv("paper_5k_day_open_eq", round(bal, 2))
+        else:
+            day_open_bal = stored_d_bal
+
+        static_floor_usd = round(start_usd * (1.0 - PAPER_5K_STATIC_DD_PCT), 2)
+        daily_floor_usd = round(day_open_bal * (1.0 - PAPER_5K_DAILY_LIM_PCT), 2)
+        daily_dd_pct = ((eq / max(1.0, day_open_bal)) - 1.0) * 100.0
+        total_dd_static_pct = ((eq / max(1.0, start_usd)) - 1.0) * 100.0
+        daily_limit_usd = round(day_open_bal * PAPER_5K_DAILY_LIM_PCT, 2)
+        total_limit_usd = round(start_usd * PAPER_5K_STATIC_DD_PCT, 2)
+        daily_headroom_usd = max(0.0, eq - daily_floor_usd)
+        static_headroom_usd = max(0.0, eq - static_floor_usd)
+
+        # Persistent breach latch: static breach NEVER resets on daily rollover; daily breach latches for current UTC day
+        static_breached = bool(self.get_kv("paper_5k_static_breached", False))
+        daily_breached_day = str(self.get_kv("paper_5k_daily_breached_day", "") or "")
+        breach_reason = str(self.get_kv("paper_5k_breach_reason", "") or "")
+        if eq <= static_floor_usd + 1e-9:
+            static_breached = True
+            if not breach_reason:
+                breach_reason = f"STATIC breach: eq ${eq:.2f} <= floor ${static_floor_usd:.2f}"
+            if persist:
+                self.set_kv("paper_5k_static_breached", True)
+                self.set_kv("paper_5k_breach_reason", breach_reason)
+        daily_breached = (daily_breached_day == day_key)
+        if eq <= daily_floor_usd + 1e-9:
+            daily_breached = True
+            d_rsn = f"DAILY breach ({day_key}): eq ${eq:.2f} <= floor ${daily_floor_usd:.2f} (bal0 ${day_open_bal:.2f})"
+            if not breach_reason:
+                breach_reason = d_rsn
+            if persist:
+                self.set_kv("paper_5k_daily_breached_day", day_key)
+                if not static_breached:
+                    self.set_kv("paper_5k_breach_reason", d_rsn)
+        elif not static_breached and not daily_breached:
+            breach_reason = ""
+
+        p1_target_usd = round(start_usd * (1.0 + PAPER_5K_PHASE1_TGT_PCT), 2)
+        p2_target_usd = round(start_usd * (1.0 + PAPER_5K_PHASE2_TGT_PCT), 2)
 
         recycled_cnt = 0
         active_cnt = 0
@@ -1014,11 +1131,12 @@ class CG3058Store:
                 else:
                     long_risk_cnt += 1
 
-        if active_cnt <= 1:
+        open_cnt = len(open_rows)
+        if open_cnt <= 1:
             booster = 1.50
-        elif active_cnt <= 3:
+        elif open_cnt <= 3:
             booster = 1.20
-        elif active_cnt <= 6:
+        elif open_cnt <= 6:
             booster = 1.00
         else:
             booster = 0.80
@@ -1051,9 +1169,32 @@ class CG3058Store:
             "max_dir": PAPER_5K_MAX_DIR,
             "short_risk_cnt": short_risk_cnt,
             "long_risk_cnt": long_risk_cnt,
-            "daily_limit_usd": round(start_usd * 0.04, 2),
-            "total_limit_usd": round(start_usd * 0.08, 2),
+            "daily_limit_usd": daily_limit_usd,
+            "total_limit_usd": total_limit_usd,
+            "daily_open_eq_usd": round(day_open_bal, 2),
+            "daily_open_bal_usd": round(day_open_bal, 2),
+            "daily_floor_usd": daily_floor_usd,
+            "daily_headroom_usd": round(daily_headroom_usd, 2),
+            "static_headroom_usd": round(static_headroom_usd, 2),
+            "daily_breached": daily_breached,
+            "static_breached": static_breached,
+            "breach_reason": breach_reason,
+            "daily_dd_pct": round(daily_dd_pct, 2),
+            "daily_lim_pct": round(PAPER_5K_DAILY_LIM_PCT * 100.0, 1),
+            "static_floor_usd": static_floor_usd,
+            "static_dd_lim_pct": round(PAPER_5K_STATIC_DD_PCT * 100.0, 1),
+            "total_dd_static_pct": round(total_dd_static_pct, 2),
+            "phase1_target_usd": p1_target_usd,
+            "phase2_target_usd": p2_target_usd,
+            "base_unit_pct": round(PAPER_5K_BASE_UNIT_PCT * 100.0, 2),
+            "batch_id": PAPER_5K_BATCH_ID,
+            "prop_firm": PAPER_5K_PROP_FIRM,
+            "asset_risk_mode": "STATIC_1.00X",
+            "execution_mode": "CORE9_PROP_DRY_RUN",
             "core6_venues": list(CORE6_VENUES),
+            "prop_venues": list(CORE9_PROP_VENUES),
+            "prop_mults": dict(CORE9_PROP_MULTS),
+            "simplex_weights": "50% Core6 / 40% PB Short / 5% BTC Lag / 5% Vol Breakdown",
             "demoted_venues": list(DEMOTED_SHADOW_VENUES),
         }
 
@@ -1065,31 +1206,45 @@ class CG3058Store:
         *,
         now_ts: int | None = None,
     ) -> tuple[float, float, str | None]:
-        """Compute dynamic $5K Core-6 risk_usd (BE-Slot Recycling + Quiet Booster + Heat/Bar/Dir guards).
+        """Compute dynamic $5K Core-9 prop-firm risk_usd (BE-Slot Recycling + Quiet Booster + Heat/Bar/Dir guards).
 
-        Returns (risk_usd, total_mult, veto_reason). Does NOT touch LIVE accounts.
+        Governs all 9 active prop-firm DRY lanes (CORE9_PROP_VENUES). Does NOT touch LIVE accounts.
+        Returns (risk_usd, total_mult, veto_reason).
         """
-        if venue not in CORE6_VENUES:
+        if venue not in CORE9_PROP_VENUES:
             return 15.0, 1.0, None
         now_i = int(time.time() if now_ts is None else now_ts)
-        snap = self.paper_5k_snapshot(now_ts=now_i)
+        snap = self.paper_5k_snapshot(now_ts=now_i, persist=True)
+        if snap["static_breached"]:
+            return 0.0, 0.0, f"Core-9 STATIC BREACHED ({snap['breach_reason'] or 'below floor'})"
+        if snap["daily_breached"]:
+            return 0.0, 0.0, f"Core-9 DAILY BREACHED ({snap['breach_reason'] or 'daily limit'})"
+        if snap["open_cnt"] >= PAPER_5K_MAX_OPEN:
+            return 0.0, 0.0, f"Core-6 max open cap ({snap['open_cnt']}/{PAPER_5K_MAX_OPEN})"
         if snap["bar_entries_4h"] >= PAPER_5K_MAX_PER_BAR:
             return 0.0, 0.0, f"4H bar cap ({snap['bar_entries_4h']}/{PAPER_5K_MAX_PER_BAR})"
         s_low = str(side).lower()
         dir_cnt = snap["short_risk_cnt"] if s_low == "short" else snap["long_risk_cnt"]
         if dir_cnt >= PAPER_5K_MAX_DIR:
             return 0.0, 0.0, f"Core-6 active {s_low.upper()} cap ({dir_cnt}/{PAPER_5K_MAX_DIR})"
-        other_v = self.has_open_core_sym(sym, exclude_venue=venue, venues_override=CORE6_VENUES)
+        other_v = self.has_open_core_sym(sym, exclude_venue=venue, venues_override=CORE9_PROP_VENUES)
         if other_v:
-            return 0.0, 0.0, f"Core-6 dedup ({sym} already OPEN on {other_v})"
+            return 0.0, 0.0, f"Core-9 dedup ({sym} already OPEN on {other_v})"
         eq = max(500.0, float(snap["equity_usd"]))
-        lane_m = float(CORE6_LANE_MULTS.get(venue, 1.0))
+        lane_m = float(CORE9_PROP_MULTS.get(venue, CORE6_LANE_MULTS.get(venue, 1.0)))
         dd_m = 0.50 if snap["dd_shield_active"] else 1.0
         tot_mult = round(lane_m * float(snap["booster_mult"]) * dd_m, 3)
         target_usd = eq * PAPER_5K_BASE_UNIT_PCT * tot_mult
-        rem_usd = max(0.0, float(snap["max_heat_usd"]) - float(snap["active_heat_usd"]))
+        rem_heat_usd = max(0.0, float(snap["max_heat_usd"]) - float(snap["active_heat_usd"]))
+        rem_daily_usd = float(snap["daily_headroom_usd"])
+        rem_static_usd = float(snap["static_headroom_usd"])
+        rem_usd = min(rem_heat_usd, rem_daily_usd, rem_static_usd)
         min_usd = max(10.0, 0.35 * eq * PAPER_5K_BASE_UNIT_PCT)
         if rem_usd < min_usd:
+            if rem_daily_usd <= min_usd:
+                return 0.0, 0.0, f"Core-9 daily headroom cap (${rem_daily_usd:.2f} left)"
+            if rem_static_usd <= min_usd:
+                return 0.0, 0.0, f"Core-9 static headroom cap (${rem_static_usd:.2f} left)"
             return 0.0, 0.0, f"Core-6 heat cap ({snap['active_heat_pct']:.2f}%/{snap['max_heat_pct']:.1f}%)"
         alloc_usd = round(min(target_usd, rem_usd), 2)
         return alloc_usd, tot_mult, None
@@ -1137,6 +1292,15 @@ class CG3058Store:
 
     def count_open_comm7(self) -> int:
         return self._count_open_venue("COMM7_DRY")
+
+    def count_open_pb_short(self) -> int:
+        return self._count_open_venue("PB_SHORT_DRY")
+
+    def count_open_btc_lag(self) -> int:
+        return self._count_open_venue("BTC_LAG_DRY")
+
+    def count_open_volexp(self) -> int:
+        return self._count_open_venue("VOLEXP_DRY")
 
     def last_closed_loss_ts(self, sym: str, venue: str) -> int | None:
         """Return most recent closed realized_r <= 0 timestamp for (sym, venue), or None."""
@@ -1487,6 +1651,9 @@ class CG3058Store:
         dry_nest = [r for r in rows if r.get("venue") == "NEST4H1H_DRY"]
         dry_fib_gp = [r for r in rows if r.get("venue") == "FIB_GP_DRY"]
         dry_comm7 = [r for r in rows if r.get("venue") == "COMM7_DRY"]
+        dry_pb_short = [r for r in rows if r.get("venue") == "PB_SHORT_DRY"]
+        dry_btc_lag = [r for r in rows if r.get("venue") == "BTC_LAG_DRY"]
+        dry_volexp = [r for r in rows if r.get("venue") == "VOLEXP_DRY"]
 
         lanes = [
             _calc_lane("LIVE_TOTAL", "LIVE · Total", "LIVE", live_all),
@@ -1498,10 +1665,13 @@ class CG3058Store:
             _calc_lane("DRY_BRK4H", "2 · 4H Range Break", "DRY", dry_brk4h),
             _calc_lane("DRY_VWAP4H", "3 · 4H VWAP Break", "DRY", dry_vwap4h),
             _calc_lane("DRY_VWAP6H", "4 · 6H VWAP Break", "DRY", dry_vwap6h),
-            _calc_lane("DRY_TL4H", "5 · 4H Line Break", "DRY", dry_tl4h),
+            _calc_lane("DRY_TL4H", "5 · 6H Line Break", "DRY", dry_tl4h),
             _calc_lane("DRY_NEST", "6 · Multi-TF Wedge", "DRY", dry_nest),
             _calc_lane("DRY_FIB_GP", "7 · 4H Fib Pullback", "DRY", dry_fib_gp),
             _calc_lane("DRY_COMM7", "8 · 4H Commodity Liq", "DRY", dry_comm7),
+            _calc_lane("DRY_PB_SHORT", "9 · 4H Pullback Short", "DRY", dry_pb_short),
+            _calc_lane("DRY_BTC_LAG", "10 · 4H BTC Catch-Up", "DRY", dry_btc_lag),
+            _calc_lane("DRY_VOLEXP", "11 · 4H Vol Breakdown", "DRY", dry_volexp),
             _calc_lane("DRY_H4", "DRY · H4-Bidir", "DRY", dry_h4),
             _calc_lane("DRY_PD", "DRY · PerpDisc", "DRY", dry_pd),
             _calc_lane("DRY_CT", "DRY · CT-Long", "DRY", dry_ct),

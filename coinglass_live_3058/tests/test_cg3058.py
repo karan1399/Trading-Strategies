@@ -1470,6 +1470,42 @@ def test_mt5_fail_closed_margin_zero_none_and_readback_none(tmp_path: Path, monk
         monkeypatch.setitem(sys.modules, "MetaTrader5", FakeMT5(4500.0, 200.0, []))
         eng._dispatch_mt5_gui("BTC:short:fc4", "BTC", "BTCUSD", cfm)
         assert len(placed) == 1
+
+        # 5. Headless MT5 API order_send when trade_expert=True (no GUI dialog unless retcode=10026/10027)
+        api_sent: list[dict] = []
+
+        class FakeExpertMT5(FakeMT5):
+            TRADE_ACTION_DEAL = 1
+            ORDER_TYPE_BUY = 0
+            ORDER_TYPE_SELL = 1
+            ORDER_TIME_GTC = 0
+
+            def __init__(self, rc: int = 10009):
+                super().__init__(4500.0, 200.0, [])
+                self._rc = rc
+
+            def account_info(self):
+                return SimpleNamespace(login=12345, equity=4700.0, margin_free=4500.0, trade_expert=True)
+
+            def order_send(self, req: dict):
+                api_sent.append(req)
+                return SimpleNamespace(retcode=self._rc, order=777, comment="API_OK" if self._rc == 10009 else "AUTO_OFF")
+
+        placed.clear()
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED' WHERE venue='MT5_GUI'")
+            st._conn.commit()
+        monkeypatch.setitem(sys.modules, "MetaTrader5", FakeExpertMT5(10009))
+        eng._dispatch_mt5_gui("BTC:short:fc5", "BTC", "BTCUSD", cfm)
+        assert len(api_sent) == 1 and len(placed) == 0 and api_sent[0]["symbol"] == "BTCUSD"
+
+        # If API returns 10027 (AutoTrading OFF), fails over cleanly to GUI F9
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED' WHERE venue='MT5_GUI'")
+            st._conn.commit()
+        monkeypatch.setitem(sys.modules, "MetaTrader5", FakeExpertMT5(10027))
+        eng._dispatch_mt5_gui("BTC:short:fc6", "BTC", "BTCUSD", cfm)
+        assert len(api_sent) == 2 and len(placed) == 1
     finally:
         st.close()
 
@@ -2558,51 +2594,52 @@ def test_sp_ema1597_dry_shadow_lane(tmp_path: Path) -> None:
     sls_blk, _, _, imps_blk = compute_user_trail(side="short", entry_px=100.0, sl_orig=110.0, sl_cur=110.0, fav_px=84.0, cur_px=96.0)
     assert sls_blk == 110.0 and imps_blk is False
 
-    # 2. Universe guard: exactly 25 validated crypto assets (OV19 + 6 real-OI promoted); APT/CL/XAU excluded
-    assert len(SP_EMA1597_SYMS_19) == 25
+    # 2. Universe guard: exact verified L1 SP_21 crypto assets (AVAX/BCH/ETC/ZEC/APT/CL/XAU excluded)
+    assert len(SP_EMA1597_SYMS_19) == 21
     assert "BTC" in SP_EMA1597_SYMS_19 and "ETH" in SP_EMA1597_SYMS_19
-    for ns in ("SUI", "ARB", "INJ", "SEI", "OP", "ETC"):
+    for ns in ("SUI", "ARB", "INJ", "SEI", "OP", "XLM"):
         assert ns in SP_EMA1597_SYMS_19
-    assert "APT" not in SP_EMA1597_SYMS_19 and "CL" not in SP_EMA1597_SYMS_19 and "XAU" not in SP_EMA1597_SYMS_19
+    for ex in ("AVAX", "BCH", "APT", "CL", "XAU"):
+        assert ex not in SP_EMA1597_SYMS_19
 
     # Build 60 closed 30m bars with valid liquidation baseline
     now_ts = 1798210000
     last_open = (now_ts // 1800) * 1800 - 1800
     base = last_open - 59 * 1800
 
-    # 2a. SHORT setup (spike at bar 58, BOS close below spike low at bar 59)
+    # 2a. SHORT setup (downtrend so confirm RSI<48; spike at bar 58 with oi_chg4>0, BOS below spike low at bar 59)
     cs_s = []
     for k in range(60):
         t = base + k * 1800
+        px = 120.0 - k * 0.4
         if k == 58:
-            # Upper wick = (105 - 101) / (105 - 99) = 0.667 >= 0.35
-            cs_s.append({"time": t, "open": 100.0, "high": 105.0, "low": 99.0, "close": 101.0, "short_liq": 5_000_000.0, "long_liq": 1000.0})
+            # Upper wick = (px+3 - (px-1)) / (px+3 - (px-3)) = 4/6 = 0.667 >= 0.35
+            cs_s.append({"time": t, "open": px - 2.0, "high": px + 3.0, "low": px - 3.0, "close": px - 1.0, "short_liq": 5_000_000.0, "long_liq": 1000.0})
         elif k == 59:
-            cs_s.append({"time": t, "open": 100.5, "high": 101.0, "low": 98.0, "close": 98.5, "short_liq": 50_000.0, "long_liq": 1000.0})
+            cs_s.append({"time": t, "open": px - 2.0, "high": px - 1.5, "low": px - 5.0, "close": px - 4.5, "short_liq": 50_000.0, "long_liq": 1000.0})
         else:
-            cs_s.append({"time": t, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "short_liq": 100_000.0 + (k % 5) * 10_000.0, "long_liq": 100_000.0 + (k % 5) * 10_000.0})
+            cs_s.append({"time": t, "open": px + 0.3, "high": px + 0.6, "low": px - 0.5, "close": px, "short_liq": 100_000.0 + (k % 5) * 10_000.0, "long_liq": 100_000.0 + (k % 5) * 10_000.0})
     t_sp = base + 58 * 1800
     t_cf = base + 59 * 1800
     assert evaluate_sp_ema1597_pre("APT", cs_s, now_ts=now_ts) == []
     assert evaluate_sp_ema1597_pre("CL", cs_s, now_ts=now_ts) == []
     assert t_sp in evaluate_sp_ema1597_pre("BTC", cs_s, now_ts=now_ts)
 
-    ctx_s = {t_sp: {"fd4h": 1e6, "sd4h": -5e5, "prem_bp": -3.0}, t_cf: {"oi_chg4": -0.8}}
-    ema_s = compute_ema1597_seeded(cs_s, seed_ts=base - 1800, seed_ema=110.0)
+    ctx_s = {t_sp: {"oi_chg4": 0.9}, t_cf: {"oi_chg4": -0.8}}
+    ema_s = compute_ema1597_seeded(cs_s, seed_ts=base - 1800, seed_ema=115.0)
     res_s = evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s, ema_s, {t_cf: -6.0}, now_ts=now_ts)
     cs_ok = res_s["sp_confirmed"]
     assert cs_ok is not None and cs_ok["side"] == "short" and cs_ok["model"] == SP_EMA1597_MODEL
     assert cs_ok["bars_ago_from_now"] == 0 and cs_ok["tp_r"] == 8.0 and cs_ok["oi_chg4_cf"] == -0.8
     assert abs((cs_ok["entry_px"] - cs_ok["tp_px"]) / (cs_ok["sl_px"] - cs_ok["entry_px"]) - 8.0) < 1e-6
 
-    # Reject short if confirm-bar OI is NOT flushing (oi_chg4 > -0.5%)
-    ctx_s_bad_oi = {t_sp: {"fd4h": 1e6, "sd4h": -5e5, "prem_bp": -3.0}, t_cf: {"oi_chg4": 0.2}}
+    # Reject short if confirm-bar OI is NOT flushing (oi_chg4 > -0.5%) or BTC > -5%
+    ctx_s_bad_oi = {t_sp: {"oi_chg4": 0.9}, t_cf: {"oi_chg4": 0.2}}
     assert evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s_bad_oi, ema_s, {t_cf: -6.0}, now_ts=now_ts)["sp_confirmed"] is None
-    # Reject short if BTC is NOT <= -5% below EMA1597
     res_s_blk = evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s, ema_s, {t_cf: -4.2}, now_ts=now_ts)
     assert res_s_blk["sp_confirmed"] is None
 
-    # 2b. LONG setup (uptrend so RSI>52; spike at bar 58, BOS close above spike high at bar 59)
+    # 2b. LONG setup (uptrend so confirm RSI>52; spike oi_chg4>0 at bar 58, BOS + OI flush <=0 at bar 59)
     cs_l = []
     for k in range(60):
         t = base + k * 1800
@@ -2614,12 +2651,12 @@ def test_sp_ema1597_dry_shadow_lane(tmp_path: Path) -> None:
         else:
             cs_l.append({"time": t, "open": px - 0.3, "high": px + 0.5, "low": px - 0.6, "close": px, "short_liq": 100_000.0 + (k % 5) * 10_000.0, "long_liq": 100_000.0 + (k % 5) * 10_000.0})
     ema_l = compute_ema1597_seeded(cs_l, seed_ts=base - 1800, seed_ema=90.0)
-    ctx_l_ok = {t_sp: {"oi_chg4": 1.2, "sp_imb1": 0.08, "fu_imb1": -0.04}, t_cf: {"oi_chg4": 0.4}}
+    ctx_l_ok = {t_sp: {"oi_chg4": 1.2}, t_cf: {"oi_chg4": -0.4}}
     res_l = evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_ok, ema_l, {t_cf: 2.0}, now_ts=now_ts)
-    assert res_l["sp_confirmed"] is not None and res_l["sp_confirmed"]["side"] == "long" and res_l["sp_confirmed"]["oi_chg4_cf"] == 0.4
-    # Reject BTC-13:00-like conditions: neg oi_chg4 at spike, neg oi_chg4 at confirm, or BTC below EMA1597
-    ctx_l_bad_oi = {t_sp: {"oi_chg4": -0.5, "sp_imb1": 0.08, "fu_imb1": -0.04}, t_cf: {"oi_chg4": 0.4}}
-    ctx_l_bad_cf_oi = {t_sp: {"oi_chg4": 1.2, "sp_imb1": 0.08, "fu_imb1": -0.04}, t_cf: {"oi_chg4": -0.3}}
+    assert res_l["sp_confirmed"] is not None and res_l["sp_confirmed"]["side"] == "long" and res_l["sp_confirmed"]["oi_chg4_cf"] == -0.4
+    # Reject neg oi_chg4 at spike, positive oi_chg4 (>0) at confirm, or BTC below EMA1597
+    ctx_l_bad_oi = {t_sp: {"oi_chg4": -0.5}, t_cf: {"oi_chg4": -0.4}}
+    ctx_l_bad_cf_oi = {t_sp: {"oi_chg4": 1.2}, t_cf: {"oi_chg4": 0.4}}
     assert evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_bad_oi, ema_l, {t_cf: 2.0}, now_ts=now_ts)["sp_confirmed"] is None
     assert evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_bad_cf_oi, ema_l, {t_cf: 2.0}, now_ts=now_ts)["sp_confirmed"] is None
     assert evaluate_sp_ema1597_30m("ETH", cs_l, ctx_l_ok, ema_l, {t_cf: -4.4}, now_ts=now_ts)["sp_confirmed"] is None
@@ -2648,10 +2685,10 @@ def test_sp_ema1597_dry_shadow_lane(tmp_path: Path) -> None:
         by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
         assert by_sym["ETH"]["trail_phase"] == "LOCK_2.15R" and abs(by_sym["ETH"]["sl_cur"] - 121.5) < 1e-6
 
-        # Floor +0.50R check on wide ATR short: best=78.0 (+2.2R), atr=6.0 -> 78+19.5=97.5 > floor 95.0 -> locks 95.0!
+        # Floor +0.35R check (aligned with L1_live_4h_mkt030 backtest floor_r=0.35) on wide ATR short: best=78.0 (+2.2R), atr=6.0 -> 78+19.5=97.5 > floor 96.5 -> locks 96.5!
         st.update_open_trades_step3({"SOL": {"high": 102.0, "low": 78.0, "close": 80.0, "atr": 6.0}}, now_ts=9500)
         by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
-        assert by_sym["SOL"]["trail_phase"] == "LOCK_0.50R" and abs(by_sym["SOL"]["sl_cur"] - 95.0) < 1e-6
+        assert by_sym["SOL"]["trail_phase"] == "LOCK_0.35R" and abs(by_sym["SOL"]["sl_cur"] - 96.5) < 1e-6
 
         st.update_open_trades_step3({"SOL": {"high": 94.0, "low": 82.0, "close": 86.0, "atr": 6.0}}, now_ts=1000 + SP_EMA1597_MAX_HOLD_SEC + 10)
         by_sym = {t["sym"]: t for t in st.snapshot_tables()["trades"]}
@@ -3003,7 +3040,9 @@ def test_vwap6h_w9b_and_meta_ml_and_headline(tmp_path: Path) -> None:
     assert p is not None and 0.0 < p < 1.0 and 0.25 <= mult <= 1.50
 
     ph = _load_json_safe(PORTFOLIO_HEADLINE_PATH)
-    assert ph.get("prop_safe_4l", {}).get("sharpe", 0.0) >= 3.5
+    assert ph.get("audit_status") == "ZERO_LOOKAHEAD_VERIFIED"
+    assert ph.get("debiased_core6_cft", {}).get("sh", 0.0) >= 2.2
+    assert ph.get("debiased_core6_cft", {}).get("br_d_intrabar_pct", 99.0) <= 1.0
 
     st = CG3058Store(db_path=tmp_path / "w6.db")
     eng = CG3058Engine(st)
@@ -3019,7 +3058,7 @@ def test_vwap6h_w9b_and_meta_ml_and_headline(tmp_path: Path) -> None:
         assert "DRY_VWAP6H" in st.snapshot_strategy_perf()["lanes"]
         sp = eng.status_payload()
         assert "vwap6h_status" in sp and sp["meta_ml_status"]["loaded"] is True
-        assert sp["portfolio_headline"]["prop_safe_4l"]["end_eq_5k"] > 10000
+        assert sp["portfolio_headline"]["debiased_core6_cft"]["end_eq_5k"] > 10000
     finally:
         st.close()
 
@@ -3029,13 +3068,13 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
     from coinglass_live_3058.engine import evaluate_nest4h1h_brk, evaluate_tl4h_brk
     from coinglass_live_3058.store import NEST4H1H_MAX_HOLD_SEC, TL4H_MAX_HOLD_SEC
 
-    # Synthetic 4H bars forming two true piv_k=3 rising swing lows (p=10: 95.0, p=20: 98.0 -> slope +0.3/bar -> i=43: 104.9, i=44: 105.2)
-    base_t = 1700000000 - (1700000000 % 14400)
+    # Synthetic 6H bars forming two true piv_k=3 rising swing lows (p=10: 95.0, p=20: 98.0 -> slope +0.3/bar -> i=43: 104.9, i=44: 105.2)
+    base_t = 1700000000 - (1700000000 % 21600)
     h4_bars = []
     hist_m30 = {}
     for idx in range(45):
-        t = base_t + idx * 14400
-        for s30 in range(8):
+        t = base_t + idx * 21600
+        for s30 in range(12):
             hist_m30[t + s30 * 1800] = 200.0
         cl = 107.0 if idx < 44 else 95.0  # idx=43 close 107.0 >= 104.9*0.999, idx=44 close 95.0 < 105.2*0.999
         hi = 109.0 if idx < 44 else 96.0
@@ -3050,18 +3089,20 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
             lo = 98.0
         llq = 5_000_000.0 if idx == 44 else (100_000.0 + (idx % 5) * 10_000.0)
         h4_bars.append({"time": t, "open": cl + 0.5, "high": hi, "low": lo, "close": cl, "qvol": 1e7, "short_liq": 50_000.0, "long_liq": llq})
-    # Extend synthetic hist back >275 bars so SMA275 computes cleanly (>200 vs ~100)
-    for pre in range(1, 290):
-        t_pre = base_t - pre * 14400
+    # Extend synthetic hist back >183 bars so SMA183 computes cleanly on 6H
+    for pre in range(1, 200):
+        t_pre = base_t - pre * 21600
         hist_m30[t_pre] = 200.0
-    now_4h = base_t + 44 * 14400 + 14405
+    now_4h = base_t + 44 * 21600 + 21605
 
     tl_raw = evaluate_tl4h_brk("ETH", [], hist_m30, h4_bars_override=h4_bars, now_ts=now_4h)
     assert tl_raw["tl4h_raw_trigger"] is not None
-    assert tl_raw["tl4h_confirmed"] is None  # fail-closed without W9
-    tl_ok = evaluate_tl4h_brk("ETH", [], hist_m30, h4_bars_override=h4_bars, btc_fcvd7d_pct=-1.2, oi_c1d_pct=-0.8, now_ts=now_4h)
+    assert tl_raw["tl4h_confirmed"] is None  # fail-closed without OI1d + E4_SLP
+    # Positive E4_SLP must block short breakdown (fail-closed)
+    assert evaluate_tl4h_brk("ETH", [], hist_m30, h4_bars_override=h4_bars, oi_c1d_pct=-0.8, e4_slp_pct=0.05, now_ts=now_4h)["tl4h_confirmed"] is None
+    tl_ok = evaluate_tl4h_brk("ETH", [], hist_m30, h4_bars_override=h4_bars, oi_c1d_pct=-0.8, e4_slp_pct=-0.12, now_ts=now_4h)
     assert tl_ok["tl4h_confirmed"] is not None
-    assert tl_ok["tl4h_confirmed"]["side"] == "short" and tl_ok["tl4h_confirmed"]["tp_r"] == 3.0
+    assert tl_ok["tl4h_confirmed"]["side"] == "short" and tl_ok["tl4h_confirmed"]["tp_r"] == 2.5 and tl_ok["tl4h_confirmed"]["confirm_tf"] == "6h"
 
     # Synthetic Nested 4H outer (width ~22% in [0.6,35]%) + 1H steep rising inner wedge breakdown
     h4_out = []
@@ -3132,7 +3173,7 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
         st.close()
 
     html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
-    for tok in ("8 STRATEGIES", "DRY_TL4H", "DRY_NEST", "DRY_FIB_GP", "DRY_COMM7", "strategyInspector", "Strategy Performance", "Strategy Rules", "Active Alpha Basket", "SHADOW · LIVE RULE"):
+    for tok in ("CORE6_DRY_V2_DEBIASED", "DRY_TL4H", "DRY_NEST", "DRY_FIB_GP", "DRY_COMM7", "strategyInspector", "Strategy Performance", "Strategy Rules", "Active Alpha Basket", "LIVE DRY RUN"):
         assert tok in html
 
     # Verify L6 EMA233 upgrade math parity (`2/(span+1)` recursion), strict BF32 shadow guard (HYPE/RIVER excluded), and L5/L6 live routing
@@ -3432,26 +3473,42 @@ def test_bf39_v8_safeguards_fib_comm7_and_endpoints(tmp_path: Path) -> None:
 
 
 def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
-    """Verify $5K Core-6 engine: Quiet booster, +1.5R BE slot recycling, 2/bar cap, 4.5% heat veto, and S2/S3 demotion."""
+    """Verify $5K CFT Core-6 DRY engine: 0.95% unit, 5.5% heat, 5% daily eq, 10% static $4,500 floor, Quiet booster, +1.5R BE recycling, and S2/S3 demotion."""
     from pathlib import Path
-    from coinglass_live_3058.store import CORE6_VENUES, CG3058Store
+    from coinglass_live_3058.store import CORE6_VENUES, CG3058Store, SP_EMA1597_FLOOR_R
 
+    assert SP_EMA1597_FLOOR_R == pytest.approx(0.35, abs=1e-9)
     st = CG3058Store(db_path=tmp_path / "p5k.db")
     try:
-        # 1. Fresh $5,000 paper account -> quiet booster = 1.50x -> 0.80% * 1.50 = 1.20% ($60)
+        # 1. Fresh $5,000 CFT paper account -> quiet booster = 1.50x -> 0.95% * 1.50 * 1.15 = $81.94
         snap0 = st.paper_5k_snapshot(now_ts=1_790_000_000)
         assert snap0["start_usd"] == 5000.0
         assert snap0["equity_usd"] == 5000.0
         assert snap0["booster_mult"] == pytest.approx(1.50, abs=1e-6)
         assert snap0["recycled_be_cnt"] == 0
+        assert snap0["batch_id"] == "CORE9_PROP_MAX_5K"
+        assert snap0["execution_mode"] == "CORE9_PROP_DRY_RUN"
+        assert len(snap0["prop_venues"]) == 9
+        assert {"PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY"}.issubset(set(snap0["prop_venues"]))
+        r_pb, m_pb, v_pb = st.allocate_core6_paper_risk("PB_SHORT_DRY", "DOGE", "short", now_ts=1_790_000_005)
+        assert v_pb is None and m_pb == pytest.approx(1.50 * 1.15, abs=0.02) and r_pb > 70.0
+        r_lag, m_lag, v_lag = st.allocate_core6_paper_risk("BTC_LAG_DRY", "ETH", "long", now_ts=1_790_000_006)
+        assert v_lag is None and m_lag == pytest.approx(1.50 * 0.55, abs=0.02)
+        r_vx, m_vx, v_vx = st.allocate_core6_paper_risk("VOLEXP_DRY", "SOL", "short", now_ts=1_790_000_007)
+        assert v_vx is None and m_vx == pytest.approx(1.50 * 0.50, abs=0.02)
+        assert snap0["static_floor_usd"] == pytest.approx(4500.0, abs=1e-6)
+        assert snap0["daily_lim_pct"] == pytest.approx(5.0, abs=1e-6)
+        assert snap0["max_heat_pct"] == pytest.approx(5.5, abs=1e-6)
+        assert snap0["phase1_target_usd"] == pytest.approx(5400.0, abs=1e-6)
+        assert snap0["phase2_target_usd"] == pytest.approx(5250.0, abs=1e-6)
 
         risk1, mult1, veto1 = st.allocate_core6_paper_risk("COMM7_DRY", "XAU", "short", now_ts=1_790_000_010)
         assert veto1 is None
-        assert risk1 == pytest.approx(69.0, abs=0.25)
+        assert risk1 == pytest.approx(81.94, abs=0.25)
         assert mult1 == pytest.approx(1.50 * 1.15, abs=0.02)
 
         # Open 2 Core-6 trades in same 4H bar -> hits 2/bar cap on 3rd
-        st.open_trade(signal_key="SIG_C1", mode="DRY", venue="COMM7_DRY", sym="XAU", side="short", entry_px=2600.0, sl_px=2650.0, tp_px=2450.0, risk_usd=69.0, size_mult=1.725, opened_ts=1_790_000_020)
+        st.open_trade(signal_key="SIG_C1", mode="DRY", venue="COMM7_DRY", sym="XAU", side="short", entry_px=2600.0, sl_px=2650.0, tp_px=2450.0, risk_usd=risk1, size_mult=1.725, opened_ts=1_790_000_020)
         risk2, _, veto2 = st.allocate_core6_paper_risk("SP_EMA1597_DRY", "BTC", "short", now_ts=1_790_000_030)
         assert veto2 is None
         st.open_trade(signal_key="SIG_C2", mode="DRY", venue="SP_EMA1597_DRY", sym="BTC", side="short", entry_px=50000.0, sl_px=51000.0, tp_px=46000.0, risk_usd=risk2, size_mult=1.725, opened_ts=1_790_000_040)
@@ -3478,23 +3535,286 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
         snap_be = st.paper_5k_snapshot(now_ts=next_bar + 10)
         assert snap_be["recycled_be_cnt"] == 1
         assert snap_be["active_risk_cnt"] == 2  # only BTC and ETH count toward heat (XAU is risk-free)
+        # F8: total open_cnt=3 (XAU+BTC+ETH) sets booster=1.20x so BE-recycled slots cannot trigger 1.50x late-trend over-betting
+        assert snap_be["open_cnt"] == 3 and snap_be["booster_mult"] == pytest.approx(1.20, abs=1e-6)
 
-        # Heat cap guard: fill heat near 4.5% ($225), next trade requiring more than remaining cap is vetoed
-        st.open_trade(signal_key="SIG_H1", mode="DRY", venue="VWAP6H_DRY", sym="LINK", side="short", entry_px=20.0, sl_px=21.0, tp_px=18.0, risk_usd=130.0, opened_ts=next_bar + 20)
+        # Heat cap guard: fill heat near 5.5% ($275), next trade requiring more than remaining cap is vetoed
+        st.open_trade(signal_key="SIG_H1", mode="DRY", venue="VWAP6H_DRY", sym="LINK", side="short", entry_px=20.0, sl_px=21.0, tp_px=18.0, risk_usd=180.0, opened_ts=next_bar + 20)
         r_cap, _, v_cap = st.allocate_core6_paper_risk("TL4H_DRY", "ADA", "short", now_ts=next_bar + 14400)
         assert r_cap == 0.0 and "Core-6 heat cap" in str(v_cap)
 
-        # Verify UI HTML contains Paper $5K dashboard hooks and Core-6 / Demoted labels
+        # F9: PAPER_5K_MAX_OPEN=16 total open cap blocks new dispatch cleanly (4 open + 12 = 16)
+        for k_fill in range(12):
+            st.open_trade(signal_key=f"SIG_MO_{k_fill}", mode="DRY", venue="VWAP6H_DRY", sym=f"SYM{k_fill}", side="short", entry_px=10.0, sl_px=10.5, tp_px=9.0, risk_usd=1.0, opened_ts=next_bar + 30 + k_fill)
+        r_mo, _, v_mo = st.allocate_core6_paper_risk("TL4H_DRY", "XRP", "short", now_ts=next_bar + 28800)
+        assert r_mo == 0.0 and "Core-6 max open cap (16/16)" in str(v_mo)
+
+        # Check cross-lane dedup covers PB_SHORT_DRY inside CORE9_PROP_VENUES
+        st.open_trade(signal_key="SIG_PB_DED", mode="DRY", venue="PB_SHORT_DRY", sym="AVAX", side="short", entry_px=30.0, sl_px=32.0, tp_px=25.0, risk_usd=15.0, opened_ts=1_790_000_015)
+        assert st.has_open_core_sym("AVAX", exclude_venue="SP_EMA1597_DRY") == "PB_SHORT_DRY"
+        assert st.has_open_core_sym("AVAX", exclude_venue="PB_SHORT_DRY") is None
+        with st._lock:
+            st._conn.execute("DELETE FROM trades WHERE signal_key='SIG_PB_DED'")
+            st._conn.commit()
+        # Verify UI HTML contains Paper $5K dashboard hooks, batch label, and Core-9 / Demoted labels
         html = Path("coinglass_live_3058/static/index.html").read_text(encoding="utf-8")
-        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1"):
+        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1", "CORE9_PROP_MAX_5K", "CORE6_DRY_V2_DEBIASED", "5 · 6H Line"):
             assert tok in html
     finally:
         st.close()
 
 
+def test_core6_v2_debiased_parity_fixes(tmp_path):
+    """Regression test locking S1 4h OI, L5 6-bar (24h) slope, S7 SMA14 ATR, S1 mkt_imb<=0.30 veto, and CFT UTC day rollover."""
+    from pathlib import Path
+    from coinglass_live_3058.engine import _sma_atr14
+    from coinglass_live_3058.store import CG3058Store
+
+    hi = [10.0 + i for i in range(20)]
+    lo = [8.0 + i for i in range(20)]
+    cl = [9.0 + i for i in range(20)]
+    atr_s = _sma_atr14(hi, lo, cl)
+    assert atr_s[12] == 0.0 and atr_s[13] == pytest.approx(2.0, abs=1e-9) and atr_s[19] == pytest.approx(2.0, abs=1e-9)
+
+    eng_src = Path("coinglass_live_3058/engine.py").read_text(encoding="utf-8")
+    assert "oi_map.get(t - 8 * 1800)" in eng_src
+    assert "float(h4_ema[-7])" in eng_src
+    assert "SP_EMA1597_MKT_VETO" in eng_src
+    assert "atr = _sma_atr14(hi, lo, cl)" in eng_src
+
+    st = CG3058Store(db_path=tmp_path / "cft_roll.db")
+    try:
+        s_d1 = st.paper_5k_snapshot(now_ts=1_790_000_000)
+        assert s_d1["daily_open_eq_usd"] == 5000.0
+        st.open_trade(signal_key="SIG_DAY", mode="DRY", venue="COMM7_DRY", sym="XAU", side="long", entry_px=2500.0, sl_px=2450.0, tp_px=2650.0, risk_usd=50.0, opened_ts=1_790_000_010)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=150.0, realized_r=3.0 WHERE signal_key='SIG_DAY'")
+            st._conn.commit()
+        s_same = st.paper_5k_snapshot(now_ts=1_790_000_100)
+        assert s_same["daily_open_eq_usd"] == 5000.0 and s_same["daily_dd_pct"] == pytest.approx(3.0, abs=1e-6)
+        # Advance +1 full UTC day -> daily baseline rolls forward to $5,150.00!
+        s_next = st.paper_5k_snapshot(now_ts=1_790_086_400)
+        assert s_next["daily_open_eq_usd"] == pytest.approx(5150.0, abs=1e-6) and s_next["daily_dd_pct"] == pytest.approx(0.0, abs=1e-6)
+    finally:
+        st.close()
 
 
+def test_production_readiness_guards_and_parity(tmp_path: Path) -> None:
+    """Lock BF39<->alpha_baskets 100% parity, orphan-trade detector, CFT opposite-side MT5 guard, and CG_BAR_REVISION filter."""
+    from types import SimpleNamespace
+    from coinglass_live_3058 import engine as eng_mod
+
+    ab_path = Path(__file__).resolve().parents[1] / "data" / "runtime" / "alpha_baskets.json"
+    ab = json.loads(ab_path.read_text(encoding="utf-8"))["baskets"]
+
+    def _bset(k: str) -> set[str]:
+        raw = ab[k].get("assets") if isinstance(ab[k], dict) else ab[k]
+        return {(x.get("sym") if isinstance(x, dict) else str(x)).upper() for x in raw}
+
+    bf39 = set(eng_mod.BF_CRYPTO_32) | set(eng_mod.BF_COMM_7)
+    assert len(bf39) == 39
+    expected_map = {
+        "DRY_COMM7": set(eng_mod.BF_COMM_7),
+        "DRY_SP": set(eng_mod.SP_EMA1597_SYMS_21),
+        "LIVE_DELTA": set(eng_mod.SP_EMA1597_SYMS_21),
+        "LIVE_MT5": set(eng_mod.SP_LIVE_MT5_SYMS),
+        "DRY_NEST": set(eng_mod.NEST_SHADOW_SYMS),
+        "DRY_VWAP6H": set(eng_mod.BRK4H_SHADOW_SYMS),
+        "DRY_TL4H": set(eng_mod.BRK4H_SHADOW_SYMS),
+        "DRY_FIB_GP": set(eng_mod.BRK4H_SHADOW_SYMS),
+        "DRY_BRK4H": set(eng_mod.BRK4H_SHADOW_SYMS),
+        "DRY_VWAP4H": set(eng_mod.BRK4H_SHADOW_SYMS),
+    }
+    covered: set[str] = set()
+    for bk, eset in expected_map.items():
+        bs = _bset(bk)
+        assert bs == eset, f"{bk} mismatch: basket-only={sorted(bs-eset)} engine-only={sorted(eset-bs)}"
+        assert not (bs - bf39), f"{bk} has non-BF39 symbols: {sorted(bs - bf39)}"
+        covered |= bs
+    assert bf39 - covered == set(), f"Unmapped BF39 assets: {sorted(bf39 - covered)}"
+
+    # CFT opposite-side MT5 net-exposure guard
+    p_sell_xau = SimpleNamespace(ticket=101, symbol="XAUUSD", type=1)
+    p_buy_btc = SimpleNamespace(ticket=102, symbol="BTCUSD", type=0)
+    assert eng_mod._find_opposite_mt5_pos([p_sell_xau, p_buy_btc], "XAUUSD", "long") is p_sell_xau
+    assert eng_mod._find_opposite_mt5_pos([p_sell_xau, p_buy_btc], "XAUUSD", "short") is None
+    assert eng_mod._find_opposite_mt5_pos([p_sell_xau, p_buy_btc], "BTCUSD", "short") is p_buy_btc
+    assert eng_mod._find_opposite_mt5_pos([p_sell_xau, p_buy_btc], "ETHUSD", "short") is None
+
+    # Orphan-trade detector on temp DB + live cg3058.db has 0 orphans
+    st = CG3058Store(db_path=tmp_path / "orphan.db")
+    try:
+        st.open_trade(signal_key="S1", mode="DRY", venue="DRY", sym="BTC", side="short", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=10.0, opened_ts=1000)
+        st.open_trade(signal_key="S2", mode="DRY", venue="DRY", sym="RIVER", side="long", entry_px=1.0, sl_px=0.9, tp_px=1.3, risk_usd=10.0, opened_ts=1000)
+        orphs = st.get_orphan_open_trades(bf39)
+        assert [o["sym"] for o in orphs] == ["RIVER"]
+    finally:
+        st.close()
+
+    live_db = Path(__file__).resolve().parents[1] / "data" / "cg3058.db"
+    if live_db.exists():
+        import sqlite3
+        con = sqlite3.connect(f"file:{live_db}?mode=ro", uri=True)
+        try:
+            open_syms = [r[0] for r in con.execute("SELECT sym FROM trades WHERE status='OPEN'").fetchall()]
+            assert not [s for s in open_syms if str(s).upper() not in bf39], f"Orphan open trades in live DB: {open_syms}"
+        finally:
+            con.close()
+
+    # CG_BAR_REVISION 24h & material threshold present in engine.py
+    eng_src = Path("coinglass_live_3058/engine.py").read_text(encoding="utf-8")
+    assert "(now_i - t) <= 86400" in eng_src and "MT5_VETO_OPPOSITE" in eng_src
 
 
+def test_core9_new_shadow_lanes_and_baskets(tmp_path: Path) -> None:
+    """Verify 9 Pullback Short, 10 BTC Catch-Up, and 11 Vol Breakdown evaluators, baskets, and time-stops."""
+    from coinglass_live_3058 import engine as eng_mod
+    from coinglass_live_3058 import store as st_mod
 
+    # Exact basket parity for 3 new Core-9 Upgrade lanes
+    ab = json.loads((Path(__file__).resolve().parents[1] / "data" / "runtime" / "alpha_baskets.json").read_text(encoding="utf-8"))["baskets"]
+    def _bset(k: str) -> set[str]:
+        return {str(x["sym"]).upper() for x in ab[k]}
+    assert _bset("DRY_PB_SHORT") == set(eng_mod.BF_CRYPTO_32)
+    assert _bset("DRY_BTC_LAG") == set(eng_mod.BF_CRYPTO_32) - {"BTC"}
+    assert _bset("DRY_VOLEXP") == set(eng_mod.BF_CRYPTO_32)
+
+    # Synthetic 4H bars for deterministic causal trigger tests
+    t0 = 1790000000 - (1790000000 % 14400)
+    # 1. Downtrend series for PB_SHORT: steady drop then bounce touching EMA89 with red close below
+    bars_dn = []
+    for i in range(220):
+        px = 200.0 - i * 0.4
+        bars_dn.append({"time": t0 + i * 14400, "open": px + 0.5, "high": px + 1.0, "low": px - 1.0, "close": px, "qvol": 1_000_000.0})
+    # Last bar wicks up above EMA89 (~130) and closes red below EMA89
+    e89_est = eng_mod._ewm_series([b["close"] for b in bars_dn[:-1]], span=89)[-1]
+    last_c = e89_est - 1.0
+    bars_dn[-1] = {"time": bars_dn[-1]["time"], "open": e89_est - 0.1, "high": e89_est + 0.8, "low": last_c - 0.5, "close": last_c, "qvol": 1_000_000.0}
+    now_t = bars_dn[-1]["time"] + 14410
+    r_pb = eng_mod.evaluate_pb_short("ETH", bars_dn, btc_below_ema200=True, now_ts=now_t)
+    assert r_pb["pb_short_confirmed"] is not None and r_pb["pb_short_confirmed"]["side"] == "short"
+    assert eng_mod.evaluate_pb_short("ETH", bars_dn, btc_below_ema200=False, now_ts=now_t)["pb_short_confirmed"] is None
+
+    # 2. BTC Catch-Up LONG: uptrend alt lagging (+0.1%) while BTC jumped (+2.5%)
+    bars_up = [{"time": t0 + i * 14400, "open": 100.0 + i * 0.3, "high": 101.0 + i * 0.3, "low": 99.0 + i * 0.3, "close": 100.0 + i * 0.3, "qvol": 1_000_000.0} for i in range(220)]
+    bars_up[-1]["close"] = bars_up[-2]["close"] * 1.001
+    now_u = bars_up[-1]["time"] + 14410
+    r_lg = eng_mod.evaluate_btc_lag("SOL", bars_up, btc_bar_ts=bars_up[-1]["time"], btc_ret1=0.025, now_ts=now_u)
+    assert r_lg["btc_lag_confirmed"] is not None and r_lg["btc_lag_confirmed"]["side"] == "long"
+    assert eng_mod.evaluate_btc_lag("BTC", bars_up, btc_bar_ts=bars_up[-1]["time"], btc_ret1=0.025, now_ts=now_u)["btc_lag_confirmed"] is None
+
+    # 3. High-Volume Red Breakdown: qvol > 2.2x avg20, strong red body, C < EMA200, OI < -1%
+    bars_vx = list(bars_dn)
+    bars_vx[-1] = {"time": bars_dn[-1]["time"], "open": 115.0, "high": 115.2, "low": 109.0, "close": 109.2, "qvol": 3_500_000.0}
+    assert eng_mod.evaluate_volexp_short("ETH", bars_vx, oi_chg_1_pct=-0.5, now_ts=now_t)["volexp_confirmed"] is None
+    r_vx = eng_mod.evaluate_volexp_short("ETH", bars_vx, oi_chg_1_pct=-1.8, now_ts=now_t)
+    assert r_vx["volexp_confirmed"] is not None and r_vx["volexp_confirmed"]["side"] == "short"
+
+    # 4. Store hold timeouts & UI markers
+    st = CG3058Store(db_path=tmp_path / "core9.db")
+    try:
+        for ven, key in (("PB_SHORT_DRY", "PB1"), ("BTC_LAG_DRY", "LG1"), ("VOLEXP_DRY", "VX1")):
+            st.open_trade(signal_key=key, mode="DRY", venue=ven, sym="ETH", side="short", entry_px=100.0, sl_px=110.0, tp_px=70.0, risk_usd=15.0, opened_ts=1000)
+        st.update_open_trades_step3({"ETH": {"high": 101.0, "low": 99.0, "close": 95.0}}, now_ts=1000 + st_mod.PB_SHORT_MAX_HOLD_SEC + 10)
+        perf = st.snapshot_strategy_perf()["lanes"]
+        assert perf["DRY_PB_SHORT"]["closed_cnt"] == 1
+        assert perf["DRY_BTC_LAG"]["closed_cnt"] == 1
+        assert perf["DRY_VOLEXP"]["closed_cnt"] == 1
+    finally:
+        st.close()
+
+    html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    for tok in ("DRY_PB_SHORT", "DRY_BTC_LAG", "DRY_VOLEXP", "9 · 4H Pullback Short", "10 · 4H BTC Catch-Up", "11 · 4H Vol Breakdown"):
+        assert tok in html
+
+
+def test_codex_audit_p0_p1_fixes(tmp_path: Path) -> None:
+    """Golden-fixture regression suite locking every P0/P1 finding from the Codex audit."""
+    from types import SimpleNamespace
+    from coinglass_live_3058 import engine as eng_mod
+    from coinglass_live_3058.store import CG3058Store
+
+    # 1) Stale LOCK_0R / LOCK_1R phase MUST NOT clear active heat when sl_cur still risks 0.5R
+    assert CG3058Store.is_trade_risk_free({"entry_px": 100.0, "sl_cur": 105.0, "side": "short", "trail_phase": "LOCK_0R"}) is False
+    assert CG3058Store.is_trade_risk_free({"entry_px": 100.0, "sl_cur": 95.0, "side": "long", "trail_phase": "LOCK_1R"}) is False
+    assert CG3058Store.is_trade_risk_free({"entry_px": 100.0, "sl_cur": 100.0, "side": "short", "trail_phase": "INITIAL"}) is True
+    assert CG3058Store.is_trade_risk_free({"entry_px": 100.0, "sl_cur": 100.0, "side": "long", "trail_phase": "INITIAL"}) is True
+
+    # 2) Persistent daily (-5%) & static (-10% $4,500) breaches + 00:05 UTC BALANCE baseline + headroom clamp + read-only persist=False
+    st = CG3058Store(db_path=tmp_path / "breach.db")
+    try:
+        t0 = 1_790_000_000
+        # persist=False MUST NOT write KV keys
+        _ = st.paper_5k_snapshot(now_ts=t0, persist=False)
+        assert st.get_kv("paper_5k_day_key", None) is None
+
+        # Balance baseline ignores unrealized open PnL at rollover
+        st.open_trade(signal_key="OPEN_U", mode="DRY", venue="COMM7_DRY", sym="XAU", side="short", entry_px=2500.0, sl_px=2550.0, tp_px=2350.0, risk_usd=50.0, opened_ts=t0)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET realized_usd=-100.0 WHERE signal_key='OPEN_U'")
+            st._conn.commit()
+        s_roll = st.paper_5k_snapshot(now_ts=t0 + 86400, persist=True)
+        assert s_roll["balance_usd"] == pytest.approx(5000.0, abs=1e-6)
+        assert s_roll["daily_open_bal_usd"] == pytest.approx(5000.0, abs=1e-6)
+        assert s_roll["equity_usd"] == pytest.approx(4900.0, abs=1e-6)
+
+        # -6% daily breach latches & blocks admission, then clears on next UTC 00:05 rollover (if above static floor)
+        with st._lock:
+            st._conn.execute("UPDATE trades SET realized_usd=-300.0 WHERE signal_key='OPEN_U'")
+            st._conn.commit()
+        r_d, _, v_d = st.allocate_core6_paper_risk("PB_SHORT_DRY", "BTC", "short", now_ts=t0 + 86500)
+        assert r_d == 0.0 and "DAILY BREACHED" in str(v_d)
+        # Recover unrealized loss to -$100 and advance past next 00:05 UTC -> daily breach clears
+        with st._lock:
+            st._conn.execute("UPDATE trades SET realized_usd=-100.0 WHERE signal_key='OPEN_U'")
+            st._conn.commit()
+        r_ok, _, v_ok = st.allocate_core6_paper_risk("PB_SHORT_DRY", "BTC", "short", now_ts=t0 + 2 * 86400)
+        assert v_ok is None and r_ok > 0.0
+
+        # Static headroom clamps allocation when near $4,500 floor
+        with st._lock:
+            st._conn.execute("UPDATE trades SET status='CLOSED', realized_usd=-460.0 WHERE signal_key='OPEN_U'")
+            st._conn.commit()
+        r_hr, _, v_hr = st.allocate_core6_paper_risk("PB_SHORT_DRY", "ETH", "short", now_ts=t0 + 3 * 86400)
+        assert v_hr is None and r_hr <= 40.0 + 1e-6
+
+        # $4,450 static breach latches PERMANENTLY even across daily rollover!
+        with st._lock:
+            st._conn.execute("UPDATE trades SET realized_usd=-550.0 WHERE signal_key='OPEN_U'")
+            st._conn.commit()
+        r_s1, _, v_s1 = st.allocate_core6_paper_risk("PB_SHORT_DRY", "SOL", "short", now_ts=t0 + 3 * 86400 + 60)
+        assert r_s1 == 0.0 and "STATIC BREACHED" in str(v_s1)
+        r_s2, _, v_s2 = st.allocate_core6_paper_risk("PB_SHORT_DRY", "SOL", "short", now_ts=t0 + 5 * 86400)
+        assert r_s2 == 0.0 and "STATIC BREACHED" in str(v_s2)
+    finally:
+        st.close()
+
+    # 3) evaluate_pb_short rejects mismatched BTC closed-bar timestamp (zero stale BTC regime leak)
+    bars = [
+        {"time": 1_700_000_000 + i * 14400, "open": 100.0 - i * 0.1, "high": 100.5 - i * 0.1, "low": 99.0 - i * 0.1, "close": 99.5 - i * 0.1, "qvol": 1e6}
+        for i in range(220)
+    ]
+    last_ts = int(bars[-1]["time"])
+    mismatch = eng_mod.evaluate_pb_short("ETH", bars, btc_bar_ts=last_ts - 14400, btc_below_ema200=True, now_ts=last_ts + 14500)
+    assert mismatch["pb_short_confirmed"] is None
+
+    # 4) _fetch_binance_4h_oi1 strictly matches signal_bar_ts and rejects future/shuffled rows
+    fake_eng = eng_mod.CG3058Engine.__new__(eng_mod.CG3058Engine)
+    fake_eng._lock = __import__("threading").RLock()
+    fake_eng._fapi_oi1_cache = {}
+    sig_ts = 1_790_000_000
+    # Provide ONLY a future row after sig_ts + 14400 -> must return None (NOT -4.00%!)
+    fake_eng._http_json = lambda url, timeout=6.0: [
+        {"timestamp": (sig_ts + 2 * 14400) * 1000, "sumOpenInterestValue": "1000000"},
+        {"timestamp": (sig_ts + 3 * 14400) * 1000, "sumOpenInterestValue": "960000"},
+    ]
+    assert fake_eng._fetch_binance_4h_oi1("BTCUSDT", signal_bar_ts=sig_ts, now_ts=sig_ts + 20000) is None
+    # Exact (sig_ts, sig_ts + 14400) shuffled order computes exact -4.0%
+    fake_eng._fapi_oi1_cache.clear()
+    fake_eng._http_json = lambda url, timeout=6.0: [
+        {"timestamp": (sig_ts + 14400) * 1000, "sumOpenInterestValue": "960000"},
+        {"timestamp": sig_ts * 1000, "sumOpenInterestValue": "1000000"},
+    ]
+    assert fake_eng._fetch_binance_4h_oi1("BTCUSDT", signal_bar_ts=sig_ts, now_ts=sig_ts + 20000) == pytest.approx(-4.0, abs=1e-6)
+    _ = SimpleNamespace  # keeps import tidy if extended
 

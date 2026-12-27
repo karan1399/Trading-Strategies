@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ import websockets
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HEALTH_PATH = REPO_ROOT / "historical_data" / "coinglass_real_90d" / "legend_health.json"
+HEALTH_PATH_3058 = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "legend_health.json"
 TRACKED_LAYOUTS = ("txUEEkvT", "vJPv8Gt3", "IOrW8ObS", "HZngHpOo")
 
 KEEPALIVE_JS = """(() => {
@@ -395,6 +397,7 @@ async def run_loop(cdp_port: int, interval: float, once: bool) -> None:
             out["total_auto_retries"] = total_retries
             out["per_pair_retries"] = dict(per_pair)
             _atomic_write(HEALTH_PATH, out)
+            _atomic_write(HEALTH_PATH_3058, out)
 
             parts = [
                 f"{t.get('tag','LG')}:liveZ={t.get('live_z')}/{t.get('unique_pairs')} stop={t.get('stopped')} pause={t.get('paused')} retry={t.get('retry_clicked')}/{t.get('retry_remaining')}"
@@ -413,7 +416,21 @@ async def run_loop(cdp_port: int, interval: float, once: bool) -> None:
             await k.close()
 
 
+def _ensure_headless_stdio(log_path: Path | None = None) -> None:
+    """Redirect stdout/stderr safely under pythonw.exe / windowless WMI launches."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    target = log_path or (REPO_ROOT / "coinglass_live_3058" / "data" / "cg_legend_autoretry.log")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(target, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = fh
+    if sys.stderr is None:
+        sys.stderr = fh
+
+
 def main() -> None:
+    _ensure_headless_stdio()
     p = argparse.ArgumentParser(description="CoinGlass Legend Dual-Layout Keep-Alive & Auto-Retry Watchdog")
     p.add_argument("--cdp-port", type=int, default=9222)
     p.add_argument("--interval", type=float, default=6.0)

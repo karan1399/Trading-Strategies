@@ -171,19 +171,21 @@ def sim_bf_p1_p2(
             if b > 0:
                 # End of prior day: count profitable day (>= +0.5%)
                 d_ret = (eq - d_open) / np.maximum(1.0, d_open)
-                prof_days += ((phase < 3) & ~(br_d | br_s) & (d_ret >= 0.005)).astype(np.int16)
+                still_alive = ~(br_d | br_s | br_t)
+                prof_days += ((phase < 3) & still_alive & (d_ret >= 0.005)).astype(np.int16)
                 # Check phase promotions at day close
-                p1_ok = (phase == 1) & ~(br_d | br_s) & (eq >= 5400.0) & (prof_days >= 3)
+                p1_ok = (phase == 1) & still_alive & (eq >= 5400.0) & (prof_days >= 3)
                 if p1_ok.any():
                     pass_p1_day[p1_ok] = day_i
                     phase[p1_ok] = 2; eq[p1_ok] = 5000.0; hw[p1_ok] = 5000.0; prof_days[p1_ok] = 0
-                p2_ok = (phase == 2) & ~(br_d | br_s) & (eq >= 5250.0) & (prof_days >= 3)
+                p2_ok = (phase == 2) & still_alive & (eq >= 5250.0) & (prof_days >= 3)
                 if p2_ok.any():
                     pass_p2_day[p2_ok] = day_i
                     phase[p2_ok] = 3
             d_open = eq.copy()
             cb_halted[:] = False
-        alive = ~(br_d | br_s) & (phase < 3) & ~cb_halted
+        # F1: BrightFunded enforces trailing -8% as a hard breach alongside daily/static
+        alive = ~(br_d | br_s | br_t) & (phase < 3) & ~cb_halted
         if dd_throttle < 0:
             sc = np.where((eq - hw) / np.maximum(1.0, hw) <= dd_throttle, 0.5, 1.0)
         else:
