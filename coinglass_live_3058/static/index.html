@@ -452,7 +452,7 @@
       <h3 id="chartTitle">Equity Curve · Live vs 8-Strategy DRY</h3>
       <div class="pill-group" id="chartTabs">
         <button class="flt-btn active" data-mode="COMPARE" onclick="setChartMode('COMPARE')">Live vs 8-Strat</button>
-        <button class="flt-btn" data-mode="SIM_5K" onclick="setChartMode('SIM_5K')">Core 6 $5K Sim</button>
+        <button class="flt-btn" data-mode="SIM_5K" onclick="setChartMode('SIM_5K')">CFT $5K MTM Sim</button>
         <button class="flt-btn" data-mode="LIVE_DELTA" onclick="setChartMode('LIVE_DELTA')">LIVE · Delta</button>
         <button class="flt-btn" data-mode="LIVE_MT5" onclick="setChartMode('LIVE_MT5')">LIVE · MT5</button>
         <button class="flt-btn" data-mode="DRY_SP" onclick="setChartMode('DRY_SP')">1 · 30m Liq</button>
@@ -1260,33 +1260,39 @@ function renderChart() {
   const cBlue = _cssVar('--blue') || '#709bb6';
   const cGreen = _cssVar('--green') || '#43966b';
   const cAmber = _cssVar('--amber') || '#d49a3a';
+  const cRed = _cssVar('--red') || '#e05252';
   const cMuted = _cssVar('--muted') || '#8a867c';
   const cGrid = _cssVar('--border-soft') || 'rgba(138,134,124,0.12)';
 
   if (chartMode === 'SIM_5K') {
-    title.textContent = 'Simulated $5,000 Equity Curve · Core-6 Priority + BE Recycling + Quiet Booster (542D Real Market)';
+    title.textContent = 'CFT $5K Canonical 1H MTM Equity Curve · CORE9_CAP3 (543D · shared core9_rules.py · DRY ONLY, DSR564 14.9%)';
     const pts = (lastSim5k && Array.isArray(lastSim5k.points)) ? lastSim5k.points : [];
     if (!pts.length) {
-      stats.innerHTML = '<span>Loading 542-day $5,000 Core-6 simulation from /api/equity-curve-5k...</span>';
+      stats.innerHTML = '<span>Loading 543-day $5,000 canonical 1H MTM simulation from /api/equity-curve-5k...</span>';
       wrap.innerHTML = '<div class="m" style="padding:22px 4px">Fetching /api/equity-curve-5k...</div>';
       return;
     }
     const lastPt = pts[pts.length - 1];
+    const met = (lastSim5k && lastSim5k.metrics) || {};
     const simSeries = [
-      { name: 'CFT Aggressive (1.10%)', key: 'full', color: cAccent, dash: '4,3' },
-      { name: 'CFT Safe (0.95%)', key: 'growth', color: cAmber, dash: '5,3' },
-      { name: 'PropSafe (0.80%)', key: 'safe', color: cGreen, dash: '' },
+      { name: 'CAP3 0.55% (Max <10% DD)', key: 'full', color: cAmber, dash: '4,3', tip: 'CAP3 0.55%' },
+      { name: 'CAP3 0.50% / 4.0% Heat', key: 'growth', color: cBlue, dash: '5,3', tip: 'CAP3 0.50%' },
+      { name: 'CAP3 0.45% (LIVE DRY)', key: 'safe', color: cGreen, dash: '', tip: 'CAP3 0.45%' },
     ];
+    if (lastPt.old_095 !== undefined) {
+      simSeries.unshift({ name: 'OLD 0.95% (UNSAFE: -21.5% MDD)', key: 'old_095', color: cRed, dash: '2,3', tip: 'OLD 0.95% (UNSAFE)' });
+    }
     stats.innerHTML = simSeries.map(s => {
       const val = Number(lastPt[s.key] || 5000);
       const pct = ((val / 5000) - 1) * 100;
-      return `<span><i style="display:inline-block;width:10px;height:2.5px;background:${s.color};vertical-align:middle;margin-right:5px"></i>${escHtml(s.name)}: <b>$${val.toLocaleString('en-US',{maximumFractionDigits:0})}</b> (+${pct.toFixed(1)}%)</span>`;
-    }).join('') + '<span>· Flat 8-Strat Baseline: <b>$6,938</b> (+38.8%)</span>';
+      const mddStr = (met[s.key] && met[s.key].mdd_ib_pct !== undefined) ? ` · MDD ${met[s.key].mdd_ib_pct}%` : '';
+      return `<span><i style="display:inline-block;width:10px;height:2.5px;background:${s.color};vertical-align:middle;margin-right:5px"></i>${escHtml(s.name)}: <b>$${val.toLocaleString('en-US',{maximumFractionDigits:0})}</b> (+${pct.toFixed(1)}%${mddStr})</span>`;
+    }).join('');
 
     const w = 1120, h = 178, padL = 56, padR = 20, padT = 18, padB = 26;
     const minT = pts[0].t, maxT = pts[pts.length - 1].t;
     const spanT = Math.max(60, maxT - minT);
-    const ys = pts.flatMap(p => [Number(p.safe), Number(p.growth), Number(p.full)]).concat([5000]);
+    const ys = pts.flatMap(p => simSeries.map(s => Number(p[s.key] || 5000))).concat([5000]);
     const minY = Math.min(...ys), maxY = Math.max(...ys);
     const spanY = Math.max(500, maxY - minY);
     const xOf = t => padL + ((t - minT) / spanT) * (w - padL - padR);
@@ -1294,15 +1300,15 @@ function renderChart() {
     const y5k = yOf(5000).toFixed(1);
     let linesSvg = '';
     for (const s of simSeries) {
-      const poly = pts.map(p => `${xOf(p.t).toFixed(1)},${yOf(Number(p[s.key])).toFixed(1)}`).join(' ');
-      linesSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.key === 'safe' ? '2.4' : '1.7'}" stroke-dasharray="${s.dash}" stroke-linejoin="round" points="${poly}"/>`;
+      const poly = pts.map(p => `${xOf(p.t).toFixed(1)},${yOf(Number(p[s.key] || 5000)).toFixed(1)}`).join(' ');
+      linesSvg += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.key === 'safe' ? '2.4' : '1.5'}" stroke-dasharray="${s.dash}" stroke-linejoin="round" points="${poly}"/>`;
     }
     window.__sim5kHover = pts;
     const step = Math.max(1, Math.floor(pts.length / 45));
     let dotsSvg = '';
     for (let i = 0; i < pts.length; i += step) {
       const p = pts[i];
-      dotsSvg += `<circle cx="${xOf(p.t).toFixed(1)}" cy="${yOf(Number(p.safe)).toFixed(1)}" r="2.8" fill="${cGreen}" style="cursor:pointer" onmousemove="const p=window.__sim5kHover[${i}];_showChartTip(event,'<b>'+fTs(p.t)+'</b><br>PropSafe: <b>$'+Math.round(p.safe).toLocaleString()+'</b><br>Growth: <b>$'+Math.round(p.growth).toLocaleString()+'</b><br>FullPot: <b>$'+Math.round(p.full).toLocaleString()+'</b>')" onmouseleave="_hideChartTip()"/>`;
+      dotsSvg += `<circle cx="${xOf(p.t).toFixed(1)}" cy="${yOf(Number(p.safe)).toFixed(1)}" r="2.8" fill="${cGreen}" style="cursor:pointer" onmousemove="const p=window.__sim5kHover[${i}];_showChartTip(event,'<b>'+fTs(p.t)+'</b><br>CAP3 0.45% (LIVE DRY): <b>$'+Math.round(p.safe).toLocaleString()+'</b><br>CAP3 0.50%: <b>$'+Math.round(p.growth).toLocaleString()+'</b><br>CAP3 0.55% (Max &lt;10%): <b>$'+Math.round(p.full).toLocaleString()+'</b>'+(p.old_095!==undefined?'<br>OLD 0.95% (UNSAFE): <b>$'+Math.round(p.old_095).toLocaleString()+'</b>':''))" onmouseleave="_hideChartTip()"/>`;
     }
     wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:178px;display:block" onmouseleave="_hideChartTip()">
       <line x1="${padL}" y1="${padT}" x2="${w-padR}" y2="${padT}" stroke="${cGrid}"/>
