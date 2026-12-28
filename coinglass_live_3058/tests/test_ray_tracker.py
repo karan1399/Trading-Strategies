@@ -13,8 +13,11 @@ from coinglass_live_3058.ray_tracker import (
     RayTracker,
     calc_rank_pct,
     compute_1d_naked_rays,
+    eval_30m_ray_rejection,
+    eval_5m_bos_step,
     pick_clean_rays,
     posmed_z,
+    update_shadow_position_5m,
 )
 
 
@@ -131,6 +134,139 @@ class TestRayTracker(unittest.TestCase):
         # Intraday live wick below SUP must NOT drop it when side_px is last completed 1D close
         sup_wick = pick_clean_rays(lvls, 94.5, want_above=False, side_px=98.0)
         self.assertEqual([s["lvl"] for s in sup_wick], [94.8])
+
+    def _make_30m_candles(self, n: int = 35, *, t0: int = 1798380000, base_px: float = 7.55, last_hi=7.51, last_lo=7.42, last_cl=7.46, last_llq=50000.0, last_slq=100.0):
+        out = []
+        for i in range(n):
+            ts = t0 + i * 1800
+            is_last = i == (n - 1)
+            out.append({
+                "time": ts,
+                "open": base_px - 0.02,
+                "high": last_hi if is_last else (base_px + 0.05),
+                "low": last_lo if is_last else (base_px - 0.05),
+                "close": last_cl if is_last else base_px,
+                "long_liq": last_llq if is_last else (1000.0 + (i % 5) * 100.0),
+                "short_liq": last_slq if is_last else (1000.0 + (i % 5) * 100.0),
+            })
+        return out
+
+    def test_eval_30m_ray_rejection_bidirectional(self):
+        t0 = 1798380000
+        candles = self._make_30m_candles(35, t0=t0, last_hi=7.509, last_lo=7.424, last_cl=7.460, last_llq=80000.0)
+        last_open = t0 + 34 * 1800
+        now_ts = float(last_open + 1900)  # immediately after last bar closes
+        sup_rays = [{"lvl": 7.450, "day": "12-22", "dk": 1797897600}]
+        res_rays = [{"lvl": 7.800, "day": "12-21", "dk": 1797811200}]
+
+        # Long Watch armed on Support sweep + Long-Liq Z > 1.75
+        out = eval_30m_ray_rejection(candles, res_rays, sup_rays, ema233_4h=7.90, now_ts=now_ts, lookback_closed_bars=1)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["side"], "LONG")
+        self.assertEqual(out[0]["bos_lvl"], 7.509)
+        self.assertEqual(out[0]["inv_lvl"], 7.424)
+        self.assertGreater(out[0]["z_val"], 1.75)
+        self.assertEqual(out[0]["edge_gate"], "WATCH_ONLY_LONG_NEG")
+
+        # Short Watch armed on Resistance sweep + Short-Liq Z > 1.75 in BEAR -> EDGE_PASS
+        candles_s = self._make_30m_candles(35, t0=t0, last_hi=7.805, last_lo=7.710, last_cl=7.760, last_llq=100.0, last_slq=90000.0)
+        out_s = eval_30m_ray_rejection(candles_s, res_rays, sup_rays, ema233_4h=8.00, now_ts=now_ts, lookback_closed_bars=1)
+        self.assertEqual(len(out_s), 1)
+        self.assertEqual(out_s[0]["side"], "SHORT")
+        self.assertEqual(out_s[0]["bos_lvl"], 7.710)
+        self.assertEqual(out_s[0]["inv_lvl"], 7.805)
+        self.assertEqual(out_s[0]["edge_gate"], "EDGE_PASS")
+
+        # Low Liq Z must NOT arm watch
+        candles_lowz = self._make_30m_candles(35, t0=t0, last_hi=7.509, last_lo=7.424, last_cl=7.460, last_llq=1100.0)
+        self.assertEqual(eval_30m_ray_rejection(candles_lowz, res_rays, sup_rays, ema233_4h=7.90, now_ts=now_ts, lookback_closed_bars=1), [])
+
+    def test_eval_5m_bos_step_confirm_invalidate_expire(self):
+        close_ts = 1798444800
+        watch = {
+            "status": "ARMED",
+            "side": "LONG",
+            "close_ts": close_ts,
+            "ttl_end_ts": close_ts + 24 * 300,
+            "bos_lvl": 7.509,
+            "inv_lvl": 7.424,
+            "atr30": 0.04,
+            "last_5m_ts": close_ts - 300,
+        }
+        # Bar 1 stays inside [inv, bos], Bar 2 closes > 7.509, Bar 3 open is entry (next 5m open)
+        bars_confirm = [
+            (close_ts, 7.46, 7.49, 7.44, 7.48, True),
+            (close_ts + 300, 7.48, 7.53, 7.47, 7.52, True),
+            (close_ts + 600, 7.52, 7.90, 7.51, 7.85, False),
+        ]
+        res = eval_5m_bos_step(watch, bars_confirm, now_ts=float(close_ts + 700))
+        self.assertEqual(res["event"], "CONFIRMED")
+        self.assertEqual(res["entry_px"], 7.52)
+        self.assertAlmostEqual(res["sl_px"], 7.424 - 0.25 * 0.04, places=5)
+        self.assertGreater(res["tp_px"], 7.52)
+
+        # Invalidation on 5m close < inv_lvl
+        bars_inv = [(close_ts, 7.45, 7.46, 7.40, 7.41, True)]
+        self.assertEqual(eval_5m_bos_step(watch, bars_inv, now_ts=float(close_ts + 400))["event"], "INVALIDATED")
+
+        # Expiration past 24 x 5m TTL
+        bars_exp = [(close_ts + 24 * 300, 7.46, 7.48, 7.45, 7.47, True)]
+        self.assertEqual(eval_5m_bos_step(watch, bars_exp, now_ts=float(close_ts + 25 * 300))["event"], "EXPIRED")
+
+    def test_ray_tracker_bos5m_e2e_persistence(self):
+        t0 = 1798380000
+        candles = self._make_30m_candles(35, t0=t0, base_px=100.0, last_hi=101.0, last_lo=99.0, last_cl=100.0, last_llq=100.0, last_slq=80000.0)
+        bar_close = t0 + 35 * 1800
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = MagicMock()
+            eng.status_payload.return_value = {
+                "assets": [{"sym": "SOL", "price": 99.5, "ema233_4h": 105.0, "atr": 1.0}]
+            }
+            bos_p = Path(td) / "ray_bos5m_state.json"
+            rt = RayTracker(eng, alerts_path=Path(td) / "alerts.json", bos5m_path=bos_p)
+            rt._ready = True
+            rt._rays = {
+                "SOL": {
+                    "last_dk": 1798243200,
+                    "last_cl": 100.0,
+                    "res": [{"lvl": 100.8, "day": "12-20", "dk": 1797724800, "tested": False}],
+                    "sup": [],
+                }
+            }
+            # Step 1: 30m Short Liq Sweep at Resistance -> arms SHORT 5M Watch
+            evs1 = rt.evaluate_bos5m(
+                candles_by_sym={"SOL": {"candles": candles, "ema233_4h": 105.0}},
+                bars_5m_by_sym={},
+                now_ts=float(bar_close + 60),
+            )
+            self.assertEqual(len(evs1), 1)
+            self.assertEqual(evs1[0]["kind"], "WATCH_ARMED")
+            self.assertEqual(evs1[0]["side"], "SHORT")
+            self.assertEqual(evs1[0]["edge_gate"], "EDGE_PASS")
+            self.assertEqual(len(rt.payload()["bos5m"]["watches"]), 1)
+
+            # Step 2: 5m closes < bos_lvl (99.0) -> next 5m opens at 98.8 -> hits 3.0R TP!
+            bars_5m = [
+                (bar_close, 99.9, 100.1, 98.7, 98.8, True),          # confirm BOS < 99.0
+                (bar_close + 300, 98.8, 98.9, 90.0, 91.0, True),    # entry 98.8, hits 3R TP
+                (bar_close + 600, 91.0, 91.2, 90.9, 91.1, False),
+            ]
+            evs2 = rt.evaluate_bos5m(
+                candles_by_sym={},
+                bars_5m_by_sym={"SOL": bars_5m},
+                now_ts=float(bar_close + 650),
+            )
+            self.assertEqual(evs2[-1]["kind"], "SHADOW_CLOSED")
+            p = rt.payload()["bos5m"]
+            self.assertEqual(p["armed_count"], 0)
+            self.assertEqual(p["closed_count"], 1)
+            self.assertEqual(p["closed_trades"][0]["exit_reason"], "TP")
+            self.assertGreater(p["summary"]["edge_pass_r"], 2.5)
+
+            # Reload from disk
+            rt2 = RayTracker(eng, alerts_path=Path(td) / "alerts.json", bos5m_path=bos_p)
+            self.assertEqual(len(rt2._bos_closed), 1)
 
 
 if __name__ == "__main__":

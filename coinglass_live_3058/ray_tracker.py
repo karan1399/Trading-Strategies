@@ -31,6 +31,7 @@ import pandas as pd
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CACHE_PATH = REPO_ROOT / "research" / "_hf_cache_407.pkl"
 DEFAULT_ALERTS_PATH = Path(__file__).resolve().parent / "data" / "runtime" / "ray_alerts.json"
+DEFAULT_BOS5M_PATH = Path(__file__).resolve().parent / "data" / "runtime" / "ray_bos5m_state.json"
 
 # Exact Legend `Day_Pivot_Levels` defaults
 LOOKBACK_DAYS = 60
@@ -42,6 +43,19 @@ MIN_AGE_DAYS = 2
 MAX_PER_SIDE = 4
 MAX_DIST_PCT = 35.0
 DEDUP_PCT = 0.35
+
+# Bidirectional 30m 1D-Ray Rejection + Liq-Z -> 5M BOS Watch & Shadow Dry Paper defaults
+# Empirically anchored on 407-asset replay (`research/out_30m_ray_5m_bos.json`):
+#   SHORT | 4H BEAR (M5_Z175_T24, 3.0R): N=1613, WR=34.5%, PF=1.25, Avg=+0.1707R, IS=+152.4 OOS=+123.0
+#   LONG & SHORT | 4H BULL are negative OOS and tagged WATCH_ONLY cleanly in shadow telemetry.
+BOS5M_TOL_FRAC = 0.0015
+BOS5M_LIQ_Z_MIN = 1.75
+BOS5M_LIQ_WIN = 288
+BOS5M_TTL_BARS = 24          # 24 x 5m = 2h watch lifetime
+BOS5M_SL_ATR_PAD = 0.25      # 0.25 * ATR14_30m beyond sweep wick extreme
+BOS5M_TP_R = 3.0
+BOS5M_MAX_HOLD_SEC = 48 * 3600
+BOS5M_COOLDOWN_SEC = 4 * 3600
 
 # Commodities in :3058 (checked via :3058 price/ATR; no Binance USDT-M perp for breach fetch)
 COMM_SYMS = frozenset({"BZ", "CL", "NATGAS", "XAG", "XAU", "XPD", "XPT"})
@@ -213,6 +227,311 @@ def pick_clean_rays(
     return out
 
 
+def compute_atr14_30m(candles: list[dict[str, Any]]) -> float:
+    """Wilder ATR(14) over chronological closed 30m candles."""
+    if not candles:
+        return 0.0
+    trs: list[float] = []
+    prev_cl: float | None = None
+    for c in candles[-60:]:
+        hi = float(c.get("high") or 0.0)
+        lo = float(c.get("low") or 0.0)
+        cl = float(c.get("close") or 0.0)
+        if prev_cl is None:
+            tr = max(hi - lo, 0.0)
+        else:
+            tr = max(hi - lo, abs(hi - prev_cl), abs(lo - prev_cl))
+        trs.append(tr)
+        prev_cl = cl
+    if not trs:
+        return 0.0
+    if len(trs) < 14:
+        return sum(trs) / len(trs)
+    atr = sum(trs[:14]) / 14.0
+    for tr in trs[14:]:
+        atr = (atr * 13.0 + tr) / 14.0
+    return atr
+
+
+def _bos5m_edge_meta(side: str, regime: str) -> tuple[str, str]:
+    """Return empirical 407-asset backtest gate tag and concise note."""
+    if side == "SHORT" and regime == "BEAR":
+        return "EDGE_PASS", "407a S|BEAR: +0.1707R PF1.25 (IS+152 OOS+123)"
+    if side == "SHORT":
+        return "WATCH_ONLY_BULL_NEG", "407a S|BULL: -0.0419R PF0.94 (watch only)"
+    if regime == "BULL":
+        return "WATCH_ONLY_LONG_NEG", "407a L|BULL: -0.1018R PF0.87 (watch only)"
+    return "WATCH_ONLY_LONG_NEG", "407a L|ALL: -0.1720R PF0.78 (watch only)"
+
+
+def eval_30m_ray_rejection(
+    candles_30m: list[dict[str, Any]],
+    res_rays: list[dict[str, Any]],
+    sup_rays: list[dict[str, Any]],
+    *,
+    ema233_4h: float | None = None,
+    now_ts: float | None = None,
+    tol_frac: float = BOS5M_TOL_FRAC,
+    z_min: float = BOS5M_LIQ_Z_MIN,
+    win: int = BOS5M_LIQ_WIN,
+    ttl_bars_5m: int = BOS5M_TTL_BARS,
+    lookback_closed_bars: int = 2,
+) -> list[dict[str, Any]]:
+    """Detect completed 30m 1D-Ray Rejection + Liq-Z > z_min candles to arm 5M BOS Watches.
+
+    LONG Watch  : 30m low <= sup*(1+tol) AND 30m close > sup AND long_liq Z > z_min -> bos=30m Hi, inv=30m Lo.
+    SHORT Watch : 30m high >= res*(1-tol) AND 30m close < res AND short_liq Z > z_min -> bos=30m Lo, inv=30m Hi.
+    """
+    if not candles_30m or (not res_rays and not sup_rays):
+        return []
+    if now_ts is None:
+        now_ts = time.time()
+    cur_30m_open = (int(now_ts) // 1800) * 1800
+    closed = [c for c in sorted(candles_30m, key=lambda c: int(c.get("time") or 0)) if int(c.get("time") or 0) < cur_30m_open]
+    if len(closed) < 12:
+        return []
+
+    llq = np.asarray([max(0.0, float(c.get("long_liq") or 0.0)) for c in closed], dtype=np.float64)
+    slq = np.asarray([max(0.0, float(c.get("short_liq") or 0.0)) for c in closed], dtype=np.float64)
+    n_c = len(closed)
+    start_idx = max(10, n_c - max(1, int(lookback_closed_bars)))
+    ttl_sec = ttl_bars_5m * 300
+    out: list[dict[str, Any]] = []
+
+    for i in range(start_idx, n_c):
+        bar = closed[i]
+        bar_ts = int(bar["time"])
+        close_ts = bar_ts + 1800
+        if (float(now_ts) - close_ts) >= ttl_sec:
+            continue
+        hi = float(bar.get("high") or 0.0)
+        lo = float(bar.get("low") or 0.0)
+        cl = float(bar.get("close") or 0.0)
+        if hi <= 0.0 or lo <= 0.0 or cl <= 0.0 or hi <= lo:
+            continue
+
+        atr30 = compute_atr14_30m(closed[: i + 1])
+        atr_use = atr30 if atr30 > 0.0 else max(hi - lo, 1e-12)
+        regime = ("BULL" if cl > float(ema233_4h) else "BEAR") if (ema233_4h and float(ema233_4h) > 0.0) else "N/A"
+
+        best_sup: dict[str, Any] | None = None
+        for r in sup_rays:
+            lvl = float(r["lvl"])
+            if lo <= lvl * (1.0 + tol_frac) and cl > lvl:
+                if best_sup is None or abs(lvl - lo) < abs(float(best_sup["lvl"]) - lo):
+                    best_sup = r
+        if best_sup is not None:
+            zl = posmed_z(llq, i, win=win, min_w=10)
+            if math.isfinite(zl) and zl > z_min:
+                edge_gate, edge_note = _bos5m_edge_meta("LONG", regime)
+                out.append({
+                    "side": "LONG",
+                    "ray_lvl": float(best_sup["lvl"]),
+                    "ray_day": str(best_sup.get("day") or ""),
+                    "ray_dk": int(best_sup.get("dk") or 0),
+                    "bar_ts": bar_ts,
+                    "close_ts": close_ts,
+                    "ttl_end_ts": close_ts + ttl_sec,
+                    "bos_lvl": hi,
+                    "inv_lvl": lo,
+                    "atr30": round(atr_use, 8),
+                    "z_val": round(float(zl), 2),
+                    "liq_usd": round(float(llq[i]), 2),
+                    "regime": regime,
+                    "edge_gate": edge_gate,
+                    "edge_note": edge_note,
+                })
+
+        best_res: dict[str, Any] | None = None
+        for r in res_rays:
+            lvl = float(r["lvl"])
+            if hi >= lvl * (1.0 - tol_frac) and cl < lvl:
+                if best_res is None or abs(lvl - hi) < abs(float(best_res["lvl"]) - hi):
+                    best_res = r
+        if best_res is not None:
+            zs = posmed_z(slq, i, win=win, min_w=10)
+            if math.isfinite(zs) and zs > z_min:
+                edge_gate, edge_note = _bos5m_edge_meta("SHORT", regime)
+                out.append({
+                    "side": "SHORT",
+                    "ray_lvl": float(best_res["lvl"]),
+                    "ray_day": str(best_res.get("day") or ""),
+                    "ray_dk": int(best_res.get("dk") or 0),
+                    "bar_ts": bar_ts,
+                    "close_ts": close_ts,
+                    "ttl_end_ts": close_ts + ttl_sec,
+                    "bos_lvl": lo,
+                    "inv_lvl": hi,
+                    "atr30": round(atr_use, 8),
+                    "z_val": round(float(zs), 2),
+                    "liq_usd": round(float(slq[i]), 2),
+                    "regime": regime,
+                    "edge_gate": edge_gate,
+                    "edge_note": edge_note,
+                })
+
+    return out
+
+
+def eval_5m_bos_step(
+    watch: dict[str, Any],
+    bars_5m: list[tuple[int, float, float, float, float, bool]],
+    *,
+    now_ts: float | None = None,
+    sl_pad_atr: float = BOS5M_SL_ATR_PAD,
+    tp_r: float = BOS5M_TP_R,
+) -> dict[str, Any]:
+    """Advance an ARMED 5M BOS Watch across Binance 5m bars `(ts, o, h, l, c, is_closed)`.
+
+    Matches `research/backtest_30m_ray_5m_bos.py`:
+      - Checks completed 5m closes `ts >= close_ts` (bars starting at or after the 30m close).
+      - LONG : invalidate on `close < inv_lvl`; confirm on `close > bos_lvl`; entry = next 5m open.
+      - SHORT: invalidate on `close > inv_lvl`; confirm on `close < bos_lvl`; entry = next 5m open.
+      - Expires cleanly once a completed 5m bar finishes beyond `ttl_end_ts`.
+    """
+    if not watch or str(watch.get("status")) != "ARMED":
+        return {"event": "NOOP"}
+    if now_ts is None:
+        now_ts = time.time()
+
+    side = str(watch["side"]).upper()
+    close_ts = int(watch["close_ts"])
+    ttl_end_ts = int(watch["ttl_end_ts"])
+    bos_lvl = float(watch["bos_lvl"])
+    inv_lvl = float(watch["inv_lvl"])
+    atr30 = float(watch.get("atr30") or 0.0)
+    last_checked = int(watch.get("last_5m_ts") or 0)
+
+    bars_sorted = sorted(bars_5m, key=lambda b: int(b[0]))
+    newest_closed_ts = last_checked
+
+    for idx, (ts5, _op5, _hi5, _lo5, cl5, is_closed) in enumerate(bars_sorted):
+        if not is_closed:
+            continue
+        if ts5 < close_ts or ts5 <= last_checked:
+            continue
+        newest_closed_ts = max(newest_closed_ts, ts5)
+        if ts5 + 300 > ttl_end_ts:
+            return {"event": "EXPIRED", "reason": "ttl_24_5m", "bar_ts": ts5, "last_5m_ts": newest_closed_ts}
+
+        if side == "LONG":
+            if cl5 < inv_lvl:
+                return {"event": "INVALIDATED", "reason": "5m_close_below_inv", "bar_ts": ts5, "close_px": cl5, "last_5m_ts": newest_closed_ts}
+            if cl5 > bos_lvl:
+                entry_bar = bars_sorted[idx + 1] if (idx + 1) < len(bars_sorted) else None
+                entry_ts = int(entry_bar[0]) if entry_bar else int(ts5 + 300)
+                entry_px = float(entry_bar[1]) if entry_bar else float(cl5)
+                sl_px = inv_lvl - sl_pad_atr * atr30
+                risk = entry_px - sl_px
+                if risk <= 0.0:
+                    return {"event": "INVALIDATED", "reason": "non_positive_risk", "bar_ts": ts5, "close_px": cl5, "last_5m_ts": newest_closed_ts}
+                tp_px = entry_px + tp_r * risk
+                return {
+                    "event": "CONFIRMED",
+                    "confirm_bar_ts": ts5,
+                    "confirm_close_px": cl5,
+                    "entry_ts": entry_ts,
+                    "entry_px": round(entry_px, 8),
+                    "sl_px": round(sl_px, 8),
+                    "tp_px": round(tp_px, 8),
+                    "risk_px": round(risk, 8),
+                    "trailing_bars": bars_sorted[idx + 1 :],
+                    "last_5m_ts": newest_closed_ts,
+                }
+        else:
+            if cl5 > inv_lvl:
+                return {"event": "INVALIDATED", "reason": "5m_close_above_inv", "bar_ts": ts5, "close_px": cl5, "last_5m_ts": newest_closed_ts}
+            if cl5 < bos_lvl:
+                entry_bar = bars_sorted[idx + 1] if (idx + 1) < len(bars_sorted) else None
+                entry_ts = int(entry_bar[0]) if entry_bar else int(ts5 + 300)
+                entry_px = float(entry_bar[1]) if entry_bar else float(cl5)
+                sl_px = inv_lvl + sl_pad_atr * atr30
+                risk = sl_px - entry_px
+                if risk <= 0.0:
+                    return {"event": "INVALIDATED", "reason": "non_positive_risk", "bar_ts": ts5, "close_px": cl5, "last_5m_ts": newest_closed_ts}
+                tp_px = entry_px - tp_r * risk
+                return {
+                    "event": "CONFIRMED",
+                    "confirm_bar_ts": ts5,
+                    "confirm_close_px": cl5,
+                    "entry_ts": entry_ts,
+                    "entry_px": round(entry_px, 8),
+                    "sl_px": round(sl_px, 8),
+                    "tp_px": round(tp_px, 8),
+                    "risk_px": round(risk, 8),
+                    "trailing_bars": bars_sorted[idx + 1 :],
+                    "last_5m_ts": newest_closed_ts,
+                }
+
+    if float(now_ts) > ttl_end_ts + 30:
+        return {"event": "EXPIRED", "reason": "ttl_wall_clock", "bar_ts": newest_closed_ts, "last_5m_ts": newest_closed_ts}
+    return {"event": "ARMED", "last_5m_ts": newest_closed_ts}
+
+
+def update_shadow_position_5m(
+    pos: dict[str, Any],
+    bars_5m: list[tuple[int, float, float, float, float, bool]],
+    *,
+    live_px: float | None = None,
+    max_hold_sec: int = BOS5M_MAX_HOLD_SEC,
+) -> dict[str, Any] | None:
+    """Update an OPEN shadow dry trade on completed 5m bars using gap-aware SL-first rules."""
+    side = str(pos["side"]).upper()
+    entry_ts = int(pos["entry_ts"])
+    entry_px = float(pos["entry_px"])
+    sl_px = float(pos["sl_px"])
+    tp_px = float(pos["tp_px"])
+    risk = float(pos["risk_px"])
+    last_ts = int(pos.get("last_5m_ts") or (entry_ts - 300))
+
+    if risk <= 0.0:
+        return {"exit_reason": "INVALID_RISK", "exit_px": entry_px, "r_mult": 0.0, "exit_ts": entry_ts}
+
+    for ts5, op5, hi5, lo5, cl5, is_closed in sorted(bars_5m, key=lambda b: int(b[0])):
+        if not is_closed or ts5 < entry_ts or ts5 <= last_ts:
+            continue
+        last_ts = ts5
+        pos["last_5m_ts"] = ts5
+        if side == "LONG":
+            pos["mfe_r"] = round(max(float(pos.get("mfe_r") or 0.0), (hi5 - entry_px) / risk), 3)
+            pos["mae_r"] = round(min(float(pos.get("mae_r") or 0.0), (lo5 - entry_px) / risk), 3)
+            if op5 <= sl_px:
+                r = round((op5 - entry_px) / risk, 3)
+                return {"exit_reason": "SL_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+            if lo5 <= sl_px:
+                return {"exit_reason": "SL", "exit_px": round(sl_px, 8), "r_mult": -1.0, "exit_ts": ts5 + 300}
+            if op5 >= tp_px:
+                r = round((op5 - entry_px) / risk, 3)
+                return {"exit_reason": "TP_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+            if hi5 >= tp_px:
+                return {"exit_reason": "TP", "exit_px": round(tp_px, 8), "r_mult": round(BOS5M_TP_R, 3), "exit_ts": ts5 + 300}
+        else:
+            pos["mfe_r"] = round(max(float(pos.get("mfe_r") or 0.0), (entry_px - lo5) / risk), 3)
+            pos["mae_r"] = round(min(float(pos.get("mae_r") or 0.0), (entry_px - hi5) / risk), 3)
+            if op5 >= sl_px:
+                r = round((entry_px - op5) / risk, 3)
+                return {"exit_reason": "SL_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+            if hi5 >= sl_px:
+                return {"exit_reason": "SL", "exit_px": round(sl_px, 8), "r_mult": -1.0, "exit_ts": ts5 + 300}
+            if op5 <= tp_px:
+                r = round((entry_px - op5) / risk, 3)
+                return {"exit_reason": "TP_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+            if lo5 <= tp_px:
+                return {"exit_reason": "TP", "exit_px": round(tp_px, 8), "r_mult": round(BOS5M_TP_R, 3), "exit_ts": ts5 + 300}
+
+        if (ts5 + 300 - entry_ts) >= max_hold_sec:
+            r = round(((cl5 - entry_px) if side == "LONG" else (entry_px - cl5)) / risk, 3)
+            return {"exit_reason": "TIMEOUT", "exit_px": round(cl5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+        pos["mark_px"] = round(cl5, 8)
+        pos["cur_r"] = round(((cl5 - entry_px) if side == "LONG" else (entry_px - cl5)) / risk, 3)
+
+    if live_px is not None and live_px > 0.0:
+        px = float(live_px)
+        pos["mark_px"] = round(px, 8)
+        pos["cur_r"] = round(((px - entry_px) if side == "LONG" else (entry_px - px)) / risk, 3)
+    return None
+
+
 class RayTracker:
     """Tracks 1D Naked Rays across active `:3058` assets and emits deduplicated touch alerts."""
 
@@ -222,6 +541,7 @@ class RayTracker:
         *,
         cache_path: Path = DEFAULT_CACHE_PATH,
         alerts_path: Path = DEFAULT_ALERTS_PATH,
+        bos5m_path: Path = DEFAULT_BOS5M_PATH,
         touch_pct: float = 0.25,
         near_pct: float = 1.00,
         reset_pct: float = 0.60,
@@ -232,6 +552,7 @@ class RayTracker:
         self.engine = engine
         self.cache_path = Path(cache_path)
         self.alerts_path = Path(alerts_path)
+        self.bos5m_path = Path(bos5m_path)
         self.touch_pct = float(touch_pct)
         self.near_pct = float(near_pct)
         self.reset_pct = float(reset_pct)
@@ -256,7 +577,62 @@ class RayTracker:
 
         self._seq = 0
         self._alerts: list[dict[str, Any]] = []
+        self._bos_seq = 0
+        self._bos_watches: dict[str, dict[str, Any]] = {}
+        self._bos_open: dict[str, dict[str, Any]] = {}
+        self._bos_closed: list[dict[str, Any]] = []
+        self._bos_alerts: list[dict[str, Any]] = []
+        self._bos_seen_bars: dict[str, float] = {}
+        self._bos_cooldowns: dict[str, float] = {}
+        self._last_5m_poll: dict[str, float] = {}
+        self._fapi_backoff_until: float = 0.0
         self._load_alerts()
+        self._load_bos5m()
+
+    def _load_bos5m(self) -> None:
+        try:
+            if not self.bos5m_path.exists():
+                return
+            raw = json.loads(self.bos5m_path.read_text(encoding="utf-8"))
+            self._bos_seq = int(raw.get("seq") or 0)
+            watches = raw.get("watches") or {}
+            open_pos = raw.get("open_positions") or {}
+            closed = raw.get("closed_trades") or []
+            alerts = raw.get("alerts") or []
+            seen = raw.get("seen_bars") or {}
+            cds = raw.get("cooldowns") or {}
+            if isinstance(watches, dict):
+                self._bos_watches = watches
+            if isinstance(open_pos, dict):
+                self._bos_open = open_pos
+            if isinstance(closed, list):
+                self._bos_closed = closed[:200]
+            if isinstance(alerts, list):
+                self._bos_alerts = alerts[: self.max_alerts]
+            if isinstance(seen, dict):
+                self._bos_seen_bars = {str(k): float(v) for k, v in seen.items()}
+            if isinstance(cds, dict):
+                self._bos_cooldowns = {str(k): float(v) for k, v in cds.items()}
+        except Exception:
+            return
+
+    def _save_bos5m(self) -> None:
+        try:
+            self.bos5m_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.bos5m_path.with_suffix(".tmp")
+            payload = {
+                "seq": self._bos_seq,
+                "watches": self._bos_watches,
+                "open_positions": self._bos_open,
+                "closed_trades": self._bos_closed[:200],
+                "alerts": self._bos_alerts[: self.max_alerts],
+                "seen_bars": dict(list(self._bos_seen_bars.items())[-400:]),
+                "cooldowns": dict(list(self._bos_cooldowns.items())[-200:]),
+            }
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, self.bos5m_path)
+        except Exception:
+            return
 
     def _load_alerts(self) -> None:
         try:
@@ -306,10 +682,252 @@ class RayTracker:
                 last_refresh = time.time()
             try:
                 self.evaluate_live_prices()
+                self.evaluate_bos5m()
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"eval:{exc}"
             self._stop.wait(timeout=3.0)
+
+    def _fetch_binance_5m_bars(self, sym: str, limit: int = 40) -> list[tuple[int, float, float, float, float, bool]]:
+        now = time.time()
+        if now < self._fapi_backoff_until:
+            return []
+        url = f"https://fapi.binance.com/fapi/v1/klines?symbol={sym}USDT&interval=5m&limit={int(limit)}"
+        try:
+            rows = json.loads(urllib.request.urlopen(url, timeout=8).read())
+            out: list[tuple[int, float, float, float, float, bool]] = []
+            last_idx = len(rows) - 1
+            for idx, r in enumerate(rows):
+                ts5 = int(r[0] // 1000)
+                close_ms = int(r[6]) if len(r) > 6 else (int(r[0]) + 300_000 - 1)
+                is_closed = (idx < last_idx) or (now * 1000.0 > close_ms)
+                out.append((ts5, float(r[1]), float(r[2]), float(r[3]), float(r[4]), is_closed))
+            return out
+        except Exception as exc:
+            msg = str(exc)
+            if "429" in msg or "418" in msg:
+                self._fapi_backoff_until = time.time() + 60.0
+            return []
+
+    def _engine_30m_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Read closed 30m CoinGlass candles + 4H EMA233 safely from `self.engine`."""
+        snap: dict[str, dict[str, Any]] = {}
+        eng_lock = getattr(self.engine, "_lock", None)
+        caches = getattr(self.engine, "_caches", None)
+        if not isinstance(caches, dict):
+            return snap
+        ctx_items: list[tuple[str, list[dict[str, Any]], float | None]] = []
+        if eng_lock is not None:
+            with eng_lock:
+                for sym, cdict in caches.items():
+                    if not isinstance(cdict, dict):
+                        continue
+                    cs = list(cdict.get("candles") or [])
+                    h4e = cdict.get("h4_ema") or []
+                    ema4 = float(h4e[-1]) if h4e else None
+                    ctx_items.append((str(sym).upper(), cs, ema4))
+        else:
+            for sym, cdict in caches.items():
+                if not isinstance(cdict, dict):
+                    continue
+                cs = list(cdict.get("candles") or [])
+                h4e = cdict.get("h4_ema") or []
+                ema4 = float(h4e[-1]) if h4e else None
+                ctx_items.append((str(sym).upper(), cs, ema4))
+        for sym, cs, ema4 in ctx_items:
+            snap[sym] = {"candles": cs, "ema233_4h": ema4}
+        return snap
+
+    def _push_bos_alert(self, kind: str, obj: dict[str, Any], now_ts: float) -> dict[str, Any]:
+        self._bos_seq += 1
+        alert = {
+            "seq": self._bos_seq,
+            "kind": kind,
+            "ts": now_ts,
+            "ts_utc": datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc).strftime("%H:%M:%SZ"),
+            "sym": obj["sym"],
+            "side": obj["side"],
+            "regime": obj.get("regime", "N/A"),
+            "edge_gate": obj.get("edge_gate", ""),
+            "ray_lvl": obj.get("ray_lvl"),
+            "ray_day": obj.get("ray_day"),
+            "bos_lvl": obj.get("bos_lvl"),
+            "inv_lvl": obj.get("inv_lvl"),
+            "entry_px": obj.get("entry_px"),
+            "sl_px": obj.get("sl_px"),
+            "tp_px": obj.get("tp_px"),
+            "z_val": obj.get("z_val"),
+        }
+        self._bos_alerts.insert(0, alert)
+        self._bos_alerts = self._bos_alerts[: self.max_alerts]
+        return alert
+
+    def evaluate_bos5m(
+        self,
+        *,
+        candles_by_sym: dict[str, dict[str, Any]] | None = None,
+        bars_5m_by_sym: dict[str, list[tuple[int, float, float, float, float, bool]]] | None = None,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scan 30m 1D-Ray Reject + Liq-Z watches and step active 5M BOS / shadow trades."""
+        if now_ts is None:
+            now_ts = time.time()
+        if candles_by_sym is None:
+            candles_by_sym = self._engine_30m_snapshot()
+
+        dirty = False
+        new_events: list[dict[str, Any]] = []
+
+        with self._lock:
+            rays_copy = dict(self._rays)
+            live_px_map = dict(self._prev_px)
+            self._bos_seen_bars = {k: v for k, v in self._bos_seen_bars.items() if (now_ts - v) < 12 * 3600}
+            self._bos_cooldowns = {k: v for k, v in self._bos_cooldowns.items() if v > now_ts}
+
+            for sym, entry in rays_copy.items():
+                if sym in COMM_SYMS:
+                    continue
+                cinfo = candles_by_sym.get(sym)
+                if not cinfo:
+                    continue
+                cands = eval_30m_ray_rejection(
+                    cinfo.get("candles") or [],
+                    entry.get("res") or [],
+                    entry.get("sup") or [],
+                    ema233_4h=cinfo.get("ema233_4h"),
+                    now_ts=now_ts,
+                )
+                for cand in cands:
+                    side = cand["side"]
+                    seen_k = f"{sym}:{side}:{cand['bar_ts']}:{cand['ray_dk']}"
+                    if seen_k in self._bos_seen_bars:
+                        continue
+                    self._bos_seen_bars[seen_k] = now_ts
+                    dirty = True
+                    w_key = f"{sym}:{side}"
+                    if w_key in self._bos_watches or w_key in self._bos_open:
+                        continue
+                    if self._bos_cooldowns.get(w_key, 0.0) > now_ts:
+                        continue
+                    watch = {
+                        "key": w_key,
+                        "sym": sym,
+                        "side": side,
+                        "status": "ARMED",
+                        "armed_ts": now_ts,
+                        "armed_utc": datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
+                        "bar_utc": datetime.datetime.fromtimestamp(cand["bar_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
+                        "last_5m_ts": cand["close_ts"] - 300,
+                        **cand,
+                    }
+                    self._bos_watches[w_key] = watch
+                    new_events.append(self._push_bos_alert("WATCH_ARMED", watch, now_ts))
+
+            needed_syms = sorted(
+                {w["sym"] for w in self._bos_watches.values()} | {p["sym"] for p in self._bos_open.values()}
+            )
+            poll_syms: list[str] = []
+            for sym in needed_syms:
+                if bars_5m_by_sym is not None:
+                    if sym in bars_5m_by_sym:
+                        poll_syms.append(sym)
+                elif (now_ts - self._last_5m_poll.get(sym, 0.0)) >= 12.0:
+                    poll_syms.append(sym)
+                    self._last_5m_poll[sym] = now_ts
+
+        fetched_5m: dict[str, list[tuple[int, float, float, float, float, bool]]] = {}
+        if bars_5m_by_sym is not None:
+            for sym in poll_syms:
+                fetched_5m[sym] = bars_5m_by_sym.get(sym) or []
+        elif poll_syms:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                for sym, rows in ex.map(lambda s: (s, self._fetch_binance_5m_bars(s, 45)), poll_syms):
+                    if rows:
+                        fetched_5m[sym] = rows
+
+        with self._lock:
+            for w_key in list(self._bos_watches.keys()):
+                w = self._bos_watches[w_key]
+                sym = w["sym"]
+                bars = fetched_5m.get(sym)
+                if bars is None:
+                    if float(now_ts) > float(w.get("ttl_end_ts") or 0) + 30.0:
+                        res = {"event": "EXPIRED", "reason": "ttl_wall_clock", "last_5m_ts": w.get("last_5m_ts")}
+                    else:
+                        continue
+                else:
+                    res = eval_5m_bos_step(w, bars, now_ts=now_ts)
+                ev = res.get("event")
+                if res.get("last_5m_ts") and int(res["last_5m_ts"]) != int(w.get("last_5m_ts") or 0):
+                    w["last_5m_ts"] = int(res["last_5m_ts"])
+                    dirty = True
+                if ev == "CONFIRMED":
+                    self._bos_watches.pop(w_key, None)
+                    self._bos_cooldowns[w_key] = now_ts + BOS5M_COOLDOWN_SEC
+                    pos = {
+                        "key": w_key,
+                        "sym": sym,
+                        "side": w["side"],
+                        "regime": w["regime"],
+                        "edge_gate": w["edge_gate"],
+                        "edge_note": w["edge_note"],
+                        "ray_lvl": w["ray_lvl"],
+                        "ray_day": w["ray_day"],
+                        "bos_lvl": w["bos_lvl"],
+                        "inv_lvl": w["inv_lvl"],
+                        "z_val": w["z_val"],
+                        "atr30": w["atr30"],
+                        "confirm_bar_ts": res["confirm_bar_ts"],
+                        "entry_ts": res["entry_ts"],
+                        "entry_utc": datetime.datetime.fromtimestamp(res["entry_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
+                        "entry_px": res["entry_px"],
+                        "sl_px": res["sl_px"],
+                        "tp_px": res["tp_px"],
+                        "risk_px": res["risk_px"],
+                        "mark_px": res["entry_px"],
+                        "cur_r": 0.0,
+                        "mfe_r": 0.0,
+                        "mae_r": 0.0,
+                        "last_5m_ts": int(res["entry_ts"]) - 300,
+                    }
+                    exit_info = update_shadow_position_5m(
+                        pos, res.get("trailing_bars") or [], live_px=live_px_map.get(sym)
+                    )
+                    if exit_info:
+                        pos.update(exit_info)
+                        pos["exit_utc"] = datetime.datetime.fromtimestamp(exit_info["exit_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M")
+                        self._bos_closed.insert(0, pos)
+                        self._bos_closed = self._bos_closed[:200]
+                        new_events.append(self._push_bos_alert("SHADOW_CLOSED", pos, now_ts))
+                    else:
+                        self._bos_open[w_key] = pos
+                        new_events.append(self._push_bos_alert("BOS_CONFIRMED", pos, now_ts))
+                    dirty = True
+                elif ev in ("INVALIDATED", "EXPIRED"):
+                    self._bos_watches.pop(w_key, None)
+                    new_events.append(self._push_bos_alert(f"WATCH_{ev}", w, now_ts))
+                    dirty = True
+
+            for p_key in list(self._bos_open.keys()):
+                pos = self._bos_open[p_key]
+                sym = pos["sym"]
+                bars = fetched_5m.get(sym) or []
+                lpx = live_px_map.get(sym)
+                exit_info = update_shadow_position_5m(pos, bars, live_px=lpx)
+                if exit_info:
+                    self._bos_open.pop(p_key, None)
+                    pos.update(exit_info)
+                    pos["exit_utc"] = datetime.datetime.fromtimestamp(exit_info["exit_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M")
+                    self._bos_closed.insert(0, pos)
+                    self._bos_closed = self._bos_closed[:200]
+                    new_events.append(self._push_bos_alert("SHADOW_CLOSED", pos, now_ts))
+                    dirty = True
+                elif bars or lpx:
+                    dirty = True
+
+            if dirty:
+                self._save_bos5m()
+        return new_events
 
     def _active_syms(self) -> list[str]:
         try:
@@ -577,6 +1195,13 @@ class RayTracker:
                 nr_atr = round(abs(nr["lvl"] - px) / float(atr4), 2) if (nr and atr4 and float(atr4) > 0) else None
                 ns_atr = round(abs(ns["lvl"] - px) / float(atr4), 2) if (ns and atr4 and float(atr4) > 0) else None
 
+                watch_l = self._bos_watches.get(f"{sym}:LONG")
+                watch_s = self._bos_watches.get(f"{sym}:SHORT")
+                watch_tag = None
+                if watch_s or watch_l:
+                    w = watch_s or watch_l
+                    watch_tag = f"WATCH_{w['side']}@{w['bos_lvl']}"
+
                 status = "CLEAR"
                 best_pct = 999.0
                 if nr_pct is not None and nr_pct <= self.touch_pct:
@@ -585,6 +1210,12 @@ class RayTracker:
                 elif ns_pct is not None and ns_pct <= self.touch_pct:
                     status = "TOUCH_SUP"
                     best_pct = ns_pct
+                elif watch_l:
+                    status = "WATCH_5M_L"
+                    best_pct = ns_pct if ns_pct is not None else 0.5
+                elif watch_s:
+                    status = "WATCH_5M_S"
+                    best_pct = nr_pct if nr_pct is not None else 0.5
                 elif nr_pct is not None and nr_pct <= self.near_pct:
                     status = "NEAR_RES"
                     best_pct = nr_pct
@@ -598,7 +1229,7 @@ class RayTracker:
 
                 if status.startswith("TOUCH_"):
                     touch_cnt += 1
-                elif status.startswith("NEAR_"):
+                elif status.startswith("NEAR_") or status.startswith("WATCH_5M_"):
                     near_cnt += 1
 
                 rows.append({
@@ -607,6 +1238,7 @@ class RayTracker:
                     "regime": regime,
                     "price": px,
                     "status": status,
+                    "watch_tag": watch_tag,
                     "best_pct": None if best_pct >= 999.0 else round(best_pct, 2),
                     "nearest_res": {**nr, "dist_pct": nr_pct, "dist_atr": nr_atr} if nr else None,
                     "nearest_sup": {**ns, "dist_pct": ns_pct, "dist_atr": ns_atr} if ns else None,
@@ -615,10 +1247,30 @@ class RayTracker:
                 })
 
             rows.sort(key=lambda r: (
-                0 if r["status"].startswith("TOUCH_") else (1 if r["status"].startswith("NEAR_") else 2),
+                0 if r["status"].startswith("TOUCH_") else (1 if r["status"].startswith("WATCH_5M_") else (2 if r["status"].startswith("NEAR_") else 3)),
                 r["best_pct"] if r["best_pct"] is not None else 999.0,
                 r["sym"],
             ))
+            now_f = time.time()
+            watches_out = []
+            for w in sorted(self._bos_watches.values(), key=lambda x: x["armed_ts"], reverse=True):
+                rem_sec = max(0, int(float(w["ttl_end_ts"]) - now_f))
+                rem_bars = max(0, int(math.ceil(rem_sec / 300.0)))
+                watches_out.append({
+                    **w,
+                    "live_px": self._prev_px.get(w["sym"]),
+                    "rem_min": round(rem_sec / 60.0, 1),
+                    "rem_bars_5m": rem_bars,
+                })
+            open_out = sorted(self._bos_open.values(), key=lambda x: x["entry_ts"], reverse=True)
+            closed_out = list(self._bos_closed[:50])
+            edge_closed = [t for t in self._bos_closed if t.get("edge_gate") == "EDGE_PASS"]
+            tot_r = round(sum(float(t.get("r_mult") or 0.0) for t in self._bos_closed), 2)
+            edge_r = round(sum(float(t.get("r_mult") or 0.0) for t in edge_closed), 2)
+            wins_all = sum(1 for t in self._bos_closed if float(t.get("r_mult") or 0.0) > 0.0)
+            wins_edge = sum(1 for t in edge_closed if float(t.get("r_mult") or 0.0) > 0.0)
+            open_r = round(sum(float(p.get("cur_r") or 0.0) for p in open_out), 2)
+
             return {
                 "ok": True,
                 "ready": self._ready,
@@ -635,4 +1287,25 @@ class RayTracker:
                 "latest_seq": self._seq,
                 "alerts": list(self._alerts[:25]),
                 "rows": rows,
+                "bos5m": {
+                    "dry_only": True,
+                    "latest_seq": self._bos_seq,
+                    "armed_count": len(watches_out),
+                    "open_count": len(open_out),
+                    "closed_count": len(self._bos_closed),
+                    "summary": {
+                        "total_r": tot_r,
+                        "open_r": open_r,
+                        "win_rate_pct": round((wins_all / len(self._bos_closed)) * 100.0, 1) if self._bos_closed else 0.0,
+                        "edge_pass_n": len(edge_closed),
+                        "edge_pass_r": edge_r,
+                        "edge_pass_wr_pct": round((wins_edge / len(edge_closed)) * 100.0, 1) if edge_closed else 0.0,
+                        "bt_short_bear": "N=1613 WR=34.5% PF=1.25 Avg=+0.1707R (IS+152.4 / OOS+123.0)",
+                        "bt_long_warning": "N=3454 WR=24.8% PF=0.78 Avg=-0.1720R (WATCH_ONLY)",
+                    },
+                    "watches": watches_out,
+                    "open_positions": open_out,
+                    "closed_trades": closed_out,
+                    "alerts": list(self._bos_alerts[:20]),
+                },
             }

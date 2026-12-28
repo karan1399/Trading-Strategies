@@ -569,6 +569,7 @@
       <div class="pill-group">
         <button id="rayFltAll" class="flt-btn active-all" onclick="setRayFilter('all')">All (0)</button>
         <button id="rayFltActive" class="flt-btn" onclick="setRayFilter('active')">Touch / Near (0)</button>
+        <button id="rayFltWatches" class="flt-btn" onclick="setRayFilter('watches')">5M Watches (0)</button>
         <button id="rayFltRes" class="flt-btn" onclick="setRayFilter('res')">Below Res (&lt;=2.5%)</button>
         <button id="rayFltSup" class="flt-btn" onclick="setRayFilter('sup')">Above Sup (&lt;=2.5%)</button>
         <button id="rayFltCrypto" class="flt-btn" onclick="setRayFilter('crypto')">Crypto (32)</button>
@@ -577,6 +578,34 @@
       <span id="rayAudioHint" class="m" style="font-size:11px;font-family:var(--mono)">Res = double-beep · Sup = rising chime · click page once if browser mutes audio</span>
     </div>
     <div id="rayAlertsStrip" style="display:none;padding:0 12px 8px;font-size:11px;font-family:var(--mono);color:#94a3b8"></div>
+    <div id="rayBosPanel" style="margin:0 12px 10px;border:1px solid #1e293b;border-radius:8px;background:rgba(15,23,42,0.55);padding:8px 10px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <div style="font-size:11.5px;font-family:var(--mono);color:#e2e8f0">
+          <strong>30m Ray Reject (Liq Z &gt; 1.75) &#x2192; 5M BOS Watch &amp; Shadow Dry Paper</strong>
+          <span id="rayBosSummary" class="m" style="margin-left:8px;font-size:11px">Scanning...</span>
+        </div>
+        <span class="m" style="font-size:10.5px;font-family:var(--mono)">407a 5M-exact: <span class="g">S|BEAR +0.1707R PF1.25</span> · <span style="color:#f59e0b">L / S|BULL NEG (WATCH_ONLY)</span></span>
+      </div>
+      <div class="tbl-wrap" style="max-height:190px;overflow:auto">
+        <table>
+          <thead>
+            <tr>
+              <th class="l">Sym</th>
+              <th class="l">Stage</th>
+              <th class="l">Gate</th>
+              <th>1D Ray</th>
+              <th>30m Liq Z</th>
+              <th>5M BOS / Entry</th>
+              <th>Inv / SL</th>
+              <th>Live / TP (3R)</th>
+              <th class="l">TTL / R</th>
+            </tr>
+          </thead>
+          <tbody id="tbRayBos"><tr><td colspan="9" class="l m">No 5M BOS watches armed or open shadow trades yet.</td></tr></tbody>
+        </table>
+      </div>
+      <div id="rayBosClosedStrip" style="display:none;margin-top:6px;font-size:11px;font-family:var(--mono);color:#94a3b8"></div>
+    </div>
     <div class="tbl-wrap" style="max-height:280px;overflow:auto">
       <table>
         <thead>
@@ -1931,6 +1960,7 @@ try { raySoundEnabled = localStorage.getItem('cg3058_ray_sound') !== '0'; } catc
 let rayFilter = 'all';
 let lastRayData = null;
 let lastRaySeq = null;
+let lastBosSeq = null;
 let rayAudioCtx = null;
 
 function ensureRayAudio() {
@@ -1985,11 +2015,11 @@ function toggleRaySound() {
 }
 function setRayFilter(f) {
   rayFilter = f;
-  ['All','Active','Res','Sup','Crypto','Comm'].forEach(k => {
+  ['All','Active','Watches','Res','Sup','Crypto','Comm'].forEach(k => {
     const el = document.getElementById('rayFlt' + k);
     if (el) el.className = 'flt-btn';
   });
-  const map = { all:'rayFltAll', active:'rayFltActive', res:'rayFltRes', sup:'rayFltSup', crypto:'rayFltCrypto', comm:'rayFltComm' };
+  const map = { all:'rayFltAll', active:'rayFltActive', watches:'rayFltWatches', res:'rayFltRes', sup:'rayFltSup', crypto:'rayFltCrypto', comm:'rayFltComm' };
   const activeEl = document.getElementById(map[f]);
   if (activeEl) activeEl.className = 'flt-btn active-all';
   renderRays();
@@ -2021,10 +2051,77 @@ function renderRays() {
       : (d.loading ? 'Building 1D rays from cache + Binance live closes...' : (d.error ? `Error: ${d.error}` : 'Waiting...'));
   }
   const rows = d.rows || [];
+  const b5 = d.bos5m || {};
+  const bWatches = b5.watches || [];
+  const bOpen = b5.open_positions || [];
+  const bClosed = b5.closed_trades || [];
+  const bSum = b5.summary || {};
+
   document.getElementById('rayFltAll').textContent = `All (${rows.length})`;
   document.getElementById('rayFltActive').textContent = `Touch / Near (${(d.touch_count || 0) + (d.near_count || 0)})`;
+  const wBtn = document.getElementById('rayFltWatches');
+  if (wBtn) wBtn.textContent = `5M Watches (${bWatches.length + bOpen.length})`;
+
+  const bosSumEl = document.getElementById('rayBosSummary');
+  if (bosSumEl) {
+    bosSumEl.innerHTML = `Armed <strong>${bWatches.length}</strong> · Open <strong>${bOpen.length}</strong> (openR ${Number(bSum.open_r || 0) >= 0 ? '+' : ''}${Number(bSum.open_r || 0).toFixed(2)}R) · Closed <strong>${b5.closed_count || 0}</strong> · Net <strong>${Number(bSum.total_r || 0) >= 0 ? '+' : ''}${Number(bSum.total_r || 0).toFixed(2)}R</strong> (S|BEAR ${Number(bSum.edge_pass_r || 0) >= 0 ? '+' : ''}${Number(bSum.edge_pass_r || 0).toFixed(2)}R / ${bSum.edge_pass_n || 0}t)`;
+  }
+
+  const tbBos = document.getElementById('tbRayBos');
+  if (tbBos) {
+    const bosRowsHtml = [];
+    for (const w of bWatches) {
+      const isL = w.side === 'LONG';
+      const gateCls = w.edge_gate === 'EDGE_PASS' ? 'g' : '';
+      const gateStyle = w.edge_gate === 'EDGE_PASS' ? '' : 'color:#f59e0b';
+      bosRowsHtml.push(`<tr>
+        <td class="l"><strong>${escHtml(w.sym)}</strong> <span class="m" style="font-size:10px">${escHtml(w.regime)}</span></td>
+        <td class="l"><span class="badge st-WATCH_ARMED">${isL ? 'WATCH 5M &#x2191;L' : 'WATCH 5M &#x2193;S'}</span></td>
+        <td class="l ${gateCls}" style="${gateStyle}" title="${escHtml(w.edge_note || '')}">${escHtml(w.edge_gate)}</td>
+        <td>${fPx(w.ray_lvl)} <span class="m">(${escHtml(w.ray_day || '')})</span></td>
+        <td class="${isL ? 'g' : 'r'}">Z=${Number(w.z_val || 0).toFixed(2)}</td>
+        <td>${isL ? '&gt;' : '&lt;'} ${fPx(w.bos_lvl)}</td>
+        <td>${fPx(w.inv_lvl)}</td>
+        <td>${w.live_px != null ? fPx(w.live_px) : '-'}</td>
+        <td class="l">${Number(w.rem_min || 0).toFixed(0)}m (${w.rem_bars_5m || 0}x5m)</td>
+      </tr>`);
+    }
+    for (const p of bOpen) {
+      const isL = p.side === 'LONG';
+      const rCls = Number(p.cur_r || 0) >= 0 ? 'g' : 'r';
+      bosRowsHtml.push(`<tr>
+        <td class="l"><strong>${escHtml(p.sym)}</strong> <span class="m" style="font-size:10px">${escHtml(p.regime)}</span></td>
+        <td class="l"><span class="badge st-CONFIRMED_NEW">${isL ? 'OPEN SHADOW L' : 'OPEN SHADOW S'}</span></td>
+        <td class="l" style="${p.edge_gate === 'EDGE_PASS' ? 'color:#86efac' : 'color:#f59e0b'}">${escHtml(p.edge_gate)}</td>
+        <td>${fPx(p.ray_lvl)} <span class="m">(${escHtml(p.ray_day || '')})</span></td>
+        <td>Z=${Number(p.z_val || 0).toFixed(2)}</td>
+        <td>${fPx(p.entry_px)} <span class="m">(${escHtml(p.entry_utc || '')})</span></td>
+        <td>${fPx(p.sl_px)}</td>
+        <td>${fPx(p.mark_px)} / TP ${fPx(p.tp_px)}</td>
+        <td class="l ${rCls}"><strong>${Number(p.cur_r || 0) >= 0 ? '+' : ''}${Number(p.cur_r || 0).toFixed(2)}R</strong></td>
+      </tr>`);
+    }
+    tbBos.innerHTML = bosRowsHtml.length
+      ? bosRowsHtml.join('')
+      : `<tr><td colspan="9" class="l m">No 5M BOS watches armed or open shadow trades right now (scanning ${d.tracked_count || 0} CFT assets on 30m 1D-Ray Sweep + Liq Z &gt; 1.75).</td></tr>`;
+  }
+
+  const closedStrip = document.getElementById('rayBosClosedStrip');
+  if (closedStrip) {
+    if (bClosed.length) {
+      closedStrip.style.display = 'block';
+      closedStrip.innerHTML = 'Recent 5M BOS closed: ' + bClosed.slice(0, 8).map(t => {
+        const rv = Number(t.r_mult || 0);
+        return `<span style="margin-right:10px;color:${rv >= 0 ? '#86efac' : '#fca5a5'}">${escHtml(t.sym)} ${escHtml(t.side)} ${escHtml(t.exit_reason)} (${rv >= 0 ? '+' : ''}${rv.toFixed(2)}R)</span>`;
+      }).join('');
+    } else {
+      closedStrip.style.display = 'none';
+    }
+  }
+
   const filt = rows.filter(r => {
-    if (rayFilter === 'active') return r.status !== 'CLEAR';
+    if (rayFilter === 'active') return r.status !== 'CLEAR' || !!r.watch_tag;
+    if (rayFilter === 'watches') return r.status.startsWith('WATCH_5M_') || !!r.watch_tag || bWatches.some(w => w.sym === r.sym) || bOpen.some(p => p.sym === r.sym);
     if (rayFilter === 'res') return r.nearest_res && r.nearest_res.dist_pct <= 2.5;
     if (rayFilter === 'sup') return r.nearest_sup && r.nearest_sup.dist_pct <= 2.5;
     if (rayFilter === 'crypto') return !r.is_comm;
@@ -2040,7 +2137,7 @@ function renderRays() {
       const nrDist = nr ? `${nr.dist_pct.toFixed(2)}%${nr.dist_atr != null ? ` / ${nr.dist_atr.toFixed(2)}A` : ''}` : '-';
       const nsTxt = ns ? `${fPx(ns.lvl)} <span class="m">(${escHtml(ns.day)}${ns.tested ? '*' : ''})</span>` : '-';
       const nsDist = ns ? `${ns.dist_pct.toFixed(2)}%${ns.dist_atr != null ? ` / ${ns.dist_atr.toFixed(2)}A` : ''}` : '-';
-      const stCls = r.status === 'TOUCH_RES' ? 'st-CONFIRMED_NEW r' : r.status === 'TOUCH_SUP' ? 'st-CONFIRMED_NEW g' : r.status.startsWith('NEAR_') ? 'st-WATCH_ARMED' : 'st-IDLE';
+      const stCls = r.status === 'TOUCH_RES' ? 'st-CONFIRMED_NEW r' : r.status === 'TOUCH_SUP' ? 'st-CONFIRMED_NEW g' : (r.status.startsWith('NEAR_') || r.status.startsWith('WATCH_5M_')) ? 'st-WATCH_ARMED' : 'st-IDLE';
       const regCls = r.regime === 'BEAR' ? 'r' : (r.regime === 'BULL' ? 'g' : 'm');
       return `<tr>
         <td class="l"><strong>${escHtml(r.sym)}</strong>${r.is_comm ? ' <span class="m" style="font-size:10px">COMM</span>' : ''}</td>
@@ -2050,7 +2147,7 @@ function renderRays() {
         <td class="${nr && nr.dist_pct <= 1.0 ? 'r' : ''}">${nrDist}</td>
         <td>${nsTxt}</td>
         <td class="${ns && ns.dist_pct <= 1.0 ? 'g' : ''}">${nsDist}</td>
-        <td class="l"><span class="badge ${stCls}">${escHtml(r.status)}</span></td>
+        <td class="l"><span class="badge ${stCls}">${escHtml(r.status)}</span>${r.watch_tag ? ` <span class="badge st-WATCH_ARMED" style="font-size:10px">${escHtml(r.watch_tag)}</span>` : ''}</td>
       </tr>`;
     }).join('');
   }
@@ -2080,6 +2177,17 @@ async function pollRays() {
       if (fresh.length) {
         showRayBanner(fresh[0]);
         if (raySoundEnabled) playRayAlertSound(fresh[0].side);
+      }
+    }
+    const b5 = d.bos5m || {};
+    const bSeq = Number(b5.latest_seq || 0);
+    if (lastBosSeq === null) {
+      lastBosSeq = bSeq;
+    } else if (bSeq > lastBosSeq) {
+      const freshB = (b5.alerts || []).filter(a => Number(a.seq || 0) > lastBosSeq);
+      lastBosSeq = bSeq;
+      if (freshB.length && (freshB[0].kind === 'WATCH_ARMED' || freshB[0].kind === 'BOS_CONFIRMED')) {
+        if (raySoundEnabled) playRayAlertSound(freshB[0].side === 'SHORT' ? 'RES' : 'SUP');
       }
     }
     renderRays();
