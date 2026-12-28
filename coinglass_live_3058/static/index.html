@@ -781,7 +781,7 @@ const LANE_META = {
     rules: [
       ['Coins & Chart', 'Top-60 verified liquid Delta USD perps scanned on 1D unbreached/breached liquidation rays + 15m/30m execution.'],
       ['Regime & Wave Gate', 'Strict Bear Dual-Gate (Asset + BTC + ETH < 4H EMA233) AND CAUSAL_SYNC_4h >= 2 other confirmed assets in trailing 4h (eliminates solo fakes).'],
-      ['Triggers & Boost', 'REJ_15M_BOS (BTC 23:00 complete rejection + 15m BOS) & REC_30M_BRK (failed reclaim -> 30m break); SL >= 1.0%. Climax vol>=1.5x + bear delta gets 1.25x.'],
+      ['Triggers & Boost', 'REJ_15M_BOS (BTC 23:00 complete rejection + 15m BOS) & REC_30M_BRK (failed reclaim -> 30m break); SL >= 1.0%. Climax vol>=1.5x + bear delta gets 1.25x × Garman-Klass InvVol [0.55..1.35] (OOS PF 2.34, +69.7R).'],
       ['Stop & Exit', 'Trailing 2.5× ATR after +2.0R (floor +0.50R), TP 5.0R. Global Delta max 4 (shared cap 5).'],
     ],
   },
@@ -1249,6 +1249,8 @@ function renderStrategyInspector() {
         <div class="ikpi"><div class="l">Closed / Wgt R</div><div class="v">${fSignR(l.flat_r || 0)} / ${fSignR(l.weighted_r || 0)}</div></div>
         <div class="ikpi"><div class="l">Max Dip / Avg</div><div class="v">${fNum(l.mdd_r || 0, 1)}R · ${l.closed_cnt ? fSignR(l.avg_r || 0) : '—'}</div></div>
         <div class="ikpi"><div class="l">Best / Worst</div><div class="v">${l.closed_cnt ? `${fSignR(l.best_r || 0)} / ${fSignR(l.worst_r || 0)}` : '—'}</div></div>
+        <div class="ikpi"><div class="l">PSR / ½Kelly</div><div class="v">${l.qd_psr_pct != null ? `${fNum(l.qd_psr_pct, 1)}%` : '—'} · ${l.qd_half_kelly_pct != null ? `${fNum(l.qd_half_kelly_pct, 1)}%` : '—'}</div></div>
+        <div class="ikpi"><div class="l">CVaR95 / Sortino</div><div class="v">${l.qd_cvar_r != null ? `${fNum(l.qd_cvar_r, 2)}R` : '—'} · ${l.qd_sortino != null ? fNum(l.qd_sortino, 2) : '—'}</div></div>
       </div>
       <div class="bt-strip">
         <div><span>Backtest Net</span><b>${escHtml(bt.r10 || '-')} / ${escHtml(bt.r20 || '-')}</b></div>
@@ -1320,7 +1322,7 @@ function renderPerfCards() {
       <div class="scard-meta">
         <span>WR <b>${wrTxt}</b></span><span>PF <b>${pfTxt}</b></span>
         <span>Clsd <b>${fSignR(l.flat_r)}</b></span><span>Wgt <b>${fSignR(l.weighted_r)}</b></span>
-        <span>DD <b>${fNum(l.mdd_r, 1)}R</b></span><span>Avg <b>${l.closed_cnt ? fSignR(l.avg_r) : '—'}</b></span>
+        <span>DD <b>${fNum(l.mdd_r, 1)}R</b></span><span>PSR <b>${l.qd_psr_pct != null ? fNum(l.qd_psr_pct, 0) + '%' : '—'}</b></span>
       </div>
     </button>`;
   };

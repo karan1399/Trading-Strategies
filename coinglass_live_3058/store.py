@@ -10,6 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from quantdesk import risk as _qrisk, sizing as _qsize
+except Exception:
+    _qrisk = _qsize = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = Path(__file__).resolve().parent / "data" / "cg3058.db"
 TERMINAL_3057_DB = REPO_ROOT / "engine" / "data" / "live_trades.db"
@@ -1796,6 +1801,46 @@ class CG3058Store:
                     "du": round(uv, 2),
                 })
 
+            gains_losses_ready = bool(wins and losses and gross_loss > 1e-9 and gross_win > 1e-9)
+            qd_cvar_r: float | None = None
+            qd_sortino: float | None = None
+            qd_psr_pct: float | None = None
+            qd_half_kelly_pct: float | None = None
+            if _qrisk is not None and len(rs) >= 2:
+                try:
+                    cv = float(_qrisk.cvar(rs, 0.95))
+                    if math.isfinite(cv):
+                        qd_cvar_r = round(cv, 2)
+                except Exception:
+                    pass
+                if len(rs) >= 5:
+                    mean_r = sum(rs) / len(rs)
+                    var_r = sum((x - mean_r) ** 2 for x in rs) / len(rs)
+                    if var_r > 1e-12:
+                        try:
+                            psr = float(_qrisk.probabilistic_sharpe(rs, sr_benchmark=0.0))
+                            if math.isfinite(psr):
+                                qd_psr_pct = round(max(0.0, min(100.0, psr * 100.0)), 1)
+                        except Exception:
+                            pass
+                    if any(x < 0.0 for x in rs):
+                        try:
+                            so = float(_qrisk.sortino(rs, periods=len(rs)))
+                            if math.isfinite(so):
+                                qd_sortino = round(so, 2)
+                        except Exception:
+                            pass
+            if _qsize is not None and gains_losses_ready:
+                try:
+                    wr_f = len(wins) / len(cls)
+                    payoff = (gross_win / len(wins)) / (gross_loss / len(losses))
+                    if payoff > 0.0:
+                        hk = float(_qsize.fractional_kelly(_qsize.kelly_binary(wr_f, payoff), 0.5))
+                        if math.isfinite(hk):
+                            qd_half_kelly_pct = round(hk * 100.0, 1)
+                except Exception:
+                    pass
+
             return {
                 "key": key,
                 "label": label,
@@ -1821,6 +1866,10 @@ class CG3058Store:
                 "mdd_r": round(mdd, 2),
                 "best_r": round(max(rs), 2) if rs else 0.0,
                 "worst_r": round(min(rs), 2) if rs else 0.0,
+                "qd_psr_pct": qd_psr_pct,
+                "qd_cvar_r": qd_cvar_r,
+                "qd_sortino": qd_sortino,
+                "qd_half_kelly_pct": qd_half_kelly_pct,
                 "curve": curve,
             }
 

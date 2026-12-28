@@ -498,9 +498,10 @@ class TestRayTracker(unittest.TestCase):
 
                 now_i = int(_time.time())
                 cur_30m = (now_i // 1800) * 1800
-                t1 = cur_30m - 1800 - 3600
-                t2 = cur_30m - 1800 - 1800
-                t3 = cur_30m - 1800  # just closed 30m bar
+                cur_15m = (now_i // 900) * 900
+                t1 = cur_15m - 900 - 3600
+                t2 = cur_15m - 900 - 1800
+                t3 = cur_15m - 900  # latest closed 15m bar (< 900s past close regardless of wall clock)
 
                 def _seed_eng() -> CG3058Engine:
                     e = CG3058Engine(st)
@@ -797,6 +798,163 @@ class TestRayTracker(unittest.TestCase):
                 # Still only 3 DB DELTA trades (SOLUSD blocked by exchange+DB global cap 5/5)
                 self.assertEqual(len(st.get_open_live_trades(venue="DELTA")), 3)
                 self.assertTrue(any(e["event_type"] == "DELTA_GLOBAL_CAP" for e in st.recent_logs(5)))
+            finally:
+                st.close()
+
+    def test_rebuild_rays_merges_live_engine_30m_candles(self):
+        import pickle
+        import threading
+        import time
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        now_i = int(time.time())
+        now_dk = now_i - (now_i % 86400)
+        day_m2 = now_dk - 2 * 86400
+        day_m1 = now_dk - 86400
+
+        # Build 15 prior days of 4H bars stopping on an incomplete 5-bar day_m2
+        c4_ts, c4_hi, c4_lo, c4_cl, c4_llq, c4_slq = [], [], [], [], [], []
+        start_dk = now_dk - 16 * 86400
+        px = 100.0
+        for d_off in range(14):
+            dk = start_dk + d_off * 86400
+            n_bars = 5 if dk == day_m2 else 6
+            for b in range(n_bars):
+                c4_ts.append(dk + b * 14400)
+                c4_hi.append(px + 0.5)
+                c4_lo.append(px - 0.5)
+                c4_cl.append(px)
+                c4_llq.append(10.0)
+                c4_slq.append(10.0)
+                px += 0.05
+
+        # Live closed 30m bars for day_m2 (48 bars w/ huge long_liq flush -> 1D SUP ray @ 95.0) & day_m1 (48 quiet bars) + 4 today bars
+        candles_30m = []
+        for dk in (day_m2, day_m1, now_dk):
+            n_b = 4 if dk == now_dk else 48
+            for b in range(n_b):
+                t30 = dk + b * 1800
+                if (t30 + 1800) > now_i:
+                    continue
+                is_flush = (dk == day_m2 and b == 20)
+                candles_30m.append({
+                    "time": t30,
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 95.0 if is_flush else 99.0,
+                    "close": 100.2,
+                    "long_liq": 10.0,
+                    "short_liq": 5_000_000.0 if is_flush else 10.0,
+                })
+
+        class _FakeEng:
+            def __init__(self):
+                self._lock = threading.Lock()
+                self._caches = {"BTC": {"candles": candles_30m}}
+
+            def status_payload(self):
+                return {"assets": [{"sym": "BTC", "price": 100.2, "delta_sym": "BTCUSD"}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            pkl_p = td / "_hf_cache_407.pkl"
+            with open(pkl_p, "wb") as f:
+                pickle.dump(
+                    {
+                        "c4": {
+                            "BTC": {
+                                "ts": np.asarray(c4_ts, dtype=np.int64),
+                                "hi": np.asarray(c4_hi, dtype=np.float64),
+                                "lo": np.asarray(c4_lo, dtype=np.float64),
+                                "cl": np.asarray(c4_cl, dtype=np.float64),
+                                "llq": np.asarray(c4_llq, dtype=np.float64),
+                                "slq": np.asarray(c4_slq, dtype=np.float64),
+                            }
+                        }
+                    },
+                    f,
+                )
+
+            trk = RayTracker(
+                _FakeEng(),
+                cache_path=pkl_p,
+                alerts_path=td / "alerts.json",
+                bos5m_path=td / "bos5m.json",
+            )
+            with patch.object(trk, "_fetch_binance_closed_1d", return_value=[]):
+                trk._rebuild_rays()
+            st = trk.payload()
+            exp_day = datetime.fromtimestamp(day_m1, tz=timezone.utc).strftime("%Y-%m-%d")
+            self.assertEqual(st["cache_last_day"], exp_day)
+            sup_lvls = [round(float(x["lvl"]), 4) for x in trk._rays["BTC"]["sup"]]
+            self.assertIn(95.0, sup_lvls)
+
+    def test_quantdesk_gk_invvol_depth_and_store_perf(self):
+        from coinglass_live_3058.engine import CG3058Engine, RAY1D_D60_SYMS, _fetch_delta_l1_depth
+        from coinglass_live_3058.store import CG3058Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = CG3058Store(Path(tmp) / "t.db")
+            try:
+                eng = CG3058Engine(st)
+                known_at = 1_766_800_000  # closed boundary multiple of 14400? doesn't need to be, uses t+14400<=known_at
+                d60_sample = sorted(s for s in RAY1D_D60_SYMS if s not in ("BTC", "1000PEPE"))[:12]
+                syms = ["BTC", "1000PEPE"] + d60_sample
+                for sym in syms:
+                    amp = 0.003 if sym == "BTC" else (0.045 if sym == "1000PEPE" else 0.012)
+                    bars = []
+                    for k in range(24):
+                        t4 = known_at - (24 - k) * 14400
+                        px = 100.0 * (1.0 + (0.001 if k % 2 == 0 else -0.001))
+                        bars.append({
+                            "time": t4,
+                            "open": px,
+                            "high": px * (1.0 + amp),
+                            "low": px * (1.0 - amp),
+                            "close": px * (1.0 + 0.1 * amp),
+                        })
+                    eng._caches[sym] = {"h4_candles": bars}
+
+                m_btc, gk_btc = eng._quantdesk_gk_invvol_mult("BTC", known_at)
+                m_pepe, gk_pepe = eng._quantdesk_gk_invvol_mult("1000PEPE", known_at)
+                self.assertEqual(m_btc, 1.35)
+                self.assertEqual(m_pepe, 0.55)
+                self.assertIsNotNone(gk_btc)
+                self.assertIsNotNone(gk_pepe)
+
+                # Causal check: injecting extreme future 4H bar after known_at must not alter multiplier
+                eng._caches["BTC"]["h4_candles"].append({
+                    "time": known_at - 3600,
+                    "open": 100.0, "high": 150.0, "low": 50.0, "close": 120.0,
+                })
+                m_btc_after, _ = eng._quantdesk_gk_invvol_mult("BTC", known_at)
+                self.assertEqual(m_btc_after, m_btc)
+
+                class _FakeL1Client:
+                    def get_public(self, path):
+                        return {"success": True, "result": {"quotes": {"best_bid": "100.0", "best_ask": "102.0", "bid_size": "300", "ask_size": "100"}}}
+
+                l1 = _fetch_delta_l1_depth(_FakeL1Client(), "BTCUSD")
+                self.assertEqual(l1["microprice"], 101.5)
+                self.assertEqual(l1["obi"], 0.5)
+
+                # Store quantdesk lane analytics
+                for idx, rv in enumerate([3.0, -1.0, 2.0, -1.0, 4.0, 1.5, -1.0, 2.5]):
+                    sk = f"RAY1D:REJ_15M_BOS:BTC:short:{1700000000 + idx * 3600}"
+                    st.open_trade(
+                        signal_key=sk,
+                        sym="BTC", side="short", venue="RAY1D_DRY", mode="DRY",
+                        entry_px=100.0, sl_px=101.0, tp_px=95.0, risk_usd=15.0,
+                    )
+                    rows_db = st.snapshot_signals_trades(limit=5)["trades"]
+                    tid = next(int(r["id"]) for r in rows_db if r["signal_key"] == sk)
+                    st.close_trade(tid, exit_px=(100.0 - rv), exit_reason=("TP_HIT" if rv > 0 else "SL_HIT"), realized_r=rv, realized_usd=rv * 15.0)
+                perf = st.snapshot_strategy_perf()["lanes"]["DRY_RAY1D"]
+                self.assertEqual(perf["closed_cnt"], 8)
+                self.assertIsNotNone(perf["qd_psr_pct"])
+                self.assertIsNotNone(perf["qd_cvar_r"])
+                self.assertIsNotNone(perf["qd_sortino"])
+                self.assertIsNotNone(perf["qd_half_kelly_pct"])
             finally:
                 st.close()
 

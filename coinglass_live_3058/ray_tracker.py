@@ -1053,6 +1053,7 @@ class RayTracker:
 
         self._ready = False
         self._loading = False
+        self._rebuilt_live_syms = 0
         self._last_error: str | None = None
         self._updated_utc: str | None = None
         self._cache_last_day: str | None = None
@@ -1166,12 +1167,22 @@ class RayTracker:
 
     def _loop(self) -> None:
         last_refresh = 0.0
+        rebuilt_dk = 0
+        caught_up = False
         while not self._stop.is_set():
             now = time.time()
+            cur_dk = int(now) - (int(now) % 86400)
+            if rebuilt_dk and cur_dk > rebuilt_dk and (now - cur_dk) >= 20.0:
+                self._refresh_evt.set()
+            if not caught_up and self._rebuilt_live_syms < 10 and (now - last_refresh) >= 15.0:
+                if sum(1 for v in self._engine_30m_snapshot().values() if v.get("candles")) >= 10:
+                    caught_up = True
+                    self._refresh_evt.set()
             if self._refresh_evt.is_set() or (now - last_refresh) >= self.refresh_sec:
                 self._refresh_evt.clear()
                 self._rebuild_rays()
                 last_refresh = time.time()
+                rebuilt_dk = int(last_refresh) - (int(last_refresh) % 86400)
             try:
                 self.evaluate_live_prices()
                 self.evaluate_bos5m()
@@ -1615,44 +1626,93 @@ class RayTracker:
         with self._lock:
             self._loading = True
         try:
-            if not self.cache_path.exists():
+            snap_30m = self._engine_30m_snapshot() if self.engine is not None else {}
+            if not self.cache_path.exists() and not snap_30m:
                 with self._lock:
                     self._last_error = f"missing_cache:{self.cache_path.name}"
                     self._loading = False
                 return
 
             active = set(self._active_syms())
-            with open(self.cache_path, "rb") as f:
-                cache = pickle.load(f)
-            c4 = cache.get("c4") or {}
-            now_dk = int(time.time())
-            now_dk -= now_dk % 86400
+            c4: dict[str, Any] = {}
+            if self.cache_path.exists():
+                with open(self.cache_path, "rb") as f:
+                    cache = pickle.load(f)
+                c4 = cache.get("c4") or {}
+            now_sec = int(time.time())
+            now_dk = now_sec - (now_sec % 86400)
 
             built: dict[str, dict[str, Any]] = {}
             max_last_dk = 0
             for sym in sorted(active):
+                d_c4 = pd.DataFrame()
                 val = c4.get(sym)
-                if not isinstance(val, dict):
-                    continue
-                ts = np.asarray(val["ts"], dtype=np.int64)
-                if len(ts) < 60:
-                    continue
-                if ts[-1] > 10**12:
-                    ts = ts // 1000
-                dk = ts - (ts % 86400)
-                df = pd.DataFrame({
-                    "dk": dk,
-                    "hi": np.asarray(val["hi"], dtype=np.float64),
-                    "lo": np.asarray(val["lo"], dtype=np.float64),
-                    "cl": np.asarray(val["cl"], dtype=np.float64),
-                    "llq": np.nan_to_num(np.asarray(val["llq"], dtype=np.float64), nan=0.0),
-                    "slq": np.nan_to_num(np.asarray(val["slq"], dtype=np.float64), nan=0.0),
-                })
-                d = df.groupby("dk", sort=True).agg(
-                    hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
-                    llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
-                ).reset_index()
-                d = d[d["cnt"] >= 5].reset_index(drop=True)
+                if isinstance(val, dict):
+                    ts_raw = val.get("ts")
+                    ts = np.asarray([] if ts_raw is None else ts_raw, dtype=np.int64)
+                    if len(ts) > 0:
+                        if ts[-1] > 10**12:
+                            ts = ts // 1000
+                        dk = ts - (ts % 86400)
+                        df = pd.DataFrame({
+                            "dk": dk,
+                            "hi": np.asarray(val["hi"], dtype=np.float64),
+                            "lo": np.asarray(val["lo"], dtype=np.float64),
+                            "cl": np.asarray(val["cl"], dtype=np.float64),
+                            "llq": np.nan_to_num(np.asarray(val["llq"], dtype=np.float64), nan=0.0),
+                            "slq": np.nan_to_num(np.asarray(val["slq"], dtype=np.float64), nan=0.0),
+                        })
+                        d_c4 = df.groupby("dk", sort=True).agg(
+                            hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
+                            llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
+                        ).reset_index()
+                        d_c4 = d_c4[d_c4["cnt"] >= 5].reset_index(drop=True)
+
+                # Merge completed UTC daily candles built from live closed 30m engine bars
+                # so frozen _hf_cache_407 trailing/missing days (e.g. 12-26 5-bar / 12-27+) roll forward automatically.
+                d_live = pd.DataFrame()
+                live_cs = (snap_30m.get(sym) or {}).get("candles") or []
+                if live_cs:
+                    rows_30m = []
+                    for c in live_cs:
+                        t_c = int(c.get("time") or 0)
+                        if t_c > 10**12:
+                            t_c //= 1000
+                        if t_c <= 0 or (t_c + 1800) > now_sec:
+                            continue
+                        dk_c = t_c - (t_c % 86400)
+                        if dk_c >= now_dk:
+                            continue
+                        hi_c = float(c.get("high") or 0.0)
+                        lo_c = float(c.get("low") or 0.0)
+                        cl_c = float(c.get("close") or 0.0)
+                        if hi_c <= 0.0 or lo_c <= 0.0 or cl_c <= 0.0:
+                            continue
+                        rows_30m.append((
+                            t_c,
+                            dk_c,
+                            hi_c,
+                            lo_c,
+                            cl_c,
+                            float(c.get("long_liq") or 0.0),
+                            float(c.get("short_liq") or 0.0),
+                        ))
+                    if rows_30m:
+                        df_live = pd.DataFrame(rows_30m, columns=["ts", "dk", "hi", "lo", "cl", "llq", "slq"]).sort_values("ts")
+                        d_live = df_live.groupby("dk", sort=True).agg(
+                            hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
+                            llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
+                        ).reset_index()
+                        d_live = d_live[d_live["cnt"] >= 40].reset_index(drop=True)
+
+                if not d_live.empty and not d_c4.empty:
+                    live_dks = set(d_live["dk"].astype(int).tolist())
+                    d = pd.concat([d_c4[~d_c4["dk"].isin(live_dks)], d_live], ignore_index=True).sort_values("dk").reset_index(drop=True)
+                elif not d_live.empty:
+                    d = d_live
+                else:
+                    d = d_c4
+
                 if len(d) < MIN_WARMUP_DAYS + 2:
                     continue
                 last_dk = int(d["dk"].iloc[-1])
@@ -1728,6 +1788,7 @@ class RayTracker:
 
             with self._lock:
                 self._rays = built
+                self._rebuilt_live_syms = sum(1 for v in snap_30m.values() if v.get("candles"))
                 self._ready = True
                 self._loading = False
                 self._last_error = None

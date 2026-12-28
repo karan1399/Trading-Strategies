@@ -17,6 +17,11 @@ from typing import Any
 
 import pandas as pd
 
+try:
+    from quantdesk import execution as _qexec, market_making as _qmm, volatility as _qvol
+except Exception:
+    _qexec = _qmm = _qvol = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -3538,6 +3543,36 @@ def _fetch_delta_l1_quotes(client: Any, delta_sym: str) -> tuple[float | None, f
         return None, None
 
 
+def _fetch_delta_l1_depth(client: Any, delta_sym: str) -> dict[str, float | None]:
+    """Fetch Delta L1 quotes + sizes plus quantdesk Stoikov microprice and order-book imbalance."""
+    out: dict[str, float | None] = {
+        "best_bid": None,
+        "best_ask": None,
+        "bid_size": None,
+        "ask_size": None,
+        "microprice": None,
+        "obi": None,
+    }
+    try:
+        r = client.get_public(f"/v2/tickers/{delta_sym}")
+        q = ((r.get("result") or {}).get("quotes") or {}) if r.get("success") else {}
+        bb = float(q.get("best_bid") or 0.0) or None
+        ba = float(q.get("best_ask") or 0.0) or None
+        bs = float(q.get("bid_size") or 0.0) or None
+        as_ = float(q.get("ask_size") or 0.0) or None
+        out["best_bid"], out["best_ask"], out["bid_size"], out["ask_size"] = bb, ba, bs, as_
+        if _qmm is not None and bb and ba and bs and as_ and bb > 0.0 and ba > 0.0 and bs > 0.0 and as_ > 0.0:
+            mp = float(_qmm.microprice(bb, ba, bs, as_))
+            obi = float(_qmm.order_book_imbalance(bs, as_))
+            if math.isfinite(mp):
+                out["microprice"] = round(mp, 8)
+            if math.isfinite(obi):
+                out["obi"] = round(obi, 4)
+    except Exception:
+        pass
+    return out
+
+
 def _lookup_delta_close_fill(client: Any, delta_sym: str, opened_ts: int, *, product_id: int | str | None = None) -> tuple[float | None, str, float | None]:
     """Fetch exact Delta close fill, exit reason, and PnL from /v2/orders/history (filtered by product_id when known)."""
     try:
@@ -4973,6 +5008,52 @@ class CG3058Engine:
                 pass
         return False, round(vol_rel, 2), None
 
+    def _quantdesk_gk_invvol_mult(self, sym: str, known_at: int) -> tuple[float, float | None]:
+        """Causal Garman-Klass capped inverse-vol multiplier [0.55, 1.35] across D60 closed 4H bars."""
+        if _qvol is None:
+            return 1.0, None
+        sym_u = str(sym or "").upper()
+        bars_by_sym: dict[str, list[tuple[float, float, float, float]]] = {}
+        with self._lock:
+            for s in RAY1D_D60_SYMS:
+                c = self._caches.get(s) or {}
+                h4 = c.get("h4_candles") or []
+                closed = [b for b in h4 if (int(b.get("time") or 0) + 14400) <= int(known_at)][-42:]
+                if len(closed) < 18:
+                    continue
+                seq = [
+                    (float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]))
+                    for b in closed
+                    if float(b.get("open") or 0.0) > 0.0
+                    and float(b.get("high") or 0.0) > 0.0
+                    and float(b.get("low") or 0.0) > 0.0
+                    and float(b.get("close") or 0.0) > 0.0
+                ]
+                if len(seq) >= 18:
+                    bars_by_sym[s] = seq
+        gks: dict[str, float] = {}
+        for s, seq in bars_by_sym.items():
+            try:
+                gv = float(_qvol.garman_klass_vol(
+                    [x[0] for x in seq],
+                    [x[1] for x in seq],
+                    [x[2] for x in seq],
+                    [x[3] for x in seq],
+                    periods=2190,
+                ))
+                if math.isfinite(gv) and gv > 1e-6:
+                    gks[s] = gv
+            except Exception:
+                continue
+        sym_gk = gks.get(sym_u)
+        if sym_gk is None or len(gks) < 12:
+            return 1.0, (round(sym_gk, 4) if sym_gk is not None else None)
+        vals = sorted(gks.values())
+        mid = len(vals) // 2
+        med_gk = vals[mid] if (len(vals) % 2 == 1) else 0.5 * (vals[mid - 1] + vals[mid])
+        mult = max(0.55, min(1.35, med_gk / sym_gk))
+        return round(mult, 4), round(sym_gk, 4)
+
     def dispatch_ray1d_basket(self, signals: list[dict[str, Any]]) -> list[str]:
         """Dispatch upgraded `F6_SYNC2` 1D-Ray Resistance BEAR signals (`D60`, causal `known_at SYNC >= 2`, `1.25x CLIMAX+BEAR_DELTA`) -> DRY + Delta."""
         if not signals:
@@ -5060,8 +5141,14 @@ class CG3058Engine:
                 continue
 
             climax_bd, vol_rel, fd_ratio = self._confirm_climax_bear_delta(sym, known_at)
-            size_mult = RAY1D_CLIMAX_MULT if climax_bd else 1.0
-            tag_str = f"{leg},BEAR,CHAND25_5R,SYNC{len(other_sync)}" + (",CLIMAX125" if climax_bd else "")
+            gk_mult, gk_vol = self._quantdesk_gk_invvol_mult(sym, known_at)
+            climax_mult = RAY1D_CLIMAX_MULT if climax_bd else 1.0
+            size_mult = round(climax_mult * gk_mult, 4)
+            tag_str = (
+                f"{leg},BEAR,CHAND25_5R,SYNC{len(other_sync)}"
+                + (",CLIMAX125" if climax_bd else "")
+                + (f",GK{gk_mult:.2f}" if abs(gk_mult - 1.0) >= 0.01 else "")
+            )
 
             last_loss = self.store.last_closed_loss_ts(sym, "RAY1D_DRY")
             last_loss_d = self.store.last_closed_loss_ts(sym, "DELTA")
@@ -5083,7 +5170,7 @@ class CG3058Engine:
                 )
                 self.store.log(
                     "RAY1D_DRY_OPEN",
-                    f"{sym} SHORT [{leg} SYNC={len(other_sync)} mult={size_mult:.2f}x] @{entry_px:.5g} SL={sl_px:.5g} TP={tp_px:.5g} (Z={float(sig.get('z_val') or 0):.2f} vRel={vol_rel} fd={fd_ratio})",
+                    f"{sym} SHORT [{leg} SYNC={len(other_sync)} mult={size_mult:.2f}x gk={gk_mult:.2f} gkVol={gk_vol}] @{entry_px:.5g} SL={sl_px:.5g} TP={tp_px:.5g} (Z={float(sig.get('z_val') or 0):.2f} vRel={vol_rel} fd={fd_ratio})",
                     sym=sym,
                 )
 
@@ -6209,7 +6296,8 @@ class CG3058Engine:
             else:
                 delta_target_inr = DELTA_MAX_RISK_INR if sess_mult >= 0.99 else DELTA_MIN_RISK_INR
             delta_target_inr = round(delta_target_inr * size_mult, 2)
-            best_bid, best_ask = _fetch_delta_l1_quotes(client, delta_sym)
+            l1_depth = _fetch_delta_l1_depth(client, delta_sym)
+            best_bid, best_ask = l1_depth["best_bid"], l1_depth["best_ask"]
             sig_dict = {"side": cfm["side"], "confirmClose": cfm["entry_px"], "sl": cfm["sl_px"], "atr": cfm["atr"], "confirmedAt": cfm["confirm_bar_ts"]}
             basis_cap = delta_basis_cap_pct(sym, float(cfm["entry_px"]), float(cfm["atr"]))
             enforce_risk_caps = bool(self.store.get_kv("enforce_risk_caps", True))
@@ -6218,7 +6306,7 @@ class CG3058Engine:
                 prod=prod, equity_usd=eq, free_margin_usd=free, order_mode="maker",
                 best_bid=best_bid, best_ask=best_ask,
                 target_risk_usd=round(delta_target_inr / inr_rate, 4),
-                max_risk_usd=round((DELTA_MAX_RISK_INR * min(1.25, max(1.0, size_mult))) / inr_rate, 4),
+                max_risk_usd=round((DELTA_MAX_RISK_INR * min(1.35, max(1.0, size_mult))) / inr_rate, 4),
                 max_equity_pct=0.03,
                 tp_r=float(cfm.get("tp_r") or 6.0),
                 anchor_to_venue=True,
@@ -6278,7 +6366,10 @@ class CG3058Engine:
             if (not ok) and ("immediate_execution_post_only" in str(resp.get("error") or "") or int(resp.get("status") or 0) in (0, 429, 502, 503, 504)):
                 self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, f"order:{_fmt_delta_err(resp)}")
             lat_s = max(0, int(time.time()) - (int(cfm["confirm_bar_ts"]) + _confirm_bar_sec(cfm)))
-            self.store.log("DELTA_ORDER" if ok else "DELTA_ERR", f"{sym} {delta_sym} ok={ok} px={plan['entry_px']} risk=${plan['risk_usd']:.3f} lat={lat_s}s resp={str(resp)[:200]}", level="INFO" if ok else "ERROR", sym=sym)
+            l1_note = ""
+            if l1_depth.get("microprice") is not None and l1_depth.get("obi") is not None:
+                l1_note = f" mp={l1_depth['microprice']:.6g} obi={l1_depth['obi']:+.2f}"
+            self.store.log("DELTA_ORDER" if ok else "DELTA_ERR", f"{sym} {delta_sym} ok={ok} px={plan['entry_px']} risk=${plan['risk_usd']:.3f}{l1_note} lat={lat_s}s resp={str(resp)[:200]}", level="INFO" if ok else "ERROR", sym=sym)
             if ok:
                 _sync_delta_state_3057(delta_sym, int(cfm["confirm_bar_ts"]))
                 res_obj = resp.get("result") or {}
@@ -6728,10 +6819,19 @@ class CG3058Engine:
                     fill_ent = float(pos.get("entry_price") or 0.0)
                     extra_ent: dict[str, Any] = {}
                     if str(r.get("trail_phase") or "") == "LIMIT_OPEN" and fill_ent > 0.0 and abs(fill_ent - ent) / max(ent, 1e-9) > 1e-5:
+                        dec_ent = ent
                         extra_ent["entry_px"] = fill_ent
                         ent = fill_ent
                         risk = abs(ent - sl_orig) or risk
-                        self.store.log("DELTA_FILL_SYNC", f"{delta_sym} limit filled @ {fill_ent:.6g} (db synced)", sym=sym)
+                        is_txt = ""
+                        if _qexec is not None and dec_ent > 0.0:
+                            try:
+                                is_bps = float(_qexec.implementation_shortfall_bps(dec_ent, [fill_ent], [1.0], side=(-1 if is_s else 1)))
+                                if math.isfinite(is_bps):
+                                    is_txt = f" IS={is_bps:+.1f}bps"
+                            except Exception:
+                                pass
+                        self.store.log("DELTA_FILL_SYNC", f"{delta_sym} limit filled @ {fill_ent:.6g}{is_txt} (db synced)", sym=sym)
                     live_atr = self._latest_closed_atr(sym)
                     with self._lock:
                         ar_d = self.asset_rows.get(sym) or {}
