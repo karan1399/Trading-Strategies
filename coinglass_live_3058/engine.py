@@ -274,7 +274,7 @@ def compute_market_liq_imbalance(
 def _confirm_bar_sec(cfm: dict[str, Any]) -> int:
     return 300 if str(cfm.get("confirm_tf") or "30m").lower() == "5m" else 1800
 FACTOR_TWIN_GROUPS: dict[str, tuple[str, ...]] = {
-    "GOLD": ("XAU", "PAXG"),
+    "GOLD": ("XAU", "PAXG", "XAUT"),
     "OIL": ("CL", "BZ"),
 }
 SNAPSHOT_DIR = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "stopmap_live"
@@ -1581,6 +1581,15 @@ SP_EMA1597_SEED_TS = 1717200000  # 2024-06-01T00:00:00Z
 # Default SHADOW_DRY_ONLY (brk4h_exec_enabled=False); operator may arm live after forward OOS review.
 BRK4H_MODEL = "BRK4H_S275_4H_MULTIWATCH"
 RAY1D_MODEL = "RAY1D_BEAR_F5_CH25"
+DELTA_GLOBAL_MAX_CONC = 5  # Shared across LIVE Delta sleeves (RAY1D + SP_SMA2200) to protect ~$34 wallet
+DELTA_TOP60_EXTRA_SYMS: tuple[str, ...] = (
+    # Verified D60_F5_C4 Top-60 liquid Delta USD perps outside legacy BF39 (Binance TRADING + CG m30/liq + Delta {sym}USD)
+    "1000BONK", "1000PEPE", "1000SHIB", "ASTER", "AVAX", "BCH", "BEAT", "BTW",
+    "EIGEN", "ENA", "ETC", "ETHFI", "FARTCOIN", "GALA", "HBAR", "HYPE",
+    "JUP", "LIT", "MON", "ONDO", "PAXG", "PENGU", "PUMP", "TAO",
+    "TIA", "TRUMP", "VIRTUAL", "VVV", "WIF", "WLD", "WLFI", "XAUT",
+    "XMR", "XPL", "ZEC", "ZEN", "ZRO",
+)
 RAY1D_LIVE_DELTA_MAX_CONC = 4
 RAY1D_MAX_CONC = 8
 RAY1D_TP_R = 5.0
@@ -3686,6 +3695,12 @@ class CG3058Engine:
             or self.backtest_summary.get("top16_syms")
             or DEFAULT_FALLBACK_ALPHA16
         )
+        if self.summary_path == SUMMARY_PATH:
+            seen_s = set(syms)
+            for ex_s in DELTA_TOP60_EXTRA_SYMS:
+                if ex_s not in seen_s:
+                    syms.append(ex_s)
+                    seen_s.add(ex_s)
         tx_set = set(self.backtest_summary.get("tx16_syms") or [])
         vj_set = set(self.backtest_summary.get("vj16_syms") or [])
         l3_set = set(self.backtest_summary.get("l3_syms") or [])
@@ -5970,6 +5985,10 @@ class CG3058Engine:
         if twin:
             self.store.log("DELTA_TWIN_SKIP", f"{sym}: blocked by open factor-twin {twin} on DELTA (prevents duplicate exposure/margin lockup)", level="WARN", sym=sym)
             return
+        open_d_tot = len(self.store.get_open_live_trades(venue="DELTA"))
+        if open_d_tot >= DELTA_GLOBAL_MAX_CONC:
+            self.store.log("DELTA_GLOBAL_CAP", f"{sym}: global Delta cap ({open_d_tot}/{DELTA_GLOBAL_MAX_CONC}) reached", level="WARN", sym=sym)
+            return
         try:
             from liquidation_terminal.engine import delta_z2_executor as dz2
             d_mod = dz2.load_delta_pa_helpers()
@@ -7275,7 +7294,7 @@ class CG3058Engine:
                 err_cnt += 1
                 poll_err_syms.append(btc_meta["sym"])
                 poll_err_sample = (str(exc).strip() or type(exc).__name__)[:160]
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with ThreadPoolExecutor(max_workers=12) as ex:
             futs = {ex.submit(self._refresh_asset_live, meta): meta for meta in other_assets}
             for fut in as_completed(futs):
                 if self._stop.is_set():
@@ -7516,9 +7535,10 @@ class CG3058Engine:
                         else "SHADOW_DRY_ONLY"
                     ),
                     "live_delta_max_conc": RAY1D_LIVE_DELTA_MAX_CONC,
+                    "delta_global_max_conc": DELTA_GLOBAL_MAX_CONC,
                     "tp_r": RAY1D_TP_R,
                     "exit_rule": "CHAND_2.5ATR_TP5R (BTC+ETH<4H_E233, SL>=1.0%, floor +0.50R @ +2.0R)",
-                    "verdict": "F5_D27_C4_N295_WR46_PF188_NET146R_OOS49R_MDD22R_DSR76_LIQ10M_PF142_NET197R",
+                    "verdict": "D60_F5_C4_N442_WR46_PF170_NET176R_OOS85R_OPF187_DSR80_COMBO_SP21_TOT423R_SH346_DSR99",
                 },
                 "sp_ema1597_status": {
                     "model": SP_EMA1597_MODEL,

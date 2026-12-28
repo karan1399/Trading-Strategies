@@ -732,18 +732,20 @@ def eval_30m_ray1d_basket(
         dk_i = bar_ts - (bar_ts % 86400)
         zs_val: float | None = None
 
-        # 3) Arm new REJ watches (`REJ_15M_BOS` on any 30m sweep; legacy `REJ_30M_SW3` requires bos_sw3 < ci)
+        # 3) Arm or shift active REJ watches (`REJ_15M_BOS` shifts to latest 30m sweep on same ray; legacy SW3 freezes per day*ray)
         if i >= rej_start and i >= 3:
             bos_sw3 = min(lo[i - 3], lo[i - 2], lo[i - 1])
             for r in res_rays:
                 lvl = float(r["lvl"])
                 rdk = int(r.get("dk") or 0)
                 cond_rej = (hi_i >= lvl * (1.0 - tol_frac) and ci < lvl) if use_15m_bos else (hi_i >= lvl * (1.0 - tol_frac) and ci < lvl and bos_sw3 < ci)
-                if cond_rej and (dk_i, rdk) not in seen_rej:
+                if cond_rej and (use_15m_bos or (dk_i, rdk) not in seen_rej):
                     if zs_val is None:
                         zs_val = posmed_z(slq, i, win=win, min_w=10)
                     if math.isfinite(zs_val) and zs_val > z_min:
                         seen_rej.add((dk_i, rdk))
+                        if use_15m_bos:
+                            rej_watches = [w for w in rej_watches if int(w.get("ray_dk") or 0) != rdk]
                         rej_watches.append({
                             "sym": sym, "leg": ("REJ_15M_BOS" if use_15m_bos else "REJ_30M_SW3"),
                             "ray_lvl": lvl, "ray_day": str(r.get("day") or ""),
@@ -1261,9 +1263,12 @@ class RayTracker:
                     self._bos_seen_bars[seen_k] = now_ts
                     dirty = True
                     w_key = f"{sym}:{side}"
-                    if w_key in self._bos_watches or w_key in self._bos_open:
+                    if w_key in self._bos_open:
                         continue
                     if self._bos_cooldowns.get(w_key, 0.0) > now_ts:
+                        continue
+                    prev_w = self._bos_watches.get(w_key)
+                    if prev_w is not None and int(cand["bar_ts"]) <= int(prev_w.get("bar_ts") or 0):
                         continue
                     watch = {
                         "key": w_key,
@@ -1277,7 +1282,7 @@ class RayTracker:
                         **cand,
                     }
                     self._bos_watches[w_key] = watch
-                    new_events.append(self._push_bos_alert("WATCH_ARMED", watch, now_ts))
+                    new_events.append(self._push_bos_alert("WATCH_SHIFTED" if prev_w is not None else "WATCH_ARMED", watch, now_ts))
 
             needed_syms = sorted(
                 {w["sym"] for w in self._bos_watches.values()} | {p["sym"] for p in self._bos_open.values()}
@@ -1771,6 +1776,6 @@ class RayTracker:
                     "mode": (st.get("ray1d_status", {}).get("mode") if isinstance(st, dict) else None) or "SHADOW_DRY_ONLY",
                     "watches": list(self._ray1d_watches[:30]),
                     "recent_confirmed": list(self._ray1d_recent_confirmed[:15]),
-                    "verdict": "F5_D27_C4_N295_WR46_PF188_NET146R_OOS49R_MDD22R_DSR76_LIQ10M_PF142_NET197R",
+                    "verdict": "D60_F5_C4_N442_WR46_PF170_NET176R_OOS85R_OPF187_DSR80_COMBO_SP21_TOT423R_SH346_DSR99",
                 },
             }

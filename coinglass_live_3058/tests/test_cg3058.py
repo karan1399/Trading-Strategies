@@ -1204,8 +1204,9 @@ def test_delta_ipv4_preference() -> None:
 def test_factor_twin_guard_signal_rank_and_snapshot(tmp_path: Path) -> None:
     from coinglass_live_3058.engine import factor_twin_siblings, signal_rank_score
 
-    assert factor_twin_siblings("XAU") == ("PAXG",)
-    assert factor_twin_siblings("PAXG") == ("XAU",)
+    assert factor_twin_siblings("XAU") == ("PAXG", "XAUT")
+    assert factor_twin_siblings("PAXG") == ("XAU", "XAUT")
+    assert factor_twin_siblings("XAUT") == ("XAU", "PAXG")
     assert factor_twin_siblings("CL") == ("BZ",)
     assert factor_twin_siblings("BTC") == ()
 

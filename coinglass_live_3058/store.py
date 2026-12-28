@@ -1791,6 +1791,7 @@ class CG3058Store:
         dry_h4 = [r for r in rows if r.get("venue") == "H4_BIDIR_DRY"]
         dry_pd = [r for r in rows if r.get("venue") == "PERPDISC_DRY"]
         dry_sp = [r for r in rows if r.get("venue") == "SP_EMA1597_DRY"]
+        dry_ray1d = [r for r in rows if r.get("venue") == "RAY1D_DRY"]
         dry_brk4h = [r for r in rows if r.get("venue") == "BRK4H_DRY"]
         dry_vwap4h = [r for r in rows if r.get("venue") == "VWAP4H_DRY"]
         dry_vwap6h = [r for r in rows if r.get("venue") == "VWAP6H_DRY"]
@@ -1808,6 +1809,7 @@ class CG3058Store:
             _calc_lane("LIVE_MT5", "LIVE · MT5 GUI", "LIVE", live_mt5),
             _calc_lane("DRY_TOTAL", "DRY · Total (All Sim)", "DRY", dry_all),
             _calc_lane("DRY_CHAMP", "DRY · Champion C", "DRY", dry_champ),
+            _calc_lane("DRY_RAY1D", "0 · 1D-Ray F5 Bear", "DRY", dry_ray1d),
             _calc_lane("DRY_SP", "1 · 30m Liq Trend", "DRY", dry_sp),
             _calc_lane("DRY_BRK4H", "2 · 4H Range Break", "DRY", dry_brk4h),
             _calc_lane("DRY_VWAP4H", "3 · 4H VWAP Break", "DRY", dry_vwap4h),

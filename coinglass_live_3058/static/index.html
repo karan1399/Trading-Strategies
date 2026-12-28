@@ -455,6 +455,7 @@
         <button class="flt-btn" data-mode="SIM_5K" onclick="setChartMode('SIM_5K')">CFT $5K MTM Sim</button>
         <button class="flt-btn" data-mode="LIVE_DELTA" onclick="setChartMode('LIVE_DELTA')">LIVE · Delta</button>
         <button class="flt-btn" data-mode="LIVE_MT5" onclick="setChartMode('LIVE_MT5')">LIVE · MT5</button>
+        <button class="flt-btn" data-mode="DRY_RAY1D" onclick="setChartMode('DRY_RAY1D')">0 · 1D-Ray Bear</button>
         <button class="flt-btn" data-mode="DRY_SP" onclick="setChartMode('DRY_SP')">1 · 30m Liq</button>
         <button class="flt-btn" data-mode="DRY_BRK4H" onclick="setChartMode('DRY_BRK4H')">2 · 4H Range</button>
         <button class="flt-btn" data-mode="DRY_VWAP4H" onclick="setChartMode('DRY_VWAP4H')">3 · 4H VWAP</button>
@@ -483,7 +484,8 @@
           <button id="tmLIVE" class="flt-btn" onclick="setTradeFilter('LIVE')">LIVE</button>
           <button id="tmLIVE_DELTA" class="flt-btn" onclick="setTradeFilter('LIVE_DELTA')">Delta</button>
           <button id="tmLIVE_MT5" class="flt-btn" onclick="setTradeFilter('LIVE_MT5')">MT5</button>
-          <button id="tmDRY" class="flt-btn" onclick="setTradeFilter('DRY')">DRY·8-Strat</button>
+          <button id="tmDRY" class="flt-btn" onclick="setTradeFilter('DRY')">DRY·All</button>
+          <button id="tmDRY_RAY1D" class="flt-btn" onclick="setTradeFilter('DRY_RAY1D')">0·1D-Ray</button>
           <button id="tmDRY_SP" class="flt-btn" onclick="setTradeFilter('DRY_SP')">1·30m Liq</button>
           <button id="tmDRY_BRK4H" class="flt-btn" onclick="setTradeFilter('DRY_BRK4H')">2·4H Range</button>
           <button id="tmDRY_VWAP4H" class="flt-btn" onclick="setTradeFilter('DRY_VWAP4H')">3·4H VWAP</button>
@@ -681,9 +683,10 @@ const fPx = (v) => v == null ? '-' : (v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toF
 const fTs = (ts) => ts ? new Date(Number(ts) * 1000).toISOString().slice(5, 16).replace('T', ' ') + 'Z' : '-';
 const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const EIGHT_DRY_VENUES = new Set(['SP_EMA1597_DRY', 'BRK4H_DRY', 'VWAP4H_DRY', 'VWAP6H_DRY', 'TL4H_DRY', 'NEST4H1H_DRY', 'FIB_GP_DRY', 'COMM7_DRY', 'PB_SHORT_DRY', 'BTC_LAG_DRY', 'VOLEXP_DRY']);
-const EIGHT_DRY_KEYS = ['DRY_COMM7', 'DRY_SP', 'DRY_NEST', 'DRY_VWAP6H', 'DRY_TL4H', 'DRY_FIB_GP', 'DRY_PB_SHORT', 'DRY_BTC_LAG', 'DRY_VOLEXP', 'DRY_BRK4H', 'DRY_VWAP4H'];
+const EIGHT_DRY_VENUES = new Set(['RAY1D_DRY', 'SP_EMA1597_DRY', 'BRK4H_DRY', 'VWAP4H_DRY', 'VWAP6H_DRY', 'TL4H_DRY', 'NEST4H1H_DRY', 'FIB_GP_DRY', 'COMM7_DRY', 'PB_SHORT_DRY', 'BTC_LAG_DRY', 'VOLEXP_DRY']);
+const EIGHT_DRY_KEYS = ['DRY_RAY1D', 'DRY_COMM7', 'DRY_SP', 'DRY_NEST', 'DRY_VWAP6H', 'DRY_TL4H', 'DRY_FIB_GP', 'DRY_PB_SHORT', 'DRY_BTC_LAG', 'DRY_VOLEXP', 'DRY_BRK4H', 'DRY_VWAP4H'];
 const CORE6_PRIO_BY_KEY = {
+  DRY_RAY1D: 'LIVE · D60 TOP-60',
   DRY_COMM7: 'PRIO #1 · CORE 6',
   DRY_SP: 'PRIO #2 · CORE 6',
   DRY_NEST: 'PRIO #3 · CORE 6',
@@ -701,38 +704,50 @@ const LIVE_VENUES = new Set(['DELTA', 'MT5_GUI']);
 const LANE_META = {
   LIVE_TOTAL: {
     title: 'LIVE Accounts (Delta + MT5)',
-    rule: '<strong>Real Money · Delta + MT5</strong> Runs Strategy 1 (30m Liq Trend) only',
+    rule: '<strong>Real Money · Delta + MT5</strong> Runs Strategy 0 (1D-Ray F5 Bear · Top-60 Delta) + Strategy 1 (SP_SMA2200 · 21 Delta + MT5 BTC/ETH/XLM)',
     trade: 'LIVE', chart: 'COMPARE', log: 'LIVE', venueKey: null, badgeId: null,
-    bt: { n: '644 (25A)', wr: '47.8%', pf: '1.94', r10: '+316.5R', r20: '+200.1R', dd: '-21.0R', sh: '3.44', split: 'IS +94 -> OOS +184R', plac: 'p=0.0000 · DSR 95.5%' },
+    bt: { n: '1,050 (D60+SP21)', wr: '46.0%', pf: '1.72', r10: '+422.7R', r20: 'SH 3.46', dd: '-35.3R', sh: '3.46', split: 'IS +214.6 -> OOS +205.4R', plac: 'rho=+0.20 · DSR 99.0%' },
     rules: [
-      ['What Trades Live', 'Only Strategy 1 (30m Liq Trend) puts real money to work right now. Strategies 2–8 run in safe Paper mode.'],
-      ['Accounts', 'Delta India (up to 4 live coins at a time) + MT5 GUI (BTC, ETH, XLM only, 1% equity risk cap ON).'],
-      ['Safety Checks', 'Every trade gets a real stop-loss & take-profit on the broker immediately. Manual MT5 orders are never touched.'],
-      ['How It Exits', 'Protects profit with a moving stop after +1.5R; tightens automatically when 24h funding crowds against us (ignores >24h stale data).'],
+      ['What Trades Live', 'Strategy 0 (1D-Ray F5 Bear on Top-60 Delta) + Strategy 1 (30m Liq Trend Long+Short on 21 Delta + MT5 BTC/ETH/XLM).'],
+      ['Accounts', 'Delta India (shared Global Max 5 open positions across both sleeves) + MT5 GUI (BTC, ETH, XLM only, 1% equity risk cap ON).'],
+      ['Safety Checks', 'Every trade gets a real stop-loss & take-profit on the broker immediately. Manual MT5 orders (magic=0) are never touched.'],
+      ['How It Exits', '1D-Ray trails 2.5×ATR from +2.0R (+0.50R floor, TP 5R); SP_SMA2200 trails 3.25×ATR from +2.0R (+0.50R floor, TP 8R).'],
     ],
   },
   LIVE_DELTA: {
     title: 'LIVE · Delta India',
-    rule: '<strong>Delta India · Real Money</strong> Strategy 1 · 30m Liq Trend (Max 4 open coins)',
+    rule: '<strong>Delta India · Real Money</strong> 1D-Ray F5 (60 Coins) + 30m Liq Trend (21 Coins) · Global Cap 5',
     trade: 'LIVE_DELTA', chart: 'LIVE_DELTA', log: 'LIVE', venueKey: 'DELTA', badgeId: 'spBadge',
-    bt: { n: '644 (25A)', wr: '47.8%', pf: '1.94', r10: '+316.5R', r20: '+200.1R', dd: '-21.0R', sh: '3.44', split: 'IS +94 -> OOS +184R', plac: 'p=0.0000' },
+    bt: { n: '1,050 (D60+SP21)', wr: '46.0%', pf: '1.72', r10: '+422.7R', r20: 'SH 3.46', dd: '-35.3R', sh: '3.46', split: 'IS +214.6 -> OOS +205.4R', plac: 'rho=+0.20 · DSR 99.0%' },
     rules: [
-      ['Coins Allowed', '21 BrightFunded coins traded on Delta India (up to 4 live trades open at once).'],
+      ['Coins Allowed', 'Top-60 liquid Delta USD perps for 1D-Ray F5 Bear (max 4) + 21 BrightFunded coins for 30m Liq BiDir (max 4), bounded by Global Cap 5.'],
       ['Entry Order', 'Maker limit order first with immediate broker stop-loss & target attached.'],
       ['Profit Protection', 'Moves stop-loss tighter every 20s using live mark price; never widens risk.'],
-      ['Safety Guard', 'Blocks trades if free cash is under $1.50 or exchange leverage cap fails.'],
+      ['Safety Guard', 'Factor-twin deduplication (XAU/PAXG/XAUT, CL/BZ) + free cash & leverage guards.'],
     ],
   },
   LIVE_MT5: {
     title: 'LIVE · MT5 GUI F9',
-    rule: '<strong>MT5 GUI · Real Money</strong> Strategy 1 · BTC, ETH, XLM (1% risk cap ON)',
+    rule: '<strong>MT5 GUI · Real Money</strong> Strategy 1 (SP_SMA2200 BiDir) · BTC, ETH, XLM (1% risk cap ON)',
     trade: 'LIVE_MT5', chart: 'LIVE_MT5', log: 'LIVE', venueKey: 'MT5_GUI', badgeId: 'spBadge',
-    bt: { n: 'BTC/ETH/XLM', wr: '47.8%', pf: '1.94', r10: '+316.5R', r20: '+200.1R', dd: '-21.0R', sh: '3.44', split: 'IS +94 -> OOS +184R', plac: 'p=0.0000' },
+    bt: { n: '93 (BTC/ETH/XLM)', wr: '45.2%', pf: '1.90', r10: '+45.6R', r20: 'OPF 3.11', dd: '-7.0R', sh: '1.90', split: 'IS +14.0 -> OOS +31.6R', plac: 'Spreads 3.6–12.7bp' },
     rules: [
       ['Coins Allowed', 'Only BTC, ETH, and XLM (low-spread symbols on MT5). 1% equity risk cap stays ON.'],
       ['Entry Check', 'Spread must be <= 20% of stop distance. Never touches manual trades (magic=0).'],
-      ['Spread Cushion', 'Logical stop checks BID price so temporary spread spikes do not knock you out early.'],
+      ['Spread Cushion', 'Logical stop checks BID/ASK cushion so temporary spread spikes do not knock you out early.'],
       ['Target', 'Big 8R target ceiling with moving stop after +2.0R (+0.50R minimum locked).'],
+    ],
+  },
+  DRY_RAY1D: {
+    title: '0 · 1D-Ray F5 Bear',
+    rule: '<strong>0 · 1D-Ray F5 Bear (LIVE Top-60)</strong> Naked 1D high/low sweeps · 15m Rej BOS + 30m Rec Break · BTC+ETH<4H_E233',
+    trade: 'DRY_RAY1D', chart: 'DRY_RAY1D', log: 'RAY1D', venueKey: 'RAY1D_DRY', badgeId: null,
+    bt: { n: '442 (D60 C4)', wr: '45.9%', pf: '1.70', r10: '+176.1R', r20: 'S24 PF 1.58', dd: '-34.8R', sh: '2.72', split: 'IS +91.1 -> OOS +85.1R (OPF 1.87)', plac: 'DSR 80.3% · Liq 10bp' },
+    rules: [
+      ['Coins & Chart', 'Top-60 verified liquid Delta USD perps scanned on 1D unbreached/breached liquidation rays + 15m/30m execution.'],
+      ['Regime Filter', 'Strict Bear Dual-Gate: Coin < 4H EMA233 AND both BTC < 4H EMA233 and ETH < 4H EMA233.'],
+      ['Triggers', 'REJ_15M_BOS (naked 1D ray rejection + 15m BOS down) & REC_30M_BRK (failed 1D ray reclaim -> 30m breakdown); SL >= 1.0%.'],
+      ['Stop & Exit', 'Trailing 2.5× ATR after +2.0R (floor +0.50R), TP 5.0R. Global Delta max 4 (shared cap 5).'],
     ],
   },
   DRY_SP: {
@@ -924,6 +939,7 @@ function assetInFocusedScope(a) {
   if (!focusedLane) return true;
   if (focusedLane === 'LIVE_DELTA') return !!a.delta_sym && !a.dry_only && a.sp_ema1597_dist_pct != null;
   if (focusedLane === 'LIVE_MT5') return !!a.mt5_sym && !a.dry_only && ['BTC', 'ETH', 'XLM'].includes(a.sym);
+  if (focusedLane === 'DRY_RAY1D') return !!a.delta_sym && a.sym !== 'XAU' && a.sym !== 'XAG';
   if (focusedLane === 'DRY_SP') return a.sp_ema1597_dist_pct != null;
   if (focusedLane === 'DRY_BRK4H') return a.brk4h_dist_pct != null || a.brk4h_watch != null;
   if (focusedLane === 'DRY_VWAP4H') return a.vwap4h_dist_pct != null || a.vwap4h_watch != null || a.brk4h_dist_pct != null;
@@ -1223,6 +1239,7 @@ function renderPerfCards() {
     const pfTxt = l.closed_cnt ? (l.pf >= 99 ? '∞' : fNum(l.pf, 2)) : '—';
     const wrTxt = l.closed_cnt ? `${fNum(l.wr_pct, 1)}%` : '—';
     const stByDry = {
+      DRY_RAY1D: lastState.ray1d_status,
       DRY_SP: lastState.sp_ema1597_status,
       DRY_BRK4H: lastState.brk4h_status,
       DRY_VWAP4H: lastState.vwap4h_status,
@@ -1260,11 +1277,12 @@ function renderPerfCards() {
   };
 
   document.getElementById('liveCards').innerHTML =
-    cardHtml('LIVE_TOTAL', 'Total Live', 'Delta + MT5', false) +
-    cardHtml('LIVE_DELTA', 'Delta India', '30m Liq · Cap 4', false) +
+    cardHtml('LIVE_TOTAL', 'Total Live', 'Delta (Cap 5) + MT5', false) +
+    cardHtml('LIVE_DELTA', 'Delta India', '1D-Ray + SP · Cap 5', false) +
     cardHtml('LIVE_MT5', 'MT5 GUI F9', 'BTC, ETH, XLM', false);
 
   document.getElementById('dryCards').innerHTML =
+    cardHtml('DRY_RAY1D', '0 · 1D-Ray F5 Bear', 'LIVE · Top-60 Delta Bear', true) +
     cardHtml('DRY_COMM7', '8 · 4H Commodity Liq', 'Core #1 · 7 Metals/Oil', true) +
     cardHtml('DRY_SP', '1 · 30m Liq Trend', 'LIVE + Core #2 · 21 Coins', true) +
     cardHtml('DRY_NEST', '6 · Multi-TF Wedge', 'Core #3 · Strict BF32', true) +
@@ -1476,6 +1494,7 @@ function _tradeMatchesLane(t, f) {
   if (f === 'LIVE_DELTA') return t.mode === 'LIVE' && t.venue === 'DELTA';
   if (f === 'LIVE_MT5') return t.mode === 'LIVE' && t.venue === 'MT5_GUI';
   if (f === 'DRY') return t.mode === 'DRY' && EIGHT_DRY_VENUES.has(t.venue);
+  if (f === 'DRY_RAY1D') return t.venue === 'RAY1D_DRY';
   if (f === 'DRY_SP') return t.venue === 'SP_EMA1597_DRY';
   if (f === 'DRY_BRK4H') return t.venue === 'BRK4H_DRY';
   if (f === 'DRY_VWAP4H') return t.venue === 'VWAP4H_DRY';
@@ -1492,7 +1511,7 @@ function _tradeMatchesLane(t, f) {
 
 function setTradeFilter(m, rerender = true) {
   tradeFilter = m;
-  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_SP','DRY_BRK4H','DRY_VWAP4H','DRY_VWAP6H','DRY_TL4H','DRY_NEST','DRY_FIB_GP','DRY_COMM7','DRY_PB_SHORT','DRY_BTC_LAG','DRY_VOLEXP'].forEach(k => {
+  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_RAY1D','DRY_SP','DRY_BRK4H','DRY_VWAP4H','DRY_VWAP6H','DRY_TL4H','DRY_NEST','DRY_FIB_GP','DRY_COMM7','DRY_PB_SHORT','DRY_BTC_LAG','DRY_VOLEXP'].forEach(k => {
     const el = document.getElementById('tm' + k);
     if (!el) return;
     el.className = 'flt-btn' + (k === m ? (k.startsWith('LIVE') ? ' active' : (k === 'ALL' ? ' active-all' : ' active-dry')) : '');

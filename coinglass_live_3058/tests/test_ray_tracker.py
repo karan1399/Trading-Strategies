@@ -385,6 +385,100 @@ class TestRayTracker(unittest.TestCase):
             self.assertEqual(nsl, 97.0)
             st.close()
 
+    def test_d60_expansion_global_cap_twin_and_dry_ray1d_perf(self):
+        from coinglass_live_3058.store import CG3058Store
+        from coinglass_live_3058.engine import (
+            CG3058Engine, DELTA_GLOBAL_MAX_CONC, DELTA_TOP60_EXTRA_SYMS, factor_twin_siblings,
+        )
+
+        self.assertEqual(DELTA_GLOBAL_MAX_CONC, 5)
+        self.assertEqual(len(DELTA_TOP60_EXTRA_SYMS), 37)
+        self.assertEqual(set(factor_twin_siblings("PAXG")), {"XAU", "XAUT"})
+
+        with tempfile.TemporaryDirectory() as td:
+            st = CG3058Store(db_path=Path(td) / "d60.db")
+            try:
+                eng = CG3058Engine(st)
+                syms = {a["sym"] for a in eng.assets}
+                self.assertGreaterEqual(len(syms), 76)
+                for req_sym in ("AVAX", "HYPE", "1000PEPE", "PAXG", "XAUT"):
+                    self.assertIn(req_sym, syms)
+                    self.assertEqual(eng._meta_by_sym[req_sym]["delta_sym"], f"{req_sym}USD")
+
+                # Open 5 mock LIVE DELTA trades across distinct symbols -> 6th blocked cleanly at global cap
+                for i, s in enumerate(("BTC", "ETH", "SOL", "AVAX", "HYPE")):
+                    st.open_trade(
+                        signal_key=f"RAY1D:REJ_15M_BOS:{s}:short:{1000+i}",
+                        sym=s, side="short", venue="DELTA", mode="LIVE",
+                        entry_px=100.0, sl_px=102.0, tp_px=90.0, risk_usd=0.65,
+                    )
+                eng._dispatch_delta("SP_EMA1597:ADA:long:2000", "ADA", "ADAUSD", {"side": "long", "entry_px": 1.0, "sl_px": 0.95, "tp_px": 1.4, "atr": 0.02})
+                logs = st.recent_logs(20)
+                self.assertTrue(any(l["event_type"] == "DELTA_GLOBAL_CAP" and l["sym"] == "ADA" for l in logs))
+
+                # DRY_RAY1D must be present in snapshot_strategy_perf()
+                st.open_trade(
+                    signal_key="RAY1D:REJ_15M_BOS:XRP:short:3000",
+                    sym="XRP", side="short", venue="RAY1D_DRY", mode="DRY",
+                    entry_px=2.0, sl_px=2.04, tp_px=1.80, risk_usd=15.0,
+                )
+                perf = st.snapshot_strategy_perf()
+                self.assertIn("DRY_RAY1D", perf["lanes"])
+                self.assertEqual(perf["lanes"]["DRY_RAY1D"]["open_cnt"], 1)
+            finally:
+                st.close()
+
+    def test_bos5m_and_ray1d_shift_watch_to_latest_liq_candle(self):
+        from coinglass_live_3058.engine import CG3058Engine
+        from coinglass_live_3058.store import CG3058Store
+
+        t0 = 1798380000
+        # 3 back-to-back long liquidation candles rejecting support ray 100.0 (bars 31, 32, 33)
+        candles = self._make_30m_candles(34, t0=t0, base_px=101.0, last_hi=101.4, last_lo=99.8, last_cl=100.6, last_llq=95000.0, last_slq=100.0)
+        candles[31].update({"open": 102.0, "high": 102.8, "low": 99.9, "close": 100.4, "long_liq": 80000.0})
+        candles[32].update({"open": 101.5, "high": 102.2, "low": 99.85, "close": 100.3, "long_liq": 85000.0})
+        candles[33].update({"open": 100.8, "high": 101.4, "low": 99.7, "close": 100.6, "long_liq": 95000.0})
+        now_ts = float(t0 + 34 * 1800 + 60)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = CG3058Store(db_path=Path(td) / "shift.db")
+            eng = CG3058Engine(st, summary_path=Path(td) / "none.json")
+            rt = RayTracker(eng, alerts_path=Path(td) / "a.json", bos5m_path=Path(td) / "b.json")
+            rt._rays = {"FIL": {"res": [], "sup": [{"lvl": 100.0, "day": "12-20", "dk": 1797724800}], "last_close": 100.6}}
+            rt.evaluate_bos5m(
+                candles_by_sym={"FIL": {"candles": candles, "ema233_4h": 95.0}},
+                bars_5m_by_sym={},
+                now_ts=now_ts,
+            )
+            w = rt._bos_watches.get("FIL:LONG")
+            self.assertIsNotNone(w)
+            self.assertEqual(int(w["bar_ts"]), int(candles[33]["time"]))
+            self.assertAlmostEqual(float(w["bos_lvl"]), 101.4, places=6)
+            self.assertAlmostEqual(float(w["inv_lvl"]), 99.7, places=6)
+            st.close()
+
+        # Also verify REJ_15M_BOS shifts watch sweep_ts to consecutive latest sweep on same ray
+        c_short = self._make_30m_candles(34, t0=t0, base_px=99.0, last_hi=101.1, last_lo=99.6, last_cl=100.2, last_llq=100.0, last_slq=92000.0)
+        c_short[32].update({"open": 100.2, "high": 101.4, "low": 99.8, "close": 100.3, "short_liq": 88000.0})
+        res_rays = [{"lvl": 101.0, "day": "12-20", "dk": 1797724800}]
+        sw33_end = t0 + 34 * 1800
+        bars_5m = []
+        for k in range(15):
+            ts5 = sw33_end - (12 - k) * 300
+            if k < 9:
+                bars_5m.append((ts5, 100.4, 100.7, 99.9, 100.2, True))
+            elif k < 12:
+                bars_5m.append((ts5, 100.2, 100.3, 99.95, 100.1, True))
+            else:
+                bars_5m.append((ts5, 100.0, 100.0, 99.4, 99.5, True))
+        b15 = aggregate_5m_to_15m(bars_5m, now_ts=float(sw33_end + 1900))
+        out_s = eval_30m_ray1d_basket(
+            "SOL", c_short, res_rays, ema233_4h=105.0, btc_bear=True, eth_bear=True,
+            bars_15m=b15, now_ts=float(sw33_end + 1900),
+        )
+        self.assertEqual(len(out_s["confirmed"]), 1)
+        self.assertEqual(int(out_s["confirmed"][0]["sweep_bar_ts"]), int(c_short[33]["time"]))
+
 
 if __name__ == "__main__":
     unittest.main()
