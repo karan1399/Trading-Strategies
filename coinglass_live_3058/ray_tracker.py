@@ -1295,10 +1295,11 @@ class RayTracker:
                 if pre.get("need_15m"):
                     need_15m_syms.append(sym)
             fetched_15m: dict[str, list[dict[str, Any]]] = {}
-            for sym in need_15m_syms:
-                b5 = self._fetch_binance_5m_bars(sym, limit=96)
-                if b5:
-                    fetched_15m[sym] = aggregate_5m_to_15m(b5, now_ts=now_ts)
+            if need_15m_syms:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                    for sym, b5 in ex.map(lambda s: (s, self._fetch_binance_5m_bars(s, limit=96)), need_15m_syms):
+                        if b5:
+                            fetched_15m[sym] = aggregate_5m_to_15m(b5, now_ts=now_ts)
             b15_map = fetched_15m
         else:
             b15_map = bars_15m_by_sym

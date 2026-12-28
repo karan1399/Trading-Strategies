@@ -604,6 +604,38 @@ class TestRayTracker(unittest.TestCase):
                 live_delta = st.get_open_live_trades(venue="DELTA")
                 self.assertEqual(len(live_delta), 1)
                 self.assertAlmostEqual(float(live_delta[0]["size_mult"]), 1.25, places=2)
+
+                # Confirm DRY open no longer blocks live Delta on another asset (or if DELTA missed earlier fill)
+                from coinglass_live_3058.engine import _confirm_bar_sec
+                self.assertEqual(_confirm_bar_sec({"confirm_tf": "15m"}), 900)
+                self.assertEqual(_confirm_bar_sec({"bos_tf": "15m"}), 900)
+                st.open_trade(
+                    signal_key="RAY1D:REJ_15M_BOS:XRP:short:999",
+                    sym="XRP", side="short", venue="RAY1D_DRY", mode="DRY",
+                    entry_px=0.80, sl_px=0.82, tp_px=0.70, risk_usd=15.0,
+                )
+                class _FakeDeltaClientXRP(_FakeDeltaClient):
+                    def get_public(self, path: str):
+                        if path == "/v2/products":
+                            return {
+                                "success": True,
+                                "result": [
+                                    {"id": 27, "symbol": "SOLUSD", "contract_value": "0.1", "tick_size": "0.01", "impact_size": 100, "trading_status": "operational", "state": "live"},
+                                    {"id": 28, "symbol": "XRPUSD", "contract_value": "1", "tick_size": "0.0001", "impact_size": 100, "trading_status": "operational", "state": "live"},
+                                ],
+                            }
+                        if path == "/v2/tickers/XRPUSD":
+                            return {"success": True, "result": {"quotes": {"best_bid": "0.7995", "best_ask": "0.8005"}}}
+                        return super().get_public(path)
+
+                eng2._delta_prod_cache.clear()
+                s_xrp = {"sym": "XRP", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t3, "sweep_bar_ts": t3 - 1800, "entry_px": 0.80, "sl_px": 0.82, "tp_px": 0.70, "atr": 0.005, "z_val": 3.2, "age_bars": 1}
+                with patch.object(real_d_mod, "load_env_config", lambda: {"DELTA_API_KEY": "test-k", "DELTA_API_SECRET": "test-s"}), \
+                     patch.object(real_d_mod, "DeltaClient", _FakeDeltaClientXRP), \
+                     patch("coinglass_live_3058.engine._sync_delta_state_3057"):
+                    disp_x = eng2.dispatch_ray1d_basket([s_xrp])
+                self.assertEqual(len(disp_x), 1)
+                self.assertEqual(len(st.get_open_live_trades(venue="DELTA")), 2)
             finally:
                 st.close()
 

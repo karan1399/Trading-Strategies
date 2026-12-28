@@ -272,7 +272,12 @@ def compute_market_liq_imbalance(
 
 
 def _confirm_bar_sec(cfm: dict[str, Any]) -> int:
-    return 300 if str(cfm.get("confirm_tf") or "30m").lower() == "5m" else 1800
+    tf_s = str(cfm.get("confirm_tf") or cfm.get("bos_tf") or "30m").lower().strip()
+    if tf_s == "5m":
+        return 300
+    if tf_s == "15m":
+        return 900
+    return 1800
 FACTOR_TWIN_GROUPS: dict[str, tuple[str, ...]] = {
     "GOLD": ("XAU", "PAXG", "XAUT"),
     "OIL": ("CL", "BZ"),
@@ -5035,13 +5040,15 @@ class CG3058Engine:
             tag_str = f"{leg},BEAR,CHAND25_5R,SYNC{len(other_sync)}" + (",CLIMAX125" if climax_bd else "")
 
             last_loss = self.store.last_closed_loss_ts(sym, "RAY1D_DRY")
+            last_loss_d = self.store.last_closed_loss_ts(sym, "DELTA")
+            if last_loss_d is not None and (last_loss is None or last_loss_d > last_loss):
+                last_loss = last_loss_d
             if last_loss is not None and (now_i - last_loss) < RAY1D_LOSS_COOLDOWN_SEC:
                 self.store.log("RAY1D_COOLDOWN", f"{sym}: skipped {leg} (4h cooldown)", sym=sym)
                 continue
             if self.store.has_open_trade_for_sym(sym, venue="RAY1D_DRY"):
                 self.store.log("RAY1D_SKIP", f"{sym}: RAY1D_DRY already open", sym=sym)
-                continue
-            if (open_r := self.store.count_open_ray1d()) < RAY1D_MAX_CONC:
+            elif (open_r := self.store.count_open_ray1d()) < RAY1D_MAX_CONC:
                 self.store.open_trade(
                     signal_key=sig_key, sym=sym, side="short", venue="RAY1D_DRY", mode="DRY",
                     entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
@@ -5078,6 +5085,7 @@ class CG3058Engine:
                 "tp_r": RAY1D_TP_R,
                 "atr": atr_v,
                 "confirm_bar_ts": confirm_ts,
+                "confirm_tf": ("15m" if leg == "REJ_15M_BOS" else "30m"),
                 "bos_tf": ("15m" if leg == "REJ_15M_BOS" else "30m"),
                 "bos_bars": int(sig.get("age_bars") or 0),
                 "size_mult": size_mult,
