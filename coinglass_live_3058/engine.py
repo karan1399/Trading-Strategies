@@ -1580,10 +1580,12 @@ SP_EMA1597_SEED_TS = 1717200000  # 2024-06-01T00:00:00Z
 # 4H S275 Multi-Watch Liq Breakout (ALL33, 542d: RawN=1029, RawMu=+0.231R, PF=1.43, C8=+114.5R, Sh8=+2.21, DSR33=22.7%)
 # Default SHADOW_DRY_ONLY (brk4h_exec_enabled=False); operator may arm live after forward OOS review.
 BRK4H_MODEL = "BRK4H_S275_4H_MULTIWATCH"
-RAY1D_MODEL = "RAY1D_BEAR_2LEG_S"
+RAY1D_MODEL = "RAY1D_BEAR_F5_CH25"
 RAY1D_LIVE_DELTA_MAX_CONC = 4
 RAY1D_MAX_CONC = 8
-RAY1D_TP_R = 3.0
+RAY1D_TP_R = 5.0
+RAY1D_CHAND_MULT = 2.5
+RAY1D_MIN_SL_PCT = 0.01
 RAY1D_RISK_USD = 15.0
 RAY1D_LOSS_COOLDOWN_SEC = 4 * 3600
 BRK4H_SYMS_33: frozenset[str] = SP_EMA1597_SYMS_21 | frozenset({
@@ -4885,10 +4887,10 @@ class CG3058Engine:
         return None
 
     def dispatch_ray1d_basket(self, signals: list[dict[str, Any]]) -> list[str]:
-        """Dispatch confirmed 2-Leg 1D-Ray Resistance BEAR signals (`REJ_30M_SW3` + `REC_30M_BRK`) -> DRY + isolated LIVE Delta."""
+        """Dispatch confirmed F5 1D-Ray Resistance BEAR signals (`REJ_15M_BOS` + `REC_30M_BRK`, 2.5ATR Chan) -> DRY + Delta."""
         if not signals:
             return []
-        prio = {"REJ_30M_SW3": 0, "REC_30M_BRK": 1}
+        prio = {"REJ_15M_BOS": 0, "REJ_30M_SW3": 0, "REC_30M_BRK": 1}
         ordered = sorted(
             signals,
             key=lambda s: (int(s.get("confirm_bar_ts") or 0), prio.get(str(s.get("leg") or ""), 9), str(s.get("sym") or "")),
@@ -4897,7 +4899,7 @@ class CG3058Engine:
         now_i = int(time.time())
         for sig in ordered:
             sym = str(sig.get("sym") or "").upper()
-            leg = str(sig.get("leg") or "REJ_30M_SW3")
+            leg = str(sig.get("leg") or "REJ_15M_BOS")
             side = str(sig.get("side") or "short").lower()
             regime = str(sig.get("regime") or "").upper()
             if side != "short" or regime != "BEAR":
@@ -4906,15 +4908,26 @@ class CG3058Engine:
             if not meta or sym in ("XAU", "XAG"):
                 continue
             confirm_ts = int(sig.get("confirm_bar_ts") or 0)
-            btc_tel = self._btc_regime_telemetry(confirm_ts, bar_sec=1800)
-            if btc_tel.get("btc_de233") is not None and float(btc_tel["btc_de233"]) >= 0.0:
-                self.store.log("RAY1D_BTC_BULL_SKIP", f"{sym}: skipped {leg} (BTC above 4H EMA233 +{btc_tel['btc_de233']:.2f}%)", sym=sym)
+            bar_sec = 900 if leg == "REJ_15M_BOS" else 1800
+            btc_tel = self._sym_regime_telemetry("BTC", confirm_ts, bar_sec=bar_sec)
+            eth_tel = self._sym_regime_telemetry("ETH", confirm_ts, bar_sec=bar_sec)
+            btc_de = btc_tel.get("btc_de233")
+            eth_de = eth_tel.get("btc_de233")
+            if btc_de is None or float(btc_de) >= 0.0:
+                self.store.log("RAY1D_BTC_BULL_SKIP", f"{sym}: skipped {leg} (BTC vs 4H EMA233={btc_de})", sym=sym)
+                continue
+            if eth_de is None or float(eth_de) >= 0.0:
+                self.store.log("RAY1D_ETH_BULL_SKIP", f"{sym}: skipped {leg} (ETH vs 4H EMA233={eth_de})", sym=sym)
                 continue
             entry_px = float(sig.get("entry_px") or 0.0)
             sl_px = float(sig.get("sl_px") or 0.0)
             tp_px = float(sig.get("tp_px") or 0.0)
             atr_v = float(sig.get("atr") or 0.0)
             if confirm_ts <= 0 or entry_px <= 0.0 or sl_px <= entry_px or tp_px <= 0.0:
+                continue
+            sl_pct = (sl_px - entry_px) / entry_px
+            if sl_pct < RAY1D_MIN_SL_PCT:
+                self.store.log("RAY1D_SL_FLOOR_SKIP", f"{sym}: skipped {leg} (sl_pct={sl_pct*100:.2f}% < 1.0%)", sym=sym)
                 continue
 
             sig_key = f"RAY1D:{leg}:{sym}:short:{confirm_ts}"
@@ -4951,8 +4964,8 @@ class CG3058Engine:
                 self.store.open_trade(
                     signal_key=sig_key, sym=sym, side="short", venue="RAY1D_DRY", mode="DRY",
                     entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
-                    risk_usd=RAY1D_RISK_USD, bos_tf="30m",
-                    filter_tags=f"{leg},BEAR,3R",
+                    risk_usd=RAY1D_RISK_USD, bos_tf=("15m" if leg == "REJ_15M_BOS" else "30m"),
+                    filter_tags=f"{leg},BEAR,CHAND25_5R",
                 )
                 self.store.log(
                     "RAY1D_DRY_OPEN",
@@ -4960,9 +4973,9 @@ class CG3058Engine:
                     sym=sym,
                 )
 
-            age_sec = now_i - (confirm_ts + 1800)
+            age_sec = now_i - (confirm_ts + bar_sec)
             if age_sec > 2400:
-                self.store.log("RAY1D_LIVE_STALE", f"{sym}: skipped live Delta ({age_sec}s past 30m close)", level="WARN", sym=sym)
+                self.store.log("RAY1D_LIVE_STALE", f"{sym}: skipped live Delta ({age_sec}s past close)", level="WARN", sym=sym)
                 continue
             if not (bool(self.store.get_kv("ray_day_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False))):
                 continue
@@ -4982,10 +4995,10 @@ class CG3058Engine:
                 "tp_r": RAY1D_TP_R,
                 "atr": atr_v,
                 "confirm_bar_ts": confirm_ts,
-                "bos_tf": "30m",
+                "bos_tf": ("15m" if leg == "REJ_15M_BOS" else "30m"),
                 "bos_bars": int(sig.get("age_bars") or 0),
                 "size_mult": 1.0,
-                "filter_tags": f"RAY1D,{leg},BEAR,FIXED_3R",
+                "filter_tags": f"RAY1D,{leg},BEAR,CHAND25_5R",
             }
             self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
             dispatched.append(sig_key)
@@ -5897,11 +5910,11 @@ class CG3058Engine:
         except Exception:
             pass
 
-    def _btc_regime_telemetry(self, confirm_ts: int, *, bar_sec: int = 1800) -> dict[str, float | None]:
-        """Causal BTC macro telemetry (r30, r24h, dist vs H4 EMA233) from cached BTC candles."""
+    def _sym_regime_telemetry(self, ref_sym: str, confirm_ts: int, *, bar_sec: int = 1800) -> dict[str, float | None]:
+        """Causal macro telemetry (r30, r24h, dist vs H4 EMA233) from cached candles for ref_sym."""
         out: dict[str, float | None] = {"btc_r30": None, "btc_r24h": None, "btc_de233": None}
         with self._lock:
-            bc = self._caches.get("BTC") or {}
+            bc = self._caches.get(str(ref_sym).upper()) or {}
             cs = list(bc.get("candles") or [])
             h4_ts = list(bc.get("h4_ts") or [])
             h4_ema = list(bc.get("h4_ema") or [])
@@ -5930,6 +5943,10 @@ class CG3058Engine:
                     out["btc_de233"] = round((c_cur / e4 - 1.0) * 100.0, 4)
                 return out
         return out
+
+    def _btc_regime_telemetry(self, confirm_ts: int, *, bar_sec: int = 1800) -> dict[str, float | None]:
+        """Causal BTC macro telemetry delegating to `_sym_regime_telemetry('BTC', ...)`."""
+        return self._sym_regime_telemetry("BTC", confirm_ts, bar_sec=bar_sec)
 
     def _market_liq_regime(self, *, confirm_ts: int | None = None, bar_sec: int = 1800, now_ts: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -6540,10 +6557,15 @@ class CG3058Engine:
                         self._log_throttled(f"B4_D_20D:{tid}", 3600, "BRK4H_LIVE_TIME_20D", f"{delta_sym} 4H S275 live trade open >=20d (manual review)", level="WARN", sym=sym)
                     if (is_vwap4h_live_d or is_vwap6h_live_d) and (now_i - int(r.get("opened_ts") or now_i)) >= VWAP4H_MAX_HOLD_SEC:
                         self._log_throttled(f"W9_D_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{delta_sym} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
-                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d or is_ray1d_live_d:
-                        fav_r_b = ((ent - mark) if is_s else (mark - ent)) / risk
-                        phase_d = "FIXED_3R" if is_ray1d_live_d else "FIXED_2R"
-                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), fav_r_b), phase_d, False
+                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
+                        phase_d = "FIXED_2R"
+                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), phase_d, False
+                    elif is_ray1d_live_d:
+                        new_sl, max_r, phase, improved = compute_chand_trail(
+                            side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
+                            fav_px=mark, atr=live_atr, max_r_seen=float(r["max_r"]), cur_px=mark,
+                            mult=RAY1D_CHAND_MULT, start_r=2.0, floor_r=0.50, pre_rungs=(),
+                        )
                     else:
                         chand_kw_d = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_d, "fund_age_s": fage_d} if is_sp_live_d else {}
                         new_sl, max_r, phase, improved = compute_chand_trail(
@@ -7484,9 +7506,9 @@ class CG3058Engine:
                 },
                 "ray1d_status": {
                     "model": RAY1D_MODEL,
-                    "legs": ["REJ_30M_SW3", "REC_30M_BRK"],
+                    "legs": ["REJ_15M_BOS", "REC_30M_BRK"],
                     "side": "SHORT",
-                    "regime": "4H_BEAR_AND_BTC_BEAR",
+                    "regime": "4H_BEAR_AND_BTC_ETH_BEAR",
                     "live_enabled": bool(self.store.get_kv("ray_day_exec_enabled", False)),
                     "mode": (
                         "LIVE_DELTA"
@@ -7495,8 +7517,8 @@ class CG3058Engine:
                     ),
                     "live_delta_max_conc": RAY1D_LIVE_DELTA_MAX_CONC,
                     "tp_r": RAY1D_TP_R,
-                    "exit_rule": "FIXED_3R (BTC<4H_E233 + Asset<4H_E233, SL = Sweep/Breach High + 0.25*ATR30)",
-                    "verdict": "DELTA27_BTC_BEAR_2LEG_N479_WR41_PF157_NET165R_IS111_OOS54_MDD38R_DSR90",
+                    "exit_rule": "CHAND_2.5ATR_TP5R (BTC+ETH<4H_E233, SL>=1.0%, floor +0.50R @ +2.0R)",
+                    "verdict": "F5_D27_C4_N295_WR46_PF188_NET146R_OOS49R_MDD22R_DSR76_LIQ10M_PF142_NET197R",
                 },
                 "sp_ema1597_status": {
                     "model": SP_EMA1597_MODEL,

@@ -60,7 +60,7 @@ BTC_LAG_MAX_HOLD_SEC = 36 * 14400   # 6d on 4H bars (10 · 4H Bitcoin-Led Catch-
 BTC_LAG_MAX_CONC = 8
 VOLEXP_MAX_HOLD_SEC = 48 * 14400    # 8d on 4H bars (11 · 4H High-Volume Red Breakdown)
 VOLEXP_MAX_CONC = 8
-RAY1D_MAX_HOLD_SEC = 48 * 3600      # 48h (1D-Ray Resistance BEAR 2-Leg Basket: REJ_30M_SW3 + REC_30M_BRK)
+RAY1D_MAX_HOLD_SEC = 96 * 3600      # 96h / 4d matching F5 backtest (REJ_15M_BOS + REC_30M_BRK, 2.5ATR Chan)
 RAY1D_MAX_CONC = 8
 CORE_SHADOW_VENUES: tuple[str, ...] = (
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
@@ -849,7 +849,7 @@ class CG3058Store:
                 if is_ray1d and (now_i - int(r["opened_ts"] or now_i)) >= RAY1D_MAX_HOLD_SEC:
                     rr = ((last_c - ent) * sgn) / risk
                     self._conn.execute(
-                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='RAY1D_TIME_48H', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='RAY1D_TIME_96H', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
                         (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
                     )
                     updated += 1
@@ -869,13 +869,28 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
-                if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7 or is_ray1d:
+                if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7:
                     new_sl = sl_cur
                     max_r = cur_max_r
                     phase = (
                         "FIXED_35R" if is_nest
                         else ("FIXED_25R" if is_tl4h
-                              else ("FIXED_3R" if (is_vwap4h or is_comm7 or is_ray1d) else "FIXED_2R"))
+                              else ("FIXED_3R" if (is_vwap4h or is_comm7) else "FIXED_2R"))
+                    )
+                elif is_ray1d:
+                    new_sl, max_r, phase, _ = compute_chand_trail(
+                        side=r["side"],
+                        entry_px=ent,
+                        sl_orig=sl_orig,
+                        sl_cur=sl_cur,
+                        fav_px=fav_px,
+                        atr=px_info.get("atr"),
+                        max_r_seen=float(r["max_r"]),
+                        cur_px=last_c,
+                        mult=2.5,
+                        start_r=2.0,
+                        floor_r=0.50,
+                        pre_rungs=(),
                     )
                 elif is_fib_gp:
                     new_sl, max_r, phase, _ = compute_chand_trail(
