@@ -390,6 +390,7 @@
       <span id="paper5kBadge" class="chip" title="CORE9_CAP3_045_5K (from CORE6_DRY_V2_DEBIASED) · CFT $5K 2-Phase MT5 · Canonical 1H MTM: 0.45% unit, 3.5% heat (< 5% daily wall), 12 max open, 4 max dir, 3 crypto-beta/dir, 00:05 UTC BALANCE baseline">CFT $5K DRY: -</span>
       <button id="themeBtn" class="theme-btn" onclick="toggleTheme()" title="Switch Dark / Light theme">Light</button>
       <button id="btnDelta" class="tgl" onclick="toggleVenue('delta')" title="Delta India live execution">Delta India: DRY</button>
+      <button id="btnRayDay" class="tgl" onclick="toggleVenue('ray_day')" title="1D-Ray F6_SYNC2 live execution on Delta">1D-Ray F6: DRY</button>
       <button id="btnMt5" class="tgl" onclick="toggleVenue('mt5')" title="MT5 GUI F9 live execution">MT5 GUI F9: DRY</button>
     </div>
   </div>
@@ -616,6 +617,33 @@
       <div id="orb1230Strip" style="margin-top:4px;font-size:11px;font-family:var(--mono);color:#cbd5e1">
         <strong>12:30-Type Liq-Ray ORB BOS (1:2 RR + Trail · SHADOW):</strong>
         <span id="orb1230Meta" class="m">Loading...</span>
+      </div>
+      <div id="rayPunchedStrip" style="margin-top:8px;padding-top:8px;border-top:1px solid #1e293b">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+          <div style="font-size:11.5px;font-family:var(--mono);color:#e2e8f0">
+            <strong>1D Naked Ray Punched &amp; Live Trades (F6_SYNC2 LIVE_DELTA + RAY1D_DRY + ORB1230_DRY)</strong>
+            <span id="rayPunchedSummary" class="m" style="margin-left:8px;font-size:11px">Loading...</span>
+          </div>
+        </div>
+        <div class="tbl-wrap" style="max-height:190px;overflow:auto">
+          <table>
+            <thead>
+              <tr>
+                <th class="l">Sym</th>
+                <th class="l">Sleeve</th>
+                <th class="l">Venue / Mode</th>
+                <th class="l">Side</th>
+                <th>Entry</th>
+                <th>Cur SL</th>
+                <th>TP</th>
+                <th>Risk $</th>
+                <th>P&amp;L (R / $)</th>
+                <th class="l">Status / Phase</th>
+              </tr>
+            </thead>
+            <tbody id="tbRayPunched"><tr><td colspan="10" class="l m">No 1D-Ray trades punched yet.</td></tr></tbody>
+          </table>
+        </div>
       </div>
     </div>
     <div class="tbl-wrap" style="max-height:280px;overflow:auto">
@@ -1278,7 +1306,9 @@ function renderPerfCards() {
       ? '<span class="scard-tag live">REAL MONEY</span>'
       : (isDem
         ? '<span class="scard-tag demoted">DEMOTED · WATCH ONLY</span>'
-        : `<span class="scard-tag live">LIVE DRY RUN · ${escHtml(prioLbl)}</span>`);
+        : ((isLiveRule && !!lastState.delta_exec_enabled)
+          ? `<span class="scard-tag live">REAL MONEY · ${escHtml(prioLbl)}</span>`
+          : `<span class="scard-tag live">LIVE DRY RUN · ${escHtml(prioLbl)}</span>`));
     return `<button class="scard${selCls}" onclick="focusLane('${k}')" title="Click to view ${escHtml(shortName)} Rules, Performance &amp; Active Alpha Basket">
       <div class="scard-top">
         <span class="scard-name">${escHtml(shortName)}</span>
@@ -1301,7 +1331,7 @@ function renderPerfCards() {
     cardHtml('LIVE_MT5', 'MT5 GUI F9', 'BTC, ETH, XLM', false);
 
   document.getElementById('dryCards').innerHTML =
-    cardHtml('DRY_RAY1D', '0 · 1D-Ray F5 Bear', 'LIVE · Top-60 Delta Bear', true) +
+    cardHtml('DRY_RAY1D', '0 · 1D-Ray F6_SYNC2 Bear', 'LIVE · Top-60 Delta Bear', true) +
     cardHtml('DRY_COMM7', '8 · 4H Commodity Liq', 'Core #1 · 7 Metals/Oil', true) +
     cardHtml('DRY_SP', '1 · 30m Liq Trend', 'LIVE + Core #2 · 21 Coins', true) +
     cardHtml('DRY_NEST', '6 · Multi-TF Wedge', 'Core #3 · Strict BF32', true) +
@@ -1578,6 +1608,7 @@ function renderTrades() {
   const trb = document.getElementById('tbTrades');
   if (!list.length) {
     trb.innerHTML = '<tr><td colspan="10" class="l m" style="padding:18px">No trades match current strategy/filter.</td></tr>';
+    renderRayPunchedTrades();
     return;
   }
   trb.innerHTML = list.map(t => {
@@ -1610,6 +1641,7 @@ function renderTrades() {
       <div><span>Risk% / CostR(10bp)</span>${t.risk_pct != null ? Number(t.risk_pct).toFixed(2) + '%' : '-'} / ${t.cost_r != null ? Number(t.cost_r).toFixed(3) + 'R' : '-'}</div>
     </div></td></tr>`;
   }).join('');
+  renderRayPunchedTrades();
 }
 
 function setLogFilter(f, rerender = true) {
@@ -1784,7 +1816,9 @@ async function fetchJson(url, ms = 6000) {
 }
 
 async function toggleVenue(venue) {
-  const cur = venue === 'delta' ? !!lastState.delta_exec_enabled : !!lastState.mt5_exec_enabled;
+  const cur = venue === 'delta'
+    ? !!lastState.delta_exec_enabled
+    : (venue === 'ray_day' ? !!(lastState.ray_day_exec_enabled ?? lastState.ray1d_status?.live_enabled) : !!lastState.mt5_exec_enabled);
   const next = !cur;
   if (next && !confirm(`Enable LIVE ${venue.toUpperCase()} execution from :3058?`)) return;
   const r = await fetch('/api/toggle', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ venue, enabled: next, confirm: next }) });
@@ -1944,6 +1978,12 @@ async function refresh(force = false) {
     const bd = document.getElementById('btnDelta');
     bd.textContent = `Delta India: ${st.delta_exec_enabled ? 'LIVE ON' : 'DRY'}`;
     bd.classList.toggle('on', !!st.delta_exec_enabled);
+    const br = document.getElementById('btnRayDay');
+    if (br) {
+      const rayOn = !!(st.ray_day_exec_enabled ?? st.ray1d_status?.live_enabled);
+      br.textContent = `1D-Ray F6: ${rayOn ? 'LIVE ON' : 'DRY'}`;
+      br.classList.toggle('on', rayOn && !!st.delta_exec_enabled);
+    }
     const bm = document.getElementById('btnMt5');
     bm.textContent = `MT5 GUI F9: ${st.mt5_exec_enabled ? 'LIVE ON' : 'DRY'}`;
     bm.classList.toggle('on', !!st.mt5_exec_enabled);
@@ -2084,6 +2124,50 @@ function showRayBanner(a) {
   el.style.color = isRes ? '#fca5a5' : '#86efac';
   el.textContent = `1D RAY ${isRes ? 'RESISTANCE' : 'SUPPORT'} TOUCH · ${a.sym} @ ${fPx(a.price)} vs ${fPx(a.ray)} (${a.origin_day}${a.tested ? '*' : ''}) · dist ${a.dist_pct}% · ${a.regime} · ${a.ts_utc}`;
 }
+function renderRayPunchedTrades() {
+  const sumEl = document.getElementById('rayPunchedSummary');
+  const tb = document.getElementById('tbRayPunched');
+  if (!tb) return;
+  const rows = (lastTrades || []).filter(t => {
+    const sk = String(t.signal_key || '');
+    const vn = String(t.venue || '');
+    return sk.includes('RAY1D:') || vn === 'RAY1D_DRY' || vn === 'ORB1230_DRY';
+  }).sort((a, b) => (a.status === 'OPEN' ? 0 : 1) - (b.status === 'OPEN' ? 0 : 1) || (Number(b.opened_ts || 0) - Number(a.opened_ts || 0)));
+  const liveRows = rows.filter(t => t.venue === 'DELTA' && t.mode === 'LIVE');
+  const rDryRows = rows.filter(t => t.venue === 'RAY1D_DRY');
+  const oDryRows = rows.filter(t => t.venue === 'ORB1230_DRY');
+  if (sumEl) {
+    sumEl.innerHTML = `LIVE_DELTA <strong>${liveRows.filter(t => t.status === 'OPEN').length}O/${liveRows.length}T</strong> · F6_DRY <strong>${rDryRows.filter(t => t.status === 'OPEN').length}O/${rDryRows.length}T</strong> · ORB1230_DRY <strong>${oDryRows.filter(t => t.status === 'OPEN').length}O/${oDryRows.length}T</strong>`;
+  }
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="10" class="l m">No F6_SYNC2 LIVE_DELTA, RAY1D_DRY, or ORB1230_DRY trades punched yet.</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.slice(0, 30).map(t => {
+    const isLive = t.mode === 'LIVE';
+    const isL = String(t.side || '').toLowerCase() === 'long';
+    const rVal = Number(t.realized_r || 0);
+    const usdVal = Number(t.realized_usd || 0);
+    const rCls = rVal > 0 ? 'g' : (rVal < 0 ? 'r' : 'm');
+    const sleeve = String(t.signal_key || '').includes('RAY1D:') || t.venue === 'RAY1D_DRY' ? 'F6_SYNC2' : 'ORB1230';
+    const stBadge = t.status === 'OPEN'
+      ? (isLive ? '<span class="badge st-CONFIRMED_NEW">LIVE OPEN</span>' : '<span class="badge st-WATCH_ARMED">DRY OPEN</span>')
+      : `<span class="badge st-IDLE">${escHtml(t.exit_reason || t.status)}</span>`;
+    return `<tr${isLive && t.status === 'OPEN' ? ' class="row-live"' : ''}>
+      <td class="l"><strong>${escHtml(t.sym)}</strong></td>
+      <td class="l">${escHtml(sleeve)}</td>
+      <td class="l"><span class="${isLive ? 'g' : 'm'}">${escHtml(t.venue)} · ${escHtml(t.mode)}</span></td>
+      <td class="l ${isL ? 'g' : 'r'}">${isL ? 'LONG' : 'SHORT'}</td>
+      <td>${fPx(t.entry_px)}</td>
+      <td>${fPx(t.sl_cur ?? t.sl_orig)}</td>
+      <td>${fPx(t.tp_px)}</td>
+      <td>$${Number(t.risk_usd || 0).toFixed(2)}</td>
+      <td class="${rCls}">${fSignR(rVal)} / ${fSignUsd(usdVal)}</td>
+      <td class="l">${stBadge} <span class="m" style="font-size:10px">${escHtml(t.trail_phase || '')}</span></td>
+    </tr>`;
+  }).join('');
+}
+
 function renderRays() {
   const d = lastRayData;
   const tb = document.getElementById('tbRays');
@@ -2190,6 +2274,7 @@ function renderRays() {
       : '';
     orbMeta.innerHTML = `<span class="badge" style="color:#94a3b8;border-color:#94a3b8">SHADOW_DRY_ONLY</span> (24×30m box · TP 2.0R · Trail +1R&rarr;BE, +1.25R&rarr;+0.50R)${owTxt}${ocTxt}`;
   }
+  renderRayPunchedTrades();
 
   const filt = rows.filter(r => {
     if (rayFilter === 'active') return r.status !== 'CLEAR' || !!r.watch_tag;

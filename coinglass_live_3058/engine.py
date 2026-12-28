@@ -7574,6 +7574,7 @@ class CG3058Engine:
                 "http_pool_mode": "KEEP_ALIVE",
                 "delta_exec_enabled": bool(self.store.get_kv("delta_exec_enabled", False)),
                 "mt5_exec_enabled": bool(self.store.get_kv("mt5_exec_enabled", False)),
+                "ray_day_exec_enabled": bool(self.store.get_kv("ray_day_exec_enabled", False)),
                 "rules_status": {
                     "bos_confirm_tf": BOS_CONFIRM_TF,
                     "bos_fallback_tf": "30m",

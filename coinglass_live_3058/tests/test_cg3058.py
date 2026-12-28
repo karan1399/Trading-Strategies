@@ -3662,8 +3662,9 @@ def test_production_readiness_guards_and_parity(tmp_path: Path) -> None:
         import sqlite3
         con = sqlite3.connect(f"file:{live_db}?mode=ro", uri=True)
         try:
+            active_universe = bf39 | {str(s).upper() for s in getattr(eng_mod, "DELTA_TOP60_EXTRA_SYMS", ())}
             open_syms = [r[0] for r in con.execute("SELECT sym FROM trades WHERE status='OPEN'").fetchall()]
-            assert not [s for s in open_syms if str(s).upper() not in bf39], f"Orphan open trades in live DB: {open_syms}"
+            assert not [s for s in open_syms if str(s).upper() not in active_universe], f"Orphan open trades in live DB: {open_syms}"
         finally:
             con.close()
 

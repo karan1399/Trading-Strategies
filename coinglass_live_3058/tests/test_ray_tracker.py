@@ -636,6 +636,8 @@ class TestRayTracker(unittest.TestCase):
                     disp_x = eng2.dispatch_ray1d_basket([s_xrp])
                 self.assertEqual(len(disp_x), 1)
                 self.assertEqual(len(st.get_open_live_trades(venue="DELTA")), 2)
+                self.assertTrue(bool(eng2.status_payload().get("ray_day_exec_enabled")))
+                self.assertEqual(st.snapshot_strategy_perf()["lanes"]["DRY_RAY1D"]["label"], "0 · 1D-Ray F6_SYNC2 Bear")
             finally:
                 st.close()
 
