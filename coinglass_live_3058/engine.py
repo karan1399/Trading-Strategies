@@ -4906,6 +4906,10 @@ class CG3058Engine:
             if not meta or sym in ("XAU", "XAG"):
                 continue
             confirm_ts = int(sig.get("confirm_bar_ts") or 0)
+            btc_tel = self._btc_regime_telemetry(confirm_ts, bar_sec=1800)
+            if btc_tel.get("btc_de233") is not None and float(btc_tel["btc_de233"]) >= 0.0:
+                self.store.log("RAY1D_BTC_BULL_SKIP", f"{sym}: skipped {leg} (BTC above 4H EMA233 +{btc_tel['btc_de233']:.2f}%)", sym=sym)
+                continue
             entry_px = float(sig.get("entry_px") or 0.0)
             sl_px = float(sig.get("sl_px") or 0.0)
             tp_px = float(sig.get("tp_px") or 0.0)
@@ -7482,7 +7486,7 @@ class CG3058Engine:
                     "model": RAY1D_MODEL,
                     "legs": ["REJ_30M_SW3", "REC_30M_BRK"],
                     "side": "SHORT",
-                    "regime": "4H_BEAR_ONLY",
+                    "regime": "4H_BEAR_AND_BTC_BEAR",
                     "live_enabled": bool(self.store.get_kv("ray_day_exec_enabled", False)),
                     "mode": (
                         "LIVE_DELTA"
@@ -7491,8 +7495,8 @@ class CG3058Engine:
                     ),
                     "live_delta_max_conc": RAY1D_LIVE_DELTA_MAX_CONC,
                     "tp_r": RAY1D_TP_R,
-                    "exit_rule": "FIXED_3R (SL = Sweep/Breach High + 0.25*ATR30, server-side bracket)",
-                    "verdict": "DELTA27_BEAR_2LEG_N395_WR39_PF142_NET104R_IS73_OOS31_STR80",
+                    "exit_rule": "FIXED_3R (BTC<4H_E233 + Asset<4H_E233, SL = Sweep/Breach High + 0.25*ATR30)",
+                    "verdict": "DELTA27_BTC_BEAR_2LEG_N479_WR41_PF157_NET165R_IS111_OOS54_MDD38R_DSR90",
                 },
                 "sp_ema1597_status": {
                     "model": SP_EMA1597_MODEL,

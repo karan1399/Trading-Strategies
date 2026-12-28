@@ -558,6 +558,7 @@ def eval_30m_ray1d_basket(
     h4_ts: list[int] | None = None,
     h4_ema: list[float] | None = None,
     ema233_4h: float | None = None,
+    btc_bear: bool | None = None,
     now_ts: float | None = None,
     tol_frac: float = BOS5M_TOL_FRAC,
     z_min: float = BOS5M_LIQ_Z_MIN,
@@ -621,7 +622,7 @@ def eval_30m_ray1d_basket(
             if i > w["exp_idx"]:
                 continue
             if ci < w["bos_lvl"]:
-                if i == last_idx and is_bear and (bar_ts - last_emit_ts) >= 4 * 3600:
+                if i == last_idx and is_bear and (btc_bear is not False) and (bar_ts - last_emit_ts) >= 4 * 3600:
                     sl_px = w["inv_lvl"] + BOS5M_SL_ATR_PAD * atr_use
                     risk = sl_px - ci
                     if risk > 0.0:
@@ -647,7 +648,7 @@ def eval_30m_ray1d_basket(
             if ci < w["ray_lvl"]:
                 w["reclaimed"] = True
             if w["reclaimed"] and ci < w["brk_lo"]:
-                if i == last_idx and is_bear and (bar_ts - last_emit_ts) >= 4 * 3600:
+                if i == last_idx and is_bear and (btc_bear is not False) and (bar_ts - last_emit_ts) >= 4 * 3600:
                     sl_px = w["brk_hi"] + BOS5M_SL_ATR_PAD * w["atr0"]
                     risk = sl_px - ci
                     if risk > 0.0:
@@ -706,24 +707,27 @@ def eval_30m_ray1d_basket(
 
     last_e4 = _ema_at_bar(h4_ts, h4_ema, ts_l[last_idx] + 1800, fallback_ema=ema233_4h)
     last_reg = ("BEAR" if cl[last_idx] < last_e4 else "BULL") if last_e4 is not None else "N/A"
+    btc_ok = btc_bear is not False
     for w in rej_watches:
         rem = w["exp_idx"] - last_idx
         if rem > 0:
+            st_lbl = ("ARMED" if btc_ok else "WAIT_BTC_BEAR") if last_reg == "BEAR" else "WAIT_BEAR"
             out["watches"].append({
                 "sym": sym, "leg": "REJ_30M_SW3", "regime": last_reg,
                 "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"], "z_val": w["z_val"],
                 "trig_lvl": round(w["bos_lvl"], 8), "sl_ref": round(w["inv_lvl"], 8),
-                "rem_bars_30m": rem, "state": "ARMED" if last_reg == "BEAR" else "WAIT_BEAR",
+                "rem_bars_30m": rem, "state": st_lbl,
             })
     for w in rec_watches:
         rem = w["exp_idx"] - last_idx
         if rem > 0:
+            st_lbl = (("ARMED_RECL" if w["reclaimed"] else "WAIT_RECL") if btc_ok else "WAIT_BTC_BEAR") if last_reg == "BEAR" else "WAIT_BEAR"
             out["watches"].append({
                 "sym": sym, "leg": "REC_30M_BRK", "regime": last_reg,
                 "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"], "z_val": w["z_val"],
                 "trig_lvl": round(w["brk_lo"], 8), "sl_ref": round(w["brk_hi"], 8),
                 "reclaimed": w["reclaimed"], "rem_bars_30m": rem,
-                "state": ("ARMED_RECL" if w["reclaimed"] else "WAIT_RECL") if last_reg == "BEAR" else "WAIT_BEAR",
+                "state": st_lbl,
             })
     return out
 
@@ -955,6 +959,17 @@ class RayTracker:
         all_watches: list[dict[str, Any]] = []
         new_confirmed: list[dict[str, Any]] = []
 
+        cur_30m_open = (int(now_ts) // 1800) * 1800
+        btc_bear: bool | None = None
+        binfo = candles_by_sym.get("BTC")
+        if isinstance(binfo, dict) and binfo.get("candles"):
+            bclosed = [c for c in sorted(binfo["candles"], key=lambda c: int(c.get("time") or 0)) if int(c.get("time") or 0) < cur_30m_open]
+            if bclosed:
+                bl = bclosed[-1]
+                be4 = _ema_at_bar(binfo.get("h4_ts"), binfo.get("h4_ema"), int(bl["time"]) + 1800, fallback_ema=binfo.get("ema233_4h"))
+                if be4 is not None and float(bl.get("close") or 0.0) > 0.0:
+                    btc_bear = float(bl["close"]) < be4
+
         with self._lock:
             rays_copy = dict(self._rays)
             self._ray1d_seen_sigs = {k: v for k, v in self._ray1d_seen_sigs.items() if (now_ts - v) < 12 * 3600}
@@ -971,6 +986,7 @@ class RayTracker:
                     h4_ts=cinfo.get("h4_ts"),
                     h4_ema=cinfo.get("h4_ema"),
                     ema233_4h=cinfo.get("ema233_4h"),
+                    btc_bear=btc_bear,
                     now_ts=now_ts,
                 )
                 all_watches.extend(res["watches"])
@@ -1573,6 +1589,6 @@ class RayTracker:
                     "mode": (st.get("ray1d_status", {}).get("mode") if isinstance(st, dict) else None) or "SHADOW_DRY_ONLY",
                     "watches": list(self._ray1d_watches[:30]),
                     "recent_confirmed": list(self._ray1d_recent_confirmed[:15]),
-                    "verdict": "DELTA27_BEAR_2LEG_N395_WR39_PF142_NET104R_IS73_OOS31_STR80",
+                    "verdict": "DELTA27_BTC_BEAR_2LEG_N479_WR41_PF157_NET165R_IS111_OOS54_MDD38R_DSR90",
                 },
             }

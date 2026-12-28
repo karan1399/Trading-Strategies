@@ -285,9 +285,12 @@ class TestRayTracker(unittest.TestCase):
         self.assertGreater(c0["sl_px"], 101.2)
         self.assertLess(c0["tp_px"], 99.2)
 
-        # BULL regime must suppress confirmation
+        # BULL asset regime OR BTC BULL regime must suppress confirmation
         out_bull = eval_30m_ray1d_basket("SOL", candles, res_rays, ema233_4h=95.0, now_ts=now_ts)
         self.assertEqual(out_bull["confirmed"], [])
+        out_btcbull = eval_30m_ray1d_basket("SOL", candles, res_rays, ema233_4h=105.0, btc_bear=False, now_ts=now_ts)
+        self.assertEqual(out_btcbull["confirmed"], [])
+        self.assertEqual(out_btcbull["watches"], [])  # retired bar returns 0 confirmed
 
         # 2) Build REC_30M_BRK: bar 28 breaches > 101.0 w/ Short-Liq Z > 1.75 (brk_lo=100.4, brk_hi=102.0), bar 30 reclaims < 101.0, bar 33 closes < 100.4
         c_rec = self._make_30m_candles(34, t0=t0, base_px=100.5, last_hi=100.6, last_lo=99.8, last_cl=100.0, last_llq=100.0, last_slq=100.0)
