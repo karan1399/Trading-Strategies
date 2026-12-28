@@ -60,8 +60,10 @@ BTC_LAG_MAX_HOLD_SEC = 36 * 14400   # 6d on 4H bars (10 · 4H Bitcoin-Led Catch-
 BTC_LAG_MAX_CONC = 8
 VOLEXP_MAX_HOLD_SEC = 48 * 14400    # 8d on 4H bars (11 · 4H High-Volume Red Breakdown)
 VOLEXP_MAX_CONC = 8
-RAY1D_MAX_HOLD_SEC = 96 * 3600      # 96h / 4d matching F5 backtest (REJ_15M_BOS + REC_30M_BRK, 2.5ATR Chan)
+RAY1D_MAX_HOLD_SEC = 96 * 3600      # 96h / 4d matching F6_SYNC2 backtest (REJ_15M_BOS + REC_30M_BRK, 2.5ATR Chan)
 RAY1D_MAX_CONC = 8
+ORB1230_MAX_HOLD_SEC = 96 * 3600    # 96h max hold for 12:30-type Liq-Ray ORB 1:2 RR + trailing SL (SHADOW_DRY_ONLY)
+ORB1230_MAX_CONC = 8
 CORE_SHADOW_VENUES: tuple[str, ...] = (
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
     "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
@@ -106,7 +108,7 @@ CT_LONG_MAX_HOLD_SEC = 12 * 3600
 SHADOW_VENUES: tuple[str, ...] = (
     "CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY",
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
-    "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY", "RAY1D_DRY",
+    "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY", "RAY1D_DRY", "ORB1230_DRY",
 )
 FUND_Z_MAX_CONC = 6
 H4_BIDIR_MAX_CONC = 6
@@ -710,6 +712,7 @@ class CG3058Store:
                 is_btc_lag = str(r["venue"] or "") == "BTC_LAG_DRY"
                 is_volexp = str(r["venue"] or "") == "VOLEXP_DRY"
                 is_ray1d = str(r["venue"] or "") == "RAY1D_DRY"
+                is_orb1230 = str(r["venue"] or "") == "ORB1230_DRY"
                 bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
                 ent = float(r["entry_px"])
                 sl_orig = float(r["sl_orig"])
@@ -854,6 +857,14 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
+                if is_orb1230 and (now_i - int(r["opened_ts"] or now_i)) >= ORB1230_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='ORB1230_TIME_96H', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
                 fav_px = bl if is_s else bh
                 fav_r = ((ent - fav_px) if is_s else (fav_px - ent)) / risk
                 cur_max_r = max(float(r["max_r"]), fav_r)
@@ -891,6 +902,21 @@ class CG3058Store:
                         start_r=2.0,
                         floor_r=0.50,
                         pre_rungs=(),
+                    )
+                elif is_orb1230:
+                    new_sl, max_r, phase, _ = compute_chand_trail(
+                        side=r["side"],
+                        entry_px=ent,
+                        sl_orig=sl_orig,
+                        sl_cur=sl_cur,
+                        fav_px=fav_px,
+                        atr=float(px_info.get("atr") or risk),
+                        max_r_seen=float(r["max_r"]),
+                        cur_px=last_c,
+                        mult=99.0,
+                        start_r=99.0,
+                        floor_r=0.50,
+                        pre_rungs=((1.25, 0.50), (1.0, 0.0)),
                     )
                 elif is_fib_gp:
                     new_sl, max_r, phase, _ = compute_chand_trail(
@@ -1449,6 +1475,18 @@ class CG3058Store:
     def count_open_ray1d(self) -> int:
         return self._count_open_venue("RAY1D_DRY")
 
+    def count_open_orb1230(self) -> int:
+        return self._count_open_venue("ORB1230_DRY")
+
+    def recent_ray1d_signal_syms(self, since_ts: int, until_ts: int) -> set[str]:
+        """Return distinct confirmed `RAY1D_DRY` signal symbols in `[since_ts, until_ts]` (causal sync ledger)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT UPPER(sym) FROM signals WHERE venue_plan='RAY1D_DRY' AND confirm_bar_ts >= ? AND confirm_bar_ts <= ?",
+                (int(since_ts), int(until_ts)),
+            ).fetchall()
+        return {str(r[0]) for r in rows if r and r[0]}
+
     def last_closed_loss_ts(self, sym: str, venue: str) -> int | None:
         """Return most recent closed realized_r <= 0 timestamp for (sym, venue), or None."""
         with self._lock:
@@ -1802,6 +1840,7 @@ class CG3058Store:
         dry_pb_short = [r for r in rows if r.get("venue") == "PB_SHORT_DRY"]
         dry_btc_lag = [r for r in rows if r.get("venue") == "BTC_LAG_DRY"]
         dry_volexp = [r for r in rows if r.get("venue") == "VOLEXP_DRY"]
+        dry_orb1230 = [r for r in rows if r.get("venue") == "ORB1230_DRY"]
 
         lanes = [
             _calc_lane("LIVE_TOTAL", "LIVE · Total", "LIVE", live_all),
@@ -1821,6 +1860,7 @@ class CG3058Store:
             _calc_lane("DRY_PB_SHORT", "9 · 4H Pullback Short", "DRY", dry_pb_short),
             _calc_lane("DRY_BTC_LAG", "10 · 4H BTC Catch-Up", "DRY", dry_btc_lag),
             _calc_lane("DRY_VOLEXP", "11 · 4H Vol Breakdown", "DRY", dry_volexp),
+            _calc_lane("DRY_ORB1230", "12 · 30m Liq-ORB 1:2 Trail", "DRY", dry_orb1230),
             _calc_lane("DRY_H4", "DRY · H4-Bidir", "DRY", dry_h4),
             _calc_lane("DRY_PD", "DRY · PerpDisc", "DRY", dry_pd),
             _calc_lane("DRY_CT", "DRY · CT-Long", "DRY", dry_ct),

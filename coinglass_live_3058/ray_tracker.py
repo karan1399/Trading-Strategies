@@ -873,6 +873,151 @@ def eval_30m_ray1d_basket(
     return out
 
 
+def eval_30m_liq_orb1230(
+    sym: str,
+    candles_30m: list[dict[str, Any]],
+    res_rays: list[dict[str, Any]],
+    sup_rays: list[dict[str, Any]],
+    *,
+    h4_ts: list[int] | None = None,
+    h4_ema: list[float] | None = None,
+    ema233_4h: float | None = None,
+    z_min: float = BOS5M_LIQ_Z_MIN,
+    tol_frac: float = BOS5M_TOL_FRAC,
+    win: int = BOS5M_LIQ_WIN,
+    ttl_bars: int = 24,
+    tp_r: float = 2.0,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate `12:30`-type Liquidation-Ray ORB BOS (any Z>1.75 bar touching/crossing a 1D Ray -> 1:2 RR + trailing SL).
+
+    Shifts active unbroken ORB box on the same `(ray_dk, touched_kind)` to the latest consecutive Z>1.75 bar.
+    Leaves `BTC 23:00` complete rejection (`REJ_15M_BOS` / `BOS5M`) untouched.
+    """
+    out: dict[str, Any] = {"watches": [], "confirmed": []}
+    if not candles_30m or (not res_rays and not sup_rays):
+        return out
+    if now_ts is None:
+        now_ts = time.time()
+    cur_30m_open = (int(now_ts) // 1800) * 1800
+    closed = [c for c in sorted(candles_30m, key=lambda c: int(c.get("time") or 0)) if int(c.get("time") or 0) < cur_30m_open]
+    n_c = len(closed)
+    if n_c < 14:
+        return out
+
+    hi = [float(c.get("high") or 0.0) for c in closed]
+    lo = [float(c.get("low") or 0.0) for c in closed]
+    cl = [float(c.get("close") or 0.0) for c in closed]
+    ts_l = [int(c.get("time") or 0) for c in closed]
+    llq = np.asarray([max(0.0, float(c.get("long_liq") or 0.0)) for c in closed], dtype=np.float64)
+    slq = np.asarray([max(0.0, float(c.get("short_liq") or 0.0)) for c in closed], dtype=np.float64)
+
+    last_idx = n_c - 1
+    scan_start = max(10, n_c - (ttl_bars + 4))
+    watches: list[dict[str, Any]] = []
+    last_emit_ts = -999999999
+
+    for i in range(scan_start, n_c):
+        bar_ts = ts_l[i]
+        ci, hi_i, lo_i = cl[i], hi[i], lo[i]
+        if hi_i <= 0.0 or lo_i <= 0.0 or ci <= 0.0:
+            continue
+        atr_i = compute_atr14_30m(closed[: i + 1])
+        atr_use = atr_i if atr_i > 0.0 else max(hi_i - lo_i, 1e-12)
+        e4 = _ema_at_bar(h4_ts, h4_ema, bar_ts + 1800, fallback_ema=ema233_4h if i == last_idx else None)
+        regime = ("BEAR" if ci < e4 else "BULL") if e4 is not None else "N/A"
+
+        nxt: list[dict[str, Any]] = []
+        for w in watches:
+            if i > w["exp_idx"]:
+                continue
+            fire_side = None
+            sl_px = 0.0
+            if ci > w["orb_hi"]:
+                fire_side = "long"
+                sl_px = w["orb_lo"] - 0.15 * atr_use
+            elif ci < w["orb_lo"]:
+                fire_side = "short"
+                sl_px = w["orb_hi"] + 0.15 * atr_use
+            if fire_side is not None:
+                risk = (ci - sl_px) if fire_side == "long" else (sl_px - ci)
+                if i == last_idx and risk > 0.0 and (bar_ts - last_emit_ts) >= 4 * 3600:
+                    last_emit_ts = bar_ts
+                    tp_px = ci + float(tp_r) * risk if fire_side == "long" else ci - float(tp_r) * risk
+                    edge_tag = (
+                        "WATCH_SHADOW_NEG" if fire_side == "long"
+                        else ("POS_SHADOW" if regime == "BEAR" else "WATCH_SHADOW_FLAT")
+                    )
+                    out["confirmed"].append({
+                        "sym": sym,
+                        "leg": "ORB1230_BOS",
+                        "side": fire_side,
+                        "regime": regime,
+                        "edge_tag": edge_tag,
+                        "liq_dir": w["liq_dir"],
+                        "touched_kind": w["kind"],
+                        "confirm_bar_ts": bar_ts,
+                        "sweep_bar_ts": w["sweep_ts"],
+                        "age_bars": i - w["sweep_idx"],
+                        "entry_px": round(ci, 8),
+                        "sl_px": round(sl_px, 8),
+                        "tp_px": round(tp_px, 8),
+                        "tp_r": float(tp_r),
+                        "atr": round(atr_use, 8),
+                        "ema233_4h": e4,
+                        "z_val": w["z_val"],
+                        "ray_lvl": w["ray_lvl"],
+                        "ray_day": w["ray_day"],
+                    })
+                continue
+            nxt.append(w)
+        watches = nxt
+
+        # Arm or shift active ORB watch when any 30m Z>z_min bar touches or crosses a 1D Ray
+        zl = posmed_z(llq, i, win=win, min_w=10)
+        zs = posmed_z(slq, i, win=win, min_w=10)
+        zl_ok = math.isfinite(zl) and zl > z_min
+        zs_ok = math.isfinite(zs) and zs > z_min
+        if not (zl_ok or zs_ok):
+            continue
+        matched: list[tuple[str, dict[str, Any]]] = []
+        for r in sup_rays:
+            lv = float(r["lvl"])
+            if lo_i <= lv * (1.0 + tol_frac) and hi_i >= lv * (1.0 - tol_frac):
+                matched.append(("SUP", r))
+                break
+        for r in res_rays:
+            lv = float(r["lvl"])
+            if hi_i >= lv * (1.0 - tol_frac) and lo_i <= lv * (1.0 + tol_frac):
+                matched.append(("RES", r))
+                break
+        for kind, r in matched:
+            rdk = int(r.get("dk") or 0)
+            watches = [w for w in watches if not (int(w["ray_dk"]) == rdk and w["kind"] == kind)]
+            liq_dir = "LLQ" if (zl_ok and (not zs_ok or zl >= zs)) else "SLQ"
+            z_use = float(zl if liq_dir == "LLQ" else zs)
+            watches.append({
+                "sym": sym, "kind": kind, "liq_dir": liq_dir,
+                "ray_lvl": float(r["lvl"]), "ray_day": str(r.get("day") or ""), "ray_dk": rdk,
+                "sweep_idx": i, "sweep_ts": bar_ts, "orb_hi": hi_i, "orb_lo": lo_i,
+                "z_val": round(z_use, 2), "exp_idx": i + ttl_bars,
+            })
+
+    last_e4 = _ema_at_bar(h4_ts, h4_ema, ts_l[last_idx] + 1800, fallback_ema=ema233_4h)
+    last_reg = ("BEAR" if cl[last_idx] < last_e4 else "BULL") if last_e4 is not None else "N/A"
+    for w in watches:
+        rem = w["exp_idx"] - last_idx
+        if rem > 0:
+            out["watches"].append({
+                "sym": sym, "leg": "ORB1230_BOS", "regime": last_reg,
+                "kind": w["kind"], "liq_dir": w["liq_dir"],
+                "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"], "z_val": w["z_val"],
+                "orb_hi": round(w["orb_hi"], 8), "orb_lo": round(w["orb_lo"], 8),
+                "rem_bars_30m": rem, "state": "ARMED_BIDIR",
+            })
+    return out
+
+
 class RayTracker:
     """Tracks 1D Naked Rays across active `:3058` assets and emits deduplicated touch alerts."""
 
@@ -930,6 +1075,9 @@ class RayTracker:
         self._ray1d_watches: list[dict[str, Any]] = []
         self._ray1d_recent_confirmed: list[dict[str, Any]] = []
         self._ray1d_seen_sigs: dict[str, float] = {}
+        self._orb1230_watches: list[dict[str, Any]] = []
+        self._orb1230_recent_confirmed: list[dict[str, Any]] = []
+        self._orb1230_seen_sigs: dict[str, float] = {}
         self._load_alerts()
         self._load_bos5m()
 
@@ -1028,6 +1176,7 @@ class RayTracker:
                 self.evaluate_live_prices()
                 self.evaluate_bos5m()
                 self.evaluate_ray1d_basket()
+                self.evaluate_orb1230()
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"eval:{exc}"
@@ -1194,6 +1343,62 @@ class RayTracker:
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"ray1d_dispatch:{exc}"
+        return new_confirmed
+
+    def evaluate_orb1230(
+        self,
+        *,
+        candles_by_sym: dict[str, dict[str, Any]] | None = None,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scan 12:30-type Liq-Ray ORB watches & 30m BOS breaks (1:2 RR + trail, SHADOW_DRY_ONLY)."""
+        if now_ts is None:
+            now_ts = time.time()
+        if candles_by_sym is None:
+            candles_by_sym = self._engine_30m_snapshot()
+
+        all_watches: list[dict[str, Any]] = []
+        new_confirmed: list[dict[str, Any]] = []
+        with self._lock:
+            rays_copy = dict(self._rays)
+            self._orb1230_seen_sigs = {k: v for k, v in self._orb1230_seen_sigs.items() if (now_ts - v) < 12 * 3600}
+            for sym, entry in rays_copy.items():
+                if sym in COMM_SYMS:
+                    continue
+                cinfo = candles_by_sym.get(sym)
+                if not cinfo:
+                    continue
+                res = eval_30m_liq_orb1230(
+                    sym,
+                    cinfo.get("candles") or [],
+                    entry.get("res") or [],
+                    entry.get("sup") or [],
+                    h4_ts=cinfo.get("h4_ts"),
+                    h4_ema=cinfo.get("h4_ema"),
+                    ema233_4h=cinfo.get("ema233_4h"),
+                    now_ts=now_ts,
+                )
+                all_watches.extend(res["watches"])
+                for sig in res["confirmed"]:
+                    sk = f"{sig['sym']}:{sig['side']}:{sig['confirm_bar_ts']}"
+                    if sk in self._orb1230_seen_sigs:
+                        continue
+                    self._orb1230_seen_sigs[sk] = now_ts
+                    new_confirmed.append(sig)
+                    self._orb1230_recent_confirmed.insert(0, {
+                        **sig,
+                        "confirm_utc": datetime.datetime.fromtimestamp(sig["confirm_bar_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
+                    })
+            self._orb1230_recent_confirmed = self._orb1230_recent_confirmed[:30]
+            all_watches.sort(key=lambda w: (-float(w.get("z_val") or 0.0), w["sym"]))
+            self._orb1230_watches = all_watches
+
+        if new_confirmed and hasattr(self.engine, "dispatch_orb1230_basket"):
+            try:
+                self.engine.dispatch_orb1230_basket(new_confirmed)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"orb1230_dispatch:{exc}"
         return new_confirmed
 
     def _push_bos_alert(self, kind: str, obj: dict[str, Any], now_ts: float) -> dict[str, Any]:
@@ -1770,12 +1975,19 @@ class RayTracker:
                     "alerts": list(self._bos_alerts[:20]),
                 },
                 "ray_day": {
-                    "model": "RAY1D_BEAR_F5_CH25",
+                    "model": "RAY1D_BEAR_F6_SYNC2",
                     "legs": ["REJ_15M_BOS", "REC_30M_BRK"],
                     "live_enabled": bool(st.get("ray1d_status", {}).get("live_enabled")) if isinstance(st, dict) else False,
                     "mode": (st.get("ray1d_status", {}).get("mode") if isinstance(st, dict) else None) or "SHADOW_DRY_ONLY",
                     "watches": list(self._ray1d_watches[:30]),
                     "recent_confirmed": list(self._ray1d_recent_confirmed[:15]),
-                    "verdict": "D60_F5_C4_N442_WR46_PF170_NET176R_OOS85R_OPF187_DSR80_COMBO_SP21_TOT423R_SH346_DSR99",
+                    "verdict": "F6_D60_SYNC2_CLM125_N225_WR54_PF255_NET178R_OOS63R_OPF215_MDD18R_SH305_DSR85",
+                },
+                "orb1230": {
+                    "model": "ORB1230_BOS_2R_TRAIL",
+                    "dry_only": True,
+                    "watches": list(self._orb1230_watches[:30]),
+                    "recent_confirmed": list(self._orb1230_recent_confirmed[:15]),
+                    "verdict": "SHADOW_S_BEAR_PF108_NET220R_L_WATCH_NEG_PF077",
                 },
             }

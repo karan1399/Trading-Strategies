@@ -1580,7 +1580,15 @@ SP_EMA1597_SEED_TS = 1717200000  # 2024-06-01T00:00:00Z
 # 4H S275 Multi-Watch Liq Breakout (ALL33, 542d: RawN=1029, RawMu=+0.231R, PF=1.43, C8=+114.5R, Sh8=+2.21, DSR33=22.7%)
 # Default SHADOW_DRY_ONLY (brk4h_exec_enabled=False); operator may arm live after forward OOS review.
 BRK4H_MODEL = "BRK4H_S275_4H_MULTIWATCH"
-RAY1D_MODEL = "RAY1D_BEAR_F5_CH25"
+RAY1D_MODEL = "RAY1D_BEAR_F6_SYNC2"
+RAY1D_SYNC_WIN_SEC = 4 * 3600
+RAY1D_SYNC_MIN_OTHERS = 2  # CAUSAL_SYNC_4h >= 2 distinct other D60 assets in trailing 4h (cuts MDD -48%, PF 2.55, DSR145 84.7%)
+RAY1D_CLIMAX_VOL_REL = 1.50
+RAY1D_CLIMAX_MULT = 1.25
+ORB1230_MODEL = "ORB1230_BOS_2R_TRAIL"
+ORB1230_MAX_CONC = 8
+ORB1230_TP_R = 2.0
+ORB1230_RISK_USD = 15.0
 DELTA_GLOBAL_MAX_CONC = 5  # Shared across LIVE Delta sleeves (RAY1D + SP_SMA2200) to protect ~$34 wallet
 DELTA_TOP60_EXTRA_SYMS: tuple[str, ...] = (
     # Verified D60_F5_C4 Top-60 liquid Delta USD perps outside legacy BF39 (Binance TRADING + CG m30/liq + Delta {sym}USD)
@@ -4901,8 +4909,50 @@ class CG3058Engine:
             return f"global MAX_DIR {side.upper()} cap ({n_dir}/{PORTFOLIO_MAX_DIR})"
         return None
 
+    def _sweep_climax_bear_delta(self, sym: str, sweep_ts: int) -> tuple[bool, float | None, float | None]:
+        """Check whether sweep bar `sweep_ts` satisfies CLIMAX (vol_rel >= 1.50) + Bear Futures Taker Delta (fd_ratio < 0)."""
+        vol_rel: float | None = None
+        fd_ratio: float | None = None
+        with self._lock:
+            cs = list((self._caches.get(sym) or {}).get("candles") or [])
+            meta = self._meta_by_sym.get(sym) or {}
+            breaker_active = int(time.time()) < self._fapi_5m_breaker_until
+        idx = next((k for k, c in enumerate(cs) if int(c.get("time") or 0) == int(sweep_ts)), None)
+        if idx is None or idx < 16:
+            return False, None, None
+        qv_s = float(cs[idx].get("qvol") or 0.0)
+        hist = sorted(float(c.get("qvol") or 0.0) for c in cs[max(0, idx - 48):idx] if float(c.get("qvol") or 0.0) > 0.0)
+        if qv_s <= 0.0 or not hist:
+            return False, None, None
+        med_qv = hist[len(hist) >> 1]
+        if med_qv <= 0.0:
+            return False, None, None
+        vol_rel = qv_s / med_qv
+        if vol_rel < RAY1D_CLIMAX_VOL_REL:
+            return False, round(vol_rel, 2), None
+        # Check inline fut_delta if present (backtest/warm), else query single closed 30m Binance kline (weight=1)
+        if cs[idx].get("fut_delta_usd") is not None:
+            fd_ratio = float(cs[idx]["fut_delta_usd"]) / qv_s
+            return (fd_ratio < 0.0), round(vol_rel, 2), round(fd_ratio, 4)
+        lp = str(meta.get("legend_pair") or "").upper().strip()
+        if lp and not breaker_active:
+            try:
+                url = f"https://fapi.binance.com/fapi/v1/klines?symbol={lp}&interval=30m&startTime={int(sweep_ts)*1000}&limit=1"
+                req = urllib.request.Request(url, headers={"User-Agent": "cg3058/1.0"})
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                if isinstance(raw, list) and raw and len(raw[0]) >= 11:
+                    qv_b = float(raw[0][7] or 0.0)
+                    tbqv = float(raw[0][10] or 0.0)
+                    if qv_b > 0.0:
+                        fd_ratio = (2.0 * tbqv - qv_b) / qv_b
+                        return (fd_ratio < 0.0), round(vol_rel, 2), round(fd_ratio, 4)
+            except Exception:
+                pass
+        return False, round(vol_rel, 2), None
+
     def dispatch_ray1d_basket(self, signals: list[dict[str, Any]]) -> list[str]:
-        """Dispatch confirmed F5 1D-Ray Resistance BEAR signals (`REJ_15M_BOS` + `REC_30M_BRK`, 2.5ATR Chan) -> DRY + Delta."""
+        """Dispatch upgraded `F6_SYNC2` 1D-Ray Resistance BEAR signals (`CAUSAL_SYNC_4h >= 2` + `1.25x CLIMAX+BEAR_DELTA`) -> DRY + Delta."""
         if not signals:
             return []
         prio = {"REJ_15M_BOS": 0, "REJ_30M_SW3": 0, "REC_30M_BRK": 1}
@@ -4910,7 +4960,7 @@ class CG3058Engine:
             signals,
             key=lambda s: (int(s.get("confirm_bar_ts") or 0), prio.get(str(s.get("leg") or ""), 9), str(s.get("sym") or "")),
         )
-        dispatched: list[str] = []
+        valid_batch: list[tuple[dict[str, Any], dict[str, Any], int, int, str, float, float, float, float]] = []
         now_i = int(time.time())
         for sig in ordered:
             sym = str(sig.get("sym") or "").upper()
@@ -4944,7 +4994,6 @@ class CG3058Engine:
             if sl_pct < RAY1D_MIN_SL_PCT:
                 self.store.log("RAY1D_SL_FLOOR_SKIP", f"{sym}: skipped {leg} (sl_pct={sl_pct*100:.2f}% < 1.0%)", sym=sym)
                 continue
-
             sig_key = f"RAY1D:{leg}:{sym}:short:{confirm_ts}"
             cfm_rec = {
                 "side": "short",
@@ -4967,6 +5016,23 @@ class CG3058Engine:
             }
             if not self.store.record_signal_if_new(cfm_rec):
                 continue
+            valid_batch.append((sig, meta, confirm_ts, bar_sec, sig_key, entry_px, sl_px, tp_px, atr_v))
+
+        dispatched: list[str] = []
+        for sig, meta, confirm_ts, bar_sec, sig_key, entry_px, sl_px, tp_px, atr_v in valid_batch:
+            sym = str(sig.get("sym") or "").upper()
+            leg = str(sig.get("leg") or "REJ_15M_BOS")
+            hist_others = self.store.recent_ray1d_signal_syms(confirm_ts - RAY1D_SYNC_WIN_SEC, confirm_ts)
+            batch_others = {str(x[0].get("sym") or "").upper() for x in valid_batch if int(x[2]) <= confirm_ts}
+            other_sync = (hist_others | batch_others) - {sym}
+            if len(other_sync) < RAY1D_SYNC_MIN_OTHERS:
+                self.store.log("RAY1D_SYNC_WAIT", f"{sym}: skipped {leg} (sync={len(other_sync)}/{RAY1D_SYNC_MIN_OTHERS} others in 4h)", sym=sym)
+                continue
+
+            sweep_ts = int(sig.get("sweep_bar_ts") or confirm_ts)
+            climax_bd, vol_rel, fd_ratio = self._sweep_climax_bear_delta(sym, sweep_ts)
+            size_mult = RAY1D_CLIMAX_MULT if climax_bd else 1.0
+            tag_str = f"{leg},BEAR,CHAND25_5R,SYNC{len(other_sync)}" + (",CLIMAX125" if climax_bd else "")
 
             last_loss = self.store.last_closed_loss_ts(sym, "RAY1D_DRY")
             if last_loss is not None and (now_i - last_loss) < RAY1D_LOSS_COOLDOWN_SEC:
@@ -4979,12 +5045,14 @@ class CG3058Engine:
                 self.store.open_trade(
                     signal_key=sig_key, sym=sym, side="short", venue="RAY1D_DRY", mode="DRY",
                     entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
-                    risk_usd=RAY1D_RISK_USD, bos_tf=("15m" if leg == "REJ_15M_BOS" else "30m"),
-                    filter_tags=f"{leg},BEAR,CHAND25_5R",
+                    risk_usd=round(RAY1D_RISK_USD * size_mult, 2),
+                    bos_tf=("15m" if leg == "REJ_15M_BOS" else "30m"),
+                    size_mult=size_mult,
+                    filter_tags=tag_str,
                 )
                 self.store.log(
                     "RAY1D_DRY_OPEN",
-                    f"{sym} SHORT [{leg} BEAR] @{entry_px:.5g} SL={sl_px:.5g} TP={tp_px:.5g} (Z={float(sig.get('z_val') or 0):.2f} ray={sig.get('ray_lvl')})",
+                    f"{sym} SHORT [{leg} SYNC={len(other_sync)} mult={size_mult:.2f}x] @{entry_px:.5g} SL={sl_px:.5g} TP={tp_px:.5g} (Z={float(sig.get('z_val') or 0):.2f} vRel={vol_rel} fd={fd_ratio})",
                     sym=sym,
                 )
 
@@ -5012,11 +5080,59 @@ class CG3058Engine:
                 "confirm_bar_ts": confirm_ts,
                 "bos_tf": ("15m" if leg == "REJ_15M_BOS" else "30m"),
                 "bos_bars": int(sig.get("age_bars") or 0),
-                "size_mult": 1.0,
-                "filter_tags": f"RAY1D,{leg},BEAR,CHAND25_5R",
+                "size_mult": size_mult,
+                "filter_tags": f"RAY1D,{tag_str}",
             }
             self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
             dispatched.append(sig_key)
+        return dispatched
+
+    def dispatch_orb1230_basket(self, signals: list[dict[str, Any]]) -> list[str]:
+        """Dispatch `12:30`-type Liq-Ray ORB BOS (1:2 RR + trailing SL) strictly to `ORB1230_DRY` (SHADOW_DRY_ONLY)."""
+        if not signals:
+            return []
+        dispatched: list[str] = []
+        for sig in sorted(signals, key=lambda s: (int(s.get("confirm_bar_ts") or 0), str(s.get("sym") or ""))):
+            sym = str(sig.get("sym") or "").upper()
+            side = str(sig.get("side") or "").lower()
+            confirm_ts = int(sig.get("confirm_bar_ts") or 0)
+            entry_px = float(sig.get("entry_px") or 0.0)
+            sl_px = float(sig.get("sl_px") or 0.0)
+            tp_px = float(sig.get("tp_px") or 0.0)
+            if side not in ("long", "short") or confirm_ts <= 0 or entry_px <= 0.0 or tp_px <= 0.0:
+                continue
+            sig_key = f"ORB1230:{sym}:{side}:{confirm_ts}"
+            cfm_rec = {
+                "side": side,
+                "confirm_bar_ts": confirm_ts,
+                "spike_bar_ts": int(sig.get("sweep_bar_ts") or confirm_ts),
+                "entry_px": entry_px,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "tp_r": ORB1230_TP_R,
+                "atr": float(sig.get("atr") or 0.0),
+                "short_z": float(sig.get("z_val") or 0.0) if side == "short" else 0.0,
+                "long_z": float(sig.get("z_val") or 0.0) if side == "long" else 0.0,
+                "short_modz": 0.0,
+                "vol_z": 0.0,
+                "ema233_4h": sig.get("ema233_4h"),
+                "signal_key": sig_key,
+                "sym": sym,
+                "venue_plan": "ORB1230_DRY",
+                "status": "ORB1230_SHADOW",
+            }
+            if not self.store.record_signal_if_new(cfm_rec):
+                continue
+            if self.store.has_open_trade_for_sym(sym, venue="ORB1230_DRY"):
+                continue
+            if self.store.count_open_orb1230() < ORB1230_MAX_CONC:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side=side, venue="ORB1230_DRY", mode="DRY",
+                    entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
+                    risk_usd=ORB1230_RISK_USD, bos_tf="30m",
+                    filter_tags=f"ORB1230,{sig.get('edge_tag', 'SHADOW')},{sig.get('liq_dir', '')},{sig.get('touched_kind', '')}",
+                )
+                dispatched.append(sig_key)
         return dispatched
 
     def _maybe_dispatch_sp_ema1597(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
@@ -6052,7 +6168,7 @@ class CG3058Engine:
                 prod=prod, equity_usd=eq, free_margin_usd=free, order_mode="maker",
                 best_bid=best_bid, best_ask=best_ask,
                 target_risk_usd=round(delta_target_inr / inr_rate, 4),
-                max_risk_usd=round(DELTA_MAX_RISK_INR / inr_rate, 4),
+                max_risk_usd=round((DELTA_MAX_RISK_INR * min(1.25, max(1.0, size_mult))) / inr_rate, 4),
                 max_equity_pct=0.03,
                 tp_r=float(cfm.get("tp_r") or 6.0),
                 anchor_to_venue=True,
@@ -6087,7 +6203,7 @@ class CG3058Engine:
                     prod=prod, equity_usd=eq, free_margin_usd=free, order_mode="maker",
                     best_bid=bb_p, best_ask=ba_p,
                     target_risk_usd=round(delta_target_inr / inr_rate, 4),
-                    max_risk_usd=round(DELTA_MAX_RISK_INR / inr_rate, 4),
+                    max_risk_usd=round((DELTA_MAX_RISK_INR * min(1.25, max(1.0, size_mult))) / inr_rate, 4),
                     max_equity_pct=0.03,
                     tp_r=float(cfm.get("tp_r") or 6.0),
                     anchor_to_venue=True,
@@ -7536,9 +7652,21 @@ class CG3058Engine:
                     ),
                     "live_delta_max_conc": RAY1D_LIVE_DELTA_MAX_CONC,
                     "delta_global_max_conc": DELTA_GLOBAL_MAX_CONC,
+                    "sync_min_others": RAY1D_SYNC_MIN_OTHERS,
+                    "sync_win_sec": RAY1D_SYNC_WIN_SEC,
+                    "climax_mult": RAY1D_CLIMAX_MULT,
                     "tp_r": RAY1D_TP_R,
-                    "exit_rule": "CHAND_2.5ATR_TP5R (BTC+ETH<4H_E233, SL>=1.0%, floor +0.50R @ +2.0R)",
-                    "verdict": "D60_F5_C4_N442_WR46_PF170_NET176R_OOS85R_OPF187_DSR80_COMBO_SP21_TOT423R_SH346_DSR99",
+                    "exit_rule": "CHAND_2.5ATR_TP5R (SYNC>=2 in 4h, CLIMAX+BEAR_DELTA 1.25x, BTC+ETH<4H_E233, SL>=1.0%, floor +0.50R @ +2.0R)",
+                    "verdict": "F6_D60_SYNC2_CLM125_N225_WR54_PF255_NET178R_OOS63R_OPF215_MDD18R_SH305_DSR85",
+                },
+                "orb1230_status": {
+                    "model": ORB1230_MODEL,
+                    "live_enabled": False,
+                    "mode": "SHADOW_DRY_ONLY",
+                    "max_conc": ORB1230_MAX_CONC,
+                    "tp_r": ORB1230_TP_R,
+                    "exit_rule": "1:2 RR + Trail (+1.0R->BE, +1.25R->+0.50R, 96h max)",
+                    "verdict": "SHADOW_S_BEAR_PF108_NET220R_L_WATCH_NEG_PF077",
                 },
                 "sp_ema1597_status": {
                     "model": SP_EMA1597_MODEL,

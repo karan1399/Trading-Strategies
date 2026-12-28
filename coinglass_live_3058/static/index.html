@@ -464,6 +464,7 @@
         <button class="flt-btn" data-mode="DRY_NEST" onclick="setChartMode('DRY_NEST')">6 · Wedge</button>
         <button class="flt-btn" data-mode="DRY_FIB_GP" onclick="setChartMode('DRY_FIB_GP')">7 · Fib Pullback</button>
         <button class="flt-btn" data-mode="DRY_COMM7" onclick="setChartMode('DRY_COMM7')">8 · Commodity Liq</button>
+        <button class="flt-btn" data-mode="DRY_ORB1230" onclick="setChartMode('DRY_ORB1230')">12 · Liq-ORB 1:2R</button>
       </div>
     </div>
     <div class="chart-wrap">
@@ -497,6 +498,7 @@
           <button id="tmDRY_PB_SHORT" class="flt-btn" onclick="setTradeFilter('DRY_PB_SHORT')">9·Pullback</button>
           <button id="tmDRY_BTC_LAG" class="flt-btn" onclick="setTradeFilter('DRY_BTC_LAG')">10·BTC Lag</button>
           <button id="tmDRY_VOLEXP" class="flt-btn" onclick="setTradeFilter('DRY_VOLEXP')">11·VolBrk</button>
+          <button id="tmDRY_ORB1230" class="flt-btn" onclick="setTradeFilter('DRY_ORB1230')">12·ORB 1:2R</button>
         </div>
         <div class="pill-group">
           <select id="tStatusSel" class="sel-inp" onchange="setTradeStatus(this.value)" aria-label="Filter trade status">
@@ -608,8 +610,12 @@
       </div>
       <div id="rayBosClosedStrip" style="display:none;margin-top:6px;font-size:11px;font-family:var(--mono);color:#94a3b8"></div>
       <div id="rayDayBasketStrip" style="margin-top:8px;padding-top:6px;border-top:1px solid #1e293b;font-size:11px;font-family:var(--mono);color:#cbd5e1">
-        <strong>1D-Ray Resistance BEAR F5 Basket (REJ_15M_BOS + REC_30M_BRK):</strong>
+        <strong>1D-Ray Resistance BEAR F6_SYNC2 Basket (REJ_15M_BOS + REC_30M_BRK):</strong>
         <span id="rayDayBasketMeta" class="m">Loading...</span>
+      </div>
+      <div id="orb1230Strip" style="margin-top:4px;font-size:11px;font-family:var(--mono);color:#cbd5e1">
+        <strong>12:30-Type Liq-Ray ORB BOS (1:2 RR + Trail · SHADOW):</strong>
+        <span id="orb1230Meta" class="m">Loading...</span>
       </div>
     </div>
     <div class="tbl-wrap" style="max-height:280px;overflow:auto">
@@ -683,10 +689,11 @@ const fPx = (v) => v == null ? '-' : (v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toF
 const fTs = (ts) => ts ? new Date(Number(ts) * 1000).toISOString().slice(5, 16).replace('T', ' ') + 'Z' : '-';
 const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const EIGHT_DRY_VENUES = new Set(['RAY1D_DRY', 'SP_EMA1597_DRY', 'BRK4H_DRY', 'VWAP4H_DRY', 'VWAP6H_DRY', 'TL4H_DRY', 'NEST4H1H_DRY', 'FIB_GP_DRY', 'COMM7_DRY', 'PB_SHORT_DRY', 'BTC_LAG_DRY', 'VOLEXP_DRY']);
-const EIGHT_DRY_KEYS = ['DRY_RAY1D', 'DRY_COMM7', 'DRY_SP', 'DRY_NEST', 'DRY_VWAP6H', 'DRY_TL4H', 'DRY_FIB_GP', 'DRY_PB_SHORT', 'DRY_BTC_LAG', 'DRY_VOLEXP', 'DRY_BRK4H', 'DRY_VWAP4H'];
+const EIGHT_DRY_VENUES = new Set(['RAY1D_DRY', 'SP_EMA1597_DRY', 'BRK4H_DRY', 'VWAP4H_DRY', 'VWAP6H_DRY', 'TL4H_DRY', 'NEST4H1H_DRY', 'FIB_GP_DRY', 'COMM7_DRY', 'PB_SHORT_DRY', 'BTC_LAG_DRY', 'VOLEXP_DRY', 'ORB1230_DRY']);
+const EIGHT_DRY_KEYS = ['DRY_RAY1D', 'DRY_COMM7', 'DRY_SP', 'DRY_NEST', 'DRY_VWAP6H', 'DRY_TL4H', 'DRY_FIB_GP', 'DRY_PB_SHORT', 'DRY_BTC_LAG', 'DRY_VOLEXP', 'DRY_ORB1230', 'DRY_BRK4H', 'DRY_VWAP4H'];
 const CORE6_PRIO_BY_KEY = {
-  DRY_RAY1D: 'LIVE · D60 TOP-60',
+  DRY_RAY1D: 'LIVE · F6 SYNC2',
+  DRY_ORB1230: 'SHADOW · 12:30 ORB 1:2R',
   DRY_COMM7: 'PRIO #1 · CORE 6',
   DRY_SP: 'PRIO #2 · CORE 6',
   DRY_NEST: 'PRIO #3 · CORE 6',
@@ -739,14 +746,14 @@ const LANE_META = {
     ],
   },
   DRY_RAY1D: {
-    title: '0 · 1D-Ray F5 Bear',
-    rule: '<strong>0 · 1D-Ray F5 Bear (LIVE Top-60)</strong> Naked 1D high/low sweeps · 15m Rej BOS + 30m Rec Break · BTC+ETH<4H_E233',
+    title: '0 · 1D-Ray F6_SYNC2 Bear',
+    rule: '<strong>0 · 1D-Ray F6_SYNC2 Bear (LIVE Top-60)</strong> Synchronized 4h Wave (&ge;2 others) + 1.25x CLIMAX Bear Delta · REJ_15M_BOS + REC_30M_BRK',
     trade: 'DRY_RAY1D', chart: 'DRY_RAY1D', log: 'RAY1D', venueKey: 'RAY1D_DRY', badgeId: null,
-    bt: { n: '442 (D60 C4)', wr: '45.9%', pf: '1.70', r10: '+176.1R', r20: 'S24 PF 1.58', dd: '-34.8R', sh: '2.72', split: 'IS +91.1 -> OOS +85.1R (OPF 1.87)', plac: 'DSR 80.3% · Liq 10bp' },
+    bt: { n: '225 (F6 SYNC2)', wr: '54.2%', pf: '2.55', r10: '+177.7R', r20: 'S24 PF 2.30', dd: '-18.0R', sh: '3.05', split: 'IS +115.0 -> OOS +62.7R (OPF 2.15)', plac: 'DSR58 93.0% · DSR145 84.7%' },
     rules: [
       ['Coins & Chart', 'Top-60 verified liquid Delta USD perps scanned on 1D unbreached/breached liquidation rays + 15m/30m execution.'],
-      ['Regime Filter', 'Strict Bear Dual-Gate: Coin < 4H EMA233 AND both BTC < 4H EMA233 and ETH < 4H EMA233.'],
-      ['Triggers', 'REJ_15M_BOS (naked 1D ray rejection + 15m BOS down) & REC_30M_BRK (failed 1D ray reclaim -> 30m breakdown); SL >= 1.0%.'],
+      ['Regime & Wave Gate', 'Strict Bear Dual-Gate (Asset + BTC + ETH < 4H EMA233) AND CAUSAL_SYNC_4h >= 2 other confirmed assets in trailing 4h (eliminates solo fakes).'],
+      ['Triggers & Boost', 'REJ_15M_BOS (BTC 23:00 complete rejection + 15m BOS) & REC_30M_BRK (failed reclaim -> 30m break); SL >= 1.0%. Climax vol>=1.5x + bear delta gets 1.25x.'],
       ['Stop & Exit', 'Trailing 2.5× ATR after +2.0R (floor +0.50R), TP 5.0R. Global Delta max 4 (shared cap 5).'],
     ],
   },
@@ -879,6 +886,17 @@ const LANE_META = {
       ['Why We Added It', 'Almost zero correlation (+0.110) with Core 6 and nearly identical performance on 40 unseen coins (+58.6R vs +59.2R).'],
       ['Trigger', '4H volume > 2.2× 20-bar average, strong red body (< -0.5 range), close < EMA200, and 1-bar OI drop < -1.0%.'],
       ['Stop & Exit', 'SL 2.5× ATR, TP 3.0R, max hold 8 days. Verified on 1H intrabar exits (+60.0R).'],
+    ],
+  },
+  DRY_ORB1230: {
+    title: '12 · 30m Liq-ORB 1:2R',
+    rule: '<strong>12 · 30m Liq-ORB 1:2R (SHADOW_DRY_ONLY)</strong> Any Z>1.75 candle touching 1D Ray -> ORB High/Low BOS · 1:2 RR + BE/Lock Trail',
+    trade: 'DRY_ORB1230', chart: 'DRY_ORB1230', log: 'ORB1230', venueKey: 'ORB1230_DRY', badgeId: null,
+    bt: { n: '4313 S|BEAR', wr: '39.3%', pf: '1.08', r10: '+219.7R (S)', r20: '-556.6R (L)', dd: 'Shadow Track', sh: '1.08', split: 'S IS +68.8 -> OOS +150.9R', plac: 'L=PF0.77 Watch · S=PF1.08 Shadow' },
+    rules: [
+      ['Setup (12:30 Type)', 'Arms 12h ORB box [lo, hi] whenever a 30m Z > 1.75 liquidation candle touches/crosses a 1D Ray (shifts to latest consecutive spike).'],
+      ['Safety Gate', 'Runs strictly in SHADOW DRY mode because LONG breakouts bled -556.6R (PF 0.77) in D60 replay while SHORT|BEAR earned +219.7R (PF 1.08).'],
+      ['Exit & Trail', 'Target TP 2.0R (1:2 RR); trailing SL moves to BE at +1.0R and +0.50R at +1.25R; 96h time stop. Leaves BTC 23:00 REJ_15M_BOS untouched.'],
     ],
   },
 };
@@ -1251,6 +1269,7 @@ function renderPerfCards() {
       DRY_PB_SHORT: lastState.pb_short_status,
       DRY_BTC_LAG: lastState.btc_lag_status,
       DRY_VOLEXP: lastState.volexp_status,
+      DRY_ORB1230: lastState.orb1230_status,
     };
     const isLiveRule = isDry ? Boolean(stByDry[k]?.live_enabled) : true;
     const prioLbl = CORE6_PRIO_BY_KEY[k] || '';
@@ -1292,6 +1311,7 @@ function renderPerfCards() {
     cardHtml('DRY_PB_SHORT', '9 · 4H Pullback Short', 'Core 9 · EMA89 + BTC', true) +
     cardHtml('DRY_BTC_LAG', '10 · 4H BTC Catch-Up', 'Core 9 · Lead-Lag BiDir', true) +
     cardHtml('DRY_VOLEXP', '11 · 4H Vol Breakdown', 'Core 9 · QVol + OI', true) +
+    cardHtml('DRY_ORB1230', '12 · 30m Liq-ORB 1:2R', 'Shadow · Any Ray-Touch BOS', true) +
     cardHtml('DRY_BRK4H', '2 · 4H Range Break', 'Demoted · Watch Only', true) +
     cardHtml('DRY_VWAP4H', '3 · 4H VWAP Break', 'Demoted · Watch Only', true);
 
@@ -1506,12 +1526,13 @@ function _tradeMatchesLane(t, f) {
   if (f === 'DRY_PB_SHORT') return t.venue === 'PB_SHORT_DRY';
   if (f === 'DRY_BTC_LAG') return t.venue === 'BTC_LAG_DRY';
   if (f === 'DRY_VOLEXP') return t.venue === 'VOLEXP_DRY';
+  if (f === 'DRY_ORB1230') return t.venue === 'ORB1230_DRY';
   return true;
 }
 
 function setTradeFilter(m, rerender = true) {
   tradeFilter = m;
-  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_RAY1D','DRY_SP','DRY_BRK4H','DRY_VWAP4H','DRY_VWAP6H','DRY_TL4H','DRY_NEST','DRY_FIB_GP','DRY_COMM7','DRY_PB_SHORT','DRY_BTC_LAG','DRY_VOLEXP'].forEach(k => {
+  ['ALL','LIVE','LIVE_DELTA','LIVE_MT5','DRY','DRY_RAY1D','DRY_SP','DRY_BRK4H','DRY_VWAP4H','DRY_VWAP6H','DRY_TL4H','DRY_NEST','DRY_FIB_GP','DRY_COMM7','DRY_PB_SHORT','DRY_BTC_LAG','DRY_VOLEXP','DRY_ORB1230'].forEach(k => {
     const el = document.getElementById('tm' + k);
     if (!el) return;
     el.className = 'flt-btn' + (k === m ? (k.startsWith('LIVE') ? ' active' : (k === 'ALL' ? ' active-all' : ' active-dry')) : '');
@@ -2154,7 +2175,20 @@ function renderRays() {
     const cTxt = rdc.length
       ? ` · Last: ${escHtml(rdc[0].sym)} ${escHtml(rdc[0].leg)} @${fPx(rdc[0].entry_px)} (${escHtml(rdc[0].confirm_utc || '')})`
       : '';
-    rdMeta.innerHTML = `<span class="badge" style="color:${modeCol};border-color:${modeCol}">${escHtml(rd.mode || 'SHADOW_DRY_ONLY')}</span> (cap 4 · BTC+ETH&lt;4H_E233 · SL&ge;1% · 2.5ATR Chan / 5R · D27 N=295 PF1.88 +146.3R | Liq10M PF1.42 +197.2R)${wTxt}${cTxt}`;
+    rdMeta.innerHTML = `<span class="badge" style="color:${modeCol};border-color:${modeCol}">${escHtml(rd.mode || 'SHADOW_DRY_ONLY')}</span> (cap 4 · SYNC&ge;2 in 4h + 1.25x Climax · BTC+ETH&lt;4H_E233 · SL&ge;1% · 2.5ATR Chan / 5R · D60 N=225 WR54.2% PF2.55 +177.7R MDD-18R SH3.05 DSR145 84.7%)${wTxt}${cTxt}`;
+  }
+  const orbMeta = document.getElementById('orb1230Meta');
+  if (orbMeta) {
+    const ob = d.orb1230 || {};
+    const obw = ob.watches || [];
+    const obc = ob.recent_confirmed || [];
+    const owTxt = obw.length
+      ? ' · ORB Armed: ' + obw.slice(0, 6).map(w => `${escHtml(w.sym)}[${escHtml(w.liq_dir)}@${escHtml(w.kind)} ${fPx(w.orb_lo)}..${fPx(w.orb_hi)} (${w.rem_bars_30m}b)]`).join(', ')
+      : ' · 0 armed ORB watches';
+    const ocTxt = obc.length
+      ? ` · Last: ${escHtml(obc[0].sym)} ${escHtml(obc[0].side)} (${escHtml(obc[0].edge_tag)}) @${fPx(obc[0].entry_px)}`
+      : '';
+    orbMeta.innerHTML = `<span class="badge" style="color:#94a3b8;border-color:#94a3b8">SHADOW_DRY_ONLY</span> (24×30m box · TP 2.0R · Trail +1R&rarr;BE, +1.25R&rarr;+0.50R)${owTxt}${ocTxt}`;
   }
 
   const filt = rows.filter(r => {

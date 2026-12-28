@@ -14,6 +14,7 @@ from coinglass_live_3058.ray_tracker import (
     aggregate_5m_to_15m,
     calc_rank_pct,
     compute_1d_naked_rays,
+    eval_30m_liq_orb1230,
     eval_30m_ray1d_basket,
     eval_30m_ray_rejection,
     eval_5m_bos_step,
@@ -478,6 +479,193 @@ class TestRayTracker(unittest.TestCase):
         )
         self.assertEqual(len(out_s["confirmed"]), 1)
         self.assertEqual(int(out_s["confirmed"][0]["sweep_bar_ts"]), int(c_short[33]["time"]))
+
+    def test_ray1d_f6_sync2_persistence_climax_and_delta_e2e(self):
+        import types
+        import time as _time
+        from unittest.mock import patch
+        from coinglass_live_3058.engine import CG3058Engine
+        from coinglass_live_3058.store import CG3058Store
+        from liquidation_terminal.engine import delta_z2_executor as dz2
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "cg3058.db"
+            st = CG3058Store(db_p)
+            try:
+                st.set_kv("ray_day_exec_enabled", True)
+                st.set_kv("delta_exec_enabled", True)
+                st.set_kv("enforce_risk_caps", False)
+
+                now_i = int(_time.time())
+                cur_30m = (now_i // 1800) * 1800
+                t1 = cur_30m - 1800 - 3600
+                t2 = cur_30m - 1800 - 1800
+                t3 = cur_30m - 1800  # just closed 30m bar
+
+                def _seed_eng() -> CG3058Engine:
+                    e = CG3058Engine(st)
+                    for ref in ("BTC", "ETH"):
+                        e._caches[ref] = {
+                            "candles": [
+                                {"time": cur_30m - 9000, "close": 90.0},
+                                {"time": cur_30m - 7200, "close": 90.0},
+                                {"time": cur_30m - 5400, "close": 90.0},
+                                {"time": cur_30m - 3600, "close": 90.0},
+                                {"time": cur_30m - 1800, "close": 90.0},
+                            ],
+                            "h4_ts": [cur_30m - 28800, cur_30m - 14400],
+                            "h4_ema": [100.0, 100.0],
+                        }
+                    # Seed 25 SOL 30m bars with CLIMAX + BEAR_DELTA on sweep_ts = t3 - 1800
+                    sweep_sol = t3 - 1800
+                    cs_sol = []
+                    for k in range(25):
+                        ts_k = sweep_sol - (22 - k) * 1800
+                        qv = 1_000_000.0
+                        fd = 100_000.0
+                        if ts_k == sweep_sol:
+                            qv = 3_000_000.0  # 3.0x >= 1.50 climax
+                            fd = -900_000.0   # bear delta < 0
+                        cs_sol.append({"time": ts_k, "open": 100.0, "high": 101.0, "low": 98.5, "close": 100.0, "qvol": qv, "fut_delta_usd": fd})
+                    e._caches["SOL"] = {"candles": cs_sol}
+                    return e
+
+                eng1 = _seed_eng()
+                # Step 1: Dispatch 1 signal (ADA) then 2nd (LINK) -> both below SYNC>=2 -> RAY1D_SYNC_WAIT, persisted in DB
+                s_ada = {"sym": "ADA", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t1, "sweep_bar_ts": t1 - 900, "entry_px": 0.50, "sl_px": 0.515, "tp_px": 0.425, "atr": 0.008, "z_val": 3.1}
+                s_link = {"sym": "LINK", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t2, "sweep_bar_ts": t2 - 900, "entry_px": 10.0, "sl_px": 10.3, "tp_px": 8.5, "atr": 0.15, "z_val": 2.9}
+                self.assertEqual(eng1.dispatch_ray1d_basket([s_ada]), [])
+                self.assertEqual(eng1.dispatch_ray1d_basket([s_link]), [])
+                self.assertEqual(st.count_open_ray1d(), 0)
+                self.assertEqual(st.recent_ray1d_signal_syms(t3 - 14400, t3), {"ADA", "LINK"})
+
+                # Step 2: Simulate daemon restart (new engine instance reads SQLite signals) + fire 3rd signal (SOL w/ CLIMAX) -> SYNC=2 passes!
+                eng2 = _seed_eng()
+                post_calls: list[tuple[str, str, dict]] = []
+
+                class _FakeDeltaClient:
+                    def __init__(self, k: str, sec: str):
+                        pass
+
+                    def get_public(self, path: str):
+                        if path == "/v2/products":
+                            return {
+                                "success": True,
+                                "result": [
+                                    {"id": 27, "symbol": "SOLUSD", "contract_value": "0.1", "tick_size": "0.01", "impact_size": 100, "trading_status": "operational", "state": "live"},
+                                ],
+                            }
+                        if path == "/v2/tickers/SOLUSD":
+                            return {"success": True, "result": {"quotes": {"best_bid": "99.95", "best_ask": "100.05"}}}
+                        return {"success": False}
+
+                    def request(self, method: str, path: str, query=None, body_obj=None):
+                        if method == "GET" and path == "/v2/positions/margined":
+                            return {"success": True, "result": []}
+                        if method == "GET" and path == "/v2/orders":
+                            return {"success": True, "result": []}
+                        if method == "GET" and path == "/v2/wallet/balances":
+                            return {"success": True, "result": [{"asset_symbol": "USD", "balance": "100.0", "available_balance": "90.0"}]}
+                        if method == "POST":
+                            post_calls.append((method, path, body_obj or {}))
+                            if "/orders/leverage" in path:
+                                return {"success": True, "result": {"leverage": (body_obj or {}).get("leverage")}}
+                            if path == "/v2/orders":
+                                return {"success": True, "result": {"id": 880123}}
+                        return {"success": False}
+
+                real_d_mod = dz2.load_delta_pa_helpers()
+                s_sol = {"sym": "SOL", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t3, "sweep_bar_ts": t3 - 1800, "entry_px": 100.0, "sl_px": 102.0, "tp_px": 90.0, "atr": 0.8, "z_val": 4.2, "age_bars": 2}
+                with patch.object(real_d_mod, "load_env_config", lambda: {"DELTA_API_KEY": "test-k", "DELTA_API_SECRET": "test-s"}), \
+                     patch.object(real_d_mod, "DeltaClient", _FakeDeltaClient), \
+                     patch("coinglass_live_3058.engine._sync_delta_state_3057"):
+                    disp = eng2.dispatch_ray1d_basket([s_sol])
+
+                self.assertEqual(len(disp), 1)
+                self.assertIn("RAY1D:REJ_15M_BOS:SOL:short:", disp[0])
+                self.assertEqual(st.count_open_ray1d(), 1)
+                dry_rows = [r for r in st.snapshot_signals_trades(limit=20)["trades"] if r["venue"] == "RAY1D_DRY"]
+                self.assertEqual(len(dry_rows), 1)
+                self.assertAlmostEqual(float(dry_rows[0]["risk_usd"]), round(15.0 * 1.25, 2), places=2)
+                self.assertIn("CLIMAX125", str(dry_rows[0]["filter_tags"] or ""))
+                self.assertIn("SYNC2", str(dry_rows[0]["filter_tags"] or ""))
+
+                # Verify real POST calls sent to Delta API with post_only bracket
+                lev_posts = [c for c in post_calls if "/orders/leverage" in c[1]]
+                ord_posts = [c for c in post_calls if c[1] == "/v2/orders"]
+                self.assertEqual(len(lev_posts), 1)
+                self.assertEqual(len(ord_posts), 1)
+                ord_payload = ord_posts[0][2]
+                self.assertEqual(ord_payload["product_symbol"], "SOLUSD")
+                self.assertEqual(ord_payload["side"], "sell")
+                self.assertTrue(bool(ord_payload.get("post_only")))
+                self.assertGreater(float(ord_payload["bracket_stop_loss_price"]), float(ord_payload["limit_price"]))
+                self.assertLess(float(ord_payload["bracket_take_profit_price"]), float(ord_payload["limit_price"]))
+                live_delta = st.get_open_live_trades(venue="DELTA")
+                self.assertEqual(len(live_delta), 1)
+                self.assertAlmostEqual(float(live_delta[0]["size_mult"]), 1.25, places=2)
+            finally:
+                st.close()
+
+    def test_orb1230_eval_watch_shift_and_shadow_dry_dispatch_trail(self):
+        import time as _time
+        from coinglass_live_3058.engine import CG3058Engine
+        from coinglass_live_3058.store import CG3058Store
+
+        base_30m = 1796000000 - (1796000000 % 1800)
+        candles = []
+        for i in range(40):
+            ts = base_30m + i * 1800
+            c = {"time": ts, "open": 100.0, "high": 100.6, "low": 99.4, "close": 100.1, "long_liq": 10_000.0 + (i % 3) * 1_000.0, "short_liq": 10_000.0 + (i % 3) * 1_000.0}
+            candles.append(c)
+        # Bar 34: 1st Z>1.75 long_liq touching SUP ray 99.0; Bar 35: consecutive Z>1.75 long_liq touching same SUP ray -> watch shifts to bar 35
+        candles[34] = {"time": base_30m + 34 * 1800, "open": 99.6, "high": 100.2, "low": 98.7, "close": 99.3, "long_liq": 400_000.0, "short_liq": 5_000.0}
+        candles[35] = {"time": base_30m + 35 * 1800, "open": 99.3, "high": 99.8, "low": 98.4, "close": 99.1, "long_liq": 650_000.0, "short_liq": 5_000.0}
+        # Bar 36: closed 30m break above shifted bar 35 orb_hi (99.8) -> Long confirmation
+        candles[36] = {"time": base_30m + 36 * 1800, "open": 99.2, "high": 100.5, "low": 99.1, "close": 100.4, "long_liq": 8_000.0, "short_liq": 8_000.0}
+        sup_rays = [{"dk": base_30m - 86400, "day": "2026-12-27", "lvl": 99.0, "kind": "SUP"}]
+        res_rays = [{"dk": base_30m - 2 * 86400, "day": "2026-12-26", "lvl": 104.0, "kind": "RES"}]
+
+        out_l = eval_30m_liq_orb1230(
+            "SOL", candles[:37], res_rays, sup_rays,
+            ema233_4h=105.0, now_ts=base_30m + 37 * 1800 + 60,
+        )
+        self.assertEqual(len(out_l["confirmed"]), 1)
+        sig_l = out_l["confirmed"][0]
+        self.assertEqual(sig_l["side"], "long")
+        self.assertEqual(int(sig_l["sweep_bar_ts"]), int(candles[35]["time"]))
+        self.assertEqual(sig_l["edge_tag"], "WATCH_SHADOW_NEG")
+        self.assertAlmostEqual(float(sig_l["tp_r"]), 2.0, places=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = CG3058Store(Path(td) / "cg3058.db")
+            try:
+                st.set_kv("delta_exec_enabled", True)
+                st.set_kv("ray_day_exec_enabled", True)
+                eng = CG3058Engine(st)
+                sig_s = {
+                    "sym": "ADA", "side": "short", "regime": "BEAR", "edge_tag": "POS_SHADOW",
+                    "liq_dir": "LLQ", "touched_kind": "RES",
+                    "confirm_bar_ts": int(candles[36]["time"]), "sweep_bar_ts": int(candles[35]["time"]),
+                    "entry_px": 100.0, "sl_px": 102.0, "tp_px": 96.0, "atr": 0.5, "z_val": 3.0,
+                }
+                disp = eng.dispatch_orb1230_basket([sig_l, sig_s])
+                self.assertEqual(len(disp), 2)
+                self.assertEqual(st.count_open_orb1230(), 2)
+                # Strictly shadow dry only: zero DELTA or MT5 live trades created
+                self.assertEqual(len(st.get_open_live_trades()), 0)
+                perf = st.snapshot_strategy_perf()
+                self.assertIn("DRY_ORB1230", perf["lanes"])
+                self.assertEqual(perf["lanes"]["DRY_ORB1230"]["open_cnt"], 2)
+
+                # Test monotonic trail on ADA SHORT (entry=100, sl=102 => 1R=2.0): at +1.25R (low=97.4), SL locks +0.50R (99.0)
+                st.update_open_trades_step3({"SOL": {"close": 100.4, "high": 100.5, "low": 100.0}, "ADA": {"close": 97.5, "high": 99.8, "low": 97.4}}, now_ts=int(_time.time()) + 60)
+                ada_open = [r for r in st.snapshot_signals_trades(limit=20)["trades"] if r["sym"] == "ADA" and r["venue"] == "ORB1230_DRY"]
+                self.assertEqual(len(ada_open), 1)
+                self.assertEqual(ada_open[0]["trail_phase"], "LOCK_0.50R")
+                self.assertAlmostEqual(float(ada_open[0]["sl_cur"]), 99.0, places=4)
+            finally:
+                st.close()
 
 
 if __name__ == "__main__":
