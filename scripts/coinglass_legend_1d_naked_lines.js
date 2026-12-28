@@ -31,6 +31,9 @@ export default indicator({
     maxDistPct: input.float(35.0, { title: 'Max Distance From Price (%)', min: 5.0, max: 100.0 }),
     dedupPct: input.float(0.35, { title: 'Merge Rays Closer Than (%)', min: 0.0, max: 3.0 }),
     dashTested: input.bool(false, { title: 'Dashed If Wick-Tested (off = all solid)' }),
+    showBrokenFlips: input.bool(true, { title: 'Show Dashed Broken S/R Flips (visual / fakeout watch)' }),
+    maxBrokenPerSide: input.int(1, { title: 'Max Dashed Flips Per Side', min: 1, max: 3 }),
+    maxBrokenAgeDays: input.int(10, { title: 'Max Broken Flip Age (days)', min: 2, max: 30 }),
     colorCandlesOn1D: input.bool(true, { title: 'Color 1D Spike Candles (Yellow S / Cyan L)' }),
     resColor: input.color('#448aff', { title: 'Resistance Ray Color (L-Liq High)' }),
     supColor: input.color('#ffea00', { title: 'Support Ray Color (S-Liq Low)' }),
@@ -168,13 +171,18 @@ export default indicator({
       yS[i] = Math.log1p(days[i].slq)
     }
 
-    // 4. Collect all unbreached 1D ray origins (+ exact 1D spike flags for barcolor parity)
+    // 4. Collect all unbreached 1D ray origins (+ fresh broken S/R flip rays & 1D spike flags)
     let resLevels = []
     let supLevels = []
+    let flipSup = []
+    let flipRes = []
     const lSpikeDay = new Uint8Array(dLen)
     const sSpikeDay = new Uint8Array(dLen)
     for (let i = 0; i < dLen; i++) {
       const d = days[i]
+
+      flipSup = flipSup.filter((f) => (i - f.brkIdx) <= inputs.maxBrokenAgeDays && d.cl >= f.lvl)
+      flipRes = flipRes.filter((f) => (i - f.brkIdx) <= inputs.maxBrokenAgeDays && d.cl <= f.lvl)
 
       const nextRes = []
       for (let k = 0; k < resLevels.length; k++) {
@@ -183,6 +191,8 @@ export default indicator({
         if (!breached) {
           if (d.hi >= o.lvl) o.tested = true
           nextRes.push(o)
+        } else {
+          flipSup.push({ lvl: o.lvl, startSec: d.dayStart, brkIdx: i, day: o.day, tested: false })
         }
       }
       resLevels = nextRes
@@ -194,6 +204,8 @@ export default indicator({
         if (!breached) {
           if (d.lo <= o.lvl) o.tested = true
           nextSup.push(o)
+        } else {
+          flipRes.push({ lvl: o.lvl, startSec: d.dayStart, brkIdx: i, day: o.day, tested: false })
         }
       }
       supLevels = nextSup
@@ -272,7 +284,7 @@ export default indicator({
     const botSup = pickClean(supLevels, false)
 
     // 6. Plot true horizontal RAYs (NaN strictly before origin day, flat constant to right edge!)
-    const drawRay = (o, colorHex, prefix, isTested) => {
+    const drawRay = (o, colorHex, prefix, isTested, forceDash = false) => {
       const ser = series.make(n) // NaN everywhere by default
       let startIdx = n
       for (let i = 0; i < n; i++) {
@@ -291,17 +303,41 @@ export default indicator({
         color: colorHex,
         lineWidth: inputs.lineWidth,
       }
-      if (inputs.dashTested && isTested) opts.lineStyle = 'dashed'
+      if (forceDash || (inputs.dashTested && isTested)) opts.lineStyle = 'dashed'
       plot(ser, opts)
     }
 
     for (let k = 0; k < topRes.length; k++) {
       const o = topRes[k]
-      drawRay(o, inputs.resColor, 'R', o.tested || curHi >= o.lvl)
+      drawRay(o, inputs.resColor, 'R', o.tested || curHi >= o.lvl, false)
     }
     for (let k = 0; k < botSup.length; k++) {
       const o = botSup[k]
-      drawRay(o, inputs.supColor, 'S', o.tested || curLo <= o.lvl)
+      drawRay(o, inputs.supColor, 'S', o.tested || curLo <= o.lvl, false)
+    }
+
+    if (inputs.showBrokenFlips) {
+      const pickFlip = (list, wantAbove) => {
+        const filt = list.filter((o) =>
+          Math.abs(o.lvl - lastPx) / lastPx <= maxDistFrac &&
+          (wantAbove ? o.lvl >= lastPx : o.lvl <= lastPx)
+        )
+        filt.sort((a, b) => Math.abs(a.lvl - lastPx) - Math.abs(b.lvl - lastPx))
+        const out = []
+        for (let k = 0; k < filt.length && out.length < inputs.maxBrokenPerSide; k++) {
+          const cand = filt[k]
+          const nearSolid = (wantAbove ? topRes : botSup).some((s) => Math.abs(s.lvl - cand.lvl) / Math.max(cand.lvl, 1e-9) < dedupFrac)
+          if (!nearSolid && out.every((m) => Math.abs(m.lvl - cand.lvl) / Math.max(cand.lvl, 1e-9) >= dedupFrac)) {
+            out.push(cand)
+          }
+        }
+        return out
+      }
+      const withAlpha = (c, aa) => (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c + aa : c)
+      const bRes = pickFlip(flipRes, true)
+      const bSup = pickFlip(flipSup, false)
+      for (let k = 0; k < bRes.length; k++) drawRay(bRes[k], withAlpha(inputs.resColor, '99'), 'F-R', false, true)
+      for (let k = 0; k < bSup.length; k++) drawRay(bSup[k], withAlpha(inputs.supColor, '99'), 'F-S', false, true)
     }
 
     const rLog = topRes.map((o) => o.day + ':' + o.lvl.toFixed(1)).join(', ')
