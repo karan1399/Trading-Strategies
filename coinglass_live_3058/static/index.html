@@ -552,6 +552,50 @@
     </div>
   </section>
 
+  <section id="rayTrackerCard" class="card" aria-label="1D Naked Ray Tracker and CFT Sound Alerts">
+    <div class="card-hdr">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="rule-title"><strong>1D Naked Ray Tracker · CFT Sound Alerts</strong></span>
+        <span id="rayMeta" class="m" style="font-size:11px;font-family:var(--mono)">Loading 1D rays...</span>
+      </div>
+      <div class="pill-group">
+        <button id="raySoundBtn" class="flt-btn active" onclick="toggleRaySound()" title="Toggle Web Audio chime when price touches a 1D ray">Sound: ON</button>
+        <button class="flt-btn" onclick="playRayAlertSound('RES'); setTimeout(() => playRayAlertSound('SUP'), 320);" title="Play Resistance double-beep then Support rising chime">Test Sound</button>
+        <button class="flt-btn" onclick="refreshRaysNow()">Refresh Rays</button>
+      </div>
+    </div>
+    <div id="rayAlertBanner" style="display:none;padding:8px 12px;margin:0 12px 8px;border-radius:6px;font-size:12px;font-family:var(--mono);font-weight:600"></div>
+    <div class="toolbar">
+      <div class="pill-group">
+        <button id="rayFltAll" class="flt-btn active-all" onclick="setRayFilter('all')">All (0)</button>
+        <button id="rayFltActive" class="flt-btn" onclick="setRayFilter('active')">Touch / Near (0)</button>
+        <button id="rayFltRes" class="flt-btn" onclick="setRayFilter('res')">Below Res (&lt;=2.5%)</button>
+        <button id="rayFltSup" class="flt-btn" onclick="setRayFilter('sup')">Above Sup (&lt;=2.5%)</button>
+        <button id="rayFltCrypto" class="flt-btn" onclick="setRayFilter('crypto')">Crypto (32)</button>
+        <button id="rayFltComm" class="flt-btn" onclick="setRayFilter('comm')">Comm (7)</button>
+      </div>
+      <span id="rayAudioHint" class="m" style="font-size:11px;font-family:var(--mono)">Res = double-beep · Sup = rising chime · click page once if browser mutes audio</span>
+    </div>
+    <div id="rayAlertsStrip" style="display:none;padding:0 12px 8px;font-size:11px;font-family:var(--mono);color:#94a3b8"></div>
+    <div class="tbl-wrap" style="max-height:280px;overflow:auto">
+      <table>
+        <thead>
+          <tr>
+            <th class="l">Sym</th>
+            <th class="l">Regime</th>
+            <th>Price</th>
+            <th>Nearest Res (1D)</th>
+            <th>Res Dist</th>
+            <th>Nearest Sup (1D)</th>
+            <th>Sup Dist</th>
+            <th class="l">State</th>
+          </tr>
+        </thead>
+        <tbody id="tbRays"><tr><td colspan="8" class="l m">Initializing 1D naked liquidation ray tracker...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="card">
     <div class="card-hdr">
       <span class="rule-title"><strong>Asset Telemetry</strong> Loading active 8-strategy rules...</span>
@@ -1880,6 +1924,170 @@ async function refresh(force = false) {
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
 window.addEventListener('focus', () => refresh(true));
+
+// ---- 1D Naked Ray Tracker & Web Audio Sound Alerts ----
+let raySoundEnabled = true;
+try { raySoundEnabled = localStorage.getItem('cg3058_ray_sound') !== '0'; } catch (_) {}
+let rayFilter = 'all';
+let lastRayData = null;
+let lastRaySeq = null;
+let rayAudioCtx = null;
+
+function ensureRayAudio() {
+  if (!rayAudioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) rayAudioCtx = new AC();
+  }
+  if (rayAudioCtx && rayAudioCtx.state === 'suspended') {
+    rayAudioCtx.resume().catch(() => {});
+  }
+  return rayAudioCtx;
+}
+document.addEventListener('pointerdown', () => { if (raySoundEnabled) ensureRayAudio(); }, { passive: true });
+
+function playRayAlertSound(side) {
+  const ctx = ensureRayAudio();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  const tone = (freq, start, dur, type = 'sine', gainVal = 0.16) => {
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, now + start);
+    g.gain.setValueAtTime(0.0001, now + start);
+    g.gain.exponentialRampToValueAtTime(gainVal, now + start + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start(now + start);
+    o.stop(now + start + dur + 0.02);
+  };
+  if (side === 'RES') {
+    tone(880, 0.0, 0.11, 'triangle', 0.18);
+    tone(880, 0.15, 0.14, 'triangle', 0.20);
+  } else {
+    tone(523.25, 0.0, 0.12, 'sine', 0.17);
+    tone(783.99, 0.13, 0.18, 'sine', 0.19);
+  }
+}
+
+function updateRaySoundBtn() {
+  const b = document.getElementById('raySoundBtn');
+  if (!b) return;
+  b.textContent = raySoundEnabled ? 'Sound: ON' : 'Sound: MUTED';
+  b.className = 'flt-btn' + (raySoundEnabled ? ' active' : '');
+}
+function toggleRaySound() {
+  raySoundEnabled = !raySoundEnabled;
+  try { localStorage.setItem('cg3058_ray_sound', raySoundEnabled ? '1' : '0'); } catch (_) {}
+  if (raySoundEnabled) { ensureRayAudio(); playRayAlertSound('SUP'); }
+  updateRaySoundBtn();
+}
+function setRayFilter(f) {
+  rayFilter = f;
+  ['All','Active','Res','Sup','Crypto','Comm'].forEach(k => {
+    const el = document.getElementById('rayFlt' + k);
+    if (el) el.className = 'flt-btn';
+  });
+  const map = { all:'rayFltAll', active:'rayFltActive', res:'rayFltRes', sup:'rayFltSup', crypto:'rayFltCrypto', comm:'rayFltComm' };
+  const activeEl = document.getElementById(map[f]);
+  if (activeEl) activeEl.className = 'flt-btn active-all';
+  renderRays();
+}
+async function refreshRaysNow() {
+  try {
+    await fetch('/api/rays/refresh', { method: 'POST' });
+    setTimeout(pollRays, 1200);
+  } catch (_) {}
+}
+function showRayBanner(a) {
+  const el = document.getElementById('rayAlertBanner');
+  if (!el || !a) return;
+  const isRes = a.side === 'RES';
+  el.style.display = 'block';
+  el.style.background = isRes ? 'rgba(239,68,68,0.18)' : 'rgba(34,197,94,0.18)';
+  el.style.border = isRes ? '1px solid rgba(239,68,68,0.55)' : '1px solid rgba(34,197,94,0.55)';
+  el.style.color = isRes ? '#fca5a5' : '#86efac';
+  el.textContent = `1D RAY ${isRes ? 'RESISTANCE' : 'SUPPORT'} TOUCH · ${a.sym} @ ${fPx(a.price)} vs ${fPx(a.ray)} (${a.origin_day}${a.tested ? '*' : ''}) · dist ${a.dist_pct}% · ${a.regime} · ${a.ts_utc}`;
+}
+function renderRays() {
+  const d = lastRayData;
+  const tb = document.getElementById('tbRays');
+  if (!d || !tb) return;
+  const meta = document.getElementById('rayMeta');
+  if (meta) {
+    meta.textContent = d.ready
+      ? `${d.tracked_count}/${d.active_count} CFT assets · touch <=${d.touch_pct}% · ${d.touch_count} TOUCH · ${d.near_count} NEAR · cache ${d.cache_last_day || '-'}`
+      : (d.loading ? 'Building 1D rays from cache + Binance live closes...' : (d.error ? `Error: ${d.error}` : 'Waiting...'));
+  }
+  const rows = d.rows || [];
+  document.getElementById('rayFltAll').textContent = `All (${rows.length})`;
+  document.getElementById('rayFltActive').textContent = `Touch / Near (${(d.touch_count || 0) + (d.near_count || 0)})`;
+  const filt = rows.filter(r => {
+    if (rayFilter === 'active') return r.status !== 'CLEAR';
+    if (rayFilter === 'res') return r.nearest_res && r.nearest_res.dist_pct <= 2.5;
+    if (rayFilter === 'sup') return r.nearest_sup && r.nearest_sup.dist_pct <= 2.5;
+    if (rayFilter === 'crypto') return !r.is_comm;
+    if (rayFilter === 'comm') return r.is_comm;
+    return true;
+  });
+  if (!filt.length) {
+    tb.innerHTML = `<tr><td colspan="8" class="l m">${d.ready ? 'No assets match filter.' : 'Loading 1D rays...'}</td></tr>`;
+  } else {
+    tb.innerHTML = filt.map(r => {
+      const nr = r.nearest_res, ns = r.nearest_sup;
+      const nrTxt = nr ? `${fPx(nr.lvl)} <span class="m">(${escHtml(nr.day)}${nr.tested ? '*' : ''})</span>` : '-';
+      const nrDist = nr ? `${nr.dist_pct.toFixed(2)}%${nr.dist_atr != null ? ` / ${nr.dist_atr.toFixed(2)}A` : ''}` : '-';
+      const nsTxt = ns ? `${fPx(ns.lvl)} <span class="m">(${escHtml(ns.day)}${ns.tested ? '*' : ''})</span>` : '-';
+      const nsDist = ns ? `${ns.dist_pct.toFixed(2)}%${ns.dist_atr != null ? ` / ${ns.dist_atr.toFixed(2)}A` : ''}` : '-';
+      const stCls = r.status === 'TOUCH_RES' ? 'st-CONFIRMED_NEW r' : r.status === 'TOUCH_SUP' ? 'st-CONFIRMED_NEW g' : r.status.startsWith('NEAR_') ? 'st-WATCH_ARMED' : 'st-IDLE';
+      const regCls = r.regime === 'BEAR' ? 'r' : (r.regime === 'BULL' ? 'g' : 'm');
+      return `<tr>
+        <td class="l"><strong>${escHtml(r.sym)}</strong>${r.is_comm ? ' <span class="m" style="font-size:10px">COMM</span>' : ''}</td>
+        <td class="l ${regCls}">${escHtml(r.regime)}</td>
+        <td>${fPx(r.price)}</td>
+        <td>${nrTxt}</td>
+        <td class="${nr && nr.dist_pct <= 1.0 ? 'r' : ''}">${nrDist}</td>
+        <td>${nsTxt}</td>
+        <td class="${ns && ns.dist_pct <= 1.0 ? 'g' : ''}">${nsDist}</td>
+        <td class="l"><span class="badge ${stCls}">${escHtml(r.status)}</span></td>
+      </tr>`;
+    }).join('');
+  }
+  const strip = document.getElementById('rayAlertsStrip');
+  const alerts = d.alerts || [];
+  if (strip) {
+    if (alerts.length) {
+      strip.style.display = 'block';
+      strip.innerHTML = 'Recent touches: ' + alerts.slice(0, 6).map(a =>
+        `<span style="margin-right:10px;color:${a.side==='RES'?'#fca5a5':'#86efac'}">${escHtml(a.ts_utc)} ${escHtml(a.sym)} ${escHtml(a.side)}@${fPx(a.ray)}</span>`
+      ).join('');
+    } else {
+      strip.style.display = 'none';
+    }
+  }
+}
+async function pollRays() {
+  try {
+    const d = await fetchJson('/api/rays');
+    lastRayData = d;
+    if (lastRaySeq === null) {
+      lastRaySeq = Number(d.latest_seq || 0);
+      if (d.alerts && d.alerts.length) showRayBanner(d.alerts[0]);
+    } else if (Number(d.latest_seq || 0) > lastRaySeq) {
+      const fresh = (d.alerts || []).filter(a => Number(a.seq || 0) > lastRaySeq);
+      lastRaySeq = Number(d.latest_seq || 0);
+      if (fresh.length) {
+        showRayBanner(fresh[0]);
+        if (raySoundEnabled) playRayAlertSound(fresh[0].side);
+      }
+    }
+    renderRays();
+  } catch (_) {}
+  setTimeout(pollRays, 3500);
+}
+updateRaySoundBtn();
+pollRays();
 
 refresh(true);
 </script>

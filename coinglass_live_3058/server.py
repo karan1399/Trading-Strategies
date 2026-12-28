@@ -13,12 +13,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from coinglass_live_3058.engine import CG3058Engine
+from coinglass_live_3058.ray_tracker import RayTracker
 from coinglass_live_3058.store import CG3058Store
 
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 
 
-def make_handler(engine: CG3058Engine, store: CG3058Store):
+def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTracker | None = None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -92,10 +93,30 @@ def make_handler(engine: CG3058Engine, store: CG3058Store):
                 else:
                     self._json(200, {"ok": False, "baskets": {}})
                 return
+            if path == "/api/rays":
+                if ray_tracker is None:
+                    self._json(200, {"ok": False, "ready": False, "rows": [], "alerts": [], "latest_seq": 0})
+                else:
+                    self._json(200, ray_tracker.payload())
+                return
             self._json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/rays/refresh":
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    from urllib.parse import urlparse
+                    parsed_host = (urlparse(origin).hostname or "").lower()
+                    if parsed_host not in ("127.0.0.1", "localhost"):
+                        self._json(403, {"ok": False, "error": "forbidden_origin"})
+                        return
+                if ray_tracker is not None:
+                    ray_tracker.request_refresh()
+                    self._json(200, {"ok": True, "refreshing": True})
+                else:
+                    self._json(503, {"ok": False, "error": "ray_tracker_disabled"})
+                return
             if path == "/api/toggle":
                 origin = (self.headers.get("Origin") or "").strip()
                 if origin:
@@ -170,15 +191,18 @@ def main() -> None:
 
     store = CG3058Store()
     engine = CG3058Engine(store)
+    ray_tracker = RayTracker(engine)
     if not args.no_poll:
         engine.start(interval_sec=args.interval)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, store))
+        ray_tracker.start()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, store, ray_tracker))
     print(f"[CG-3058] Serving Real-Time CoinGlass 48-Asset Tri-Layout Terminal at http://127.0.0.1:{args.port}/ (assets={len(engine.assets)}, interval={args.interval}s)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        ray_tracker.stop()
         engine.stop()
         store.close()
 
