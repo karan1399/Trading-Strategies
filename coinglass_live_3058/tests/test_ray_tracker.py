@@ -701,6 +701,105 @@ class TestRayTracker(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_ray1d_codex_fixes_d60_allowlist_mixed_tf_sync_climax_and_exchange_cap(self):
+        import types
+        import time as _time
+        from unittest.mock import patch
+        from coinglass_live_3058.engine import CG3058Engine, RAY1D_D60_SYMS
+        from coinglass_live_3058.store import CG3058Store
+        from liquidation_terminal.engine import delta_z2_executor as dz2
+
+        for extra in ("LDO", "POL", "RUNE", "STX"):
+            self.assertNotIn(extra, RAY1D_D60_SYMS)
+        self.assertEqual(len(RAY1D_D60_SYMS), 60)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = CG3058Store(Path(td) / "cg_codex.db")
+            try:
+                st.set_kv("ray_day_exec_enabled", True)
+                st.set_kv("delta_exec_enabled", True)
+                st.set_kv("enforce_risk_caps", False)
+                eng = CG3058Engine(st)
+                now_i = int(_time.time())
+                cur_30m = (now_i // 1800) * 1800
+                t0 = cur_30m - 1800  # 1800s ago; t0+900 is in past, t0+1800 <= now_i
+                t_future = cur_30m + 1800  # unfinished bar!
+                for ref in ("BTC", "ETH"):
+                    eng._caches[ref] = {
+                        "candles": [{"time": cur_30m - k * 1800, "close": 90.0} for k in (6, 5, 4, 3, 2, 1)],
+                        "h4_ts": [cur_30m - 28800, cur_30m - 14400],
+                        "h4_ema": [100.0, 100.0],
+                    }
+
+                # 1) Unlisted D60 symbol LDO & unfinished future signal must be rejected cleanly
+                s_ldo = {"sym": "LDO", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t0, "sweep_bar_ts": t0 - 1800, "entry_px": 1.0, "sl_px": 1.03, "tp_px": 0.85, "atr": 0.01, "z_val": 3.0}
+                s_fut = {"sym": "ADA", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t_future, "sweep_bar_ts": t_future - 1800, "entry_px": 0.5, "sl_px": 0.515, "tp_px": 0.425, "atr": 0.008, "z_val": 3.0}
+                self.assertEqual(eng.dispatch_ray1d_basket([s_ldo, s_fut]), [])
+                self.assertEqual(st.count_open_ray1d(), 0)
+
+                # 2) Mixed-timeframe lookahead guard:
+                #    15m REJ on ADA opened at t_mix (known_at = t_mix + 900) + two 30m REC on LINK & XRP opened at t_mix (known_at = t_mix + 1800).
+                #    ADA MUST stay in RAY1D_SYNC_WAIT (known_at t_mix+900 < t_mix+1800)!
+                t_mix = cur_30m - 3600
+                s_15_early = {"sym": "ADA", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": t_mix, "sweep_bar_ts": t_mix - 1800, "entry_px": 0.5, "sl_px": 0.515, "tp_px": 0.425, "atr": 0.008, "z_val": 3.0}
+                s_30_rec1 = {"sym": "LINK", "leg": "REC_30M_BRK", "side": "short", "regime": "BEAR", "confirm_bar_ts": t_mix, "sweep_bar_ts": t_mix - 3600, "entry_px": 10.0, "sl_px": 10.3, "tp_px": 8.5, "atr": 0.15, "z_val": 3.0}
+                s_30_rec2 = {"sym": "XRP", "leg": "REC_30M_BRK", "side": "short", "regime": "BEAR", "confirm_bar_ts": t_mix, "sweep_bar_ts": t_mix - 3600, "entry_px": 0.80, "sl_px": 0.824, "tp_px": 0.68, "atr": 0.01, "z_val": 3.0}
+                eng.dispatch_ray1d_basket([s_15_early, s_30_rec1, s_30_rec2])
+                open_dry_syms = {r["sym"] for r in st.snapshot_signals_trades(limit=20)["trades"] if r["venue"] == "RAY1D_DRY"}
+                self.assertNotIn("ADA", open_dry_syms)
+                self.assertIn("LINK", open_dry_syms)
+                self.assertIn("XRP", open_dry_syms)
+
+                # 3) Confirmation-bar CLIMAX parity: sweep bar had low qvol, confirmation bar (t0) spiked >= 1.5x 24h mean w/ bear delta
+                cs_sol = []
+                for k in range(25):
+                    ts_k = (t0 - 1800) - (22 - k) * 1800
+                    qv, fd = 1_000_000.0, 100_000.0
+                    if ts_k == t0:
+                        qv, fd = 2_800_000.0, -700_000.0
+                    cs_sol.append({"time": ts_k, "open": 100.0, "high": 101.0, "low": 98.5, "close": 100.0, "qvol": qv, "fut_delta_usd": fd})
+                eng._caches["SOL"] = {"candles": cs_sol}
+                cl_ok, vrel, fdr = eng._confirm_climax_bear_delta("SOL", t0 + 1800)
+                self.assertTrue(cl_ok)
+                self.assertGreaterEqual(float(vrel or 0.0), 1.50)
+                self.assertLess(float(fdr or 0.0), 0.0)
+
+                # 4) Exchange-truth global slot cap: 3 DB DELTA trades + 2 unmanaged exchange positions (BTCUSD, ETHUSD) = 5 -> blocks SOLUSD!
+                for sym_db in ("DOGE", "SUI", "ARB"):
+                    st.open_trade(
+                        signal_key=f"DELTA:SP:{sym_db}:short:100", sym=sym_db, side="short", venue="DELTA", mode="LIVE",
+                        entry_px=1.0, sl_px=1.05, tp_px=0.80, risk_usd=0.70,
+                    )
+                real_d_mod = dz2.load_delta_pa_helpers()
+
+                class _FakeExCap:
+                    def __init__(self, k, s):
+                        pass
+
+                    def get_public(self, path):
+                        if path == "/v2/products":
+                            return {"success": True, "result": [{"id": 27, "symbol": "SOLUSD", "contract_value": "1", "tick_size": "0.01", "trading_status": "operational"}]}
+                        return {"success": False}
+
+                    def request(self, m, path, query=None, body_obj=None):
+                        if m == "GET" and path == "/v2/positions/margined":
+                            return {"success": True, "result": [{"product_symbol": "SOLUSD", "size": 0}, {"product_symbol": "BTCUSD", "size": 1}, {"product_symbol": "ETHUSD", "size": -2}]}
+                        if m == "GET" and path == "/v2/orders":
+                            return {"success": True, "result": []}
+                        return {"success": False}
+
+                with patch.object(real_d_mod, "load_env_config", lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"}), \
+                     patch.object(real_d_mod, "DeltaClient", _FakeExCap):
+                    eng._dispatch_delta(
+                        "RAY1D:REJ_15M_BOS:SOL:short:999", "SOL", "SOLUSD",
+                        {"side": "short", "entry_px": 59.0, "sl_px": 60.2, "tp_px": 53.0, "atr": 0.5, "confirm_bar_ts": t0, "confirm_tf": "15m", "tp_r": 5.0},
+                    )
+                # Still only 3 DB DELTA trades (SOLUSD blocked by exchange+DB global cap 5/5)
+                self.assertEqual(len(st.get_open_live_trades(venue="DELTA")), 3)
+                self.assertTrue(any(e["event_type"] == "DELTA_GLOBAL_CAP" for e in st.recent_logs(5)))
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

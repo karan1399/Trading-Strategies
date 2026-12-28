@@ -1478,12 +1478,17 @@ class CG3058Store:
     def count_open_orb1230(self) -> int:
         return self._count_open_venue("ORB1230_DRY")
 
-    def recent_ray1d_signal_syms(self, since_ts: int, until_ts: int) -> set[str]:
-        """Return distinct confirmed `RAY1D_DRY` signal symbols in `[since_ts, until_ts]` (causal sync ledger)."""
+    def recent_ray1d_signal_syms(self, since_known_ts: int, until_known_ts: int) -> set[str]:
+        """Return distinct confirmed `RAY1D_DRY` signal symbols whose known-close timestamp falls in `[since_known_ts, until_known_ts]`."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT UPPER(sym) FROM signals WHERE venue_plan='RAY1D_DRY' AND confirm_bar_ts >= ? AND confirm_bar_ts <= ?",
-                (int(since_ts), int(until_ts)),
+                """
+                SELECT DISTINCT UPPER(sym) FROM signals
+                WHERE venue_plan='RAY1D_DRY'
+                  AND (confirm_bar_ts + CASE WHEN signal_key LIKE 'RAY1D:REJ_15M_BOS:%' THEN 900 ELSE 1800 END) >= ?
+                  AND (confirm_bar_ts + CASE WHEN signal_key LIKE 'RAY1D:REJ_15M_BOS:%' THEN 900 ELSE 1800 END) <= ?
+                """,
+                (int(since_known_ts), int(until_known_ts)),
             ).fetchall()
         return {str(r[0]) for r in rows if r and r[0]}
 

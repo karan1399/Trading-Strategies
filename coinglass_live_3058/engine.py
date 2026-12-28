@@ -1603,7 +1603,19 @@ DELTA_TOP60_EXTRA_SYMS: tuple[str, ...] = (
     "TIA", "TRUMP", "VIRTUAL", "VVV", "WIF", "WLD", "WLFI", "XAUT",
     "XMR", "XPL", "ZEC", "ZEN", "ZRO",
 )
+RAY1D_D60_SYMS: frozenset[str] = frozenset({
+    "1000BONK", "1000PEPE", "1000SHIB", "AAVE", "ADA", "APT", "ARB", "ASTER",
+    "AVAX", "BCH", "BEAT", "BNB", "BTC", "BTW", "DASH", "DOGE",
+    "DOT", "EIGEN", "ENA", "ETC", "ETH", "ETHFI", "FARTCOIN", "FIL",
+    "GALA", "HBAR", "HYPE", "INJ", "JUP", "LINK", "LIT", "LTC",
+    "MON", "NEAR", "ONDO", "OP", "PAXG", "PENGU", "PUMP", "SEI",
+    "SOL", "SUI", "TAO", "TIA", "TRUMP", "TRX", "UNI", "VIRTUAL",
+    "VVV", "WIF", "WLD", "WLFI", "XAUT", "XLM", "XMR", "XPL",
+    "XRP", "ZEC", "ZEN", "ZRO",
+})
 RAY1D_LIVE_DELTA_MAX_CONC = 4
+RAY1D_LIVE_DELTA_SMALL_WALLET_CAP = 2  # Tight 2-slot F6 cap when equity<$60 or unmanaged positions>=2 (PF 3.10, MDD -10.3R)
+RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT = 0.05   # Hard single-lot risk ceiling even under enforce_risk_caps=False (blocks $1.89 AAVE min-lot on $30 wallet)
 RAY1D_MAX_CONC = 8
 RAY1D_TP_R = 5.0
 RAY1D_CHAND_MULT = 2.5
@@ -4914,35 +4926,40 @@ class CG3058Engine:
             return f"global MAX_DIR {side.upper()} cap ({n_dir}/{PORTFOLIO_MAX_DIR})"
         return None
 
-    def _sweep_climax_bear_delta(self, sym: str, sweep_ts: int) -> tuple[bool, float | None, float | None]:
-        """Check whether sweep bar `sweep_ts` satisfies CLIMAX (vol_rel >= 1.50) + Bear Futures Taker Delta (fd_ratio < 0)."""
+    def _confirm_climax_bear_delta(self, sym: str, known_at: int) -> tuple[bool, float | None, float | None]:
+        """Check backtest-parity CLIMAX (vol_rel >= 1.50 vs 24h mean 30m qvol) + Bear Futures Taker Delta (fd_ratio < 0) at closed confirmation 30m bar."""
         vol_rel: float | None = None
         fd_ratio: float | None = None
         with self._lock:
             cs = list((self._caches.get(sym) or {}).get("candles") or [])
             meta = self._meta_by_sym.get(sym) or {}
             breaker_active = int(time.time()) < self._fapi_5m_breaker_until
-        idx = next((k for k, c in enumerate(cs) if int(c.get("time") or 0) == int(sweep_ts)), None)
+        idx: int | None = None
+        for k in range(len(cs) - 1, -1, -1):
+            if int(cs[k].get("time") or 0) + 1800 <= int(known_at):
+                idx = k
+                break
         if idx is None or idx < 16:
             return False, None, None
-        qv_s = float(cs[idx].get("qvol") or 0.0)
-        hist = sorted(float(c.get("qvol") or 0.0) for c in cs[max(0, idx - 48):idx] if float(c.get("qvol") or 0.0) > 0.0)
-        if qv_s <= 0.0 or not hist:
+        qv_c = float(cs[idx].get("qvol") or 0.0)
+        hist = [float(c.get("qvol") or 0.0) for c in cs[max(0, idx - 47):idx + 1] if float(c.get("qvol") or 0.0) > 0.0]
+        if qv_c <= 0.0 or len(hist) < 16:
             return False, None, None
-        med_qv = hist[len(hist) >> 1]
-        if med_qv <= 0.0:
+        mean_qv = sum(hist) / float(len(hist))
+        if mean_qv <= 0.0:
             return False, None, None
-        vol_rel = qv_s / med_qv
+        vol_rel = qv_c / mean_qv
         if vol_rel < RAY1D_CLIMAX_VOL_REL:
             return False, round(vol_rel, 2), None
-        # Check inline fut_delta if present (backtest/warm), else query single closed 30m Binance kline (weight=1)
+        # Check inline fut_delta if present (backtest/warm), else query exact closed 30m Binance kline (weight=1)
         if cs[idx].get("fut_delta_usd") is not None:
-            fd_ratio = float(cs[idx]["fut_delta_usd"]) / qv_s
+            fd_ratio = float(cs[idx]["fut_delta_usd"]) / qv_c
             return (fd_ratio < 0.0), round(vol_rel, 2), round(fd_ratio, 4)
+        bar_30m_ts = int(cs[idx].get("time") or 0)
         lp = str(meta.get("legend_pair") or "").upper().strip()
-        if lp and not breaker_active:
+        if lp and bar_30m_ts > 0 and not breaker_active:
             try:
-                url = f"https://fapi.binance.com/fapi/v1/klines?symbol={lp}&interval=30m&startTime={int(sweep_ts)*1000}&limit=1"
+                url = f"https://fapi.binance.com/fapi/v1/klines?symbol={lp}&interval=30m&startTime={bar_30m_ts * 1000}&limit=1"
                 req = urllib.request.Request(url, headers={"User-Agent": "cg3058/1.0"})
                 with urllib.request.urlopen(req, timeout=4.0) as resp:
                     raw = json.loads(resp.read().decode("utf-8"))
@@ -4957,7 +4974,7 @@ class CG3058Engine:
         return False, round(vol_rel, 2), None
 
     def dispatch_ray1d_basket(self, signals: list[dict[str, Any]]) -> list[str]:
-        """Dispatch upgraded `F6_SYNC2` 1D-Ray Resistance BEAR signals (`CAUSAL_SYNC_4h >= 2` + `1.25x CLIMAX+BEAR_DELTA`) -> DRY + Delta."""
+        """Dispatch upgraded `F6_SYNC2` 1D-Ray Resistance BEAR signals (`D60`, causal `known_at SYNC >= 2`, `1.25x CLIMAX+BEAR_DELTA`) -> DRY + Delta."""
         if not signals:
             return []
         prio = {"REJ_15M_BOS": 0, "REJ_30M_SW3": 0, "REC_30M_BRK": 1}
@@ -4965,7 +4982,7 @@ class CG3058Engine:
             signals,
             key=lambda s: (int(s.get("confirm_bar_ts") or 0), prio.get(str(s.get("leg") or ""), 9), str(s.get("sym") or "")),
         )
-        valid_batch: list[tuple[dict[str, Any], dict[str, Any], int, int, str, float, float, float, float]] = []
+        valid_batch: list[tuple[dict[str, Any], dict[str, Any], int, int, int, str, float, float, float, float]] = []
         now_i = int(time.time())
         for sig in ordered:
             sym = str(sig.get("sym") or "").upper()
@@ -4975,10 +4992,16 @@ class CG3058Engine:
             if side != "short" or regime != "BEAR":
                 continue
             meta = self._meta_by_sym.get(sym)
-            if not meta or sym in ("XAU", "XAG"):
+            if not meta or sym not in RAY1D_D60_SYMS:
+                if meta and sym not in ("XAU", "XAG"):
+                    self.store.log("RAY1D_UNIVERSE_SKIP", f"{sym}: skipped {leg} (outside D60 allowlist)", sym=sym)
                 continue
             confirm_ts = int(sig.get("confirm_bar_ts") or 0)
             bar_sec = 900 if leg == "REJ_15M_BOS" else 1800
+            known_at = confirm_ts + bar_sec
+            if confirm_ts <= 0 or known_at > (now_i + 5):
+                self.store.log("RAY1D_UNFINISHED_SKIP", f"{sym}: rejected unfinished {leg} (known_at={known_at} > now={now_i})", level="WARN", sym=sym)
+                continue
             btc_tel = self._sym_regime_telemetry("BTC", confirm_ts, bar_sec=bar_sec)
             eth_tel = self._sym_regime_telemetry("ETH", confirm_ts, bar_sec=bar_sec)
             btc_de = btc_tel.get("btc_de233")
@@ -4993,7 +5016,7 @@ class CG3058Engine:
             sl_px = float(sig.get("sl_px") or 0.0)
             tp_px = float(sig.get("tp_px") or 0.0)
             atr_v = float(sig.get("atr") or 0.0)
-            if confirm_ts <= 0 or entry_px <= 0.0 or sl_px <= entry_px or tp_px <= 0.0:
+            if entry_px <= 0.0 or sl_px <= entry_px or tp_px <= 0.0:
                 continue
             sl_pct = (sl_px - entry_px) / entry_px
             if sl_pct < RAY1D_MIN_SL_PCT:
@@ -5021,21 +5044,22 @@ class CG3058Engine:
             }
             if not self.store.record_signal_if_new(cfm_rec):
                 continue
-            valid_batch.append((sig, meta, confirm_ts, bar_sec, sig_key, entry_px, sl_px, tp_px, atr_v))
+            valid_batch.append((sig, meta, confirm_ts, bar_sec, known_at, sig_key, entry_px, sl_px, tp_px, atr_v))
 
+        # Sort causally by exact close timestamp `known_at` so early 15m confirmations never see future 30m bars
+        valid_batch.sort(key=lambda x: (int(x[4]), prio.get(str(x[0].get("leg") or ""), 9), str(x[0].get("sym") or "")))
         dispatched: list[str] = []
-        for sig, meta, confirm_ts, bar_sec, sig_key, entry_px, sl_px, tp_px, atr_v in valid_batch:
+        for sig, meta, confirm_ts, bar_sec, known_at, sig_key, entry_px, sl_px, tp_px, atr_v in valid_batch:
             sym = str(sig.get("sym") or "").upper()
             leg = str(sig.get("leg") or "REJ_15M_BOS")
-            hist_others = self.store.recent_ray1d_signal_syms(confirm_ts - RAY1D_SYNC_WIN_SEC, confirm_ts)
-            batch_others = {str(x[0].get("sym") or "").upper() for x in valid_batch if int(x[2]) <= confirm_ts}
+            hist_others = self.store.recent_ray1d_signal_syms(known_at - RAY1D_SYNC_WIN_SEC, known_at)
+            batch_others = {str(x[0].get("sym") or "").upper() for x in valid_batch if int(x[4]) <= known_at}
             other_sync = (hist_others | batch_others) - {sym}
             if len(other_sync) < RAY1D_SYNC_MIN_OTHERS:
-                self.store.log("RAY1D_SYNC_WAIT", f"{sym}: skipped {leg} (sync={len(other_sync)}/{RAY1D_SYNC_MIN_OTHERS} others in 4h)", sym=sym)
+                self.store.log("RAY1D_SYNC_WAIT", f"{sym}: skipped {leg} (sync={len(other_sync)}/{RAY1D_SYNC_MIN_OTHERS} others in 4h @ known_at)", sym=sym)
                 continue
 
-            sweep_ts = int(sig.get("sweep_bar_ts") or confirm_ts)
-            climax_bd, vol_rel, fd_ratio = self._sweep_climax_bear_delta(sym, sweep_ts)
+            climax_bd, vol_rel, fd_ratio = self._confirm_climax_bear_delta(sym, known_at)
             size_mult = RAY1D_CLIMAX_MULT if climax_bd else 1.0
             tag_str = f"{leg},BEAR,CHAND25_5R,SYNC{len(other_sync)}" + (",CLIMAX125" if climax_bd else "")
 
@@ -5063,8 +5087,8 @@ class CG3058Engine:
                     sym=sym,
                 )
 
-            age_sec = now_i - (confirm_ts + bar_sec)
-            if age_sec > 2400:
+            age_sec = now_i - known_at
+            if age_sec < -5 or age_sec > 2400:
                 self.store.log("RAY1D_LIVE_STALE", f"{sym}: skipped live Delta ({age_sec}s past close)", level="WARN", sym=sym)
                 continue
             if not (bool(self.store.get_kv("ray_day_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False))):
@@ -5072,9 +5096,13 @@ class CG3058Engine:
             delta_sym = meta.get("delta_sym")
             if not delta_sym:
                 continue
+            with self._lock:
+                eq_hint = float(self._trail_status.get("delta_eq_usd") or 0.0)
+                unm_cnt = len(self._trail_status.get("delta_unmanaged") or ())
+            eff_ray_cap = RAY1D_LIVE_DELTA_SMALL_WALLET_CAP if ((0.0 < eq_hint < 60.0) or unm_cnt >= 2) else RAY1D_LIVE_DELTA_MAX_CONC
             open_d_ray = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "RAY1D:" in str(r.get("signal_key") or ""))
-            if open_d_ray >= RAY1D_LIVE_DELTA_MAX_CONC:
-                self.store.log("RAY1D_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_ray}/{RAY1D_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
+            if open_d_ray >= eff_ray_cap:
+                self.store.log("RAY1D_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_ray}/{eff_ray_cap})", level="WARN", sym=sym)
                 continue
             cfm_live = {
                 "side": "short",
@@ -6144,6 +6172,20 @@ class CG3058Engine:
             if any(o.get("product_symbol") == delta_sym for o in ord_res):
                 self.store.log("DELTA_SKIP", f"{sym}: open/pending order already resting on {delta_sym}", level="WARN", sym=sym)
                 return
+            live_ex_syms = {
+                str(p.get("product_symbol")) for p in pos_res if abs(float(p.get("size") or 0.0)) > 0.0
+            } | {
+                str(o.get("product_symbol")) for o in ord_res
+                if (not bool(o.get("reduce_only", False))) and str(o.get("state") or "").lower() == "open"
+            }
+            db_delta_syms = {
+                str((self._meta_by_sym.get(str(r.get("sym")).upper()) or {}).get("delta_sym") or (f"{str(r.get('sym')).upper()}USD"))
+                for r in self.store.get_open_live_trades(venue="DELTA")
+            }
+            total_occupied = live_ex_syms | db_delta_syms
+            if len(total_occupied) >= DELTA_GLOBAL_MAX_CONC:
+                self.store.log("DELTA_GLOBAL_CAP", f"{sym}: exchange+DB Delta cap ({len(total_occupied)}/{DELTA_GLOBAL_MAX_CONC}) reached", level="WARN", sym=sym)
+                return
 
             prods = self._load_delta_products_cached(client)
             prod = prods.get(delta_sym)
@@ -6188,6 +6230,9 @@ class CG3058Engine:
                 if rsn == "DELTA_QUOTE_MISSING":
                     self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, rsn)
                 return
+            if "RAY1D:" in sig_key and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
+                self.store.log("DELTA_VETO", f"{sym}: RAY1D min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+                return
             if plan.get("risk_override"):
                 self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
             lev_resp = client.request("POST", f"/v2/products/{int(prod['id'])}/orders/leverage", body_obj={"leverage": int(plan["leverage"])})
@@ -6220,6 +6265,9 @@ class CG3058Engine:
                 )
                 if plan2 is not None:
                     plan = plan2
+                    if "RAY1D:" in sig_key and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
+                        self.store.log("DELTA_VETO", f"{sym}: RAY1D retry{r_step} min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+                        return
                     if plan.get("risk_override"):
                         self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: retry{r_step} {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
                     resp = client.request("POST", "/v2/orders", body_obj=plan["payload"])
@@ -6229,7 +6277,8 @@ class CG3058Engine:
             ok = bool(resp.get("success"))
             if (not ok) and ("immediate_execution_post_only" in str(resp.get("error") or "") or int(resp.get("status") or 0) in (0, 429, 502, 503, 504)):
                 self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, f"order:{_fmt_delta_err(resp)}")
-            self.store.log("DELTA_ORDER" if ok else "DELTA_ERR", f"{sym} {delta_sym} ok={ok} px={plan['entry_px']} risk=${plan['risk_usd']:.3f} resp={str(resp)[:200]}", level="INFO" if ok else "ERROR", sym=sym)
+            lat_s = max(0, int(time.time()) - (int(cfm["confirm_bar_ts"]) + _confirm_bar_sec(cfm)))
+            self.store.log("DELTA_ORDER" if ok else "DELTA_ERR", f"{sym} {delta_sym} ok={ok} px={plan['entry_px']} risk=${plan['risk_usd']:.3f} lat={lat_s}s resp={str(resp)[:200]}", level="INFO" if ok else "ERROR", sym=sym)
             if ok:
                 _sync_delta_state_3057(delta_sym, int(cfm["confirm_bar_ts"]))
                 res_obj = resp.get("result") or {}
@@ -6586,8 +6635,10 @@ class CG3058Engine:
             if client_override is None:
                 wb_a = client.request("GET", "/v2/wallet/balances")
                 if wb_a.get("success"):
+                    bal_u = next((float(x.get("balance") or 0.0) for x in (wb_a.get("result") or []) if x.get("asset_symbol") == "USD"), 0.0)
                     avail_u = next((float(x.get("available_balance") or 0.0) for x in (wb_a.get("result") or []) if x.get("asset_symbol") == "USD"), 0.0)
                     with self._lock:
+                        self._trail_status["delta_eq_usd"] = round(bal_u, 4)
                         self._trail_status["delta_avail_usd"] = round(avail_u, 4)
                     if avail_u < DELTA_LOW_MARGIN_ALERT_USD:
                         self._log_throttled("DELTA_LOW_MGN", 900, "DELTA_LOW_MARGIN", f"Delta free margin low: avail=${avail_u:.2f} (< ${DELTA_LOW_MARGIN_ALERT_USD:.2f}) — new signals will be margin-vetoed!", level="WARN")
@@ -6700,6 +6751,8 @@ class CG3058Engine:
                         self._log_throttled(f"B4_D_20D:{tid}", 3600, "BRK4H_LIVE_TIME_20D", f"{delta_sym} 4H S275 live trade open >=20d (manual review)", level="WARN", sym=sym)
                     if (is_vwap4h_live_d or is_vwap6h_live_d) and (now_i - int(r.get("opened_ts") or now_i)) >= VWAP4H_MAX_HOLD_SEC:
                         self._log_throttled(f"W9_D_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{delta_sym} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
+                    if is_ray1d_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= RAY1D_MAX_HOLD_SEC:
+                        self._log_throttled(f"R1D_96H:{tid}", 3600, "RAY1D_LIVE_TIME_96H", f"{delta_sym} RAY1D live trade open >=96h (matched DRY horizon review)", level="WARN", sym=sym)
                     if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
                         phase_d = "FIXED_2R"
                         new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), phase_d, False
