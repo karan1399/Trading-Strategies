@@ -34,6 +34,8 @@ export default indicator({
     showBrokenFlips: input.bool(true, { title: 'Show Dashed Broken S/R Flips (visual / fakeout watch)' }),
     maxBrokenPerSide: input.int(1, { title: 'Max Dashed Flips Per Side', min: 1, max: 3 }),
     maxBrokenAgeDays: input.int(10, { title: 'Max Broken Flip Age (days)', min: 2, max: 30 }),
+    showBearBosWatch: input.bool(true, { title: '30m Short BOS-SW3 Watch (Shadow Only)' }),
+    bosMinZ: input.float(1.75, { title: 'BOS-S Short Liq Min Z', min: 0.5, max: 5.0 }),
     colorCandlesOn1D: input.bool(true, { title: 'Color 1D Spike Candles (Yellow S / Cyan L)' }),
     resColor: input.color('#448aff', { title: 'Resistance Ray Color (L-Liq High)' }),
     supColor: input.color('#ffea00', { title: 'Support Ray Color (S-Liq Low)' }),
@@ -349,6 +351,51 @@ export default indicator({
       const bSup = pickFlip(flipSup, false)
       for (let k = 0; k < bRes.length; k++) drawRay(bRes[k], withAlpha(inputs.resColor, '99'), 'F-R', false, true)
       for (let k = 0; k < bSup.length; k++) drawRay(bSup[k], withAlpha(inputs.supColor, '99'), 'F-S', false, true)
+    }
+
+    // 7. Shadow-only 30m Short BOS-SW3 Watch (winner from 407-asset 5M-exact audit: +236.0R, day_t=+2.46)
+    // Fires when price sweeps an unbreached 1D RES ray with 30m Short-Liq Z > bosMinZ and closes back < lvl.
+    // Draws ONE dashed trigger ray at min(low[i-3..i-1]); invalidates if close > sweep_hi or age > 16 bars.
+    if (inputs.showBearBosWatch && !isDaily && barSec >= 900 && barSec <= 3600 && topRes.length > 0 && n > 60) {
+      let activeBos = null
+      const bosWin = Math.min(288, Math.max(48, Math.round(288 * (1800 / barSec))))
+      const scanFrom = Math.max(48, n - 96)
+      for (let i = scanFrom; i < n - 1; i++) {
+        if (activeBos) {
+          if (i > activeBos.exp || bar.close[i] > activeBos.inv) {
+            activeBos = null
+          }
+        }
+        const hiI = bar.high[i]
+        const clI = bar.close[i]
+        const tsI = Math.floor(bar.time[i] / 1000)
+        for (let k = 0; k < topRes.length; k++) {
+          const r = topRes[k]
+          if (tsI < r.startSec) continue
+          if (hiI >= r.lvl * 0.9985 && clI < r.lvl) {
+            const sv = Number(sRaw[i] || 0)
+            if (!Number.isFinite(sv) || sv <= 0) continue
+            const zS = calcZ(sRaw, i, bosWin, 48)
+            if (Number.isFinite(zS) && zS > inputs.bosMinZ) {
+              const sw3 = Math.min(bar.low[i - 3], bar.low[i - 2], bar.low[i - 1])
+              if (sw3 < clI) {
+                activeBos = { lvl: sw3, startIdx: i, inv: hiI, exp: i + 16, rday: r.day }
+              }
+            }
+          }
+        }
+      }
+      if (activeBos) {
+        const bSer = series.make(n)
+        for (let i = activeBos.startIdx; i < n; i++) bSer[i] = activeBos.lvl
+        plot(bSer, {
+          title: 'BOS-S ' + activeBos.rday,
+          style: 'stepline',
+          color: '#ff5252',
+          lineStyle: 'dashed',
+          lineWidth: Math.max(1, inputs.lineWidth),
+        })
+      }
     }
 
     const rLog = topRes.map((o) => o.day + ':' + o.lvl.toFixed(1)).join(', ')
