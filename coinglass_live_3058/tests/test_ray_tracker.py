@@ -13,6 +13,7 @@ from coinglass_live_3058.ray_tracker import (
     RayTracker,
     calc_rank_pct,
     compute_1d_naked_rays,
+    eval_30m_ray1d_basket,
     eval_30m_ray_rejection,
     eval_5m_bos_step,
     pick_clean_rays,
@@ -267,6 +268,74 @@ class TestRayTracker(unittest.TestCase):
             # Reload from disk
             rt2 = RayTracker(eng, alerts_path=Path(td) / "alerts.json", bos5m_path=bos_p)
             self.assertEqual(len(rt2._bos_closed), 1)
+
+    def test_eval_30m_ray1d_basket_sw3_and_reclaim(self):
+        t0 = 1798380000
+        # 1) Build 35 bars for REJ_30M_SW3: bar 32 sweeps RES 101.0 w/ Short-Liq Z > 1.75 (prior 3 lows >= 99.6), bar 33 closes < 99.6 in BEAR
+        candles = self._make_30m_candles(34, t0=t0, base_px=100.0, last_hi=99.8, last_lo=99.0, last_cl=99.2, last_llq=100.0, last_slq=100.0)
+        candles[32].update({"open": 100.2, "high": 101.2, "low": 99.8, "close": 100.1, "short_liq": 90000.0})
+        res_rays = [{"lvl": 101.0, "day": "12-20", "dk": 1797724800}]
+        now_ts = float(t0 + 34 * 1800 + 60)
+
+        out = eval_30m_ray1d_basket("SOL", candles, res_rays, ema233_4h=105.0, now_ts=now_ts)
+        self.assertEqual(len(out["confirmed"]), 1)
+        c0 = out["confirmed"][0]
+        self.assertEqual(c0["leg"], "REJ_30M_SW3")
+        self.assertEqual(c0["side"], "short")
+        self.assertGreater(c0["sl_px"], 101.2)
+        self.assertLess(c0["tp_px"], 99.2)
+
+        # BULL regime must suppress confirmation
+        out_bull = eval_30m_ray1d_basket("SOL", candles, res_rays, ema233_4h=95.0, now_ts=now_ts)
+        self.assertEqual(out_bull["confirmed"], [])
+
+        # 2) Build REC_30M_BRK: bar 28 breaches > 101.0 w/ Short-Liq Z > 1.75 (brk_lo=100.4, brk_hi=102.0), bar 30 reclaims < 101.0, bar 33 closes < 100.4
+        c_rec = self._make_30m_candles(34, t0=t0, base_px=100.5, last_hi=100.6, last_lo=99.8, last_cl=100.0, last_llq=100.0, last_slq=100.0)
+        c_rec[28].update({"open": 100.5, "high": 102.0, "low": 100.4, "close": 101.5, "short_liq": 95000.0})
+        c_rec[30].update({"open": 101.4, "high": 101.5, "low": 100.6, "close": 100.7})
+        out_rec = eval_30m_ray1d_basket("SOL", c_rec, res_rays, ema233_4h=105.0, now_ts=now_ts)
+        self.assertEqual(len(out_rec["confirmed"]), 1)
+        self.assertEqual(out_rec["confirmed"][0]["leg"], "REC_30M_BRK")
+        self.assertGreater(out_rec["confirmed"][0]["sl_px"], 102.0)
+
+    def test_dispatch_ray1d_basket_cap_and_isolation(self):
+        import time as _t
+        from coinglass_live_3058.store import CG3058Store
+        from coinglass_live_3058.engine import CG3058Engine
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "test3058.db"
+            st = CG3058Store(db_path=db_p)
+            eng = CG3058Engine(st)
+            st.set_kv("delta_exec_enabled", True)
+            st.set_kv("ray_day_exec_enabled", True)
+            st.set_kv("sp_ema1597_exec_enabled", False)
+            st.set_kv("sp_ema1597_only_mode", True)
+
+            dispatched = []
+            def fake_disp(sig_key, sym, delta_sym, cfm):
+                dispatched.append((sig_key, sym, delta_sym, cfm["tp_r"]))
+                st.open_trade(
+                    signal_key=f"DELTA:{sig_key}", sym=sym, side="short", venue="DELTA", mode="LIVE",
+                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                    risk_usd=0.70, trail_phase="LIMIT_OPEN",
+                )
+            eng._dispatch_delta = fake_disp
+
+            now_bar = (int(_t.time()) // 1800 - 1) * 1800
+            sigs = [
+                {"sym": s, "leg": "REJ_30M_SW3", "side": "short", "regime": "BEAR", "confirm_bar_ts": now_bar,
+                 "sweep_bar_ts": now_bar - 1800, "age_bars": 1, "entry_px": 100.0, "sl_px": 102.0, "tp_px": 94.0,
+                 "atr": 0.5, "ema233_4h": 110.0, "z_val": 2.4, "ray_lvl": 101.5}
+                for s in ("BTC", "ETH", "SOL", "LINK", "AVAX")  # 5 valid signals -> max_open=4 caps 5th!
+            ]
+            # Wait: AVAX is not in BF 29 Delta list if absent; use ADA (present in Delta list)
+            sigs[4]["sym"] = "ADA"
+            eng.dispatch_ray1d_basket(sigs)
+            # Only 4 live Delta trades dispatched due to RAY1D_LIVE_DELTA_MAX_CONC=4
+            self.assertEqual(len(dispatched), 4)
+            self.assertTrue(all(x[0].startswith("RAY1D:") and x[3] == 3.0 for x in dispatched))
+            st.close()
 
 
 if __name__ == "__main__":

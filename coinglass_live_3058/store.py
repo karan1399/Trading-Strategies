@@ -60,6 +60,8 @@ BTC_LAG_MAX_HOLD_SEC = 36 * 14400   # 6d on 4H bars (10 · 4H Bitcoin-Led Catch-
 BTC_LAG_MAX_CONC = 8
 VOLEXP_MAX_HOLD_SEC = 48 * 14400    # 8d on 4H bars (11 · 4H High-Volume Red Breakdown)
 VOLEXP_MAX_CONC = 8
+RAY1D_MAX_HOLD_SEC = 48 * 3600      # 48h (1D-Ray Resistance BEAR 2-Leg Basket: REJ_30M_SW3 + REC_30M_BRK)
+RAY1D_MAX_CONC = 8
 CORE_SHADOW_VENUES: tuple[str, ...] = (
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
     "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
@@ -104,7 +106,7 @@ CT_LONG_MAX_HOLD_SEC = 12 * 3600
 SHADOW_VENUES: tuple[str, ...] = (
     "CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY",
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
-    "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY",
+    "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY", "RAY1D_DRY",
 )
 FUND_Z_MAX_CONC = 6
 H4_BIDIR_MAX_CONC = 6
@@ -707,6 +709,7 @@ class CG3058Store:
                 is_pb_short = str(r["venue"] or "") == "PB_SHORT_DRY"
                 is_btc_lag = str(r["venue"] or "") == "BTC_LAG_DRY"
                 is_volexp = str(r["venue"] or "") == "VOLEXP_DRY"
+                is_ray1d = str(r["venue"] or "") == "RAY1D_DRY"
                 bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
                 ent = float(r["entry_px"])
                 sl_orig = float(r["sl_orig"])
@@ -843,6 +846,14 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
+                if is_ray1d and (now_i - int(r["opened_ts"] or now_i)) >= RAY1D_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='RAY1D_TIME_48H', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
                 fav_px = bl if is_s else bh
                 fav_r = ((ent - fav_px) if is_s else (fav_px - ent)) / risk
                 cur_max_r = max(float(r["max_r"]), fav_r)
@@ -858,13 +869,13 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
-                if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7:
+                if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7 or is_ray1d:
                     new_sl = sl_cur
                     max_r = cur_max_r
                     phase = (
                         "FIXED_35R" if is_nest
                         else ("FIXED_25R" if is_tl4h
-                              else ("FIXED_3R" if (is_vwap4h or is_comm7) else "FIXED_2R"))
+                              else ("FIXED_3R" if (is_vwap4h or is_comm7 or is_ray1d) else "FIXED_2R"))
                     )
                 elif is_fib_gp:
                     new_sl, max_r, phase, _ = compute_chand_trail(
@@ -1419,6 +1430,9 @@ class CG3058Store:
 
     def count_open_volexp(self) -> int:
         return self._count_open_venue("VOLEXP_DRY")
+
+    def count_open_ray1d(self) -> int:
+        return self._count_open_venue("RAY1D_DRY")
 
     def last_closed_loss_ts(self, sym: str, venue: str) -> int | None:
         """Return most recent closed realized_r <= 0 timestamp for (sym, venue), or None."""

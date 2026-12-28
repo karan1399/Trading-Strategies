@@ -1580,6 +1580,12 @@ SP_EMA1597_SEED_TS = 1717200000  # 2024-06-01T00:00:00Z
 # 4H S275 Multi-Watch Liq Breakout (ALL33, 542d: RawN=1029, RawMu=+0.231R, PF=1.43, C8=+114.5R, Sh8=+2.21, DSR33=22.7%)
 # Default SHADOW_DRY_ONLY (brk4h_exec_enabled=False); operator may arm live after forward OOS review.
 BRK4H_MODEL = "BRK4H_S275_4H_MULTIWATCH"
+RAY1D_MODEL = "RAY1D_BEAR_2LEG_S"
+RAY1D_LIVE_DELTA_MAX_CONC = 4
+RAY1D_MAX_CONC = 8
+RAY1D_TP_R = 3.0
+RAY1D_RISK_USD = 15.0
+RAY1D_LOSS_COOLDOWN_SEC = 4 * 3600
 BRK4H_SYMS_33: frozenset[str] = SP_EMA1597_SYMS_21 | frozenset({
     "APT", "AVAX", "BCH", "ETC", "GTC", "HBAR", "LDO", "ONDO", "STRK", "TAO", "TIA", "ZEC",
 })
@@ -4878,6 +4884,109 @@ class CG3058Engine:
             return f"global MAX_DIR {side.upper()} cap ({n_dir}/{PORTFOLIO_MAX_DIR})"
         return None
 
+    def dispatch_ray1d_basket(self, signals: list[dict[str, Any]]) -> list[str]:
+        """Dispatch confirmed 2-Leg 1D-Ray Resistance BEAR signals (`REJ_30M_SW3` + `REC_30M_BRK`) -> DRY + isolated LIVE Delta."""
+        if not signals:
+            return []
+        prio = {"REJ_30M_SW3": 0, "REC_30M_BRK": 1}
+        ordered = sorted(
+            signals,
+            key=lambda s: (int(s.get("confirm_bar_ts") or 0), prio.get(str(s.get("leg") or ""), 9), str(s.get("sym") or "")),
+        )
+        dispatched: list[str] = []
+        now_i = int(time.time())
+        for sig in ordered:
+            sym = str(sig.get("sym") or "").upper()
+            leg = str(sig.get("leg") or "REJ_30M_SW3")
+            side = str(sig.get("side") or "short").lower()
+            regime = str(sig.get("regime") or "").upper()
+            if side != "short" or regime != "BEAR":
+                continue
+            meta = self._meta_by_sym.get(sym)
+            if not meta or sym in ("XAU", "XAG"):
+                continue
+            confirm_ts = int(sig.get("confirm_bar_ts") or 0)
+            entry_px = float(sig.get("entry_px") or 0.0)
+            sl_px = float(sig.get("sl_px") or 0.0)
+            tp_px = float(sig.get("tp_px") or 0.0)
+            atr_v = float(sig.get("atr") or 0.0)
+            if confirm_ts <= 0 or entry_px <= 0.0 or sl_px <= entry_px or tp_px <= 0.0:
+                continue
+
+            sig_key = f"RAY1D:{leg}:{sym}:short:{confirm_ts}"
+            cfm_rec = {
+                "side": "short",
+                "confirm_bar_ts": confirm_ts,
+                "spike_bar_ts": int(sig.get("sweep_bar_ts") or confirm_ts),
+                "entry_px": entry_px,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "tp_r": RAY1D_TP_R,
+                "atr": atr_v,
+                "short_z": float(sig.get("z_val") or 0.0),
+                "long_z": 0.0,
+                "short_modz": 0.0,
+                "vol_z": 0.0,
+                "ema233_4h": sig.get("ema233_4h"),
+                "signal_key": sig_key,
+                "sym": sym,
+                "venue_plan": "RAY1D_DRY",
+                "status": "RAY1D_CONFIRMED",
+            }
+            if not self.store.record_signal_if_new(cfm_rec):
+                continue
+
+            last_loss = self.store.last_closed_loss_ts(sym, "RAY1D_DRY")
+            if last_loss is not None and (now_i - last_loss) < RAY1D_LOSS_COOLDOWN_SEC:
+                self.store.log("RAY1D_COOLDOWN", f"{sym}: skipped {leg} (4h cooldown)", sym=sym)
+                continue
+            if self.store.has_open_trade_for_sym(sym, venue="RAY1D_DRY"):
+                self.store.log("RAY1D_SKIP", f"{sym}: RAY1D_DRY already open", sym=sym)
+                continue
+            if (open_r := self.store.count_open_ray1d()) < RAY1D_MAX_CONC:
+                self.store.open_trade(
+                    signal_key=sig_key, sym=sym, side="short", venue="RAY1D_DRY", mode="DRY",
+                    entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
+                    risk_usd=RAY1D_RISK_USD, bos_tf="30m",
+                    filter_tags=f"{leg},BEAR,3R",
+                )
+                self.store.log(
+                    "RAY1D_DRY_OPEN",
+                    f"{sym} SHORT [{leg} BEAR] @{entry_px:.5g} SL={sl_px:.5g} TP={tp_px:.5g} (Z={float(sig.get('z_val') or 0):.2f} ray={sig.get('ray_lvl')})",
+                    sym=sym,
+                )
+
+            age_sec = now_i - (confirm_ts + 1800)
+            if age_sec > 2400:
+                self.store.log("RAY1D_LIVE_STALE", f"{sym}: skipped live Delta ({age_sec}s past 30m close)", level="WARN", sym=sym)
+                continue
+            if not (bool(self.store.get_kv("ray_day_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False))):
+                continue
+            delta_sym = meta.get("delta_sym")
+            if not delta_sym:
+                continue
+            open_d_ray = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "RAY1D:" in str(r.get("signal_key") or ""))
+            if open_d_ray >= RAY1D_LIVE_DELTA_MAX_CONC:
+                self.store.log("RAY1D_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_ray}/{RAY1D_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
+                continue
+            cfm_live = {
+                "side": "short",
+                "confirmClose": entry_px,
+                "entry_px": entry_px,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "tp_r": RAY1D_TP_R,
+                "atr": atr_v,
+                "confirm_bar_ts": confirm_ts,
+                "bos_tf": "30m",
+                "bos_bars": int(sig.get("age_bars") or 0),
+                "size_mult": 1.0,
+                "filter_tags": f"RAY1D,{leg},BEAR,FIXED_3R",
+            }
+            self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
+            dispatched.append(sig_key)
+        return dispatched
+
     def _maybe_dispatch_sp_ema1597(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """Dispatch SP_SMA2200_30M_BOS_OI (21 validated BF32 crypto assets): DRY shadow + gated LIVE Delta/MT5."""
         cfm = ev.get("sp_confirmed")
@@ -6420,15 +6529,17 @@ class CG3058Engine:
                     is_brk4h_live_d = "BRK4H:" in str(r.get("signal_key") or "")
                     is_vwap4h_live_d = "VWAP4H:" in str(r.get("signal_key") or "")
                     is_vwap6h_live_d = "VWAP6H:" in str(r.get("signal_key") or "")
+                    is_ray1d_live_d = "RAY1D:" in str(r.get("signal_key") or "")
                     if is_sp_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= 5 * 86400:
                         self._log_throttled(f"SP_D_5D:{tid}", 3600, "SP_LIVE_TIME_5D", f"{delta_sym} SP_SMA2200 live trade open >=5d (manual/trail review; no auto market close)", level="WARN", sym=sym)
                     if is_brk4h_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= BRK4H_MAX_HOLD_SEC:
                         self._log_throttled(f"B4_D_20D:{tid}", 3600, "BRK4H_LIVE_TIME_20D", f"{delta_sym} 4H S275 live trade open >=20d (manual review)", level="WARN", sym=sym)
                     if (is_vwap4h_live_d or is_vwap6h_live_d) and (now_i - int(r.get("opened_ts") or now_i)) >= VWAP4H_MAX_HOLD_SEC:
                         self._log_throttled(f"W9_D_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{delta_sym} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
-                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
+                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d or is_ray1d_live_d:
                         fav_r_b = ((ent - mark) if is_s else (mark - ent)) / risk
-                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), fav_r_b), "FIXED_2R", False
+                        phase_d = "FIXED_3R" if is_ray1d_live_d else "FIXED_2R"
+                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), fav_r_b), phase_d, False
                     else:
                         chand_kw_d = {"floor_r": 0.50, "pre_rungs": (), "fund_bp_24h": fbp24_d, "fund_age_s": fage_d} if is_sp_live_d else {}
                         new_sl, max_r, phase, improved = compute_chand_trail(
@@ -7366,6 +7477,22 @@ class CG3058Engine:
                     "last_err": self._fapi_pd_last_err,
                     "watches_active": sum(1 for r in rows if r.get("pd_watch")),
                     "verdict": "SHADOW_REV_105D_OOS35R_PF125",
+                },
+                "ray1d_status": {
+                    "model": RAY1D_MODEL,
+                    "legs": ["REJ_30M_SW3", "REC_30M_BRK"],
+                    "side": "SHORT",
+                    "regime": "4H_BEAR_ONLY",
+                    "live_enabled": bool(self.store.get_kv("ray_day_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA"
+                        if (bool(self.store.get_kv("ray_day_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                        else "SHADOW_DRY_ONLY"
+                    ),
+                    "live_delta_max_conc": RAY1D_LIVE_DELTA_MAX_CONC,
+                    "tp_r": RAY1D_TP_R,
+                    "exit_rule": "FIXED_3R (SL = Sweep/Breach High + 0.25*ATR30, server-side bracket)",
+                    "verdict": "DELTA27_BEAR_2LEG_N395_WR39_PF142_NET104R_IS73_OOS31_STR80",
                 },
                 "sp_ema1597_status": {
                     "model": SP_EMA1597_MODEL,

@@ -13,6 +13,7 @@ Exact parity with `scripts/coinglass_legend_1d_naked_lines.js`:
 """
 from __future__ import annotations
 
+import bisect
 import concurrent.futures
 import datetime
 import json
@@ -532,6 +533,201 @@ def update_shadow_position_5m(
     return None
 
 
+def _ema_at_bar(
+    h4_ts: list[int] | None,
+    h4_ema: list[float] | None,
+    bar_close_ts: int,
+    fallback_ema: float | None = None,
+) -> float | None:
+    if h4_ts and h4_ema:
+        pos = bisect.bisect_right(h4_ts, int(bar_close_ts)) - 1
+        if 0 <= pos < len(h4_ema):
+            val = float(h4_ema[pos])
+            if math.isfinite(val) and val > 0.0:
+                return val
+    if fallback_ema is not None and math.isfinite(float(fallback_ema)) and float(fallback_ema) > 0.0:
+        return float(fallback_ema)
+    return None
+
+
+def eval_30m_ray1d_basket(
+    sym: str,
+    candles_30m: list[dict[str, Any]],
+    res_rays: list[dict[str, Any]],
+    *,
+    h4_ts: list[int] | None = None,
+    h4_ema: list[float] | None = None,
+    ema233_4h: float | None = None,
+    now_ts: float | None = None,
+    tol_frac: float = BOS5M_TOL_FRAC,
+    z_min: float = BOS5M_LIQ_Z_MIN,
+    win: int = BOS5M_LIQ_WIN,
+) -> dict[str, list[dict[str, Any]]]:
+    """Evaluate 2-Leg 1D-Ray Resistance BEAR Basket (`REJ_30M_SW3` + `REC_30M_BRK`, 3.0R).
+
+    Exact causal parity with `backtest_30m_retest_and_bos.py::B_Z175_SW3` and
+    `backtest_breach_liq_flip_or_reclaim.py::REC30_Z175`:
+      - REJ_30M_SW3 : Resistance sweep (hi >= lvl*(1-tol) & cl < lvl) w/ Short-Liq Z > 1.75;
+                      arms 12-bar (6h) watch at min(lo[s-3], lo[s-2], lo[s-1]); fires SHORT on
+                      first 30m close < bos_sw3 while in 4H BEAR (cl < ema233_4h).
+      - REC_30M_BRK : Resistance breach up (prev_cl <= lvl < cl) w/ Short-Liq Z > 1.75;
+                      arms 32-bar (16h) box [brk_lo, brk_hi]; once reclaimed (cl < lvl),
+                      fires SHORT on first 30m close < brk_lo while in 4H BEAR.
+    """
+    out: dict[str, list[dict[str, Any]]] = {"watches": [], "confirmed": []}
+    if not candles_30m or not res_rays:
+        return out
+    if now_ts is None:
+        now_ts = time.time()
+    cur_30m_open = (int(now_ts) // 1800) * 1800
+    closed = [c for c in sorted(candles_30m, key=lambda c: int(c.get("time") or 0)) if int(c.get("time") or 0) < cur_30m_open]
+    n_c = len(closed)
+    if n_c < 14:
+        return out
+
+    hi = [float(c.get("high") or 0.0) for c in closed]
+    lo = [float(c.get("low") or 0.0) for c in closed]
+    cl = [float(c.get("close") or 0.0) for c in closed]
+    ts_l = [int(c.get("time") or 0) for c in closed]
+    slq = np.asarray([max(0.0, float(c.get("short_liq") or 0.0)) for c in closed], dtype=np.float64)
+
+    last_idx = n_c - 1
+    rej_start = max(10, n_c - 16)
+    rec_start = max(10, n_c - 36)
+    scan_start = min(rej_start, rec_start)
+
+    rej_watches: list[dict[str, Any]] = []
+    rec_watches: list[dict[str, Any]] = []
+    seen_rej: set[tuple[int, int]] = set()
+    seen_rec: set[tuple[int, int]] = set()
+    last_emit_ts = -999999999
+
+    for i in range(scan_start, n_c):
+        bar_ts = ts_l[i]
+        close_ts = bar_ts + 1800
+        ci = cl[i]
+        hi_i = hi[i]
+        lo_i = lo[i]
+        if hi_i <= 0.0 or lo_i <= 0.0 or ci <= 0.0:
+            continue
+        atr_i = compute_atr14_30m(closed[: i + 1])
+        atr_use = atr_i if atr_i > 0.0 else max(hi_i - lo_i, 1e-12)
+        e4 = _ema_at_bar(h4_ts, h4_ema, close_ts, fallback_ema=ema233_4h if i == last_idx else None)
+        is_bear = (e4 is not None and ci < e4)
+
+        # 1) Advance existing REJ_30M_SW3 watches
+        nxt_rej: list[dict[str, Any]] = []
+        for w in rej_watches:
+            if i > w["exp_idx"]:
+                continue
+            if ci < w["bos_lvl"]:
+                if i == last_idx and is_bear and (bar_ts - last_emit_ts) >= 4 * 3600:
+                    sl_px = w["inv_lvl"] + BOS5M_SL_ATR_PAD * atr_use
+                    risk = sl_px - ci
+                    if risk > 0.0:
+                        last_emit_ts = bar_ts
+                        out["confirmed"].append({
+                            "sym": sym, "leg": "REJ_30M_SW3", "side": "short", "regime": "BEAR",
+                            "confirm_bar_ts": bar_ts, "sweep_bar_ts": w["sweep_ts"],
+                            "age_bars": i - w["sweep_idx"],
+                            "entry_px": round(ci, 8), "sl_px": round(sl_px, 8),
+                            "tp_px": round(ci - 3.0 * risk, 8), "atr": round(atr_use, 8),
+                            "ema233_4h": e4, "z_val": w["z_val"],
+                            "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"],
+                        })
+                continue
+            nxt_rej.append(w)
+        rej_watches = nxt_rej
+
+        # 2) Advance existing REC_30M_BRK watches
+        nxt_rec: list[dict[str, Any]] = []
+        for w in rec_watches:
+            if i > w["exp_idx"]:
+                continue
+            if ci < w["ray_lvl"]:
+                w["reclaimed"] = True
+            if w["reclaimed"] and ci < w["brk_lo"]:
+                if i == last_idx and is_bear and (bar_ts - last_emit_ts) >= 4 * 3600:
+                    sl_px = w["brk_hi"] + BOS5M_SL_ATR_PAD * w["atr0"]
+                    risk = sl_px - ci
+                    if risk > 0.0:
+                        last_emit_ts = bar_ts
+                        out["confirmed"].append({
+                            "sym": sym, "leg": "REC_30M_BRK", "side": "short", "regime": "BEAR",
+                            "confirm_bar_ts": bar_ts, "sweep_bar_ts": w["sweep_ts"],
+                            "age_bars": i - w["sweep_idx"],
+                            "entry_px": round(ci, 8), "sl_px": round(sl_px, 8),
+                            "tp_px": round(ci - 3.0 * risk, 8), "atr": round(w["atr0"], 8),
+                            "ema233_4h": e4, "z_val": w["z_val"],
+                            "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"],
+                        })
+                continue
+            nxt_rec.append(w)
+        rec_watches = nxt_rec
+
+        dk_i = bar_ts - (bar_ts % 86400)
+        zs_val: float | None = None
+
+        # 3) Arm new REJ_30M_SW3 watches
+        if i >= rej_start and i >= 3:
+            bos_sw3 = min(lo[i - 3], lo[i - 2], lo[i - 1])
+            for r in res_rays:
+                lvl = float(r["lvl"])
+                rdk = int(r.get("dk") or 0)
+                if hi_i >= lvl * (1.0 - tol_frac) and ci < lvl and bos_sw3 < ci and (dk_i, rdk) not in seen_rej:
+                    if zs_val is None:
+                        zs_val = posmed_z(slq, i, win=win, min_w=10)
+                    if math.isfinite(zs_val) and zs_val > z_min:
+                        seen_rej.add((dk_i, rdk))
+                        rej_watches.append({
+                            "sym": sym, "leg": "REJ_30M_SW3", "ray_lvl": lvl, "ray_day": str(r.get("day") or ""),
+                            "ray_dk": rdk, "sweep_idx": i, "sweep_ts": bar_ts,
+                            "bos_lvl": bos_sw3, "inv_lvl": hi_i, "z_val": round(float(zs_val), 2),
+                            "exp_idx": i + 12,
+                        })
+
+        # 4) Arm new REC_30M_BRK watches
+        if i >= rec_start and i >= 1:
+            prev_c = cl[i - 1]
+            for r in res_rays:
+                lvl = float(r["lvl"])
+                rdk = int(r.get("dk") or 0)
+                if prev_c <= lvl < ci and (dk_i, rdk) not in seen_rec:
+                    if zs_val is None:
+                        zs_val = posmed_z(slq, i, win=win, min_w=10)
+                    if math.isfinite(zs_val) and zs_val > z_min:
+                        seen_rec.add((dk_i, rdk))
+                        rec_watches.append({
+                            "sym": sym, "leg": "REC_30M_BRK", "ray_lvl": lvl, "ray_day": str(r.get("day") or ""),
+                            "ray_dk": rdk, "sweep_idx": i, "sweep_ts": bar_ts,
+                            "brk_lo": lo_i, "brk_hi": hi_i, "atr0": atr_use, "reclaimed": False,
+                            "z_val": round(float(zs_val), 2), "exp_idx": i + 32,
+                        })
+
+    last_e4 = _ema_at_bar(h4_ts, h4_ema, ts_l[last_idx] + 1800, fallback_ema=ema233_4h)
+    last_reg = ("BEAR" if cl[last_idx] < last_e4 else "BULL") if last_e4 is not None else "N/A"
+    for w in rej_watches:
+        rem = w["exp_idx"] - last_idx
+        if rem > 0:
+            out["watches"].append({
+                "sym": sym, "leg": "REJ_30M_SW3", "regime": last_reg,
+                "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"], "z_val": w["z_val"],
+                "trig_lvl": round(w["bos_lvl"], 8), "sl_ref": round(w["inv_lvl"], 8),
+                "rem_bars_30m": rem, "state": "ARMED" if last_reg == "BEAR" else "WAIT_BEAR",
+            })
+    for w in rec_watches:
+        rem = w["exp_idx"] - last_idx
+        if rem > 0:
+            out["watches"].append({
+                "sym": sym, "leg": "REC_30M_BRK", "regime": last_reg,
+                "ray_lvl": w["ray_lvl"], "ray_day": w["ray_day"], "z_val": w["z_val"],
+                "trig_lvl": round(w["brk_lo"], 8), "sl_ref": round(w["brk_hi"], 8),
+                "reclaimed": w["reclaimed"], "rem_bars_30m": rem,
+                "state": ("ARMED_RECL" if w["reclaimed"] else "WAIT_RECL") if last_reg == "BEAR" else "WAIT_BEAR",
+            })
+    return out
+
+
 class RayTracker:
     """Tracks 1D Naked Rays across active `:3058` assets and emits deduplicated touch alerts."""
 
@@ -586,6 +782,9 @@ class RayTracker:
         self._bos_cooldowns: dict[str, float] = {}
         self._last_5m_poll: dict[str, float] = {}
         self._fapi_backoff_until: float = 0.0
+        self._ray1d_watches: list[dict[str, Any]] = []
+        self._ray1d_recent_confirmed: list[dict[str, Any]] = []
+        self._ray1d_seen_sigs: dict[str, float] = {}
         self._load_alerts()
         self._load_bos5m()
 
@@ -683,6 +882,7 @@ class RayTracker:
             try:
                 self.evaluate_live_prices()
                 self.evaluate_bos5m()
+                self.evaluate_ray1d_basket()
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"eval:{exc}"
@@ -716,27 +916,85 @@ class RayTracker:
         caches = getattr(self.engine, "_caches", None)
         if not isinstance(caches, dict):
             return snap
-        ctx_items: list[tuple[str, list[dict[str, Any]], float | None]] = []
+        ctx_items: list[tuple[str, list[dict[str, Any]], list[int], list[float], float | None]] = []
         if eng_lock is not None:
             with eng_lock:
                 for sym, cdict in caches.items():
                     if not isinstance(cdict, dict):
                         continue
                     cs = list(cdict.get("candles") or [])
-                    h4e = cdict.get("h4_ema") or []
-                    ema4 = float(h4e[-1]) if h4e else None
-                    ctx_items.append((str(sym).upper(), cs, ema4))
+                    h4t = [int(t) for t in (cdict.get("h4_ts") or [])]
+                    h4e = [float(v) for v in (cdict.get("h4_ema") or [])]
+                    ema4 = h4e[-1] if h4e else None
+                    ctx_items.append((str(sym).upper(), cs, h4t, h4e, ema4))
         else:
             for sym, cdict in caches.items():
                 if not isinstance(cdict, dict):
                     continue
                 cs = list(cdict.get("candles") or [])
-                h4e = cdict.get("h4_ema") or []
-                ema4 = float(h4e[-1]) if h4e else None
-                ctx_items.append((str(sym).upper(), cs, ema4))
-        for sym, cs, ema4 in ctx_items:
-            snap[sym] = {"candles": cs, "ema233_4h": ema4}
+                h4t = [int(t) for t in (cdict.get("h4_ts") or [])]
+                h4e = [float(v) for v in (cdict.get("h4_ema") or [])]
+                ema4 = h4e[-1] if h4e else None
+                ctx_items.append((str(sym).upper(), cs, h4t, h4e, ema4))
+        for sym, cs, h4t, h4e, ema4 in ctx_items:
+            snap[sym] = {"candles": cs, "h4_ts": h4t, "h4_ema": h4e, "ema233_4h": ema4}
         return snap
+
+    def evaluate_ray1d_basket(
+        self,
+        *,
+        candles_by_sym: dict[str, dict[str, Any]] | None = None,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scan 2-Leg 1D-Ray Resistance BEAR basket and dispatch newly confirmed signals to engine."""
+        if now_ts is None:
+            now_ts = time.time()
+        if candles_by_sym is None:
+            candles_by_sym = self._engine_30m_snapshot()
+
+        all_watches: list[dict[str, Any]] = []
+        new_confirmed: list[dict[str, Any]] = []
+
+        with self._lock:
+            rays_copy = dict(self._rays)
+            self._ray1d_seen_sigs = {k: v for k, v in self._ray1d_seen_sigs.items() if (now_ts - v) < 12 * 3600}
+            for sym, entry in rays_copy.items():
+                if sym in COMM_SYMS:
+                    continue
+                cinfo = candles_by_sym.get(sym)
+                if not cinfo:
+                    continue
+                res = eval_30m_ray1d_basket(
+                    sym,
+                    cinfo.get("candles") or [],
+                    entry.get("res") or [],
+                    h4_ts=cinfo.get("h4_ts"),
+                    h4_ema=cinfo.get("h4_ema"),
+                    ema233_4h=cinfo.get("ema233_4h"),
+                    now_ts=now_ts,
+                )
+                all_watches.extend(res["watches"])
+                for sig in res["confirmed"]:
+                    sk = f"{sig['sym']}:{sig['leg']}:{sig['confirm_bar_ts']}"
+                    if sk in self._ray1d_seen_sigs:
+                        continue
+                    self._ray1d_seen_sigs[sk] = now_ts
+                    new_confirmed.append(sig)
+                    self._ray1d_recent_confirmed.insert(0, {
+                        **sig,
+                        "confirm_utc": datetime.datetime.fromtimestamp(sig["confirm_bar_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
+                    })
+            self._ray1d_recent_confirmed = self._ray1d_recent_confirmed[:30]
+            all_watches.sort(key=lambda w: (0 if str(w.get("state", "")).startswith("ARMED") else 1, -float(w.get("z_val") or 0.0), w["sym"]))
+            self._ray1d_watches = all_watches
+
+        if new_confirmed and hasattr(self.engine, "dispatch_ray1d_basket"):
+            try:
+                self.engine.dispatch_ray1d_basket(new_confirmed)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"ray1d_dispatch:{exc}"
+        return new_confirmed
 
     def _push_bos_alert(self, kind: str, obj: dict[str, Any], now_ts: float) -> dict[str, Any]:
         self._bos_seq += 1
@@ -1307,5 +1565,14 @@ class RayTracker:
                     "open_positions": open_out,
                     "closed_trades": closed_out,
                     "alerts": list(self._bos_alerts[:20]),
+                },
+                "ray_day": {
+                    "model": "RAY1D_BEAR_2LEG_S",
+                    "legs": ["REJ_30M_SW3", "REC_30M_BRK"],
+                    "live_enabled": bool(st.get("ray1d_status", {}).get("live_enabled")) if isinstance(st, dict) else False,
+                    "mode": (st.get("ray1d_status", {}).get("mode") if isinstance(st, dict) else None) or "SHADOW_DRY_ONLY",
+                    "watches": list(self._ray1d_watches[:30]),
+                    "recent_confirmed": list(self._ray1d_recent_confirmed[:15]),
+                    "verdict": "DELTA27_BEAR_2LEG_N395_WR39_PF142_NET104R_IS73_OOS31_STR80",
                 },
             }

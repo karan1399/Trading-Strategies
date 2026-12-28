@@ -133,7 +133,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                     return
                 venue = str(body.get("venue") or "").lower()
                 enabled = bool(body.get("enabled"))
-                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h", "fib_gp", "comm7"):
+                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h", "fib_gp", "comm7", "ray_day"):
                     self._json(400, {"ok": False, "error": "invalid_venue"})
                     return
                 if enabled and venue != "sp_ema1597_only" and not bool(body.get("confirm")):
@@ -155,6 +155,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                     "nest4h1h": "nest4h1h_exec_enabled",
                     "fib_gp": "fib_gp_exec_enabled",
                     "comm7": "comm7_exec_enabled",
+                    "ray_day": "ray_day_exec_enabled",
                 }[venue]
                 store.set_kv(key, enabled)
                 if venue == "sp_ema1597_only":

@@ -605,6 +605,10 @@
         </table>
       </div>
       <div id="rayBosClosedStrip" style="display:none;margin-top:6px;font-size:11px;font-family:var(--mono);color:#94a3b8"></div>
+      <div id="rayDayBasketStrip" style="margin-top:8px;padding-top:6px;border-top:1px solid #1e293b;font-size:11px;font-family:var(--mono);color:#cbd5e1">
+        <strong>1D-Ray Resistance BEAR 2-Leg Basket (REJ_30M_SW3 + REC_30M_BRK):</strong>
+        <span id="rayDayBasketMeta" class="m">Loading...</span>
+      </div>
     </div>
     <div class="tbl-wrap" style="max-height:280px;overflow:auto">
       <table>
@@ -2117,6 +2121,21 @@ function renderRays() {
     } else {
       closedStrip.style.display = 'none';
     }
+  }
+
+  const rdMeta = document.getElementById('rayDayBasketMeta');
+  if (rdMeta) {
+    const rd = d.ray_day || {};
+    const rdw = rd.watches || [];
+    const rdc = rd.recent_confirmed || [];
+    const modeCol = rd.mode === 'LIVE_DELTA' ? '#86efac' : '#94a3b8';
+    const wTxt = rdw.length
+      ? ' · Armed 30m: ' + rdw.slice(0, 6).map(w => `${escHtml(w.sym)}[${escHtml(w.leg === 'REJ_30M_SW3' ? 'SW3' : 'REC')} ${escHtml(w.state)} &lt;${fPx(w.trig_lvl)} Z=${Number(w.z_val||0).toFixed(2)} (${w.rem_bars_30m}b)]`).join(', ')
+      : ' · 0 armed 30m watches';
+    const cTxt = rdc.length
+      ? ` · Last: ${escHtml(rdc[0].sym)} ${escHtml(rdc[0].leg)} @${fPx(rdc[0].entry_px)} (${escHtml(rdc[0].confirm_utc || '')})`
+      : '';
+    rdMeta.innerHTML = `<span class="badge" style="color:${modeCol};border-color:${modeCol}">${escHtml(rd.mode || 'SHADOW_DRY_ONLY')}</span> (cap 4 · 3.0R · N=395 PF1.42 +104.4R)${wTxt}${cTxt}`;
   }
 
   const filt = rows.filter(r => {
