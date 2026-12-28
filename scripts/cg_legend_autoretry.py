@@ -32,7 +32,7 @@ import websockets
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HEALTH_PATH = REPO_ROOT / "historical_data" / "coinglass_real_90d" / "legend_health.json"
 HEALTH_PATH_3058 = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "legend_health.json"
-TRACKED_LAYOUTS = ("txUEEkvT", "vJPv8Gt3", "IOrW8ObS", "HZngHpOo")
+TRACKED_LAYOUTS = ("txUEEkvT", "vJPv8Gt3", "IOrW8ObS", "HZngHpOo", "OQEF71Gp")
 
 KEEPALIVE_JS = """(() => {
   try {
@@ -125,6 +125,8 @@ def _layout_tag(url: str) -> str:
         return "L3"
     if "HZngHpOo" in url:
         return "HZ"
+    if "OQEF71Gp" in url:
+        return "MN"
     return "LG"
 
 
@@ -139,6 +141,7 @@ class PersistentTabKeeper:
         self.ws: Any = None
         self._mid = 0
         self._keepalive_applied = False
+        self._preload_cooldowns: dict[str, float] = {}
 
     async def ensure_connected(self) -> None:
         if self.ws is not None:
@@ -186,10 +189,63 @@ class PersistentTabKeeper:
                 pass
             self.ws = None
 
+    async def _drag_canvas(self, x0: float, x1: float, y: float) -> None:
+        await self._send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x0, "y": y, "button": "left", "clickCount": 1})
+        for s in range(1, 5):
+            await self._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x0 + (x1 - x0) * s / 4, "y": y, "buttons": 1})
+            await asyncio.sleep(0.035)
+        await self._send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x1, "y": y, "button": "left"})
+
+    async def maybe_preload_60d(self, max_drags: int = 5, cooldown_sec: float = 180.0) -> str:
+        """Auto-pan left on Main chart (`OQEF71Gp`) when `Day_Pivot_Levels` reports `LTF d=<N><60`."""
+        if self.tag != "MN":
+            return ""
+        info = await self._ev("""(() => {
+            const title = document.title || '';
+            const mSym = title.match(/\\s([A-Z0-9]+USDT)\\s/);
+            const sym = mSym ? mSym[1] : '';
+            const tfBtn = Array.from(document.querySelectorAll('button')).find(b => b.getAttribute('aria-pressed') === 'true' && /^(1m|3m|5m|15m|30m|1h|2h|4h|1D)$/.test((b.textContent||'').trim()));
+            const tf = tfBtn ? tfBtn.textContent.trim() : '';
+            const row = Array.from(document.querySelectorAll('[class*="indicator-legend_row"]')).find(x => (x.innerText||'').includes('Day_Pivot_Levels'));
+            const txt = row ? row.innerText.replace(/\\s+/g,' ').trim() : '';
+            const hasLtf = txt.includes('LTF d=');
+            const loading = txt.includes('Loading');
+            const c = Array.from(document.querySelectorAll('canvas')).sort((a,b) => b.width*b.height - a.width*a.height)[0];
+            const rect = c ? c.getBoundingClientRect() : null;
+            return {sym, tf, hasLtf, loading, txt: txt.slice(0, 120), rect: rect ? {l: rect.left, t: rect.top, w: rect.width, h: rect.height} : null};
+        })()""")
+        if not isinstance(info, dict) or not info.get("hasLtf") or info.get("loading") or not info.get("rect"):
+            return ""
+        key = f"{info.get('sym')}:{info.get('tf')}"
+        now = time.time()
+        if (now - self._preload_cooldowns.get(key, 0.0)) < cooldown_sec:
+            return ""
+        self._preload_cooldowns[key] = now
+        rect = info["rect"]
+        cy = rect["t"] + rect["h"] * 0.5
+        xl = rect["l"] + rect["w"] * 0.25
+        xr = rect["l"] + rect["w"] * 0.75
+        drags = 0
+        for i in range(1, max_drags + 1):
+            await self._drag_canvas(xl, xr, cy)
+            drags = i
+            await asyncio.sleep(1.2)
+            txt = await self._ev("""(() => {
+                const row = Array.from(document.querySelectorAll('[class*="indicator-legend_row"]')).find(x => (x.innerText||'').includes('Day_Pivot_Levels'));
+                return row ? row.innerText.replace(/\\s+/g,' ').trim() : '';
+            })()""") or ""
+            if i >= 3 and ("R " in txt or "S " in txt or "IB-" in txt) and "Loading" not in txt and "LTF d=" not in txt:
+                break
+        for _ in range(min(drags + 2, 8)):
+            await self._drag_canvas(xr, xl, cy)
+            await asyncio.sleep(0.25)
+        return f"preloaded {key} ({drags} drags)"
+
     async def heal_and_scrape(
         self,
         retry_spacing_sec: float = 1.5,
         per_pair_retries: dict[str, int] | None = None,
+        auto_preload: bool = True,
     ) -> dict[str, Any]:
         res: dict[str, Any] = {
             "url": self.url,
@@ -313,6 +369,13 @@ class PersistentTabKeeper:
                     }
                 # Single source of truth: per-tab live_z matches parsed LIVE panes (same definition as live_z_total)
                 res["live_z"] = sum(1 for v in res["panes"].values() if v.get("status") == "LIVE")
+            if auto_preload and self.tag == "MN" and res["retry_remaining"] == 0:
+                try:
+                    pl_msg = await self.maybe_preload_60d()
+                    if pl_msg:
+                        res["preload"] = pl_msg
+                except Exception:
+                    pass
             res["ok"] = True
         except Exception as exc:
             res["error"] = str(exc)[:180]
@@ -320,7 +383,7 @@ class PersistentTabKeeper:
         return res
 
 
-async def run_loop(cdp_port: int, interval: float, once: bool) -> None:
+async def run_loop(cdp_port: int, interval: float, once: bool, auto_preload: bool = True) -> None:
     keepers: dict[str, PersistentTabKeeper] = {}
     last_good_panes: dict[str, dict[str, Any]] = {}
     total_retries = 0
@@ -362,7 +425,7 @@ async def run_loop(cdp_port: int, interval: float, once: bool) -> None:
                         keepers[t["id"]] = k
                 # Scrape all layouts concurrently in parallel!
                 results = await asyncio.gather(
-                    *(keepers[t["id"]].heal_and_scrape(retry_spacing_sec=1.5, per_pair_retries=per_pair) for t in targets),
+                    *(keepers[t["id"]].heal_and_scrape(retry_spacing_sec=1.5, per_pair_retries=per_pair, auto_preload=auto_preload) for t in targets),
                     return_exceptions=True,
                 )
                 merged: dict[str, dict[str, Any]] = {}
@@ -435,8 +498,9 @@ def main() -> None:
     p.add_argument("--cdp-port", type=int, default=9222)
     p.add_argument("--interval", type=float, default=6.0)
     p.add_argument("--once", action="store_true")
+    p.add_argument("--no-auto-preload", action="store_true")
     args = p.parse_args()
-    asyncio.run(run_loop(args.cdp_port, args.interval, args.once))
+    asyncio.run(run_loop(args.cdp_port, args.interval, args.once, auto_preload=not args.no_auto_preload))
 
 
 if __name__ == "__main__":

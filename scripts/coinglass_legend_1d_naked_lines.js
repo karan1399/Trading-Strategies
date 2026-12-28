@@ -31,8 +31,10 @@ export default indicator({
     maxDistPct: input.float(35.0, { title: 'Max Distance From Price (%)', min: 5.0, max: 100.0 }),
     dedupPct: input.float(0.35, { title: 'Merge Rays Closer Than (%)', min: 0.0, max: 3.0 }),
     dashTested: input.bool(false, { title: 'Dashed If Wick-Tested (off = all solid)' }),
+    showIntradayBreak: input.bool(true, { title: 'Show Intraday-Broken Rays (IB-R/IB-S Amber Dashed)' }),
+    showNearestZone: input.bool(true, { title: 'Show Nearest R/S ±0.15% Zone Band' }),
     showBrokenFlips: input.bool(true, { title: 'Show Dashed Broken S/R Flips (visual / fakeout watch)' }),
-    maxBrokenPerSide: input.int(1, { title: 'Max Dashed Flips Per Side', min: 1, max: 3 }),
+    maxBrokenPerSide: input.int(2, { title: 'Max Dashed Flips Per Side', min: 1, max: 3 }),
     maxBrokenAgeDays: input.int(10, { title: 'Max Broken Flip Age (days)', min: 2, max: 30 }),
     showBearBosWatch: input.bool(true, { title: '30m Short BOS-SW3 Watch (Shadow Only)' }),
     bosMinZ: input.float(1.75, { title: 'BOS-S Short Liq Min Z', min: 0.5, max: 5.0 }),
@@ -110,7 +112,7 @@ export default indicator({
       const warnSer = series.make(n)
       warnSer[n - 1] = bar.close[n - 1]
       plot(warnSer, {
-        title: 'LTF d=' + dLen + '<' + inputs.lookbackDays + ' (use 1D/4h)',
+        title: 'LTF d=' + dLen + '<' + inputs.lookbackDays + ' (auto-preload)',
         style: 'stepline',
         color: '#ff980000',
         lineWidth: 1,
@@ -293,23 +295,40 @@ export default indicator({
 
     const curHi = bar.high[n - 1]
     const curLo = bar.low[n - 1]
+    const todayStartSec = days[dLen - 1].dayStart + 86400
+    let todayHi = curHi
+    let todayLo = curLo
+    if (!isDaily) {
+      for (let i = n - 1; i >= 0; i--) {
+        const tsSec = Math.floor(bar.time[i] / 1000)
+        if (tsSec < todayStartSec) break
+        if (bar.high[i] > todayHi) todayHi = bar.high[i]
+        if (bar.low[i] < todayLo) todayLo = bar.low[i]
+      }
+    }
     const topRes = pickClean(resLevels, true)
     const botSup = pickClean(supLevels, false)
 
-    // 6. Plot true horizontal RAYs (NaN strictly before origin day, flat constant to right edge!)
-    const drawRay = (o, colorHex, prefix, isTested, forceDash = false) => {
-      const ser = series.make(n) // NaN everywhere by default
-      let startIdx = n
-      for (let i = 0; i < n; i++) {
-        const barSecTs = Math.floor(bar.time[i] / 1000)
-        if (barSecTs >= o.startSec) {
-          startIdx = i
-          break
-        }
+    // Binary search first bar index with timestamp >= startSec (O(log n))
+    const findStartIdx = (startSec) => {
+      let lo = 0, hi = n
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (Math.floor(bar.time[mid] / 1000) < startSec) lo = mid + 1
+        else hi = mid
       }
-      for (let i = startIdx; i < n; i++) {
-        ser[i] = o.lvl
-      }
+      return lo
+    }
+
+    // 6. Plot modern 4-state horizontal RAYs:
+    //    - Solid: unbreached 1D naked ray (R / S)
+    //    - Amber Dashed: intraday-broken today before 00:00Z close (IB-R / IB-S)
+    //    - Faded Dashed: confirmed 1D-close broken flip <=10d (F-R / F-S)
+    //    - Red Dashed: shadow-only 30m Short BOS-SW3 trigger (BOS-S)
+    const drawRay = (o, colorHex, prefix, isTested, forceDash = false, withZone = false) => {
+      const ser = series.make(n)
+      const startIdx = findStartIdx(o.startSec)
+      for (let i = startIdx; i < n; i++) ser[i] = o.lvl
       const opts = {
         title: prefix + ' ' + o.day,
         style: 'stepline',
@@ -317,16 +336,45 @@ export default indicator({
         lineWidth: inputs.lineWidth,
       }
       if (forceDash || (inputs.dashTested && isTested)) opts.lineStyle = 'dashed'
-      plot(ser, opts)
+      const pMain = plot(ser, opts)
+      if (withZone && startIdx < n && typeof fill === 'function') {
+        const up = series.make(n)
+        const dn = series.make(n)
+        const hiZ = o.lvl * 1.0015
+        const loZ = o.lvl * 0.9985
+        for (let i = startIdx; i < n; i++) { up[i] = hiZ; dn[i] = loZ }
+        const pUp = plot(up, { title: '', style: 'stepline', color: '#00000000', lineWidth: 1 })
+        const pDn = plot(dn, { title: '', style: 'stepline', color: '#00000000', lineWidth: 1 })
+        fill(pUp, pDn, { color: color.new(colorHex, 90) })
+      }
+      return pMain
     }
 
     for (let k = 0; k < topRes.length; k++) {
       const o = topRes[k]
-      drawRay(o, inputs.resColor, 'R', o.tested || curHi >= o.lvl, false)
+      const intraBrk = inputs.showIntradayBreak && (lastPx > o.lvl)
+      const tested = o.tested || todayHi >= o.lvl
+      drawRay(
+        o,
+        intraBrk ? '#ff9800' : inputs.resColor,
+        intraBrk ? 'IB-R' : 'R',
+        tested,
+        intraBrk,
+        inputs.showNearestZone && k === 0 && !intraBrk
+      )
     }
     for (let k = 0; k < botSup.length; k++) {
       const o = botSup[k]
-      drawRay(o, inputs.supColor, 'S', o.tested || curLo <= o.lvl, false)
+      const intraBrk = inputs.showIntradayBreak && (lastPx < o.lvl)
+      const tested = o.tested || todayLo <= o.lvl
+      drawRay(
+        o,
+        intraBrk ? '#ff9800' : inputs.supColor,
+        intraBrk ? 'IB-S' : 'S',
+        tested,
+        intraBrk,
+        inputs.showNearestZone && k === 0 && !intraBrk
+      )
     }
 
     if (inputs.showBrokenFlips) {
