@@ -172,23 +172,44 @@ def compute_1d_naked_rays(
     return res_lvls, sup_lvls
 
 
-def pick_clean_rays(lvls: list[dict[str, Any]], px: float, want_above: bool) -> list[dict[str, Any]]:
-    if not px or px <= 0.0:
+def pick_clean_rays(
+    lvls: list[dict[str, Any]],
+    px: float,
+    want_above: bool,
+    *,
+    side_px: float | None = None,
+) -> list[dict[str, Any]]:
+    ref = float(side_px) if (side_px is not None and float(side_px) > 0.0) else float(px or 0.0)
+    if ref <= 0.0:
         return []
     max_frac = MAX_DIST_PCT / 100.0
     dedup_frac = DEDUP_PCT / 100.0
     filt = [
         o for o in lvls
-        if abs(o["lvl"] - px) / px <= max_frac
-        and (o["lvl"] >= px if want_above else o["lvl"] <= px)
+        if abs(o["lvl"] - ref) / ref <= max_frac
+        and (o["lvl"] >= ref if want_above else o["lvl"] <= ref)
     ]
-    filt.sort(key=lambda o: abs(o["lvl"] - px))
+    filt.sort(key=lambda o: abs(o["lvl"] - ref))
     out: list[dict[str, Any]] = []
     for cand in filt:
-        if all(abs(p["lvl"] - cand["lvl"]) / max(cand["lvl"], 1e-12) >= dedup_frac for p in out):
+        match_idx = -1
+        for idx, cur in enumerate(out):
+            if abs(cur["lvl"] - cand["lvl"]) / max(cand["lvl"], 1e-12) < dedup_frac:
+                match_idx = idx
+                break
+        if match_idx >= 0:
+            cur = out[match_idx]
+            cand_dk = int(cand.get("dk", 0) or 0)
+            cur_dk = int(cur.get("dk", 0) or 0)
+            better = (
+                (cand["lvl"] > cur["lvl"] or (cand["lvl"] == cur["lvl"] and cand_dk < cur_dk))
+                if want_above
+                else (cand["lvl"] < cur["lvl"] or (cand["lvl"] == cur["lvl"] and cand_dk < cur_dk))
+            )
+            if better:
+                out[match_idx] = cand
+        elif len(out) < MAX_PER_SIDE:
             out.append(cand)
-        if len(out) >= MAX_PER_SIDE:
-            break
     return out
 
 
@@ -356,7 +377,12 @@ class RayTracker:
                     d["dk"].values, d["hi"].values, d["lo"].values, d["cl"].values,
                     d["llq"].values, d["slq"].values, now_dk=now_dk,
                 )
-                built[sym] = {"last_dk": last_dk, "res": res_lvls, "sup": sup_lvls}
+                built[sym] = {
+                    "last_dk": last_dk,
+                    "last_cl": float(d["cl"].iloc[-1]),
+                    "res": res_lvls,
+                    "sup": sup_lvls,
+                }
 
             # Live breach check against completed Binance UTC 1D closes after cache last_dk
             crypto_syms = [s for s in built.keys() if s not in COMM_SYMS]
@@ -411,6 +437,9 @@ class RayTracker:
                         sup_ok.append(o)
                 entry["res"] = res_ok
                 entry["sup"] = sup_ok
+                newest_closed = [r for r in live_closed if r[0] > last_dk]
+                if newest_closed:
+                    entry["last_cl"] = float(max(newest_closed, key=lambda r: r[0])[3])
 
             with self._lock:
                 self._rays = built
@@ -539,8 +568,8 @@ class RayTracker:
                 atr4 = a.get("h4_atr") or a.get("atr")
                 regime = ("BULL" if px > float(e233) else "BEAR") if e233 else "N/A"
                 entry = self._rays.get(sym)
-                res_pick = pick_clean_rays(entry["res"], px, True) if entry else []
-                sup_pick = pick_clean_rays(entry["sup"], px, False) if entry else []
+                res_pick = pick_clean_rays(entry["res"], px, True, side_px=entry.get("last_cl")) if entry else []
+                sup_pick = pick_clean_rays(entry["sup"], px, False, side_px=entry.get("last_cl")) if entry else []
                 nr = res_pick[0] if res_pick else None
                 ns = sup_pick[0] if sup_pick else None
                 nr_pct = round(abs(nr["lvl"] - px) / px * 100.0, 2) if nr else None

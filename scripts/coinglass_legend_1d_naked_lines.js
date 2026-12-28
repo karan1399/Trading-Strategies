@@ -248,8 +248,11 @@ export default indicator({
       })
     }
 
-    // 5. Pick nearest unbreached rays above & below live price
+    // 5. Pick nearest unbreached ray ZONES above & below last COMPLETED 1D close (no live-tick flicker!)
+    // Within each dedupPct zone, keep the OUTERMOST origin (lowest SUP / highest RES; earliest on tie)
+    // so a later retest (e.g. LINK 12-22: 7.470) never hides the deeper origin shelf (12-18: 7.450).
     const lastPx = bar.close[n - 1]
+    const sidePx = days[dLen - 1].cl
     const maxDistFrac = inputs.maxDistPct / 100.0
     const dedupFrac = inputs.dedupPct / 100.0
 
@@ -257,23 +260,31 @@ export default indicator({
       const filtered = []
       for (let k = 0; k < list.length; k++) {
         const o = list[k]
-        if (Math.abs(o.lvl - lastPx) / lastPx > maxDistFrac) continue
-        if (wantAbove && o.lvl < lastPx) continue
-        if (!wantAbove && o.lvl > lastPx) continue
+        if (Math.abs(o.lvl - sidePx) / sidePx > maxDistFrac) continue
+        if (wantAbove && o.lvl < sidePx) continue
+        if (!wantAbove && o.lvl > sidePx) continue
         filtered.push(o)
       }
-      filtered.sort((a, b) => Math.abs(a.lvl - lastPx) - Math.abs(b.lvl - lastPx))
+      filtered.sort((a, b) => Math.abs(a.lvl - sidePx) - Math.abs(b.lvl - sidePx))
       const out = []
-      for (let k = 0; k < filtered.length && out.length < inputs.maxPerSide; k++) {
+      for (let k = 0; k < filtered.length; k++) {
         const cand = filtered[k]
-        let dup = false
+        let matchIdx = -1
         for (let m = 0; m < out.length; m++) {
           if (Math.abs(out[m].lvl - cand.lvl) / Math.max(cand.lvl, 1e-9) < dedupFrac) {
-            dup = true
+            matchIdx = m
             break
           }
         }
-        if (!dup) out.push(cand)
+        if (matchIdx >= 0) {
+          const cur = out[matchIdx]
+          const better = wantAbove
+            ? (cand.lvl > cur.lvl || (cand.lvl === cur.lvl && cand.startSec < cur.startSec))
+            : (cand.lvl < cur.lvl || (cand.lvl === cur.lvl && cand.startSec < cur.startSec))
+          if (better) out[matchIdx] = cand
+        } else if (out.length < inputs.maxPerSide) {
+          out.push(cand)
+        }
       }
       return out
     }
@@ -319,10 +330,10 @@ export default indicator({
     if (inputs.showBrokenFlips) {
       const pickFlip = (list, wantAbove) => {
         const filt = list.filter((o) =>
-          Math.abs(o.lvl - lastPx) / lastPx <= maxDistFrac &&
-          (wantAbove ? o.lvl >= lastPx : o.lvl <= lastPx)
+          Math.abs(o.lvl - sidePx) / sidePx <= maxDistFrac &&
+          (wantAbove ? o.lvl >= sidePx : o.lvl <= sidePx)
         )
-        filt.sort((a, b) => Math.abs(a.lvl - lastPx) - Math.abs(b.lvl - lastPx))
+        filt.sort((a, b) => Math.abs(a.lvl - sidePx) - Math.abs(b.lvl - sidePx))
         const out = []
         for (let k = 0; k < filt.length && out.length < inputs.maxBrokenPerSide; k++) {
           const cand = filt[k]
