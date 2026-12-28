@@ -11,18 +11,39 @@ export default indicator({
   overlay: false,
   channels: ['liquidation.aggregated'],
   inputs: {
-    win: input.int(288, { title: 'Rolling Window', min: 48, max: 500 }),
+    win: input.int(288, { title: 'Rolling Window (intraday 30m=288=6d)', min: 48, max: 500 }),
+    autoDailyWin: input.bool(true, { title: 'Auto 1D Profile (60d window & 1D min Z)' }),
+    dailyWin: input.int(60, { title: '1D Rolling Window (days)', min: 20, max: 300 }),
+    dailyMinZ: input.float(1.25, { title: '1D min Z (Short & Long)' }),
     narrativeMode: input.int(0, { title: 'Mode (0=BOTH,1=SHORT,2=LONG,3=MIXED)', min: 0, max: 3 }),
-    shortMinZ: input.float(1.75, { title: 'Short min Z (0=off)' }),
+    shortMinZ: input.float(1.75, { title: 'Intraday Short min Z (0=off)' }),
     shortMinModZ: input.float(0.0, { title: 'Short min ModZ (0=off)' }),
-    longMinZ: input.float(1.75, { title: 'Long min Z (0=off)' }),
+    longMinZ: input.float(1.75, { title: 'Intraday Long min Z (0=off)' }),
     longMinModZ: input.float(0.0, { title: 'Long min ModZ (0=off)' }),
     highlightBg: input.bool(true, { title: 'Highlight Watch Vertical Band' }),
     highlightBar: input.bool(true, { title: 'Highlight Watch Price Candle' }),
   },
   requests: () => ({ liq: request.coinglass('liquidation.aggregated') }),
-  compute({ data, inputs, n }) {
-    const win = inputs.win
+  compute({ bar, data, inputs, n }) {
+    let barSec = 1800
+    if (bar && bar.time && n >= 3) {
+      const dts = []
+      const samp = Math.min(n - 1, 80)
+      for (let i = 1; i <= samp; i++) {
+        const d = Math.floor((bar.time[i] - bar.time[i - 1]) / 1000)
+        if (d > 0 && d <= 86400 * 7) dts.push(d)
+      }
+      if (dts.length > 0) {
+        dts.sort((a, b) => a - b)
+        barSec = dts[dts.length >> 1]
+      }
+    }
+    const isDaily = barSec >= 86400
+    const useDaily = inputs.autoDailyWin && isDaily
+    const win = useDaily ? inputs.dailyWin : inputs.win
+    const minHist = isDaily ? Math.min(20, win - 1) : 48
+    const effShortMinZ = useDaily ? inputs.dailyMinZ : inputs.shortMinZ
+    const effLongMinZ = useDaily ? inputs.dailyMinZ : inputs.longMinZ
     const shortZ = series.make(n)
     const shortModZ = series.make(n)
     const longZNeg = series.make(n)
@@ -32,9 +53,9 @@ export default indicator({
     const longMzHit = series.make(n, 0)
     const allowS = inputs.narrativeMode === 0 || inputs.narrativeMode === 1
     const allowL = inputs.narrativeMode === 0 || inputs.narrativeMode === 2
-    const needZS = inputs.shortMinZ > 0
+    const needZS = effShortMinZ > 0
     const needMzS = inputs.shortMinModZ > 0
-    const needZL = inputs.longMinZ > 0
+    const needZL = effLongMinZ > 0
     const needMzL = inputs.longMinModZ > 0
 
     // Binary search on sorted positive array (zero closures, zero sort!)
@@ -66,7 +87,7 @@ export default indicator({
       for (let i = 0; i < n; i++) {
         const cur = arr[i]
         const pLen = pos.length
-        if (hc >= 48 && pLen >= 10 && Number.isFinite(cur) && cur >= 0) {
+        if (hc >= minHist && pLen >= 10 && Number.isFinite(cur) && cur >= 0) {
           const pm = pLen >> 1
           const medPos = (pLen & 1) === 1 ? pos[pm] : 0.5 * (pos[pm - 1] + pos[pm])
           const invS = 1 / Math.max(1, medPos)
@@ -156,7 +177,7 @@ export default indicator({
           outZ[i] = sign * z
           outMz[i] = sign * mz
           if (allowSig && (needZ || needMz)) {
-            const zPass = !needZ || z > minZ
+            const zPass = !needZ || (useDaily ? z >= minZ : z > minZ)
             const mzPass = !needMz || mz > minMz
             if (outMzOnly && needMz && mz > minMz) outMzOnly[i] = 1
             if (zPass && mzPass) outSig[i] = 1
@@ -199,8 +220,8 @@ export default indicator({
       }
     }
 
-    runSide(data.liq.short, shortZ, shortModZ, shortSig, null, 1, inputs.shortMinZ, inputs.shortMinModZ, needZS, needMzS, allowS)
-    runSide(data.liq.long, longZNeg, longModZNeg, longSig, longMzHit, -1, inputs.longMinZ, inputs.longMinModZ, needZL, needMzL, allowL)
+    runSide(data.liq.short, shortZ, shortModZ, shortSig, null, 1, effShortMinZ, inputs.shortMinModZ, needZS, needMzS, allowS)
+    runSide(data.liq.long, longZNeg, longModZNeg, longSig, longMzHit, -1, effLongMinZ, inputs.longMinModZ, needZL, needMzL, allowL)
 
     // Highlight Z-score columns that cross watch thresholds (dimmed otherwise)
     plot(shortZ, {
@@ -230,7 +251,7 @@ export default indicator({
       })
     }
 
-    if (inputs.highlightBar) {
+    if (inputs.highlightBar && !useDaily) {
       barcolor((i) => {
         const s = shortSig[i] === 1
         const l = longSig[i] === 1
@@ -242,11 +263,11 @@ export default indicator({
     }
 
     hline(0, { title: 'Zero', color: color.gray, lineStyle: 'solid' })
-    if (needZS) hline(inputs.shortMinZ, { title: 'Short Z 1.75', color: '#00ff88', lineStyle: 'dashed' })
+    if (needZS) hline(effShortMinZ, { title: 'Short Z ' + effShortMinZ, color: '#00ff88', lineStyle: 'dashed' })
     if (needMzS) hline(inputs.shortMinModZ, { title: 'Short ModZ', color: color.yellow, lineStyle: 'dashed' })
-    if (needZL) hline(-inputs.longMinZ, { title: 'Long Z -1.75', color: color.red, lineStyle: 'dashed' })
+    if (needZL) hline(-effLongMinZ, { title: 'Long Z -' + effLongMinZ, color: color.red, lineStyle: 'dashed' })
     if (needMzL) hline(-inputs.longMinModZ, { title: 'Long ModZ', color: color.blue, lineStyle: 'dashed' })
-    plotshape(shortSig, { title: 'Z>1.75 S', shape: 'triangleUp', location: 'top', size: 'tiny', color: '#00ff88', text: 'S' })
-    plotshape(longSig, { title: 'LONG Z>1.75', shape: 'triangleDown', location: 'bottom', size: 'tiny', color: '#ff1744', text: 'L' })
+    plotshape(shortSig, { title: 'S Spike', shape: 'triangleUp', location: 'top', size: 'tiny', color: '#00ff88', text: 'S' })
+    plotshape(longSig, { title: 'L Spike', shape: 'triangleDown', location: 'bottom', size: 'tiny', color: '#ff1744', text: 'L' })
   },
 })
