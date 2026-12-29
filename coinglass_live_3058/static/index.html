@@ -1606,14 +1606,14 @@ const LANE_META = {
   },
   DRY_VWAP6H: {
     title: '6H VWAP Breakout',
-    plainSub: '6-hour continuation breakout from 1.0–2.5 SD stretched daily VWAP zones with Open Interest unwind.',
-    rule: '<strong>6H VWAP Breakout (Priority #4)</strong> Stretched Daily VWAP Band + BTC Flow + Shrinking Open Interest',
+    plainSub: '6-hour continuation breakout from 1.0–2.5 SD stretched UTC VWAP zones, gated by D-1 BTC EWMA94 ≤ 2.45%.',
+    rule: '<strong>6H VWAP Breakout (Priority #4)</strong> UTC_00 Daily VWAP Band + BTC Flow + OI&lt;0 + D-1 EWMA94≤2.45%',
     diag: 'swing_breakout_setups', trade: 'DRY_VWAP6H', chart: 'DRY_VWAP6H', log: 'VWAP6H',
-    bt: { n: '261 Trades', wr: '55.2%', pf: '1.87', r10: '+100.6R', r20: 'Stress PF 1.59', dd: '-16.1R', sh: '1.97', split: 'IS +27.6 -> OOS +69.6R', plac: 'Zero-leak verified' },
+    bt: { n: '71 Trades (C5/3D)', wr: '58.9%', pf: '2.63*', r10: '+31.4R (str)', r20: '20K MC p50 +13.8%', dd: '-17.2% p95DD', sh: '1.84', split: 'V4+V6+EWMA: Sh 1.36 / 1.59 w/ SQZ', plac: 'EWMA94 p=0.0001 · UTC_00' },
     rules: [
-      ['Stretched Band Entry', 'Targets liquidation spikes occurring 1.0 to 2.5 standard deviations away from daily VWAP in trend direction.'],
-      ['Flow Alignment', 'Requires matching 7-day Bitcoin futures CVD flow and shrinking 24-hour Open Interest (< 0%).'],
-      ['Stop & Target', 'Fixed 2.0R take-profit across 32 liquid pairs with 20-day max hold.'],
+      ['Stretched Band Entry', 'Targets liquidation spikes occurring 1.0 to 2.5 standard deviations away from UTC_00 daily VWAP (15Z p=0.249 not sig -> telemetry only).'],
+      ['Flow & Regime Gate', 'Requires matching 7-day BTC futures CVD, 24h OI < 0%, and causal D-1 BTC EWMA(0.94) ≤ 2.451% (HIGH_VOL_Q75 skips new entries).'],
+      ['Stop & Target', 'Fixed 2.0R take-profit across 32 liquid pairs, 20-day max hold. sp_sqz_on logged as telemetry only (6H A247 p=0.690).'],
     ],
   },
   DRY_TL4H: {
@@ -1702,13 +1702,14 @@ const LANE_META = {
   },
   DRY_VWAP4H: {
     title: '4H VWAP Momentum',
-    plainSub: 'Superseded 4-hour VWAP stretch variant kept watch-only in favor of the cleaner 6-hour study.',
-    rule: '<strong>4H VWAP Momentum (Watch Only)</strong> Replaced by 6H VWAP Breakout to eliminate overlapping risk',
+    plainSub: '4-hour UTC VWAP stretch breakout upgraded with LazyBear sp_sqz_on spike-bar squeeze & D-1 BTC EWMA94 ≤ 2.45%.',
+    rule: '<strong>4H VWAP Momentum (Watch Only)</strong> UTC_00 VWAP + sp_sqz_on Squeeze + D-1 EWMA94≤2.45%',
     diag: 'swing_breakout_setups', trade: 'DRY_VWAP4H', chart: 'DRY_VWAP4H', log: 'VWAP4H',
-    bt: { n: '261 Trades', wr: '54.0%', pf: '1.98', r10: '+115.4R', r20: 'PF 1.68', dd: '-12.0R', sh: '1.91', split: 'IS +43.3 -> OOS +73.0R', plac: 'Replaced by 6H VWAP' },
+    bt: { n: '62 Trades (SQZ)', wr: '51.6%', pf: '2.20', r10: '+30.1R (str)', r20: '20K MC p50 +11.3%', dd: '-22.3% p95DD', sh: '1.44', split: 'V4(SQZ)+V6+EWMA: Sh 1.59 / OO +11.3R', plac: 'A247 SQZ p=0.033 · EWMA p=0.0000' },
     rules: [
-      ['Why Watch-Only', 'Strong individual edge but overlapped heavily with 6H VWAP Breakout, which offers superior drawdown stability.'],
-      ['Trigger Logic', 'Closes 0.25%–1.50% beyond Z > 1.25 liquidation extreme inside the 1.0–2.5 daily VWAP band.'],
+      ['Coiled Squeeze Gate', 'Requires LazyBear BB(20,2) inside KC(20,1.5) on spike bar (sp_sqz_on=True; A247 wk_diff=+0.258R, p=0.0331; shorts p=0.0247).'],
+      ['Macro Vol Regime', 'Blocks entries when causal D-1 BTC EWMA(0.94) > 2.451% (HI -0.559R vs LO +0.450R, p=0.0000).'],
+      ['Why Watch-Only', 'Kept watch-only while SOL 6.2 validates upgraded V4(SQZ)+V6+EWMA94 20K-MC combo (Sh 0.61 -> 1.59, p95DD -33.2% -> -22.5%).'],
     ],
   },
 };
@@ -2211,10 +2212,15 @@ function renderPerfCards() {
         : ((isLiveRule && !!lastState.delta_exec_enabled)
           ? '<span class="scard-tag live">Live · Delta</span>'
           : '<span class="scard-tag live">Live Paper</span>'));
+    const ewVal = (k === 'DRY_VWAP4H' || k === 'DRY_VWAP6H') ? stByDry[k]?.btc_ewma94_pct : null;
+    const ewReg = (k === 'DRY_VWAP4H' || k === 'DRY_VWAP6H') ? stByDry[k]?.btc_ewma94_regime : null;
+    const ewBadge = (ewVal != null)
+      ? `<span class="scard-tag ${ewReg === 'HIGH_VOL_Q75' ? 'demoted' : 'live'}" title="Causal D-1 BTC EWMA(0.94) daily sigma vs Q75=2.451%">EWMA ${fNum(ewVal, 2)}%</span>`
+      : '';
     return `<button class="scard${isSel ? ' selected' : ''}" onclick="focusLane('${k}')">
       <div class="scard-top"><span class="scard-name">${escHtml(shortName)}</span><span class="scard-cnt">${l.open_cnt}O · ${l.closed_cnt}C${(l.live_open_cnt || l.live_closed_cnt) ? ` · <span class="g">L:${l.live_open_cnt||0}O/${l.live_closed_cnt||0}C</span>` : ''}</span></div>
       <div class="scard-plain">${escHtml(m.plainSub || subRule)}</div>
-      <div class="scard-top">${modeTag}<span class="m" style="font-size:11px">${escHtml(subRule)}</span></div>
+      <div class="scard-top">${modeTag}${ewBadge}<span class="m" style="font-size:11px">${escHtml(subRule)}</span></div>
       <div class="scard-main ${totCls}">${fSignR(l.total_r)} <span style="font-size:12.5px;font-weight:500" class="m">${fSignUsd(l.total_usd)}</span></div>
       <div class="scard-meta">
         <span>Win <b>${wrTxt}</b></span><span>PF <b>${pfTxt}</b></span>

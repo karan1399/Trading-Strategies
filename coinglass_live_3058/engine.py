@@ -1712,6 +1712,8 @@ VWAP6H_MAX_CONC = 8
 VWAP6H_LIVE_DELTA_MAX_CONC = 3
 VWAP6H_RISK_USD = 15.0
 VWAP6H_MAX_HOLD_SEC = 80 * 21600  # 20d
+EWMA94_LAMBDA = 0.94
+EWMA94_BTC_Q75_PCT = 2.451  # IS-frozen (<2026-06-01 UTC) BTC D-1 EWMA(λ=0.94) Q75 daily sigma %
 
 # Lane L5: TL6H_S183_6H_E4_P2 (Upgraded from 4H S275 via F6 audit -> L5_CRY_6H_e4_p2: BF32 N=866 WR 54.3% PF 1.62 +245.0R)
 TL4H_MODEL = "TL6H_S183_6H_E4_P2"
@@ -1900,6 +1902,8 @@ def evaluate_vwap_htf_w9b(
     llq = [float(b["long_liq"]) for b in bars]
     atr = _atr14_series(hi, lo, cl)
     vz_arr = _compute_h4_utc_vwap_z(bars)
+    vz15_arr = _compute_bar_offset_vwap_z(bars, 15 * 3600)
+    sqz_on_arr = _sqzmom_sqz_on_series(hi, lo, cl)
     last_t = int(bars[-1]["time"])
     last_sma = sma_map.get(last_t)
     dist_pct = ((cl[-1] / last_sma) - 1.0) * 100.0 if (last_sma is not None and last_sma > 0.0) else None
@@ -1964,6 +1968,9 @@ def evaluate_vwap_htf_w9b(
                     if bf_ok and oi_ok:
                         cand["btc_fcvd7d_pct"] = round(float(btc_fcvd7d_pct), 2)
                         cand["oi_c1d_pct"] = round(float(oi_c1d_pct), 2)
+                        cand["sp_sqz_on"] = sqz_on_arr[w["sp_i"]] if w["sp_i"] < len(sqz_on_arr) else None
+                        v15 = vz15_arr[w["sp_i"]] if w["sp_i"] < len(vz15_arr) else None
+                        cand["sp_vwap_z_15z"] = round(float(v15), 2) if (v15 is not None and math.isfinite(v15)) else None
                         latest_confirm = cand
                 break
         vzi = vz_arr[i]
@@ -3037,6 +3044,95 @@ def _compute_h4_utc_vwap_z(h4_bars: list[dict[str, Any]]) -> list[float | None]:
     return out
 
 
+def _compute_bar_offset_vwap_z(bars: list[dict[str, Any]], offset_sec: int) -> list[float | None]:
+    """Non-gating causal session-offset anchored VWAP Z-score for forward anchor comparison (e.g. 15:00 UTC)."""
+    out: list[float | None] = []
+    cum_v = cum_pv = cum_p2v = 0.0
+    prev_d = -1
+    for b in bars:
+        d = (int(b["time"]) - int(offset_sec)) // 86400
+        if d != prev_d:
+            cum_v = cum_pv = cum_p2v = 0.0
+            prev_d = d
+        hi, lo, cl, qv = float(b["high"]), float(b["low"]), float(b["close"]), float(b.get("qvol") or 0.0)
+        tp = (hi + lo + cl) / 3.0
+        v = (qv / tp) if (tp > 0.0 and qv > 0.0) else 0.0
+        cum_v += v
+        cum_pv += tp * v
+        cum_p2v += tp * tp * v
+        if cum_v > 0.0:
+            mu = cum_pv / cum_v
+            var = max(0.0, (cum_p2v / cum_v) - mu * mu)
+            sd = math.sqrt(var)
+            out.append(((cl - mu) / sd) if sd > 1e-12 else 0.0)
+        else:
+            out.append(None)
+    return out
+
+
+def _sqzmom_sqz_on_series(
+    hi: list[float],
+    lo: list[float],
+    cl: list[float],
+    *,
+    bb_len: int = 20,
+    bb_mult: float = 2.0,
+    kc_len: int = 20,
+    kc_mult: float = 1.5,
+) -> list[bool | None]:
+    """Exact causal LazyBear SQZMOM squeeze-on series: BB(bb_len, bb_mult, ddof=0) strictly inside KC(kc_len, kc_mult)."""
+    n = len(cl)
+    if n == 0:
+        return []
+    tr = [0.0] * n
+    for i in range(n):
+        if i == 0:
+            tr[i] = max(0.0, float(hi[i]) - float(lo[i]))
+        else:
+            pc = float(cl[i - 1])
+            tr[i] = max(float(hi[i]) - float(lo[i]), abs(float(hi[i]) - pc), abs(float(lo[i]) - pc))
+    need = max(bb_len, kc_len)
+    out: list[bool | None] = [None] * n
+    for i in range(need - 1, n):
+        wb = cl[i - bb_len + 1:i + 1]
+        mu_b = sum(wb) / bb_len
+        var_b = sum((x - mu_b) * (x - mu_b) for x in wb) / bb_len
+        dev_b = bb_mult * math.sqrt(max(0.0, var_b))
+        wk = cl[i - kc_len + 1:i + 1]
+        mu_k = sum(wk) / kc_len
+        atr_k = sum(tr[i - kc_len + 1:i + 1]) / kc_len
+        dev_k = kc_mult * atr_k
+        out[i] = bool((mu_b - dev_b) > (mu_k - dev_k) and (mu_b + dev_b) < (mu_k + dev_k))
+    return out
+
+
+def _compute_btc_ewma94_prev_day_pct(
+    day_closes: dict[int, float],
+    *,
+    today_day: int,
+    lam: float = EWMA94_LAMBDA,
+    min_ret: int = 30,
+) -> float | None:
+    """Strictly causal D-1 BTC daily EWMA(λ=0.94) volatility in percent (ignores today_day and future days)."""
+    days = sorted(int(d) for d, v in day_closes.items() if int(d) < int(today_day) and float(v) > 0.0)
+    if len(days) < (min_ret + 1):
+        return None
+    rets: list[float] = []
+    for i in range(1, len(days)):
+        p0 = float(day_closes[days[i - 1]])
+        p1 = float(day_closes[days[i]])
+        if p0 > 0.0 and p1 > 0.0:
+            rets.append(math.log(p1 / p0))
+    if len(rets) < min_ret:
+        return None
+    init_n = min(30, len(rets))
+    mu0 = sum(rets[:init_n]) / init_n
+    var = sum((r - mu0) * (r - mu0) for r in rets[:init_n]) / init_n
+    for r in rets:
+        var = lam * var + (1.0 - lam) * (r * r)
+    return round(math.sqrt(max(0.0, var)) * 100.0, 4)
+
+
 def evaluate_vwap4h_w9b(
     sym: str,
     candles_m30: list[dict[str, Any]],
@@ -3090,6 +3186,8 @@ def evaluate_vwap4h_w9b(
     llq = [float(b["long_liq"]) for b in h4_bars]
     atr = _atr14_series(hi, lo, cl)
     vz_arr = _compute_h4_utc_vwap_z(h4_bars)
+    vz15_arr = _compute_bar_offset_vwap_z(h4_bars, 15 * 3600)
+    sqz_on_arr = _sqzmom_sqz_on_series(hi, lo, cl)
 
     last_t = int(h4_bars[-1]["time"])
     last_sma = sma_map.get(last_t)
@@ -3170,6 +3268,9 @@ def evaluate_vwap4h_w9b(
                     if bf_ok and oi_ok:
                         cand["btc_fcvd7d_pct"] = round(float(btc_fcvd7d_pct), 2)
                         cand["oi_c1d_pct"] = round(float(oi_c1d_pct), 2)
+                        cand["sp_sqz_on"] = sqz_on_arr[w["sp_i"]] if w["sp_i"] < len(sqz_on_arr) else None
+                        v15 = vz15_arr[w["sp_i"]] if w["sp_i"] < len(vz15_arr) else None
+                        cand["sp_vwap_z_15z"] = round(float(v15), 2) if (v15 is not None and math.isfinite(v15)) else None
                         latest_confirm = cand
                 break
 
@@ -3729,6 +3830,9 @@ class CG3058Engine:
         self._last_mt5_sync_ts: int = 0
         self._mt5_clock_off_sec: int = 0
         self._mt5_clock_ts: int = 0
+        self._btc_ewma94_pct: float | None = None
+        self._btc_ewma94_day: int = -1
+        self._btc_ewma94_ts: int = 0
         self._throttled_logs: dict[str, int] = {}
         self._btc_flush_ts: set[int] = set()
         self._fapi_5m_cache: dict[str, tuple[int, list[dict[str, Any]]]] = {}
@@ -5612,6 +5716,60 @@ class CG3058Engine:
         if mt5_sym and str(sym).upper() in SP_LIVE_MT5_SYMS and bool(self.store.get_kv("mt5_exec_enabled", False)):
             self._dispatch_mt5_gui(sig_key, sym, str(mt5_sym), cfm_live)
 
+    def _get_btc_ewma94_pct(self, now_ts: int | None = None) -> float | None:
+        """Strictly causal D-1 BTC daily EWMA(λ=0.94) sigma % (cached per UTC day, refreshed every 15m)."""
+        now_i = int(time.time() if now_ts is None else now_ts)
+        today_d = now_i // 86400
+        with self._lock:
+            if self._btc_ewma94_day == today_d and self._btc_ewma94_pct is not None and (now_i - self._btc_ewma94_ts) < 900:
+                return self._btc_ewma94_pct
+        day_closes: dict[int, float] = {}
+        try:
+            cg_p = next(
+                (c for c in (CRYPTOHFT_DIR / "30M" / "BTC.parquet", CRYPTOHFT_DIR / "BTC_m30.parquet") if c.exists()),
+                CRYPTOHFT_DIR / "BTC_m30.parquet",
+            )
+            if cg_p.exists():
+                import pandas as pd
+                dfc = pd.read_parquet(cg_p, columns=["ts", "close"]).sort_values("ts").drop_duplicates("ts").tail(6000)
+                for tv, cv in zip(dfc["ts"].astype("int64").tolist(), dfc["close"].astype(float).tolist()):
+                    di = int(tv) // 86400
+                    if cv > 0.0 and di < today_d:
+                        day_closes[di] = float(cv)
+        except Exception:
+            pass
+        with self._lock:
+            btc_cached = self._sp_sma_hist.get("BTC")
+            breaker_until = self._fapi_5m_breaker_until
+        if btc_cached:
+            for tv, cv in sorted(btc_cached[1].items()):
+                di = int(tv) // 86400
+                if float(cv) > 0.0 and di < today_d:
+                    day_closes[di] = float(cv)
+        # Bridge any stale D-1 gap (e.g. local BTC.parquet ends 3d early) via single weight=1 Binance 1d klines call
+        max_d = max(day_closes) if day_closes else 0
+        if max_d < (today_d - 1) and now_i >= breaker_until:
+            try:
+                url = "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1d&limit=14"
+                req = urllib.request.Request(url, headers={"User-Agent": "cg3058/1.0"})
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    raw_1d = json.loads(resp.read().decode("utf-8"))
+                if isinstance(raw_1d, list):
+                    for row in raw_1d:
+                        if isinstance(row, list) and len(row) >= 5:
+                            di = int(row[0]) // 86400_000
+                            cv = float(row[4])
+                            if cv > 0.0 and di < today_d:
+                                day_closes[di] = cv
+            except Exception:
+                pass
+        val = _compute_btc_ewma94_prev_day_pct(day_closes, today_day=today_d)
+        with self._lock:
+            self._btc_ewma94_day = today_d
+            self._btc_ewma94_ts = now_i
+            self._btc_ewma94_pct = val
+        return val
+
     def _maybe_dispatch_vwap4h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """Dispatch VWAP4H_S275_W9_BAND (ALL33, p=0.0000): DRY shadow always + gated LIVE Delta/MT5 (default OFF)."""
         cfm = ev.get("vwap4h_confirmed")
@@ -5655,6 +5813,16 @@ class CG3058Engine:
             self.store.log("VWAP4H_CAP", f"{sym}: skipped 4H W9B shadow (cap {open_w}/{VWAP4H_MAX_CONC})", level="WARN", sym=sym)
         elif float(ev.get("qvol24_usd") or 0.0) < CORE_LANE_MIN_QVOL24_USD:
             self.store.log("VWAP4H_VETO", f"{sym}: qvol24 below $15M floor [DEMOTED]", level="WARN", sym=sym)
+            return
+        elif bool(self.store.get_kv("ewma94_gate_enabled", True)) and (
+            (ew94 := self._get_btc_ewma94_pct()) is not None
+            and ew94 > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
+        ):
+            q75_t = float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
+            self.store.log("VWAP4H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94:.3f}% > Q75={q75_t:.3f}% [HIGH_VOL_SKIP]", level="WARN", sym=sym)
+            return
+        elif bool(self.store.get_kv("vwap4h_sqz_gate_enabled", True)) and cfm.get("sp_sqz_on") is False:
+            self.store.log("VWAP4H_SQZ_VETO", f"{sym}: spike bar not in LazyBear Squeeze (sp_sqz_on=False)", level="WARN", sym=sym)
             return
         else:
             self.store.open_trade(
@@ -6138,6 +6306,13 @@ class CG3058Engine:
         elif (veto_r := self._core_anti_squeeze_veto("VWAP6H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("VWAP6H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
             return
+        elif bool(self.store.get_kv("ewma94_gate_enabled", True)) and (
+            (ew94_6 := self._get_btc_ewma94_pct()) is not None
+            and ew94_6 > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
+        ):
+            q75_t6 = float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
+            self.store.log("VWAP6H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94_6:.3f}% > Q75={q75_t6:.3f}% [HIGH_VOL_SKIP]", level="WARN", sym=sym)
+            return
         else:
             ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
                 signal_key=sig_key, venue="VWAP6H_DRY", sym=sym, side=side,
@@ -6504,6 +6679,8 @@ class CG3058Engine:
         if inflight_map is not None:
             for k_inf in [k for k, v in list(inflight_map.items()) if (now_lock - int(v)) > 90]:
                 inflight_map.pop(k_inf, None)
+                if inflight_sides is not None:
+                    inflight_sides.pop(k_inf, None)
             if delta_sym in inflight_map:
                 self.store.log("DELTA_SKIP", f"{sym}: {delta_sym} dispatch already in-flight", level="WARN", sym=sym)
                 return
@@ -8437,7 +8614,17 @@ class CG3058Engine:
                     "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
                     "tp_r": VWAP4H_TP_R,
                     "sl_atr_mult": VWAP4H_SL_ATR_MULT,
-                    "exit_rule": "FIXED_3R (UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, V0, 20d max)",
+                    "exit_rule": "FIXED_3R (UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, D-1 EWMA94<=2.45%, sp_sqz_on, 20d max)",
+                    "vwap_anchor": "UTC_00",
+                    "ewma94_gate_enabled": bool(self.store.get_kv("ewma94_gate_enabled", True)),
+                    "ewma94_q75_pct": float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)),
+                    "btc_ewma94_pct": self._get_btc_ewma94_pct(),
+                    "btc_ewma94_regime": (
+                        "WARMUP"
+                        if self._btc_ewma94_pct is None
+                        else ("HIGH_VOL_Q75" if self._btc_ewma94_pct > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)) else "NORMAL")
+                    ),
+                    "vwap4h_sqz_gate_enabled": bool(self.store.get_kv("vwap4h_sqz_gate_enabled", True)),
                     "core6_member": False,
                     "demoted": True,
                     "watches_active": sum(1 for r in rows if r.get("vwap4h_watch")),
@@ -8458,7 +8645,16 @@ class CG3058Engine:
                     "max_conc": VWAP6H_MAX_CONC,
                     "tp_r": VWAP6H_TP_R,
                     "sl_atr_mult": VWAP4H_SL_ATR_MULT,
-                    "exit_rule": "FIXED_2R (6H UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, V0, 20d max)",
+                    "exit_rule": "FIXED_2R (6H UTC VWAP[1,2.5)SD, brk[0.25,1.50]%, BF7>=0, OI1d<0, D-1 EWMA94<=2.45%, 20d max)",
+                    "vwap_anchor": "UTC_00",
+                    "ewma94_gate_enabled": bool(self.store.get_kv("ewma94_gate_enabled", True)),
+                    "ewma94_q75_pct": float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)),
+                    "btc_ewma94_pct": self._btc_ewma94_pct,
+                    "btc_ewma94_regime": (
+                        "WARMUP"
+                        if self._btc_ewma94_pct is None
+                        else ("HIGH_VOL_Q75" if self._btc_ewma94_pct > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)) else "NORMAL")
+                    ),
                     "watches_active": sum(1 for r in rows if r.get("vwap6h_watch")),
                     "verdict": "SHADOW_6H_W9B_ALL33_542D_RAW275_WR58_PF230_C8_76R_SH221_PLACEBO_P0000",
                 },

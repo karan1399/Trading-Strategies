@@ -2993,8 +2993,10 @@ def test_vwap4h_w9b_and_brk4h_cd12_cooldown(tmp_path: Path) -> None:
         assert st.snapshot_summary()["vwap4h_closed_count"] == 1
         assert "vwap4h_status" in eng.status_payload()
 
-        # Dual-gate live check
+        # Dual-gate live check (legacy fixture disables new EWMA94/SQZ gates to test original macro dual-gate)
         st.set_kv("delta_exec_enabled", True)
+        st.set_kv("ewma94_gate_enabled", False)
+        st.set_kv("vwap4h_sqz_gate_enabled", False)
         eng._maybe_dispatch_vwap4h({"qvol24_usd": 50_000_000.0, "vwap4h_confirmed": cfm}, {"sym": "BTC", "delta_sym": "BTCUSD", "mt5_sym": "BTCUSD"})
         assert dispatched == [] and st.count_open_vwap4h() == 1
 
@@ -4809,6 +4811,86 @@ def test_sol_504815_adversarial_blocks_all_six(tmp_path: Path, monkeypatch: pyte
     with patch.object(cms.c9r, "admit", return_value=(300.0, 300.0, None)):
         r_daily = cms.simulate(grid2, {"X": p_xd, "Y": p_y}, [c_ad, c_b], cfg_d, reset_on_breach=True)
     assert r_daily["br_day_ib_cnt"] == 1 and r_daily["static_breached_ib"] is False and len(r_daily["closed_trades"]) == 1  # Daily intrabar breach (-$300 -> $4700 < $4800) permanently blocks Y tomorrow!
+
+
+def test_ewma94_sqzmom_and_inflight_cleanup(tmp_path: Path, monkeypatch) -> None:
+    """Verify LazyBear SQZMOM squeeze-on math, causal D-1 BTC EWMA94 gate, VWAP4H/6H routing, and stale inflight cleanup."""
+    from coinglass_live_3058.engine import (
+        CG3058Engine,
+        _compute_bar_offset_vwap_z,
+        _compute_btc_ewma94_prev_day_pct,
+        _sqzmom_sqz_on_series,
+    )
+    from coinglass_live_3058.store import CG3058Store
+
+    # 1. SQZMOM squeeze-on: warmup None (<20), tight oscillation -> True, wide spike -> False
+    hi_t = [100.5 if i % 2 == 0 else 100.4 for i in range(25)]
+    lo_t = [99.5 if i % 2 == 0 else 99.6 for i in range(25)]
+    cl_t = [100.0 for _ in range(25)]
+    sq_t = _sqzmom_sqz_on_series(hi_t, lo_t, cl_t)
+    assert all(v is None for v in sq_t[:19]) and sq_t[19] is True and sq_t[-1] is True
+    # Single breakout jump pushes BB(2.0*sd) outside KC(1.5*TR) -> False
+    cl_w = [100.0] * 24 + [115.0]
+    hi_w = [c + 0.5 for c in cl_w]
+    lo_w = [c - 0.5 for c in cl_w]
+    assert _sqzmom_sqz_on_series(hi_w, lo_w, cl_w)[-1] is False
+
+    # 2. Strictly causal D-1 BTC EWMA_94 (today/future mutation cannot alter output)
+    base_days = {20000 + d: 50000.0 * (1.01 if d % 2 == 0 else 0.99) for d in range(45)}
+    v1 = _compute_btc_ewma94_prev_day_pct(base_days, today_day=20045)
+    assert v1 is not None and v1 > 0.0
+    perturbed = {**base_days, 20045: 10000.0, 20046: 200000.0}
+    assert _compute_btc_ewma94_prev_day_pct(perturbed, today_day=20045) == v1
+    assert _compute_btc_ewma94_prev_day_pct({k: v for k, v in base_days.items() if k < 20020}, today_day=20045) is None
+
+    # 3. Non-gating 15:00 UTC offset VWAP Z runs cleanly without NaN/crash
+    bars_o = [{"time": 1_780_000_000 + i * 14400, "high": 101.0 + i * 0.1, "low": 99.0 + i * 0.1, "close": 100.0 + i * 0.1, "qvol": 1e6} for i in range(12)]
+    vz15 = _compute_bar_offset_vwap_z(bars_o, 15 * 3600)
+    assert len(vz15) == 12 and all(x is not None for x in vz15)
+
+    # 4. VWAP4H vetoes sp_sqz_on=False and high BTC D-1 EWMA94; VWAP6H vetoes EWMA94 only (NOT sp_sqz_on=False)
+    st = CG3058Store(tmp_path / "ewma_sqz.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none_es.json")
+        now_i = 1_780_000_000
+        ev_ok = {"qvol24_usd": 50_000_000.0, "last_bar_ts": now_i, "narrative": "BEAR", "narrative_stale": False, "fund_bp_24h": 0.0, "fund_age_s": 0}
+        meta_ada = {"sym": "ADA", "delta_sym": None, "mt5_sym": None}
+        base_cfm = {
+            "side": "short", "confirm_bar_ts": now_i, "spike_bar_ts": now_i - 14400, "bars_ago_from_now": 0,
+            "entry_px": 100.0, "sl_px": 105.0, "tp_px": 85.0, "tp_r": 3.0, "age_bars": 1, "brk_pct": 0.5,
+            "sp_vwap_z": -1.5, "btc_fcvd7d_pct": -0.5, "oi_c1d_pct": -1.0, "s275_dist_pct": -2.0, "long_z": 1.8,
+            "sp_sqz_on": False,
+        }
+        # High vol blocks VWAP4H
+        monkeypatch.setattr(eng, "_get_btc_ewma94_pct", lambda now_ts=None: 3.10)
+        eng._maybe_dispatch_vwap4h({**ev_ok, "vwap4h_confirmed": {**base_cfm, "sp_sqz_on": True, "spike_bar_ts": now_i - 14400}}, meta_ada)
+        assert st.count_open_vwap4h() == 0
+        # Normal vol + sp_sqz_on=False blocks VWAP4H
+        monkeypatch.setattr(eng, "_get_btc_ewma94_pct", lambda now_ts=None: 1.80)
+        eng._maybe_dispatch_vwap4h({**ev_ok, "vwap4h_confirmed": {**base_cfm, "sp_sqz_on": False, "confirm_bar_ts": now_i + 1, "spike_bar_ts": now_i - 28800}}, meta_ada)
+        assert st.count_open_vwap4h() == 0
+        # Normal vol + sp_sqz_on=True opens VWAP4H
+        eng._maybe_dispatch_vwap4h({**ev_ok, "vwap4h_confirmed": {**base_cfm, "sp_sqz_on": True, "confirm_bar_ts": now_i + 2, "spike_bar_ts": now_i - 43200}}, meta_ada)
+        assert st.count_open_vwap4h() == 1
+
+        # VWAP6H blocks high EWMA94, allows sp_sqz_on=False under normal EWMA94
+        monkeypatch.setattr(eng, "_get_btc_ewma94_pct", lambda now_ts=None: 3.10)
+        eng._maybe_dispatch_vwap6h({**ev_ok, "vwap6h_confirmed": {**base_cfm, "sp_sqz_on": True, "confirm_bar_ts": now_i + 3, "spike_bar_ts": now_i - 57600}}, meta_ada)
+        assert st.count_open_vwap6h() == 0
+        monkeypatch.setattr(eng, "_get_btc_ewma94_pct", lambda now_ts=None: 1.80)
+        eng._maybe_dispatch_vwap6h({**ev_ok, "vwap6h_confirmed": {**base_cfm, "sp_sqz_on": False, "confirm_bar_ts": now_i + 4, "spike_bar_ts": now_i - 72000}}, meta_ada)
+        assert st.count_open_vwap6h() == 1
+
+        # 5. Stale >90s inflight cleanup removes BOTH _inflight_delta_syms and _inflight_delta_sides
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("ray_day_exec_enabled", True)
+        eng._inflight_delta_syms["OLDUSD"] = 1
+        eng._inflight_delta_sides["OLDUSD"] = "short"
+        eng._dispatch_delta_locked("RAY1D:ADA:short:1", "ADA", "OLDUSD", {"side": "short", "entry_px": 1.0, "sl_px": 1.1, "tp_px": 0.8})
+        assert "OLDUSD" not in eng._inflight_delta_syms and "OLDUSD" not in eng._inflight_delta_sides
+    finally:
+        st.close()
+
 
 
 
