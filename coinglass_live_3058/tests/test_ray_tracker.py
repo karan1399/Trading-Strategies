@@ -958,6 +958,124 @@ class TestRayTracker(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_bos5m_live_delta_edge_pass_only_and_guards(self):
+        import time as _time
+        from unittest.mock import patch
+        from coinglass_live_3058.engine import CG3058Engine
+        from coinglass_live_3058.store import CG3058Store
+        from liquidation_terminal.engine import delta_z2_executor as dz2
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            st = CG3058Store(tdp / "t.db")
+            try:
+                st.set_kv("delta_exec_enabled", True)
+                st.set_kv("bos5m_exec_enabled", True)
+                st.set_kv("enforce_risk_caps", False)
+                eng = CG3058Engine(st)
+                with eng._lock:
+                    eng._trail_status["delta_eq_usd"] = 30.0
+                    eng._trail_status["delta_unmanaged"] = []
+
+                now_i = int(_time.time())
+                b5_cur = (now_i // 300) * 300
+                t_c = b5_cur - 300  # just-closed 5m confirmation bar (age < 300s <= 900s)
+                t_open_30 = t_c - 1800
+
+                # 1) Arm 3 watches via evaluate_bos5m:
+                #    SOL: SHORT|BEAR (EDGE_PASS), ETH: LONG|BEAR (WATCH_ONLY), BTC: SHORT|BULL (WATCH_ONLY)
+                candles_30m = {}
+                for sym, regime, l_px, c_px in (
+                    ("SOL", "BEAR", 98.5, 100.2),
+                    ("ETH", "BEAR", 1500.0, 1520.0),
+                    ("BTC", "BULL", 49500.0, 50100.0),
+                ):
+                    cs = self._make_30m_candles(24, t0=t_open_30 - 23 * 1800, base_px=c_px)
+                    if sym in ("SOL", "BTC"):
+                        cs[-1].update({"open": c_px, "high": c_px * 1.015, "low": c_px * 0.99, "close": c_px, "short_liq": 5_000_000.0, "long_liq": 100.0})
+                        ema = c_px * (1.08 if regime == "BEAR" else 0.92)
+                    else:
+                        cs[-1].update({"open": c_px, "high": c_px * 1.01, "low": c_px * 0.985, "close": c_px, "long_liq": 5_000_000.0, "short_liq": 100.0})
+                        ema = c_px * 1.08
+                    candles_30m[sym] = {"candles": cs, "ema233_4h": ema}
+
+                rt = RayTracker(eng, alerts_path=tdp / "alerts.json", bos5m_path=tdp / "bos5m.json")
+                with rt._lock:
+                    rt._rays = {
+                        "SOL": {"res": [{"lvl": 101.0, "day": "12-20", "dk": 1797724800}], "sup": []},
+                        "ETH": {"res": [], "sup": [{"lvl": 1505.0, "day": "12-20", "dk": 1797724800}]},
+                        "BTC": {"res": [{"lvl": 50600.0, "day": "12-20", "dk": 1797724800}], "sup": []},
+                    }
+
+                c_by_sym = {s: candles_30m[s] for s in candles_30m}
+                rt.evaluate_bos5m(candles_by_sym=c_by_sym, bars_5m_by_sym={"SOL": [], "ETH": [], "BTC": []}, now_ts=float(now_i))
+                self.assertEqual(len(rt._bos_watches), 3)
+
+                # Trigger all 3 simultaneously on closed 5m bars -> ONLY SOL EDGE_PASS must dispatch!
+                bars_5m = {
+                    "SOL": [(t_c, 100.0, 100.1, 98.0, 98.2, True), (b5_cur, 98.2, 98.3, 98.1, 98.2, False)],
+                    "ETH": [(t_c, 1525.0, 1545.0, 1520.0, 1542.0, True), (b5_cur, 1542.0, 1545.0, 1540.0, 1543.0, False)],
+                    "BTC": [(t_c, 49800.0, 49900.0, 49000.0, 49100.0, True), (b5_cur, 49100.0, 49200.0, 49050.0, 49120.0, False)],
+                }
+
+                post_calls = []
+
+                class _FakeB5Delta:
+                    def __init__(self, k, s):
+                        pass
+
+                    def get_public(self, path):
+                        if path == "/v2/products":
+                            return {
+                                "success": True,
+                                "result": [
+                                    {"id": 27, "symbol": "SOLUSD", "contract_value": "0.1", "tick_size": "0.01", "impact_size": 100, "trading_status": "operational", "state": "live"},
+                                ],
+                            }
+                        if path == "/v2/tickers/SOLUSD":
+                            return {"success": True, "result": {"quotes": {"best_bid": "98.15", "best_ask": "98.25", "bid_size": "200", "ask_size": "150"}}}
+                        return {"success": False}
+
+                    def request(self, m, path, query=None, body_obj=None):
+                        if m == "GET" and path == "/v2/positions/margined":
+                            return {"success": True, "result": []}
+                        if m == "GET" and path == "/v2/orders":
+                            return {"success": True, "result": []}
+                        if m == "GET" and path == "/v2/wallet/balances":
+                            return {"success": True, "result": [{"asset_symbol": "USD", "balance": "30.0", "available_balance": "25.0"}]}
+                        if m == "POST":
+                            post_calls.append((path, body_obj or {}))
+                            if "/orders/leverage" in path:
+                                return {"success": True, "result": {"leverage": (body_obj or {}).get("leverage")}}
+                            if path == "/v2/orders":
+                                return {"success": True, "result": {"id": 990555}}
+                        return {"success": False}
+
+                real_d = dz2.load_delta_pa_helpers()
+                with patch.object(real_d, "load_env_config", lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"}), \
+                     patch.object(real_d, "DeltaClient", _FakeB5Delta), \
+                     patch("coinglass_live_3058.engine._sync_delta_state_3057"):
+                    rt.evaluate_bos5m(candles_by_sym={}, bars_5m_by_sym=bars_5m, now_ts=float(now_i))
+
+                ord_posts = [c[1] for c in post_calls if c[0] == "/v2/orders"]
+                self.assertEqual(len(ord_posts), 1)
+                self.assertEqual(ord_posts[0]["product_symbol"], "SOLUSD")
+                self.assertEqual(ord_posts[0]["side"], "sell")
+                live_trades = st.get_open_live_trades(venue="DELTA")
+                self.assertEqual(len(live_trades), 1)
+                self.assertIn("BOS5M:SOL:short:", live_trades[0]["signal_key"])
+                self.assertTrue(bool(rt.payload()["bos5m"]["dry_only"] is False))
+
+                # 2) Tight SL < 1.0%, outside D60 (LDO), and stale > 900s must all skip cleanly
+                disp_bad = eng.dispatch_bos5m_basket([
+                    {"sym": "SOL", "side": "short", "regime": "BEAR", "edge_gate": "EDGE_PASS", "confirm_bar_ts": t_c - 600, "entry_px": 100.0, "sl_px": 100.5, "tp_px": 98.5, "atr": 0.2, "z_val": 3.0},
+                    {"sym": "LDO", "side": "short", "regime": "BEAR", "edge_gate": "EDGE_PASS", "confirm_bar_ts": t_c, "entry_px": 2.0, "sl_px": 2.05, "tp_px": 1.85, "atr": 0.02, "z_val": 3.0},
+                    {"sym": "ADA", "side": "short", "regime": "BEAR", "edge_gate": "EDGE_PASS", "confirm_bar_ts": t_c - 1800, "entry_px": 0.5, "sl_px": 0.52, "tp_px": 0.44, "atr": 0.005, "z_val": 3.0},
+                ])
+                self.assertEqual(disp_bad, [])
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

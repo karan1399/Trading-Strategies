@@ -1452,6 +1452,7 @@ class RayTracker:
 
         dirty = False
         new_events: list[dict[str, Any]] = []
+        live_edge_cands: list[dict[str, Any]] = []
 
         with self._lock:
             rays_copy = dict(self._rays)
@@ -1496,6 +1497,7 @@ class RayTracker:
                         "armed_utc": datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
                         "bar_utc": datetime.datetime.fromtimestamp(cand["bar_ts"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M"),
                         "last_5m_ts": cand["close_ts"] - 300,
+                        "ema233_4h": cinfo.get("ema233_4h"),
                         **cand,
                     }
                     self._bos_watches[w_key] = watch
@@ -1580,6 +1582,26 @@ class RayTracker:
                     else:
                         self._bos_open[w_key] = pos
                         new_events.append(self._push_bos_alert("BOS_CONFIRMED", pos, now_ts))
+                        if (
+                            str(w.get("edge_gate") or "") == "EDGE_PASS"
+                            and str(w.get("side") or "").upper() == "SHORT"
+                            and str(w.get("regime") or "").upper() == "BEAR"
+                        ):
+                            live_edge_cands.append({
+                                "sym": sym,
+                                "side": "short",
+                                "regime": str(w["regime"]),
+                                "edge_gate": str(w["edge_gate"]),
+                                "confirm_bar_ts": int(res["confirm_bar_ts"]),
+                                "sweep_bar_ts": int(w["bar_ts"]),
+                                "entry_px": float(res["entry_px"]),
+                                "sl_px": float(res["sl_px"]),
+                                "tp_px": float(res["tp_px"]),
+                                "atr": float(w["atr30"]),
+                                "z_val": float(w["z_val"]),
+                                "ray_day": str(w.get("ray_day") or ""),
+                                "ema233_4h": w.get("ema233_4h"),
+                            })
                     dirty = True
                 elif ev in ("INVALIDATED", "EXPIRED"):
                     self._bos_watches.pop(w_key, None)
@@ -1605,6 +1627,12 @@ class RayTracker:
 
             if dirty:
                 self._save_bos5m()
+        if live_edge_cands and hasattr(self.engine, "dispatch_bos5m_basket"):
+            try:
+                self.engine.dispatch_bos5m_basket(live_edge_cands)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"bos5m_dispatch:{exc}"
         return new_events
 
     def _active_syms(self) -> list[str]:
@@ -2016,7 +2044,13 @@ class RayTracker:
                 "alerts": list(self._alerts[:25]),
                 "rows": rows,
                 "bos5m": {
-                    "dry_only": True,
+                    "dry_only": not bool(
+                        isinstance(st, dict)
+                        and st.get("delta_exec_enabled")
+                        and (st.get("bos5m_status") or {}).get("live_enabled")
+                    ),
+                    "live_enabled": bool(isinstance(st, dict) and (st.get("bos5m_status") or {}).get("live_enabled")),
+                    "mode": (st.get("bos5m_status", {}).get("mode") if isinstance(st, dict) else None) or "SHADOW_DRY_ONLY",
                     "latest_seq": self._bos_seq,
                     "armed_count": len(watches_out),
                     "open_count": len(open_out),

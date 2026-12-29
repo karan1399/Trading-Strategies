@@ -1627,6 +1627,14 @@ RAY1D_CHAND_MULT = 2.5
 RAY1D_MIN_SL_PCT = 0.01
 RAY1D_RISK_USD = 15.0
 RAY1D_LOSS_COOLDOWN_SEC = 4 * 3600
+BOS5M_MODEL = "BOS5M_Z175_S_BEAR_3R"
+BOS5M_LIVE_DELTA_MAX_CONC = 4
+BOS5M_LIVE_DELTA_SMALL_WALLET_CAP = 2
+BOS5M_MIN_SL_PCT = 0.01
+BOS5M_TP_R = 3.0
+BOS5M_LOSS_COOLDOWN_SEC = 4 * 3600
+BOS5M_MAX_HOLD_SEC = 48 * 3600
+BOS5M_FRESH_MAX_SEC = 900
 BRK4H_SYMS_33: frozenset[str] = SP_EMA1597_SYMS_21 | frozenset({
     "APT", "AVAX", "BCH", "ETC", "GTC", "HBAR", "LDO", "ONDO", "STRK", "TAO", "TIA", "ZEC",
 })
@@ -5210,6 +5218,105 @@ class CG3058Engine:
             dispatched.append(sig_key)
         return dispatched
 
+    def dispatch_bos5m_basket(self, signals: list[dict[str, Any]]) -> list[str]:
+        """Dispatch `EDGE_PASS` (`SHORT | 4H BEAR`) 30m Ray Reject -> 5M BOS signals to live Delta (`D60`, `SL>=1%`, `3R`)."""
+        if not signals:
+            return []
+        ordered = sorted(
+            signals,
+            key=lambda s: (int(s.get("confirm_bar_ts") or 0), str(s.get("sym") or "")),
+        )
+        now_i = int(time.time())
+        dispatched: list[str] = []
+        for sig in ordered:
+            sym = str(sig.get("sym") or "").upper()
+            side = str(sig.get("side") or "").lower()
+            regime = str(sig.get("regime") or "").upper()
+            edge_gate = str(sig.get("edge_gate") or "").upper()
+            if side != "short" or regime != "BEAR" or edge_gate != "EDGE_PASS":
+                continue
+            meta = self._meta_by_sym.get(sym)
+            if not meta or sym not in RAY1D_D60_SYMS:
+                if meta and sym not in ("XAU", "XAG"):
+                    self.store.log("BOS5M_UNIVERSE_SKIP", f"{sym}: skipped BOS5M (outside D60 allowlist)", sym=sym)
+                continue
+            confirm_ts = int(sig.get("confirm_bar_ts") or 0)
+            known_at = confirm_ts + 300
+            if confirm_ts <= 0 or known_at > (now_i + 5):
+                self.store.log("BOS5M_UNFINISHED_SKIP", f"{sym}: rejected unfinished 5m BOS (known_at={known_at} > now={now_i})", level="WARN", sym=sym)
+                continue
+            entry_px = float(sig.get("entry_px") or 0.0)
+            sl_px = float(sig.get("sl_px") or 0.0)
+            tp_px = float(sig.get("tp_px") or 0.0)
+            atr_v = float(sig.get("atr") or 0.0)
+            if entry_px <= 0.0 or sl_px <= entry_px or tp_px <= 0.0:
+                continue
+            sl_pct = (sl_px - entry_px) / entry_px
+            if sl_pct < BOS5M_MIN_SL_PCT:
+                self.store.log("BOS5M_SL_FLOOR_SKIP", f"{sym}: skipped 5M BOS (sl_pct={sl_pct*100:.2f}% < 1.0%)", sym=sym)
+                continue
+            sig_key = f"BOS5M:{sym}:short:{confirm_ts}"
+            cfm_rec = {
+                "side": "short",
+                "confirm_bar_ts": confirm_ts,
+                "spike_bar_ts": int(sig.get("sweep_bar_ts") or confirm_ts),
+                "entry_px": entry_px,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "tp_r": BOS5M_TP_R,
+                "atr": atr_v,
+                "short_z": float(sig.get("z_val") or 0.0),
+                "long_z": 0.0,
+                "short_modz": 0.0,
+                "vol_z": 0.0,
+                "ema233_4h": sig.get("ema233_4h"),
+                "signal_key": sig_key,
+                "sym": sym,
+                "venue_plan": "BOS5M_DELTA",
+                "status": "BOS5M_CONFIRMED",
+            }
+            if not self.store.record_signal_if_new(cfm_rec):
+                continue
+            age_sec = now_i - known_at
+            if age_sec < -5 or age_sec > BOS5M_FRESH_MAX_SEC:
+                self.store.log("BOS5M_LIVE_STALE", f"{sym}: skipped live Delta ({age_sec}s past 5m close)", level="WARN", sym=sym)
+                continue
+            if not (bool(self.store.get_kv("bos5m_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False))):
+                continue
+            delta_sym = meta.get("delta_sym")
+            if not delta_sym:
+                continue
+            last_loss_d = self.store.last_closed_loss_ts(sym, "DELTA")
+            if last_loss_d is not None and (now_i - last_loss_d) < BOS5M_LOSS_COOLDOWN_SEC:
+                self.store.log("BOS5M_COOLDOWN", f"{sym}: skipped live Delta (4h cooldown)", sym=sym)
+                continue
+            with self._lock:
+                eq_hint = float(self._trail_status.get("delta_eq_usd") or 0.0)
+                unm_cnt = len(self._trail_status.get("delta_unmanaged") or ())
+            eff_cap = BOS5M_LIVE_DELTA_SMALL_WALLET_CAP if ((0.0 < eq_hint < 60.0) or unm_cnt >= 2) else BOS5M_LIVE_DELTA_MAX_CONC
+            open_b5 = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "BOS5M:" in str(r.get("signal_key") or ""))
+            if open_b5 >= eff_cap:
+                self.store.log("BOS5M_DELTA_CAP", f"{sym}: skipped live Delta ({open_b5}/{eff_cap})", level="WARN", sym=sym)
+                continue
+            cfm_live = {
+                "side": "short",
+                "confirmClose": entry_px,
+                "entry_px": entry_px,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "tp_r": BOS5M_TP_R,
+                "atr": atr_v,
+                "confirm_bar_ts": confirm_ts,
+                "confirm_tf": "5m",
+                "bos_tf": "5m",
+                "bos_bars": 1,
+                "size_mult": 1.0,
+                "filter_tags": f"BOS5M,S_BEAR,3R_TP,Z{float(sig.get('z_val') or 0.0):.2f}",
+            }
+            self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
+            dispatched.append(sig_key)
+        return dispatched
+
     def dispatch_orb1230_basket(self, signals: list[dict[str, Any]]) -> list[str]:
         """Dispatch `12:30`-type Liq-Ray ORB BOS (1:2 RR + trailing SL) strictly to `ORB1230_DRY` (SHADOW_DRY_ONLY)."""
         if not signals:
@@ -6318,8 +6425,8 @@ class CG3058Engine:
                 if rsn == "DELTA_QUOTE_MISSING":
                     self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, rsn)
                 return
-            if "RAY1D:" in sig_key and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
-                self.store.log("DELTA_VETO", f"{sym}: RAY1D min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+            if ("RAY1D:" in sig_key or "BOS5M:" in sig_key) and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
+                self.store.log("DELTA_VETO", f"{sym}: min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                 return
             if plan.get("risk_override"):
                 self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
@@ -6353,8 +6460,8 @@ class CG3058Engine:
                 )
                 if plan2 is not None:
                     plan = plan2
-                    if "RAY1D:" in sig_key and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
-                        self.store.log("DELTA_VETO", f"{sym}: RAY1D retry{r_step} min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+                    if ("RAY1D:" in sig_key or "BOS5M:" in sig_key) and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
+                        self.store.log("DELTA_VETO", f"{sym}: retry{r_step} min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                         return
                     if plan.get("risk_override"):
                         self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: retry{r_step} {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
@@ -6845,6 +6952,7 @@ class CG3058Engine:
                     is_vwap4h_live_d = "VWAP4H:" in str(r.get("signal_key") or "")
                     is_vwap6h_live_d = "VWAP6H:" in str(r.get("signal_key") or "")
                     is_ray1d_live_d = "RAY1D:" in str(r.get("signal_key") or "")
+                    is_bos5m_live_d = "BOS5M:" in str(r.get("signal_key") or "")
                     if is_sp_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= 5 * 86400:
                         self._log_throttled(f"SP_D_5D:{tid}", 3600, "SP_LIVE_TIME_5D", f"{delta_sym} SP_SMA2200 live trade open >=5d (manual/trail review; no auto market close)", level="WARN", sym=sym)
                     if is_brk4h_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= BRK4H_MAX_HOLD_SEC:
@@ -6853,8 +6961,10 @@ class CG3058Engine:
                         self._log_throttled(f"W9_D_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{delta_sym} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
                     if is_ray1d_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= RAY1D_MAX_HOLD_SEC:
                         self._log_throttled(f"R1D_96H:{tid}", 3600, "RAY1D_LIVE_TIME_96H", f"{delta_sym} RAY1D live trade open >=96h (matched DRY horizon review)", level="WARN", sym=sym)
-                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
-                        phase_d = "FIXED_2R"
+                    if is_bos5m_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= BOS5M_MAX_HOLD_SEC:
+                        self._log_throttled(f"B5M_48H:{tid}", 3600, "BOS5M_LIVE_TIME_48H", f"{delta_sym} BOS5M live trade open >=48h (matched 5M BOS horizon review)", level="WARN", sym=sym)
+                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d or is_bos5m_live_d:
+                        phase_d = "FIXED_3R" if is_bos5m_live_d else "FIXED_2R"
                         new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), phase_d, False
                     elif is_ray1d_live_d:
                         new_sl, max_r, phase, improved = compute_chand_trail(
@@ -7728,6 +7838,7 @@ class CG3058Engine:
                 "delta_exec_enabled": bool(self.store.get_kv("delta_exec_enabled", False)),
                 "mt5_exec_enabled": bool(self.store.get_kv("mt5_exec_enabled", False)),
                 "ray_day_exec_enabled": bool(self.store.get_kv("ray_day_exec_enabled", False)),
+                "bos5m_exec_enabled": bool(self.store.get_kv("bos5m_exec_enabled", False)),
                 "rules_status": {
                     "bos_confirm_tf": BOS_CONFIRM_TF,
                     "bos_fallback_tf": "30m",
@@ -7820,6 +7931,21 @@ class CG3058Engine:
                     "tp_r": RAY1D_TP_R,
                     "exit_rule": "CHAND_2.5ATR_TP5R (SYNC>=2 in 4h, CLIMAX+BEAR_DELTA 1.25x, BTC+ETH<4H_E233, SL>=1.0%, floor +0.50R @ +2.0R)",
                     "verdict": "F6_D60_SYNC2_CLM125_N225_WR54_PF255_NET178R_OOS63R_OPF215_MDD18R_SH305_DSR85",
+                },
+                "bos5m_status": {
+                    "model": BOS5M_MODEL,
+                    "side": "SHORT",
+                    "regime": "4H_BEAR_EDGE_PASS",
+                    "live_enabled": bool(self.store.get_kv("bos5m_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA"
+                        if (bool(self.store.get_kv("bos5m_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                        else "SHADOW_DRY_ONLY"
+                    ),
+                    "live_delta_max_conc": BOS5M_LIVE_DELTA_MAX_CONC,
+                    "tp_r": BOS5M_TP_R,
+                    "exit_rule": "FIXED_3R (S|BEAR EDGE_PASS only, D60, SL>=1.0%, 5% min-lot guard; L / S|BULL SHADOW_ONLY)",
+                    "verdict": "M5_Z175_S_BEAR_3R_N1613_WR35_PF125_TOT275R_OOS123R_STR171R",
                 },
                 "orb1230_status": {
                     "model": ORB1230_MODEL,

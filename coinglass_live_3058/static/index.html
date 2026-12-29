@@ -586,7 +586,8 @@
     <div id="rayBosPanel" style="margin:0 12px 10px;border:1px solid #1e293b;border-radius:8px;background:rgba(15,23,42,0.55);padding:8px 10px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
         <div style="font-size:11.5px;font-family:var(--mono);color:#e2e8f0">
-          <strong>30m Ray Reject (Liq Z &gt; 1.75) &#x2192; 5M BOS Watch &amp; Shadow Dry Paper</strong>
+          <strong>30m Ray Reject (Liq Z &gt; 1.75) &#x2192; 5M BOS (S|BEAR LIVE · Rest SHADOW)</strong>
+          <button id="bos5mLiveBtn" class="badge st-IDLE" onclick="toggleVenue('bos5m')" style="margin-left:6px;cursor:pointer;border:1px solid #334155" title="Toggle LIVE Delta execution for EDGE_PASS (S|BEAR) 5M BOS signals">SHADOW_ONLY</button>
           <span id="rayBosSummary" class="m" style="margin-left:8px;font-size:11px">Scanning...</span>
         </div>
         <span class="m" style="font-size:10.5px;font-family:var(--mono)">407a 5M-exact: <span class="g">S|BEAR +0.1707R PF1.25</span> · <span style="color:#f59e0b">L / S|BULL NEG (WATCH_ONLY)</span></span>
@@ -621,7 +622,7 @@
       <div id="rayPunchedStrip" style="margin-top:8px;padding-top:8px;border-top:1px solid #1e293b">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
           <div style="font-size:11.5px;font-family:var(--mono);color:#e2e8f0">
-            <strong>1D Naked Ray Punched &amp; Live Trades (F6_SYNC2 LIVE_DELTA + RAY1D_DRY + ORB1230_DRY)</strong>
+            <strong>1D Naked Ray Punched &amp; Live Trades (F6_SYNC2 + BOS5M LIVE_DELTA + RAY1D_DRY + ORB1230_DRY)</strong>
             <span id="rayPunchedSummary" class="m" style="margin-left:8px;font-size:11px">Loading...</span>
           </div>
         </div>
@@ -1820,7 +1821,11 @@ async function fetchJson(url, ms = 6000) {
 async function toggleVenue(venue) {
   const cur = venue === 'delta'
     ? !!lastState.delta_exec_enabled
-    : (venue === 'ray_day' ? !!(lastState.ray_day_exec_enabled ?? lastState.ray1d_status?.live_enabled) : !!lastState.mt5_exec_enabled);
+    : (venue === 'ray_day'
+      ? !!(lastState.ray_day_exec_enabled ?? lastState.ray1d_status?.live_enabled)
+      : (venue === 'bos5m'
+        ? !!(lastState.bos5m_exec_enabled ?? lastState.bos5m_status?.live_enabled)
+        : !!lastState.mt5_exec_enabled));
   const next = !cur;
   if (next && !confirm(`Enable LIVE ${venue.toUpperCase()} execution from :3058?`)) return;
   const r = await fetch('/api/toggle', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ venue, enabled: next, confirm: next }) });
@@ -2133,7 +2138,7 @@ function renderRayPunchedTrades() {
   const rows = (lastTrades || []).filter(t => {
     const sk = String(t.signal_key || '');
     const vn = String(t.venue || '');
-    return sk.includes('RAY1D:') || vn === 'RAY1D_DRY' || vn === 'ORB1230_DRY';
+    return sk.includes('RAY1D:') || sk.includes('BOS5M:') || vn === 'RAY1D_DRY' || vn === 'ORB1230_DRY';
   }).sort((a, b) => (a.status === 'OPEN' ? 0 : 1) - (b.status === 'OPEN' ? 0 : 1) || (Number(b.opened_ts || 0) - Number(a.opened_ts || 0)));
   const liveRows = rows.filter(t => t.venue === 'DELTA' && t.mode === 'LIVE');
   const rDryRows = rows.filter(t => t.venue === 'RAY1D_DRY');
@@ -2142,7 +2147,7 @@ function renderRayPunchedTrades() {
     sumEl.innerHTML = `LIVE_DELTA <strong>${liveRows.filter(t => t.status === 'OPEN').length}O/${liveRows.length}T</strong> · F6_DRY <strong>${rDryRows.filter(t => t.status === 'OPEN').length}O/${rDryRows.length}T</strong> · ORB1230_DRY <strong>${oDryRows.filter(t => t.status === 'OPEN').length}O/${oDryRows.length}T</strong>`;
   }
   if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="10" class="l m">No F6_SYNC2 LIVE_DELTA, RAY1D_DRY, or ORB1230_DRY trades punched yet.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="10" class="l m">No F6_SYNC2 / BOS5M LIVE_DELTA, RAY1D_DRY, or ORB1230_DRY trades punched yet.</td></tr>';
     return;
   }
   tb.innerHTML = rows.slice(0, 30).map(t => {
@@ -2151,7 +2156,8 @@ function renderRayPunchedTrades() {
     const rVal = Number(t.realized_r || 0);
     const usdVal = Number(t.realized_usd || 0);
     const rCls = rVal > 0 ? 'g' : (rVal < 0 ? 'r' : 'm');
-    const sleeve = String(t.signal_key || '').includes('RAY1D:') || t.venue === 'RAY1D_DRY' ? 'F6_SYNC2' : 'ORB1230';
+    const skS = String(t.signal_key || '');
+    const sleeve = skS.includes('BOS5M:') ? 'BOS5M_3R' : (skS.includes('RAY1D:') || t.venue === 'RAY1D_DRY' ? 'F6_SYNC2' : 'ORB1230');
     const stBadge = t.status === 'OPEN'
       ? (isLive ? '<span class="badge st-CONFIRMED_NEW">LIVE OPEN</span>' : '<span class="badge st-WATCH_ARMED">DRY OPEN</span>')
       : `<span class="badge st-IDLE">${escHtml(t.exit_reason || t.status)}</span>`;
@@ -2192,6 +2198,12 @@ function renderRays() {
   const wBtn = document.getElementById('rayFltWatches');
   if (wBtn) wBtn.textContent = `5M Watches (${bWatches.length + bOpen.length})`;
 
+  const bosBtn = document.getElementById('bos5mLiveBtn');
+  if (bosBtn) {
+    const bOn = !b5.dry_only;
+    bosBtn.className = `badge ${bOn ? 'st-CONFIRMED_NEW' : 'st-IDLE'}`;
+    bosBtn.textContent = bOn ? 'LIVE_DELTA (S|BEAR)' : 'SHADOW_ONLY';
+  }
   const bosSumEl = document.getElementById('rayBosSummary');
   if (bosSumEl) {
     bosSumEl.innerHTML = `Armed <strong>${bWatches.length}</strong> · Open <strong>${bOpen.length}</strong> (openR ${Number(bSum.open_r || 0) >= 0 ? '+' : ''}${Number(bSum.open_r || 0).toFixed(2)}R) · Closed <strong>${b5.closed_count || 0}</strong> · Net <strong>${Number(bSum.total_r || 0) >= 0 ? '+' : ''}${Number(bSum.total_r || 0).toFixed(2)}R</strong> (S|BEAR ${Number(bSum.edge_pass_r || 0) >= 0 ? '+' : ''}${Number(bSum.edge_pass_r || 0).toFixed(2)}R / ${bSum.edge_pass_n || 0}t)`;

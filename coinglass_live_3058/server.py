@@ -156,6 +156,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                     "fib_gp": "fib_gp_exec_enabled",
                     "comm7": "comm7_exec_enabled",
                     "ray_day": "ray_day_exec_enabled",
+                    "bos5m": "bos5m_exec_enabled",
                 }[venue]
                 store.set_kv(key, enabled)
                 if venue == "sp_ema1597_only":
