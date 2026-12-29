@@ -330,6 +330,7 @@ def simulate(
     t_start_idx: int = 0,
     t_end_idx: int | None = None,
     reset_on_breach: bool = False,
+    halt_on_breach: bool = True,
 ) -> dict[str, Any]:
     """Chronological 1H event-driven simulator calling core9_rules directly."""
     n_tot = len(grid_ts) if t_end_idx is None else min(len(grid_ts), t_end_idx)
@@ -405,7 +406,8 @@ def simulate(
 
         # ── 2) ADMISSIONS AT BAR OPEN op[gi] (signal strictly closed <= ts_now; checks SL/TP INSIDE bar gi!) ──
         bar_cands = by_bar.get(gi)
-        if bar_cands and not (reset_on_breach and (static_breached or static_breach_ib or daily_breached_day == cur_dk or cur_dk in daily_breach_days_ib)):
+        challenge_failed = bool(static_breached or static_breach_ib or daily_breach_days or daily_breach_days_ib)
+        if bar_cands and not ((halt_on_breach or reset_on_breach) and challenge_failed):
             # Compute MTM equity strictly at bar OPEN op[gi] (zero lookahead into H/L/C of gi!)
             open_pnl_at_op = 0.0
             for p in open_pos:

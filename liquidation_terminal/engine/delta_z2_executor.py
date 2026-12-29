@@ -514,7 +514,7 @@ def compute_order_plan(
         "risk_usd": round(cts * cv * sl_dist, 4),
         "stressed_risk_usd": round(
             cts * cv * (
-                abs(float(sl_str) - float(lim_str))
+                1.15 * abs(float(sl_str) - float(lim_str))
                 + float(lim_str) * max(rt_bps * 1.25, 4.0) / 10000.0
             ),
             4,

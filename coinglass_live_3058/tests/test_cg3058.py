@@ -1219,6 +1219,7 @@ def test_factor_twin_guard_signal_rank_and_snapshot(tmp_path: Path) -> None:
 
     st = CG3058Store(tmp_path / "cg_twin.db")
     try:
+        st.set_kv("delta_exec_enabled", True)
         eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
         st.open_trade(
             signal_key="DELTA:XAU:1", sym="XAU", side="short", venue="DELTA", mode="LIVE",
@@ -1796,6 +1797,7 @@ def test_post_only_retry_honors_enforce_risk_caps_false(tmp_path: Path, monkeypa
     st = CG3058Store(tmp_path / "cg_retry_caps.db")
     try:
         st.set_kv("enforce_risk_caps", False)
+        st.set_kv("delta_exec_enabled", True)
         eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
         # 1ct BTC sl_dist=$2000 -> risk=$2.00 > $0.71 target cap; requires allow_min_over_risk=True on retry!
         cfm = {"side": "short", "entry_px": 47585.0, "sl_px": 49585.0, "atr": 400.0, "confirm_bar_ts": int(time.time()) - 60, "tp_r": 6.0, "session_mult": 1.0}
@@ -4214,6 +4216,8 @@ def test_delta_be_slot_recycling_and_hard_cap_12(tmp_path: Path) -> None:
                 st._conn.execute("UPDATE trades SET sl_cur=99.3 WHERE signal_key=?", (f"DELTA:RAY1D:SYM{i}:short:{1000+i}",))
                 st._conn.commit()
         assert sum(1 for r in st.get_open_live_trades(venue="DELTA") if eng._is_delta_trade_at_risk(r)) == 0
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("ray_day_exec_enabled", True)
         eng._dispatch_delta("RAY1D:ADA:short:9999", "ADA", "ADAUSD", {"side": "short", "entry_px": 1.0, "sl_px": 1.02, "tp_px": 0.90, "atr": 0.01})
         assert any(l["event_type"] == "DELTA_HARD_CAP" for l in st.recent_logs(10))
     finally:
@@ -4302,6 +4306,8 @@ def test_sol_audit_all_nine_regression_guards(tmp_path: Path) -> None:
         pos_5 = [{"product_symbol": f"{s}USD", "size": -1} for s in ("BTC", "ETH", "AVAX", "DOGE", "LINK")]
         ord_3_pend = [{"product_symbol": f"{s}USD", "state": "pending", "reduce_only": False} for s in ("XRP", "BNB", "ADA")]
         fc_slots = _FakeAuditClient(pos_5, ord_3_pend, wallet=100.0)
+        st.set_kv("ray_day_exec_enabled", True)
+        st.set_kv("vwap6h_exec_enabled", True)
         with patch.object(real_d_mod, "load_env_config", lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"}), \
              patch.object(real_d_mod, "DeltaClient", lambda k, s: fc_slots), \
              patch("coinglass_live_3058.engine._fetch_delta_l1_depth", return_value={"best_bid": 99.9, "best_ask": 100.0}):
@@ -4622,6 +4628,188 @@ def test_sonnet_deepseek_regression_guards(tmp_path: Path) -> None:
     _, sup_c = compute_1d_naked_rays(dk_arr, hi_arr, lo_arr, cl_close_brk, llq_arr, slq_arr, now_dk=int(dk_arr[-1]) + 86400)
     sup_pick2 = pick_clean_rays(sup_c, 3556.0, False, side_px=float(cl_close_brk[-1]))
     assert [round(float(x["lvl"]), 2) for x in sup_pick2] == [3565.0]
+
+
+def test_sol_504815_adversarial_blocks_all_six(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adversarial regression suite verifying all 6 SOL 504815bda audit findings are closed."""
+    from types import SimpleNamespace
+    import numpy as np
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+    from coinglass_live_3058 import core9_rules as c9r
+    from coinglass_live_3058.engine import CG3058Engine, evaluate_cg_asset_state
+    from coinglass_live_3058.store import CG3058Store
+    import importlib.util, sys, types
+    _repo_root = Path(__file__).resolve().parents[2]
+    _old_res_mods = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "research" or k.startswith("research.")}
+    _res_pkg = types.ModuleType("research")
+    _res_pkg.__path__ = [str(_repo_root / "research")]
+    sys.modules["research"] = _res_pkg
+    try:
+        _cms_spec = importlib.util.spec_from_file_location("research.canonical_mtm_simulator", _repo_root / "research" / "canonical_mtm_simulator.py")
+        assert _cms_spec is not None and _cms_spec.loader is not None
+        cms = importlib.util.module_from_spec(_cms_spec)
+        sys.modules["research.canonical_mtm_simulator"] = cms
+        _cms_spec.loader.exec_module(cms)
+    finally:
+        for k in list(sys.modules):
+            if k == "research" or k.startswith("research."):
+                sys.modules.pop(k, None)
+        sys.modules.update(_old_res_mods)
+
+    now_i = int(time.time())
+    bar_ts = now_i - 1860  # 60s past 30m bar close (inside 10m retry window)
+
+    # 1. Retry & quarantine fail-closed: ORB1230, SP_EMA1597 long, and mid-readback global switch flip MUST block
+    st = CG3058Store(tmp_path / "sol_6.db")
+    st.set_kv("delta_exec_enabled", True)
+    st.set_kv("sp_ema1597_exec_enabled", True)
+    st.set_kv("ray_day_exec_enabled", True)
+    eng = CG3058Engine(store=st)
+    dispatched: list[str] = []
+    monkeypatch.setattr(eng, "_dispatch_delta", lambda sk, s, ds, c: dispatched.append(sk))
+    cfm_s = {"side": "short", "entry_px": 100.0, "sl_px": 102.0, "atr": 1.0, "confirm_bar_ts": bar_ts, "confirm_tf": "30m"}
+    cfm_l = {"side": "long", "entry_px": 100.0, "sl_px": 98.0, "atr": 1.0, "confirm_bar_ts": bar_ts, "confirm_tf": "30m"}
+    eng._queue_retry("DELTA", "ORB1230:BTC:short:1", "BTC", "BTCUSD", cfm_s, "q")
+    eng._queue_retry("DELTA", "SP_EMA1597:ETH:long:1", "ETH", "ETHUSD", cfm_l, "q")
+    eng._queue_retry("DELTA", "SP_EMA1597:ETH:short:2", "ETH", "ETHUSD", cfm_s, "q")
+    for v in eng._pending_retries.values():
+        v["next_ts"] = now_i - 1
+    eng._flush_pending_retries(now_ts=now_i)
+    assert dispatched == ["SP_EMA1597:ETH:short:2"]
+
+    # Mid-readback switch flip aborts BEFORE /v2/orders/leverage or /v2/orders
+    posted_paths: list[str] = []
+    class _FlipClient:
+        def request(self, method: str, path: str, query: str = "", body_obj=None):
+            if path == "/v2/positions/margined":
+                return {"success": True, "result": []}
+            if path == "/v2/orders" and method == "GET":
+                return {"success": True, "result": [], "meta": {}}
+            if path == "/v2/products":
+                return {"success": True, "result": [{"id": 1, "symbol": "BTCUSD", "trading_status": "operational", "tick_size": "0.1", "contract_value": "0.001"}]}
+            if path == "/v2/wallet/balances":
+                st.set_kv("delta_exec_enabled", False)  # Global switch flipped OFF during readback!
+                return {"success": True, "result": [{"asset_symbol": "USD", "balance": "100.0", "available_balance": "100.0"}]}
+            posted_paths.append(f"{method} {path}")
+            return {"success": True, "result": {"id": "o1"}}
+
+    eng2 = CG3058Engine(store=CG3058Store(tmp_path / "sol_6b.db"))
+    eng2.store.set_kv("delta_exec_enabled", True)
+    eng2.store.set_kv("ray_day_exec_enabled", True)
+    # Use _FlipClient directly against st's store on eng:
+    monkeypatch.undo()
+    d_mod_fake = SimpleNamespace(
+        load_env_config=lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"},
+        DeltaClient=lambda k, s: _FlipClient(),
+        round_to_tick=lambda px, tk: f"{round(px / tk) * tk:.1f}",
+    )
+    monkeypatch.setattr(dz2, "load_delta_pa_helpers", lambda: d_mod_fake)
+    monkeypatch.setattr("coinglass_live_3058.engine._fetch_delta_l1_depth", lambda c, ds: {"best_bid": 99.9, "best_ask": 100.0, "microprice": 99.95, "obi": 0.0})
+    monkeypatch.setattr("coinglass_live_3058.engine.delta_basis_cap_pct", lambda *a, **kw: 0.5)
+    st.set_kv("delta_exec_enabled", True)
+    eng._dispatch_delta_locked("RAY1D:BTC:short:99", "BTC", "BTCUSD", cfm_s)
+    assert posted_paths == []  # Aborted mid-flight when delta_exec_enabled turned False!
+
+    # 2. Same-dir pending orders: 5 pending non-reduce-only sells + 0 positions MUST block 6th crypto short
+    st2 = CG3058Store(tmp_path / "sol_6c.db")
+    st2.set_kv("delta_exec_enabled", True)
+    st2.set_kv("ray_day_exec_enabled", True)
+    eng_cap = CG3058Engine(store=st2)
+    pend5 = [
+        {"id": i + 1, "product_symbol": sym_p, "side": "sell", "state": "pending", "reduce_only": False}
+        for i, sym_p in enumerate(("ETHUSD", "SOLUSD", "XRPUSD", "ADAUSD", "DOGEUSD"))
+    ]
+    cap_posts: list[str] = []
+    class _Cap5Client:
+        def request(self, method: str, path: str, query: str = "", body_obj=None):
+            if path == "/v2/positions/margined":
+                return {"success": True, "result": []}
+            if path == "/v2/orders" and method == "GET":
+                return {"success": True, "result": pend5, "meta": {}}
+            cap_posts.append(path)
+            return {"success": True}
+    monkeypatch.setattr(dz2, "load_delta_pa_helpers", lambda: SimpleNamespace(load_env_config=lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"}, DeltaClient=lambda k, s: _Cap5Client()))
+    eng_cap._dispatch_delta_locked("RAY1D:BTC:short:100", "BTC", "BTCUSD", cfm_s)
+    assert cap_posts == [] and any(r["event_type"] == "DELTA_CRYPTO_DIR_CAP" for r in st2.recent_logs(20))
+
+    # 2b. Planner stressed_risk_usd includes 0.15R adverse slip
+    monkeypatch.undo()
+    p_plan, p_rsn = dz2.compute_order_plan(
+        base_sym="BTC", delta_sym="BTCUSD",
+        signal={"side": "short", "confirmClose": 100.0, "sl": 101.0, "atr": 0.5, "confirmedAt": bar_ts},
+        prod={"id": 1, "symbol": "BTCUSD", "tick_size": "0.1", "contract_value": "1.0", "trading_status": "operational"},
+        equity_usd=100.0, free_margin_usd=100.0, order_mode="maker", best_bid=99.9, best_ask=100.0,
+        target_risk_usd=2.0, max_risk_usd=4.0, max_equity_pct=0.05, anchor_to_venue=True,
+    )
+    assert p_rsn == "OK" and p_plan is not None and p_plan["stressed_risk_usd"] >= p_plan["risk_usd"] * 1.15
+
+    # 3 & 4. Re-peg partial-fill size reconciliation (3 unfilled of 4 -> repost size 3) AND missing SL auto-restore
+    st3 = CG3058Store(tmp_path / "sol_6d.db")
+    eng3 = CG3058Engine(store=st3)
+    # 3a: Partial cancel->replace posts remaining unfilled_size=3 (not original 4)
+    st3.open_trade(
+        signal_key="DELTA:RAY1D:ETH:short:50", sym="ETH", side="short", venue="DELTA", mode="LIVE",
+        entry_px=100.0, sl_px=102.0, tp_px=88.0, risk_usd=2.0,
+        venue_pos_id="2:ETHUSD", sl_order_id="501", trail_phase="LIMIT_OPEN", server_sl=102.0, opened_ts=now_i - 30,
+    )
+    # 4: Open position missing SL auto-restores stop_loss_order
+    st3.open_trade(
+        signal_key="DELTA:RAY1D:SOL:short:51", sym="SOL", side="short", venue="DELTA", mode="LIVE",
+        entry_px=50.0, sl_px=51.0, tp_px=44.0, risk_usd=1.0,
+        venue_pos_id="3:SOLUSD", sl_order_id="502", trail_phase="OPEN", server_sl=51.0, opened_ts=now_i - 300,
+    )
+    repeg_posts: list[tuple[str, dict]] = []
+    class _ReconcileClient:
+        get_public = True
+        def request(self, method: str, path: str, query: str = "", body_obj=None):
+            if path == "/v2/wallet/balances":
+                return {"success": True, "result": []}
+            if path == "/v2/positions/margined":
+                return {"success": True, "result": [{"product_id": 3, "product_symbol": "SOLUSD", "size": -2, "entry_price": "50.0", "mark_price": "49.5"}]}
+            if path == "/v2/orders" and method == "GET":
+                return {"success": True, "result": [{"id": 501, "product_id": 2, "product_symbol": "ETHUSD", "side": "sell", "state": "open", "reduce_only": False, "size": 4, "unfilled_size": 4, "limit_price": "100.0"}], "meta": {}}
+            if path == "/v2/orders" and method == "DELETE":
+                return {"success": True, "result": {"id": 501, "size": 4, "unfilled_size": 3, "filled_size": 1}}
+            if path == "/v2/orders" and method == "POST":
+                repeg_posts.append((path, dict(body_obj or {})))
+                return {"success": True, "result": {"id": 601}}
+            return {"success": True}
+    prods3 = {"ETHUSD": {"id": 2, "symbol": "ETHUSD", "tick_size": "0.01"}, "SOLUSD": {"id": 3, "symbol": "SOLUSD", "tick_size": "0.01"}}
+    monkeypatch.setattr("coinglass_live_3058.engine._fetch_delta_l1_quotes", lambda c, ds: (99.80, 99.85))
+    out_sync = eng3.sync_live_delta_trails(client_override=_ReconcileClient(), prod_map_override=prods3, now_ts=now_i)
+    assert out_sync["sl_missing"] == []  # Missing SOL SL auto-restored cleanly!
+    eth_posts = [b for _, b in repeg_posts if b.get("product_symbol") == "ETHUSD"]
+    sol_sl_posts = [b for _, b in repeg_posts if b.get("product_symbol") == "SOLUSD"]
+    assert len(eth_posts) == 1 and eth_posts[0]["size"] == 3  # Re-pegged ONLY remaining unfilled size=3!
+    assert len(sol_sl_posts) == 1 and sol_sl_posts[0]["stop_order_type"] == "stop_loss_order" and sol_sl_posts[0]["reduce_only"] is True
+
+    # 5. Closed-bar vs forming-bar OHLC separation in evaluate_cg_asset_state
+    t0 = (now_i // 1800) * 1800 - 305 * 1800
+    c_30 = [{"time": t0 + k * 1800, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "short_liq": 100.0, "long_liq": 100.0} for k in range(305)]
+    c_30.append({"time": (now_i // 1800) * 1800, "open": 100.0, "high": 115.0, "low": 88.0, "close": 102.0, "short_liq": 0.0, "long_liq": 0.0})
+    m30 = evaluate_cg_asset_state("BTC", c_30, [], [], now_ts=now_i)
+    assert m30["last_bar_ts"] == c_30[-2]["time"] and abs(m30["closed_high"] - 101.0) < 1e-9 and abs(m30["closed_low"] - 99.0) < 1e-9
+
+    # 6. Canonical simulator halts permanently on first daily OR static breach (both default and reset_on_breach=True)
+    from unittest.mock import patch
+    g0 = 1_780_000_000
+    grid2 = np.array([g0, g0 + 3600, g0 + 86400 + 3600], dtype=np.int64)
+    c_a = cms.Candidate("PB_SHORT_DRY", "X", "long", True, int(grid2[0]), 0, 80.0, 1.0, 0.0, 99.0, 0.0, 2.0, 0, 0.0, 48, 2e7, 0.0, 0.0, 0.0, 1, 100.0)
+    c_b = cms.Candidate("TL4H_DRY", "Y", "long", True, int(grid2[2]), 2, 100.0, 1.0, 0.0, 99.0, 0.0, 2.0, 0, 0.0, 48, 2e7, 0.0, 0.0, 0.0, 1, 100.0)
+    p_x = {"op": np.array([100.0, 120.0, 120.0]), "hi": np.array([120.0, 121.0, 121.0]), "lo": np.array([81.0, 119.0, 119.0]), "cl": np.array([120.0, 120.0, 120.0]), "fb": np.array([0.0, 0.0, 0.0])}
+    p_y = {"op": np.array([100.0, 100.0, 100.0]), "hi": np.array([100.0, 100.0, 102.0]), "lo": np.array([100.0, 100.0, 100.0]), "cl": np.array([100.0, 100.0, 102.0]), "fb": np.array([0.0, 0.0, 0.0])}
+    cfg2 = c9r.RulesConfig(start_usd=5000.0, base_unit_pct=0.0045, max_heat_pct=0.035, daily_lim_pct=0.04, static_dd_pct=0.08, max_crypto_dir=3)
+    with patch.object(cms.c9r, "admit", return_value=(600.0, 600.0, None)):
+        r_def = cms.simulate(grid2, {"X": p_x, "Y": p_y}, [c_a, c_b], cfg2)
+    assert len(r_def["closed_trades"]) == 1  # Post-breach trade Y on next day MUST NOT be admitted!
+    # Also test pure daily breach across midnight with reset_on_breach=True -> still halts permanently!
+    c_ad = cms.Candidate("PB_SHORT_DRY", "X", "long", True, int(grid2[0]), 0, 99.0, 1.0, 0.0, 99.0, 0.0, 2.0, 0, 0.0, 48, 2e7, 0.0, 0.0, 0.0, 1, 100.0)
+    p_xd = {"op": np.array([100.0, 100.0, 100.0]), "hi": np.array([100.0, 100.0, 100.0]), "lo": np.array([98.5, 99.5, 99.5]), "cl": np.array([100.0, 100.0, 100.0]), "fb": np.array([0.0, 0.0, 0.0])}
+    cfg_d = c9r.RulesConfig(start_usd=5000.0, base_unit_pct=0.0045, max_heat_pct=0.035, daily_lim_pct=0.04, static_dd_pct=0.10, max_crypto_dir=3)
+    with patch.object(cms.c9r, "admit", return_value=(300.0, 300.0, None)):
+        r_daily = cms.simulate(grid2, {"X": p_xd, "Y": p_y}, [c_ad, c_b], cfg_d, reset_on_breach=True)
+    assert r_daily["br_day_ib_cnt"] == 1 and r_daily["static_breached_ib"] is False and len(r_daily["closed_trades"]) == 1  # Daily intrabar breach (-$300 -> $4700 < $4800) permanently blocks Y tomorrow!
+
 
 
 

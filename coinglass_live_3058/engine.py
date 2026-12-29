@@ -705,6 +705,8 @@ def evaluate_cg_asset_state(
                 "price": px,
                 "high": float(c["high"]),
                 "low": float(c["low"]),
+                "closed_high": float(c["high"]),
+                "closed_low": float(c["low"]),
                 "closed_short_liq_usd": round(s_vals[i], 2),
                 "closed_long_liq_usd": round(l_vals[i], 2),
                 "short_liq_usd": round(s_vals[i], 2),
@@ -3701,6 +3703,7 @@ class CG3058Engine:
         self._lock = threading.RLock()
         self._delta_dispatch_lock = threading.RLock()
         self._inflight_delta_syms: dict[str, int] = {}
+        self._inflight_delta_sides: dict[str, str] = {}
         self._mt5_lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -6346,22 +6349,10 @@ class CG3058Engine:
             if (now_i - (int(item["cfm"]["confirm_bar_ts"]) + _confirm_bar_sec(item["cfm"]))) > 600:
                 self.store.log(f"{item['venue']}_RETRY_EXPIRED", f"{item['sym']} transient retry expired (>10m past bar close)", level="WARN", sym=item["sym"])
                 continue
-            if item["venue"] == "DELTA" and bool(self.store.get_kv("delta_exec_enabled", False)):
-                sleeve_switch = {
-                    "RAY1D": "ray_day_exec_enabled",
-                    "BOS5M": "bos5m_exec_enabled",
-                    "SP_EMA1597": "sp_ema1597_exec_enabled",
-                    "VWAP6H": "vwap6h_exec_enabled",
-                    "TL4H": "tl4h_exec_enabled",
-                    "NEST4H1H": "nest4h1h_exec_enabled",
-                    "PB_SHORT": "pb_short_exec_enabled",
-                    "BRK4H": "brk4h_exec_enabled",
-                    "VWAP4H": "vwap4h_exec_enabled",
-                    "FIB_GP": "fib_gp_exec_enabled",
-                    "COMM7": "comm7_exec_enabled",
-                }.get(str(item["sig_key"]).partition(":")[0])
-                if sleeve_switch is not None and not bool(self.store.get_kv(sleeve_switch, False)):
-                    self.store.log("DELTA_RETRY_DISABLED", f"{item['sym']}: {sleeve_switch} is off", sym=item["sym"])
+            if item["venue"] == "DELTA":
+                allowed_r, deny_r = self._is_delta_entry_allowed(str(item["sig_key"]), str(item["cfm"].get("side") or ""))
+                if not allowed_r:
+                    self.store.log("DELTA_RETRY_DISABLED", f"{item['sym']}: {deny_r}", sym=item["sym"])
                     continue
                 self._dispatch_delta(item["sig_key"], item["sym"], item["venue_sym"], item["cfm"])
                 retried += 1
@@ -6470,14 +6461,46 @@ class CG3058Engine:
             return slc > (ent - 1e-12)
         return slc < (ent + 1e-12)
 
+    def _is_delta_entry_allowed(self, sig_key: str, side: str) -> tuple[bool, str]:
+        """Final fail-closed live gateway check for global switch, quarantine, side restrictions, and sleeve switches."""
+        if not bool(self.store.get_kv("delta_exec_enabled", False)):
+            return False, "delta_exec_enabled=False"
+        sk = str(sig_key or "")
+        if "ORB1230:" in sk:
+            return False, "ORB1230_SHADOW_DRY_ONLY"
+        if "SP_EMA1597:" in sk and str(side or "").lower() != "short":
+            return False, "SP_EMA1597_LONG_DRY_ONLY"
+        pref = sk.partition(":")[0]
+        sw = {
+            "RAY1D": "ray_day_exec_enabled",
+            "BOS5M": "bos5m_exec_enabled",
+            "SP_EMA1597": "sp_ema1597_exec_enabled",
+            "VWAP6H": "vwap6h_exec_enabled",
+            "TL4H": "tl4h_exec_enabled",
+            "NEST4H1H": "nest4h1h_exec_enabled",
+            "PB_SHORT": "pb_short_exec_enabled",
+            "BRK4H": "brk4h_exec_enabled",
+            "VWAP4H": "vwap4h_exec_enabled",
+            "FIB_GP": "fib_gp_exec_enabled",
+            "COMM7": "comm7_exec_enabled",
+        }.get(pref)
+        if sw is not None and not bool(self.store.get_kv(sw, False)):
+            return False, f"{sw}=False"
+        return True, "OK"
+
     def _dispatch_delta(self, sig_key: str, sym: str, delta_sym: str, cfm: dict[str, Any]) -> None:
         lock = getattr(self, "_delta_dispatch_lock", None) or nullcontext()
         with lock:
             self._dispatch_delta_locked(sig_key, sym, delta_sym, cfm)
 
     def _dispatch_delta_locked(self, sig_key: str, sym: str, delta_sym: str, cfm: dict[str, Any]) -> None:
+        ok_gate, deny_rsn = self._is_delta_entry_allowed(sig_key, str(cfm.get("side") or ""))
+        if not ok_gate:
+            self.store.log("DELTA_GATE_BLOCKED", f"{sym}: {deny_rsn}", level="WARN", sym=sym)
+            return
         now_lock = int(time.time())
         inflight_map = getattr(self, "_inflight_delta_syms", None)
+        inflight_sides = getattr(self, "_inflight_delta_sides", None)
         if inflight_map is not None:
             for k_inf in [k for k, v in list(inflight_map.items()) if (now_lock - int(v)) > 90]:
                 inflight_map.pop(k_inf, None)
@@ -6522,6 +6545,8 @@ class CG3058Engine:
         reserved_inflight = False
         if inflight_map is not None:
             inflight_map[delta_sym] = now_lock
+            if inflight_sides is not None and target_side in ("long", "short"):
+                inflight_sides[delta_sym] = target_side
             reserved_inflight = True
         try:
             from liquidation_terminal.engine import delta_z2_executor as dz2
@@ -6599,6 +6624,22 @@ class CG3058Engine:
                         continue
                     if str(row_k.get("side") or "").lower() == target_side and self._is_delta_trade_at_risk(row_k):
                         cry_same_dir_syms.add(ds_k)
+                for o in ord_res:
+                    if bool(o.get("reduce_only", False)) or str(o.get("state") or "").lower() not in ("open", "pending"):
+                        continue
+                    osym = str(o.get("product_symbol") or "")
+                    base_o = osym[:-3] if osym.endswith("USD") else osym
+                    if (not osym) or base_o.upper() in non_comm_exempt or osym in be_locked_syms:
+                        continue
+                    oside = "short" if str(o.get("side") or "").lower() == "sell" else ("long" if str(o.get("side") or "").lower() == "buy" else "")
+                    if oside == target_side:
+                        cry_same_dir_syms.add(osym)
+                for ds_i in other_inflight:
+                    base_i = ds_i[:-3] if ds_i.endswith("USD") else ds_i
+                    if base_i.upper() in non_comm_exempt or ds_i in be_locked_syms:
+                        continue
+                    if inflight_sides and inflight_sides.get(ds_i) == target_side:
+                        cry_same_dir_syms.add(ds_i)
                 if len(cry_same_dir_syms) >= DELTA_MAX_CRYPTO_DIR:
                     self.store.log("DELTA_CRYPTO_DIR_CAP", f"{sym}: exchange+DB crypto {target_side.upper()} cap ({len(cry_same_dir_syms)}/{DELTA_MAX_CRYPTO_DIR}) reached", level="WARN", sym=sym)
                     return
@@ -6655,8 +6696,14 @@ class CG3058Engine:
             elif eq <= 0.0 or stressed_risk > float(eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:
                 self.store.log("DELTA_VETO", f"{sym}: stressed risk ${stressed_risk:.3f} exceeds {int(round(DELTA_CATASTROPHE_MAX_EQ_PCT * 100))}% equity guard (${max(0.0, eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                 return
+            arr0 = float(plan["entry_px"])
+            init_r0 = abs(arr0 - float(plan["sl_px"]))
             if plan.get("risk_override"):
                 self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
+            ok_gate2, deny_rsn2 = self._is_delta_entry_allowed(sig_key, str(cfm.get("side") or ""))
+            if not ok_gate2:
+                self.store.log("DELTA_GATE_BLOCKED", f"{sym}: pre-submit {deny_rsn2}", level="WARN", sym=sym)
+                return
             lev_resp = client.request("POST", f"/v2/products/{int(prod['id'])}/orders/leverage", body_obj={"leverage": int(plan["leverage"])})
             if not lev_resp.get("success"):
                 self.store.log("DELTA_LEV_ERR", f"{sym} {delta_sym} leverage={plan['leverage']}x failed (order aborted!): {str(lev_resp)[:200]}", level="ERROR", sym=sym)
@@ -6668,6 +6715,10 @@ class CG3058Engine:
             for r_step in (1, 2):
                 if resp.get("success") or ("immediate_execution_post_only" not in str(resp.get("error") or "")):
                     break
+                ok_gate_r, deny_rsn_r = self._is_delta_entry_allowed(sig_key, str(cfm.get("side") or ""))
+                if not ok_gate_r:
+                    self.store.log("DELTA_GATE_BLOCKED", f"{sym}: retry{r_step} {deny_rsn_r}", level="WARN", sym=sym)
+                    return
                 tick_d = float(prod.get("tick_size") or 0.0)
                 bb2, ba2 = _fetch_delta_l1_quotes(client, delta_sym)
                 is_long_d = str(cfm["side"]).lower() in ("long", "buy")
@@ -6687,6 +6738,9 @@ class CG3058Engine:
                 )
                 if plan2 is not None:
                     plan = plan2
+                    if init_r0 > 1e-12 and abs(float(plan["entry_px"]) - arr0) > DELTA_LIMIT_REPEG_MAX_R * init_r0:
+                        self.store.log("DELTA_VETO", f"{sym}: retry{r_step} px={plan['entry_px']} exceeds {DELTA_LIMIT_REPEG_MAX_R:.2f}R drift from arrival {arr0:.6g}", level="WARN", sym=sym)
+                        return
                     stressed_risk2 = float(plan.get("stressed_risk_usd") if plan.get("stressed_risk_usd") is not None else plan["risk_usd"])
                     if "RAY1D:" in sig_key or "BOS5M:" in sig_key:
                         if min_lot_risk_exceeds_guard(stressed_risk2, eq, inr_rate):
@@ -6733,6 +6787,8 @@ class CG3058Engine:
         finally:
             if reserved_inflight and inflight_map is not None:
                 inflight_map.pop(delta_sym, None)
+            if reserved_inflight and inflight_sides is not None:
+                inflight_sides.pop(delta_sym, None)
 
     def _dispatch_mt5_gui(self, sig_key: str, sym: str, mt5_sym: str, cfm: dict[str, Any]) -> None:
         if self.store.has_open_trade_for_sym(sym, venue="MT5_GUI"):
@@ -7128,17 +7184,50 @@ class CG3058Engine:
                     tp_oid = str(tp_ord["id"]) if tp_ord else r.get("tp_order_id")
 
                     if sl_ord is None:
-                        _, max_r, _, _ = compute_step4r_trail(
-                            side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=sl_cur,
-                            fav_px=mark, max_r_seen=float(r["max_r"]), cur_px=mark,
-                        )
-                        out["sl_missing"].append(delta_sym)
-                        self._log_throttled(f"DELTA_NO_SL:{delta_sym}", 300, "DELTA_SL_MISSING", f"{delta_sym} open position has NO resting stop_loss_order!", level="WARN", sym=sym)
-                        self.store.update_live_trade_state(
-                            tid, max_r=round(max_r, 4), realized_r=round(cur_r, 4), realized_usd=round(cur_usd, 2),
-                            venue_pos_id=vpid, tp_order_id=tp_oid, trail_phase="SL_MISSING", last_sync_ts=now_i,
-                        )
-                        continue
+                        pos_sz = abs(float(pos.get("size") or 0.0))
+                        restore_sl = (min(sl_cur, sl_orig) if sl_cur > 0.0 else sl_orig) if is_s else (max(sl_cur, sl_orig) if sl_cur > 0.0 else sl_orig)
+                        safe_restore = (restore_sl > mark * 1.0005) if is_s else (restore_sl < mark * 0.9995)
+                        tick_r = float((prods.get(delta_sym) or {}).get("tick_size") or 0.0)
+                        pid_r = int(pos.get("product_id") or (prods.get(delta_sym) or {}).get("id") or 0)
+                        if pos_sz > 0.0 and restore_sl > 0.0 and safe_restore and tick_r > 0.0 and pid_r > 0:
+                            sl_r_str = str(rfn(restore_sl, tick_r))
+                            res_sl = client.request(
+                                "POST", "/v2/orders",
+                                body_obj={
+                                    "product_id": pid_r,
+                                    "product_symbol": delta_sym,
+                                    "size": int(round(pos_sz)),
+                                    "side": close_side,
+                                    "order_type": "market_order",
+                                    "stop_order_type": "stop_loss_order",
+                                    "stop_price": sl_r_str,
+                                    "stop_trigger_method": "mark_price",
+                                    "reduce_only": True,
+                                    "client_order_id": f"z2d_sl_{sym}_{tid}_{now_i}",
+                                },
+                            )
+                            if res_sl.get("success"):
+                                sl_res_obj = res_sl.get("result") or {}
+                                sl_ord = {
+                                    "id": sl_res_obj.get("id") or f"sl_{tid}",
+                                    "product_id": pid_r,
+                                    "product_symbol": delta_sym,
+                                    "stop_price": sl_r_str,
+                                    "stop_trigger_method": "mark_price",
+                                }
+                                self.store.log("DELTA_SL_RESTORED", f"{delta_sym} auto-armed missing reduce-only SL @ {sl_r_str}", level="WARN", sym=sym)
+                        if sl_ord is None:
+                            _, max_r, _, _ = compute_step4r_trail(
+                                side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=sl_cur,
+                                fav_px=mark, max_r_seen=float(r["max_r"]), cur_px=mark,
+                            )
+                            out["sl_missing"].append(delta_sym)
+                            self._log_throttled(f"DELTA_NO_SL:{delta_sym}", 300, "DELTA_SL_MISSING", f"{delta_sym} open position has NO resting stop_loss_order!", level="WARN", sym=sym)
+                            self.store.update_live_trade_state(
+                                tid, max_r=round(max_r, 4), realized_r=round(cur_r, 4), realized_usd=round(cur_usd, 2),
+                                venue_pos_id=vpid, tp_order_id=tp_oid, trail_phase="SL_MISSING", last_sync_ts=now_i,
+                            )
+                            continue
 
                     ex_sl = float(sl_ord["stop_price"])
                     liq_px = float(pos.get("liquidation_price") or 0.0)
@@ -7163,7 +7252,7 @@ class CG3058Engine:
                     fill_ent = float(pos.get("entry_price") or 0.0)
                     extra_ent: dict[str, Any] = {}
                     if str(r.get("trail_phase") or "") == "LIMIT_OPEN" and fill_ent > 0.0 and abs(fill_ent - ent) / max(ent, 1e-9) > 1e-5:
-                        dec_ent = ent
+                        dec_ent = float(r.get("arrival_px") or ent)
                         extra_ent["entry_px"] = fill_ent
                         ent = fill_ent
                         risk = abs(ent - sl_orig) or risk
@@ -7345,10 +7434,20 @@ class CG3058Engine:
                             new_tp_str = str(rfn(new_ent + sgn * tp_r_cur * init_risk, tick))
                             del_r = client.request("DELETE", "/v2/orders", body_obj={"id": ent_oid_i, "product_id": ent_pid_i})
                             if del_r.get("success"):
+                                del_obj = del_r.get("result") or {}
+                                if isinstance(del_obj, dict) and del_obj.get("unfilled_size") is not None:
+                                    rem_sz = int(round(float(del_obj["unfilled_size"])))
+                                elif isinstance(del_obj, dict) and del_obj.get("filled_size") is not None:
+                                    rem_sz = int(round(ord_sz - float(del_obj["filled_size"])))
+                                else:
+                                    rem_sz = int(round(ord_sz))
+                                if rem_sz <= 0:
+                                    self.store.log("DELTA_REPEG_ALREADY_FILLED", f"{delta_sym} oid={ent_oid_i} filled during cancel; skipping repost", sym=sym)
+                                    continue
                                 rep_body = {
                                     "product_id": ent_pid_i,
                                     "product_symbol": delta_sym,
-                                    "size": int(round(ord_sz)),
+                                    "size": rem_sz,
                                     "side": "sell" if is_s else "buy",
                                     "order_type": "limit_order",
                                     "limit_price": new_lim_str,
@@ -7973,8 +8072,11 @@ class CG3058Engine:
                         self.asset_rows[meta["sym"]] = ev
                     if ev.get("price"):
                         prices[meta["sym"]] = {
-                            "high": ev["high"], "low": ev["low"], "close": ev["price"],
+                            "high": float(ev.get("closed_high") or ev["high"]),
+                            "low": float(ev.get("closed_low") or ev["low"]),
+                            "close": ev["price"],
                             "bar_ts": int(ev.get("last_bar_ts") or 0),
+                            "obs_ts": int(time.time()),
                             "atr": ev.get("atr"), "atr_h4": ev.get("h4_atr"),
                             "fund_bp_24h": ev.get("fund_bp_24h"),
                             "fund_age_s": ev.get("fund_age_s"),

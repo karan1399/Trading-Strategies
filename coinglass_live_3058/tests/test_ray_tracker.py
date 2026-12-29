@@ -434,7 +434,9 @@ class TestRayTracker(unittest.TestCase):
                         sym=s, side="short", venue="DELTA", mode="LIVE",
                         entry_px=100.0, sl_px=102.0, tp_px=90.0, risk_usd=0.65,
                     )
-                eng._dispatch_delta("SP_EMA1597:ADA:long:2000", "ADA", "ADAUSD", {"side": "long", "entry_px": 1.0, "sl_px": 0.95, "tp_px": 1.4, "atr": 0.02})
+                st.set_kv("delta_exec_enabled", True)
+                st.set_kv("sp_ema1597_exec_enabled", True)
+                eng._dispatch_delta("SP_EMA1597:ADA:short:2000", "ADA", "ADAUSD", {"side": "short", "entry_px": 1.0, "sl_px": 1.05, "tp_px": 0.6, "atr": 0.02})
                 logs = st.recent_logs(20)
                 self.assertTrue(any(l["event_type"] == "DELTA_GLOBAL_CAP" and l["sym"] == "ADA" for l in logs))
 
