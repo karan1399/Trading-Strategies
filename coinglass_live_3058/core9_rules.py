@@ -214,8 +214,8 @@ def admit(
     daily_floor = round(state.day_open_ref_usd * (1.0 - cfg.daily_lim_pct), 2)
     static_floor = round(cfg.start_usd * (1.0 - cfg.static_dd_pct), 2)
     rem_heat_usd = max(0.0, eq * cfg.max_heat_pct - state.active_heat_usd)
-    rem_daily_usd = max(0.0, eq - daily_floor)
-    rem_static_usd = max(0.0, eq - static_floor)
+    rem_daily_usd = max(0.0, eq - daily_floor - state.active_heat_usd)
+    rem_static_usd = max(0.0, eq - static_floor - state.active_heat_usd)
     rem_usd = min(rem_heat_usd, rem_daily_usd, rem_static_usd)
     min_usd = max(10.0, 0.35 * eq * cfg.base_unit_pct)
     if rem_usd < min_usd:

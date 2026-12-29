@@ -22,6 +22,23 @@ DELTA_3057_STATE = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "del
 
 
 STEP4R_RUNGS: tuple[tuple[float, float], ...] = ((3.5, 2.50), (2.5, 1.50), (2.0, 0.35))
+FIXED_EXIT_LANE_PREFIXES: tuple[str, ...] = (
+    "BRK4H:",
+    "VWAP4H:",
+    "VWAP6H:",
+    "TL4H:",
+    "NEST4H1H:",
+    "COMM7:",
+    "PB_SHORT:",
+    "BTC_LAG:",
+    "VOLEXP:",
+)
+
+
+def is_fixed_exit_signal_key(signal_key: str | None) -> bool:
+    """Return True when signal_key belongs to a pure fixed-SL/TP lane that must not trail."""
+    sk = str(signal_key or "")
+    return any(p in sk for p in FIXED_EXIT_LANE_PREFIXES)
 CHAND_ATR_MULT = 3.25
 CHAND_START_R = 2.0
 CHAND_MIN_STEP_R = 0.15
@@ -148,23 +165,25 @@ def compute_step4r_trail(
     sgn = -1.0 if is_s else 1.0
     fav_r = ((float(entry_px) - float(fav_px)) if is_s else (float(fav_px) - float(entry_px))) / risk
     max_r = max(float(max_r_seen), fav_r)
-    lock_r: float | None = None
-    for trig, lck in STEP4R_RUNGS:
-        if max_r >= trig:
-            lock_r = lck
-            break
-    phase = f"LOCK_{lock_r:.2f}R" if lock_r is not None else "INITIAL"
     new_sl = float(sl_cur)
+    phase = "INITIAL"
     improved = False
-    if lock_r is not None:
-        cand = float(entry_px) + sgn * lock_r * risk
+    for trig, lck in STEP4R_RUNGS:
+        if max_r < trig:
+            continue
+        cand = float(entry_px) + sgn * lck * risk
         tighter = (cand < float(sl_cur) - 1e-12) if is_s else (cand > float(sl_cur) + 1e-12)
+        if not tighter:
+            phase = f"LOCK_{lck:.2f}R"
+            break
         safe_side = True
         if cur_px is not None and float(cur_px) > 0.0:
             safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
-        if tighter and safe_side:
+        if safe_side:
             new_sl = cand
+            phase = f"LOCK_{lck:.2f}R"
             improved = True
+            break
     return new_sl, max_r, phase, improved
 
 
@@ -395,7 +414,12 @@ class CG3058Store:
                     btc_de233 REAL,
                     size_mult REAL NOT NULL DEFAULT 1.0,
                     filter_tags TEXT,
-                    mkt_imb_24h REAL
+                    mkt_imb_24h REAL,
+                    arrival_px REAL,
+                    initial_sl REAL,
+                    opened_bar_ts INTEGER NOT NULL DEFAULT 0,
+                    last_eval_bar_ts INTEGER NOT NULL DEFAULT 0,
+                    last_eval_obs TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -432,6 +456,11 @@ class CG3058Store:
                 ("size_mult", "REAL NOT NULL DEFAULT 1.0"),
                 ("filter_tags", "TEXT"),
                 ("mkt_imb_24h", "REAL"),
+                ("arrival_px", "REAL"),
+                ("initial_sl", "REAL"),
+                ("opened_bar_ts", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_eval_bar_ts", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_eval_obs", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_def}")
@@ -612,6 +641,7 @@ class CG3058Store:
         size_mult: float = 1.0,
         filter_tags: str | None = None,
         mkt_imb_24h: float | None = None,
+        opened_bar_ts: int = 0,
     ) -> bool:
         now_i = int(time.time() if opened_ts is None else opened_ts)
         with self._lock:
@@ -620,13 +650,15 @@ class CG3058Store:
                 "signal_key, sym, side, venue, mode, entry_px, sl_orig, sl_cur, tp_px, risk_usd, max_r, status, opened_ts, "
                 "venue_pos_id, sl_order_id, tp_order_id, trail_phase, last_sync_ts, "
                 "server_sl, entry_spread, entry_sp_bps, sl_armed_tick_msc, "
-                "bos_tf, bos_bars, risk_pct, cost_r, btc_r24h, btc_de233, size_mult, filter_tags, mkt_imb_24h"
-                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "bos_tf, bos_bars, risk_pct, cost_r, btc_r24h, btc_de233, size_mult, filter_tags, mkt_imb_24h, "
+                "arrival_px, initial_sl, opened_bar_ts"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     signal_key, sym, side, venue, mode, entry_px, sl_px, sl_px, tp_px, risk_usd, now_i,
                     venue_pos_id, sl_order_id, tp_order_id, trail_phase, now_i,
                     server_sl, float(entry_spread), float(entry_sp_bps), int(sl_armed_tick_msc),
                     bos_tf, bos_bars, risk_pct, cost_r, btc_r24h, btc_de233, float(size_mult), filter_tags, mkt_imb_24h,
+                    float(entry_px), float(sl_px), int(opened_bar_ts),
                 ),
             )
             self._conn.commit()
@@ -719,6 +751,13 @@ class CG3058Store:
                 is_ray1d = str(r["venue"] or "") == "RAY1D_DRY"
                 is_orb1230 = str(r["venue"] or "") == "ORB1230_DRY"
                 bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
+                bar_ts = int(px_info.get("bar_ts") or 0)
+                obs_ts = int(px_info.get("obs_ts") or 0)
+                opened_b = int(r["opened_bar_ts"] or 0)
+                last_eval_b = int(r["last_eval_bar_ts"] or 0)
+                last_obs_sig = str(r["last_eval_obs"] or "")
+                atr_val_obs = float(px_info.get("atr") or 0.0)
+                obs_sig = f"{bh:.10g}|{bl:.10g}|{last_c:.10g}|{atr_val_obs:.8g}|{bar_ts}"
                 ent = float(r["entry_px"])
                 sl_orig = float(r["sl_orig"])
                 sl_cur = float(r["sl_cur"])
@@ -729,10 +768,33 @@ class CG3058Store:
                     continue
                 is_s = r["side"] == "short"
                 sgn = -1.0 if is_s else 1.0
-                bar_fav_r = max(float(r["max_r"]), ((ent - bl) if is_s else (bh - ent)) / risk)
-                # Check SL first (conservative)
-                hit_sl = (bh >= sl_cur) if is_s else (bl <= sl_cur)
-                hit_tp = (bl <= tp_px) if is_s else (bh >= tp_px)
+                same_cum_obs = (bar_ts == 0 and obs_sig == last_obs_sig)
+                pre_entry_bar = (
+                    (bar_ts > 0 and opened_b > 0 and bar_ts <= opened_b)
+                    or (obs_ts > 0 and obs_ts < int(r["opened_ts"] or 0))
+                )
+                repeat_bar = (bar_ts > 0 and bar_ts <= last_eval_b)
+                if same_cum_obs:
+                    # Identical cached OHLC snapshot repeated without price/bar movement -> timeouts only, never re-trigger SL/TP/trail
+                    hit_sl = False
+                    hit_tp = False
+                    eval_hi = last_c
+                    eval_lo = last_c
+                    bar_fav_r = float(r["max_r"])
+                elif pre_entry_bar or repeat_bar:
+                    # Pre-entry candle or already-consumed bar interval: check live close/mark ONLY, never historical bar extremes
+                    eval_hi = last_c
+                    eval_lo = last_c
+                    bar_fav_r = max(float(r["max_r"]), ((ent - last_c) if is_s else (last_c - ent)) / risk)
+                    hit_sl = (last_c >= sl_cur) if is_s else (last_c <= sl_cur)
+                    hit_tp = (last_c <= tp_px) if is_s else (last_c >= tp_px)
+                else:
+                    eval_hi = bh
+                    eval_lo = bl
+                    bar_fav_r = max(float(r["max_r"]), ((ent - bl) if is_s else (bh - ent)) / risk)
+                    # Check SL first (conservative) against stop active at interval open
+                    hit_sl = (bh >= sl_cur) if is_s else (bl <= sl_cur)
+                    hit_tp = (bl <= tp_px) if is_s else (bh >= tp_px)
                 if hit_sl:
                     rr = ((sl_cur - ent) * sgn) / risk
                     rsn = "SL_HIT" if (is_s and sl_cur >= sl_orig) or ((not is_s) and sl_cur <= sl_orig) else "TRAIL_LOCK"
@@ -871,7 +933,7 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
-                fav_px = bl if is_s else bh
+                fav_px = eval_lo if is_s else eval_hi
                 fav_r = ((ent - fav_px) if is_s else (fav_px - ent)) / risk
                 cur_max_r = max(float(r["max_r"]), fav_r)
                 if (
@@ -886,13 +948,15 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
-                if is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7:
+                if same_cum_obs or pre_entry_bar or repeat_bar:
+                    new_sl, max_r, phase = sl_cur, cur_max_r, str(r["trail_phase"] or "INITIAL")
+                elif is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7 or is_pb_short or is_btc_lag or is_volexp:
                     new_sl = sl_cur
                     max_r = cur_max_r
                     phase = (
                         "FIXED_35R" if is_nest
-                        else ("FIXED_25R" if is_tl4h
-                              else ("FIXED_3R" if (is_vwap4h or is_comm7) else "FIXED_2R"))
+                        else ("FIXED_25R" if (is_tl4h or is_pb_short)
+                              else ("FIXED_3R" if (is_vwap4h or is_comm7 or is_btc_lag or is_volexp) else "FIXED_2R"))
                     )
                 elif is_ray1d:
                     new_sl, max_r, phase, _ = compute_chand_trail(
@@ -995,15 +1059,18 @@ class CG3058Store:
                 cur_r = ((last_c - ent) * sgn) / risk
                 cur_usd = cur_r * risk_usd
                 old_phase = str(r["trail_phase"] or "INITIAL")
+                new_bar_eval = max(last_eval_b, bar_ts) if bar_ts > 0 else last_eval_b
                 if (
                     new_sl != sl_cur
                     or phase != old_phase
                     or abs(max_r - float(r["max_r"])) > 1e-6
                     or abs(cur_r - float(r["realized_r"])) > 1e-6
+                    or obs_sig != last_obs_sig
+                    or new_bar_eval != last_eval_b
                 ):
                     self._conn.execute(
-                        "UPDATE trades SET sl_cur=?, max_r=?, realized_r=?, realized_usd=?, trail_phase=?, last_sync_ts=? WHERE id=?",
-                        (new_sl, round(max_r, 4), round(cur_r, 4), round(cur_usd, 2), phase, now_i, r["id"]),
+                        "UPDATE trades SET sl_cur=?, max_r=?, realized_r=?, realized_usd=?, trail_phase=?, last_sync_ts=?, last_eval_bar_ts=?, last_eval_obs=? WHERE id=?",
+                        (new_sl, round(max_r, 4), round(cur_r, 4), round(cur_usd, 2), phase, now_i, new_bar_eval, obs_sig, r["id"]),
                     )
                     updated += 1
                 else:
@@ -1396,6 +1463,7 @@ class CG3058Store:
         bos_tf: str = "4h",
         now_ts: int | None = None,
         check_stale_marks: bool = True,
+        opened_bar_ts: int = 0,
     ) -> tuple[bool, float, float, str | None]:
         """R1: Atomically check caps/breaches/dedup AND insert the DRY trade inside ONE BEGIN IMMEDIATE transaction."""
         now_i = int(time.time() if now_ts is None else now_ts)
@@ -1412,9 +1480,9 @@ class CG3058Store:
                 cur = self._conn.execute(
                     "INSERT OR IGNORE INTO trades("
                     "signal_key, sym, side, venue, mode, entry_px, sl_orig, sl_cur, tp_px, risk_usd, max_r, status, opened_ts, "
-                    "trail_phase, last_sync_ts, bos_tf, size_mult"
-                    ") VALUES(?, ?, ?, ?, 'DRY', ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, 'INITIAL', ?, ?, ?)",
-                    (signal_key, sym.upper(), side.lower(), venue, entry_px, sl_px, sl_px, tp_px, alloc_usd, now_i, now_i, bos_tf, tot_mult),
+                    "trail_phase, last_sync_ts, bos_tf, size_mult, arrival_px, initial_sl, opened_bar_ts"
+                    ") VALUES(?, ?, ?, ?, 'DRY', ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, 'INITIAL', ?, ?, ?, ?, ?, ?)",
+                    (signal_key, sym.upper(), side.lower(), venue, entry_px, sl_px, sl_px, tp_px, alloc_usd, now_i, now_i, bos_tf, tot_mult, float(entry_px), float(sl_px), int(opened_bar_ts)),
                 )
                 inserted = (cur.rowcount or 0) > 0
                 self._conn.commit()

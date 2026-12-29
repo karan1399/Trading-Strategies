@@ -405,7 +405,7 @@ def simulate(
 
         # ── 2) ADMISSIONS AT BAR OPEN op[gi] (signal strictly closed <= ts_now; checks SL/TP INSIDE bar gi!) ──
         bar_cands = by_bar.get(gi)
-        if bar_cands and not (reset_on_breach and (static_breached or daily_breached_day == cur_dk)):
+        if bar_cands and not (reset_on_breach and (static_breached or static_breach_ib or daily_breached_day == cur_dk or cur_dk in daily_breach_days_ib)):
             # Compute MTM equity strictly at bar OPEN op[gi] (zero lookahead into H/L/C of gi!)
             open_pnl_at_op = 0.0
             for p in open_pos:
@@ -506,6 +506,8 @@ def simulate(
 
         # ── 3) EXITS ON BAR gi (gap-aware SL-first across ALL open positions incl. newly entered at op[gi]!) ──
         still_open: list[dict[str, Any]] = []
+        bal_pre = bal
+        worst_exited_pnl = 0.0
         worst_open_pnl = 0.0
         close_open_pnl = 0.0
         for p in open_pos:
@@ -561,6 +563,13 @@ def simulate(
                 exit_fee_usd = (0.5 * p["fee_bp_rt"] / 10000.0) * p["notional"]
                 slip_usd = (p["sl_slip_r"] * risk_usd) if (stop_hit and gross_r <= 0.0) else 0.0
                 pnl_ex_fund = gross_r * risk_usd - exit_fee_usd - slip_usd
+                if stop_hit:
+                    w_pnl_ex = pnl_ex_fund
+                else:
+                    # OHLC-compatible pre-exit adverse excursion on profitable/timed exit bars before TP/close is reached
+                    w_px_ex = lo_v if sgn > 0 else hi_v
+                    w_pnl_ex = ((sgn * (w_px_ex - ep)) / dist) * risk_usd
+                worst_exited_pnl += min(w_pnl_ex, pnl_ex_fund)
                 bal += pnl_ex_fund
                 tot_pnl = pnl_ex_fund - p["entry_fee_usd"] + p["fund_usd"]
                 closed_trades.append({
@@ -587,7 +596,7 @@ def simulate(
 
         # ── 4) MARKS & BREACH LATCHES AT BAR CLOSE ──
         eq_c = bal + close_open_pnl
-        eq_w = bal + worst_open_pnl
+        eq_w = min(eq_c, bal_pre + worst_exited_pnl + worst_open_pnl)
         peak_eq = max(peak_eq, eq_c)
         eq_close[step_i] = eq_c
         eq_worst[step_i] = eq_w

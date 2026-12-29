@@ -125,18 +125,20 @@ class TestRayTracker(unittest.TestCase):
     def test_pick_clean_dedup_and_side(self):
         lvls = [
             {"lvl": 100.0, "day": "12-01", "dk": 1},
-            {"lvl": 100.2, "day": "12-02", "dk": 2},  # within 0.35% -> outer RES wins (100.2)
+            {"lvl": 100.05, "day": "12-02", "dk": 2},  # within 0.10% -> outer RES wins (100.05)
+            {"lvl": 100.25, "day": "12-05", "dk": 5}, # >0.10% apart -> kept separately
             {"lvl": 105.0, "day": "12-03", "dk": 3},
             {"lvl": 95.0, "day": "12-04", "dk": 4},
-            {"lvl": 94.8, "day": "12-01", "dk": 1},  # within 0.35% -> outer SUP wins (94.8)
+            {"lvl": 94.8, "day": "12-02", "dk": 2},   # >0.10% apart -> kept separately
+            {"lvl": 94.75, "day": "12-01", "dk": 1},  # within 0.10% of 94.8 -> outer SUP wins (94.75)
         ]
         res = pick_clean_rays(lvls, 98.0, want_above=True)
-        self.assertEqual([r["lvl"] for r in res], [100.2, 105.0])
+        self.assertEqual([r["lvl"] for r in res], [100.05, 100.25, 105.0])
         sup = pick_clean_rays(lvls, 98.0, want_above=False)
-        self.assertEqual([s["lvl"] for s in sup], [94.8])
+        self.assertEqual([s["lvl"] for s in sup], [95.0, 94.75])
         # Intraday live wick below SUP must NOT drop it when side_px is last completed 1D close
         sup_wick = pick_clean_rays(lvls, 94.5, want_above=False, side_px=98.0)
-        self.assertEqual([s["lvl"] for s in sup_wick], [94.8])
+        self.assertEqual([s["lvl"] for s in sup_wick], [95.0, 94.75])
 
     def _make_30m_candles(self, n: int = 35, *, t0: int = 1798380000, base_px: float = 7.55, last_hi=7.51, last_lo=7.42, last_cl=7.46, last_llq=50000.0, last_slq=100.0):
         out = []

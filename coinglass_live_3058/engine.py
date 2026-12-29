@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -42,6 +43,7 @@ from coinglass_live_3058.store import (
     VOLEXP_MAX_CONC,
     compute_chand_trail,
     compute_step4r_trail,
+    is_fixed_exit_signal_key,
 )
 from liquidation_terminal.engine import liq_z2_tracker as lz
 from liquidation_terminal.engine.z2_live_executor import (
@@ -358,8 +360,8 @@ def _mt5_loss_usd(mt5_mod: Any, mt5_sym: str, side: str, open_px: float, sl_px: 
             pnl = mt5_mod.order_calc_profit(ot, mt5_sym, float(lots), float(open_px), float(sl_px))
             if pnl is not None and math.isfinite(float(pnl)) and abs(float(pnl)) > 0.0:
                 return abs(min(0.0, float(pnl))) if float(pnl) < 0.0 else abs(float(pnl))
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_throttled(f"SNAP_ERR:{sym}", 300, "SNAP_IO_ERR", f"{sym} snapshot append failed: {exc}", level="WARN", sym=sym)
     csize = float(getattr(inf, "trade_contract_size", 0.0) or 0.0) if inf is not None else 0.0
     if csize > 0.0:
         return sl_dist * csize * float(lots)
@@ -1633,7 +1635,20 @@ RAY1D_D60_SYMS: frozenset[str] = frozenset({
 })
 RAY1D_LIVE_DELTA_MAX_CONC = 6
 RAY1D_LIVE_DELTA_SMALL_WALLET_CAP = 5  # SL-safe dynamic leverage (~15-30x) halves IM/trade to accommodate more D60 assets
-RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT = 0.10   # Hard single-lot catastrophe guard (10% equity ~= ₹283 on $33 wallet)
+RAY1D_RESERVED_SLOTS = 1               # Guarantee >=1 slot of DELTA_GLOBAL_MAX_CONC reserved for RAY1D F6_SYNC2
+RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT = 0.05   # Hard single-lot stressed-risk guard for RAY1D/BOS5M (5% equity)
+DELTA_CATASTROPHE_MAX_EQ_PCT = 0.10    # Global stressed-risk catastrophe guard across all Delta sleeves (10% equity)
+
+
+def min_lot_risk_exceeds_guard(plan_risk_usd: float, eq_usd: float, inr_per_usd: float) -> bool:
+    """Return True when single-lot risk exceeds min(5% equity, 1.35x DELTA_MAX_RISK_INR / inr_rate)."""
+    if not (eq_usd > 0.0 and inr_per_usd > 0.0):
+        return True
+    cap_usd = min(
+        float(eq_usd) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT,
+        (DELTA_MAX_RISK_INR * 1.35) / float(inr_per_usd),
+    )
+    return float(plan_risk_usd) > cap_usd
 RAY1D_MAX_CONC = 8
 RAY1D_TP_R = 5.0
 RAY1D_CHAND_MULT = 2.5
@@ -3684,6 +3699,8 @@ class CG3058Engine:
         self.store = store
         self.summary_path = Path(summary_path)
         self._lock = threading.RLock()
+        self._delta_dispatch_lock = threading.RLock()
+        self._inflight_delta_syms: dict[str, int] = {}
         self._mt5_lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -4239,7 +4256,7 @@ class CG3058Engine:
                 import pandas as pd
                 p4 = CRYPTOHFT_DIR / "4H" / f"{sym_u}.parquet"
                 if p4.exists():
-                    df4 = pd.read_parquet(p4, columns=["ts", "open", "high", "low", "close", "qvol", "short_liq_usd", "long_liq_usd"]).sort_values("ts").drop_duplicates("ts").tail(220)
+                    df4 = pd.read_parquet(p4, columns=["ts", "open", "high", "low", "close", "qvol", "short_liq_usd", "long_liq_usd"]).sort_values("ts").drop_duplicates("ts").tail(1000)
                     for r in df4.itertuples(index=False):
                         t4 = int(r.ts)
                         if (t4 + 14400) <= now_i and float(r.close) > 0.0:
@@ -4258,7 +4275,7 @@ class CG3058Engine:
                             b6 = (t1 // TL4H_BAR_SEC) * TL4H_BAR_SEC
                             if (b6 + TL4H_BAR_SEC) <= now_i:
                                 h6_buckets.setdefault(b6, []).append((t1, float(r.open), float(r.high), float(r.low), float(r.close), float(r.qvol or 0.0), float(r.short_liq_usd or 0.0), float(r.long_liq_usd or 0.0)))
-                    for r in df1.tail(220).itertuples(index=False):
+                    for r in df1.tail(1000).itertuples(index=False):
                         t1 = int(r.ts)
                         if (t1 + NEST_INN_BAR_SEC) <= now_i and float(r.close) > 0.0:
                             h1_map[t1] = {
@@ -4294,7 +4311,7 @@ class CG3058Engine:
         for b in _resample_m30_to_tf(closed_m30, NEST_INN_BAR_SEC, 2):
             if (int(b["time"]) + NEST_INN_BAR_SEC) <= now_i:
                 m1[int(b["time"])] = b
-        return [m4[t] for t in sorted(m4)][-240:], [m1[t] for t in sorted(m1)][-240:], h1_cl
+        return [m4[t] for t in sorted(m4)][-1000:], [m1[t] for t in sorted(m1)][-1000:], h1_cl
 
     def _get_tl6h_bars(self, sym: str, cur_cs: list[dict[str, Any]], *, now_ts: int | None = None) -> list[dict[str, Any]]:
         """Merge cached 6H parquet seed with closed 30m->6H live bars for L5 (TL6H_S183_6H_E4_P2)."""
@@ -4483,6 +4500,18 @@ class CG3058Engine:
                             f"{sym} closed bar {t} revised upstream: C {prev.get('close')}->{c}, S {prev.get('short_liq')}->{s_u}, L {prev.get('long_liq')}->{l_u}",
                             level="WARN", sym=sym,
                         )
+                        try:
+                            SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                            rev_day = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d")
+                            rev_fp = SNAPSHOT_DIR / f"{rev_day}_revs.jsonl"
+                            with rev_fp.open("a", encoding="utf-8") as rfh:
+                                rfh.write(json.dumps({
+                                    "ts": t, "sym": sym, "rx_ts": now_i,
+                                    "prev": {"c": prev.get("close"), "h": prev.get("high"), "l": prev.get("low"), "s_liq": prev.get("short_liq"), "l_liq": prev.get("long_liq")},
+                                    "rev": {"c": c, "h": h, "l": l, "s_liq": s_u, "l_liq": l_u},
+                                }, separators=(",", ":")) + "\n")
+                        except Exception as rev_exc:
+                            self._log_throttled(f"SNAP_REV_ERR:{sym}", 300, "SNAP_IO_ERR", f"{sym} revision append failed: {rev_exc}", level="WARN", sym=sym)
                 by_ts[t] = {
                     "time": t, "open": o, "high": h, "low": l, "close": c,
                     "qvol": qv, "short_liq": s_u, "long_liq": l_u,
@@ -4806,6 +4835,7 @@ class CG3058Engine:
             signal_key=ct_key, sym=sym, side="long", venue="CT_LONG_DRY", mode="DRY",
             entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
             risk_usd=CT_LONG_RISK_USD,
+            opened_bar_ts=int(ev.get("last_bar_ts") or confirm_ts),
         )
         self.store.log(
             "CT_LONG_DRY_OPEN",
@@ -4860,6 +4890,7 @@ class CG3058Engine:
             signal_key=fz_key, sym=sym, side="short", venue="FUND_Z_DRY", mode="DRY",
             entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
             risk_usd=rusd,
+            opened_bar_ts=int(ev.get("last_bar_ts") or (int(confirm_ts) // 1800) * 1800),
         )
         narr = str(ev.get("narrative") or "UNSET")
         tf_lbl = "5M" if bar_sec == 300 else "30M"
@@ -4913,6 +4944,7 @@ class CG3058Engine:
             signal_key=h4_key, sym=sym, side=side, venue="H4_BIDIR_DRY", mode="DRY",
             entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
             risk_usd=rusd, bos_tf="4h", size_mult=float(cfm.get("volt_w") or 1.0),
+            opened_bar_ts=int(ev.get("last_bar_ts") or (bar_ts + 12600)),
         )
         self.store.log(
             "H4_BIDIR_DRY_OPEN",
@@ -4963,6 +4995,7 @@ class CG3058Engine:
             signal_key=pd_key, sym=sym, side="short", venue="PERPDISC_DRY", mode="DRY",
             entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
             risk_usd=PERPDISC_RISK_USD, bos_tf=str(cfm.get("confirm_tf") or "30m"),
+            opened_bar_ts=int(ev.get("last_bar_ts") or (int(confirm_ts) // 1800) * 1800),
         )
         bar_sec = _confirm_bar_sec(cfm)
         tf_lbl = "5M" if bar_sec == 300 else "30M"
@@ -5206,6 +5239,7 @@ class CG3058Engine:
                     bos_tf=("15m" if leg == "REJ_15M_BOS" else "30m"),
                     size_mult=size_mult,
                     filter_tags=tag_str,
+                    opened_bar_ts=(int(confirm_ts) // 1800) * 1800,
                 )
                 self.store.log(
                     "RAY1D_DRY_OPEN",
@@ -5409,6 +5443,7 @@ class CG3058Engine:
                     entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
                     risk_usd=ORB1230_RISK_USD, bos_tf="30m",
                     filter_tags=f"ORB1230,{edge_tag},{sig.get('liq_dir', '')},{sig.get('touched_kind', '')}",
+                    opened_bar_ts=(int(confirm_ts) // 1800) * 1800,
                 )
                 dispatched.append(sig_key)
         return dispatched
@@ -5458,6 +5493,7 @@ class CG3058Engine:
                 signal_key=sp_sig_key, venue="SP_EMA1597_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="30m",
+                opened_bar_ts=int(ev.get("last_bar_ts") or confirm_ts),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [1·30m]: {veto_5k}", level="WARN", sym=sym)
@@ -5467,8 +5503,11 @@ class CG3058Engine:
                     f"{sym} {side.upper()} [{SP_EMA1597_MODEL}] [30M BOS] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} [{tot_mult:.2f}x] DRY)",
                     sym=sym,
                 )
-        # 2. Live execution routing (requires sp_ema1597_exec_enabled AND venue exec flag!)
+        # 2. Live execution routing (requires sp_ema1597_exec_enabled AND venue exec flag! Long quarantined DRY-only after stressed OOS -9.27R)
         if not bool(self.store.get_kv("sp_ema1597_exec_enabled", False)):
+            return
+        if side != "short":
+            self.store.log("SP_EMA1597_LONG_DRY_ONLY", f"{sym}: LONG kept DRY-only (stressed OOS -9.27R)", sym=sym)
             return
         if paper_veto_r and paper_veto_r.startswith("qvol24"):
             return
@@ -5541,6 +5580,7 @@ class CG3058Engine:
                 signal_key=sig_key, sym=sym, side=side, venue="BRK4H_DRY", mode="DRY",
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 risk_usd=BRK4H_RISK_USD, bos_tf="4h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
             )
             self.store.log(
                 "BRK4H_DRY_OPEN",
@@ -5618,6 +5658,7 @@ class CG3058Engine:
                 signal_key=sig_key, sym=sym, side=side, venue="VWAP4H_DRY", mode="DRY",
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 risk_usd=VWAP4H_RISK_USD, bos_tf="4h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
             )
             self.store.log(
                 "VWAP4H_DRY_OPEN",
@@ -5717,6 +5758,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="TL4H_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="6h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 19800)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [5·Line]: {veto_5k}", level="WARN", sym=sym)
@@ -5769,6 +5811,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="NEST4H1H_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="1h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 1800)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [6·Wedge]: {veto_5k}", level="WARN", sym=sym)
@@ -5820,6 +5863,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="FIB_GP_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="4h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [7·Fib]: {veto_5k}", level="WARN", sym=sym)
@@ -5955,6 +5999,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="BTC_LAG_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="4h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [10·BTC Lag]: {veto_5k}", level="WARN", sym=sym)
@@ -5992,6 +6037,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="VOLEXP_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="4h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [11·Vol Brk]: {veto_5k}", level="WARN", sym=sym)
@@ -6034,6 +6080,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="COMM7_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="4h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [8·Comm]: {veto_5k}", level="WARN", sym=sym)
@@ -6093,6 +6140,7 @@ class CG3058Engine:
                 signal_key=sig_key, venue="VWAP6H_DRY", sym=sym, side=side,
                 entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
                 bos_tf="6h",
+                opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 19800)),
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [4·6H VWAP]: {veto_5k}", level="WARN", sym=sym)
@@ -6239,6 +6287,7 @@ class CG3058Engine:
             bos_tf=tf_lbl, bos_bars=bos_bars, risk_pct=risk_pct, cost_r=cost_r,
             btc_r24h=btc_tel["btc_r24h"], btc_de233=btc_tel["btc_de233"],
             size_mult=size_mult, filter_tags=filter_tags, mkt_imb_24h=mkt_imb_24h,
+            opened_bar_ts=(int(confirm_ts) // 1800) * 1800,
         )
         self.store.log(
             "CONFIRMED_DRY",
@@ -6298,6 +6347,22 @@ class CG3058Engine:
                 self.store.log(f"{item['venue']}_RETRY_EXPIRED", f"{item['sym']} transient retry expired (>10m past bar close)", level="WARN", sym=item["sym"])
                 continue
             if item["venue"] == "DELTA" and bool(self.store.get_kv("delta_exec_enabled", False)):
+                sleeve_switch = {
+                    "RAY1D": "ray_day_exec_enabled",
+                    "BOS5M": "bos5m_exec_enabled",
+                    "SP_EMA1597": "sp_ema1597_exec_enabled",
+                    "VWAP6H": "vwap6h_exec_enabled",
+                    "TL4H": "tl4h_exec_enabled",
+                    "NEST4H1H": "nest4h1h_exec_enabled",
+                    "PB_SHORT": "pb_short_exec_enabled",
+                    "BRK4H": "brk4h_exec_enabled",
+                    "VWAP4H": "vwap4h_exec_enabled",
+                    "FIB_GP": "fib_gp_exec_enabled",
+                    "COMM7": "comm7_exec_enabled",
+                }.get(str(item["sig_key"]).partition(":")[0])
+                if sleeve_switch is not None and not bool(self.store.get_kv(sleeve_switch, False)):
+                    self.store.log("DELTA_RETRY_DISABLED", f"{item['sym']}: {sleeve_switch} is off", sym=item["sym"])
+                    continue
                 self._dispatch_delta(item["sig_key"], item["sym"], item["venue_sym"], item["cfm"])
                 retried += 1
             elif item["venue"] == "MT5" and bool(self.store.get_kv("mt5_exec_enabled", False)):
@@ -6337,8 +6402,8 @@ class CG3058Engine:
             }
             with fp.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, separators=(",", ":")) + "\n")
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_throttled(f"SNAP_ERR:{sym}", 300, "SNAP_IO_ERR", f"{sym} snapshot append failed: {exc}", level="WARN", sym=sym)
 
     def _sym_regime_telemetry(self, ref_sym: str, confirm_ts: int, *, bar_sec: int = 1800) -> dict[str, float | None]:
         """Causal macro telemetry (r30, r24h, dist vs H4 EMA233) from cached candles for ref_sym."""
@@ -6406,6 +6471,19 @@ class CG3058Engine:
         return slc < (ent + 1e-12)
 
     def _dispatch_delta(self, sig_key: str, sym: str, delta_sym: str, cfm: dict[str, Any]) -> None:
+        lock = getattr(self, "_delta_dispatch_lock", None) or nullcontext()
+        with lock:
+            self._dispatch_delta_locked(sig_key, sym, delta_sym, cfm)
+
+    def _dispatch_delta_locked(self, sig_key: str, sym: str, delta_sym: str, cfm: dict[str, Any]) -> None:
+        now_lock = int(time.time())
+        inflight_map = getattr(self, "_inflight_delta_syms", None)
+        if inflight_map is not None:
+            for k_inf in [k for k, v in list(inflight_map.items()) if (now_lock - int(v)) > 90]:
+                inflight_map.pop(k_inf, None)
+            if delta_sym in inflight_map:
+                self.store.log("DELTA_SKIP", f"{sym}: {delta_sym} dispatch already in-flight", level="WARN", sym=sym)
+                return
         if self.store.has_open_trade_for_sym(sym, venue="DELTA"):
             self.store.log("DELTA_SKIP", f"{sym}: already OPEN on :3058 DELTA", level="WARN", sym=sym)
             return
@@ -6414,13 +6492,19 @@ class CG3058Engine:
             self.store.log("DELTA_TWIN_SKIP", f"{sym}: blocked by open factor-twin {twin} on DELTA (prevents duplicate exposure/margin lockup)", level="WARN", sym=sym)
             return
         open_delta_rows = self.store.get_open_live_trades(venue="DELTA")
-        open_d_tot = len(open_delta_rows)
-        open_d_risk = sum(1 for r in open_delta_rows if self._is_delta_trade_at_risk(r))
+        open_d_tot = len(open_delta_rows) + (len(inflight_map) if inflight_map else 0)
+        open_d_risk = sum(1 for r in open_delta_rows if self._is_delta_trade_at_risk(r)) + (len(inflight_map) if inflight_map else 0)
+        is_ray_sig = "RAY1D:" in str(sig_key)
+        open_d_ray_risk = sum(
+            1 for r in open_delta_rows
+            if "RAY1D:" in str(r.get("signal_key") or "") and self._is_delta_trade_at_risk(r)
+        )
+        eff_global_cap = DELTA_GLOBAL_MAX_CONC - (0 if is_ray_sig else max(0, RAY1D_RESERVED_SLOTS - open_d_ray_risk))
         if open_d_tot >= DELTA_MAX_HARD_SLOTS:
             self.store.log("DELTA_HARD_CAP", f"{sym}: hard Delta slot cap ({open_d_tot}/{DELTA_MAX_HARD_SLOTS}) reached", level="WARN", sym=sym)
             return
-        if open_d_risk >= DELTA_GLOBAL_MAX_CONC:
-            self.store.log("DELTA_GLOBAL_CAP", f"{sym}: at-risk Delta cap ({open_d_risk}/{DELTA_GLOBAL_MAX_CONC}, total={open_d_tot}) reached", level="WARN", sym=sym)
+        if open_d_risk >= eff_global_cap:
+            self.store.log("DELTA_GLOBAL_CAP", f"{sym}: at-risk Delta cap ({open_d_risk}/{eff_global_cap}, total={open_d_tot}) reached", level="WARN", sym=sym)
             return
         non_comm_exempt = BF_COMM_7 | {"PAXG", "XAUT", "COPPER"}
         is_crypto_target = str(sym).upper() not in non_comm_exempt
@@ -6435,6 +6519,10 @@ class CG3058Engine:
             if open_cry_dir >= DELTA_MAX_CRYPTO_DIR:
                 self.store.log("DELTA_CRYPTO_DIR_CAP", f"{sym}: at-risk crypto {target_side.upper()} cap ({open_cry_dir}/{DELTA_MAX_CRYPTO_DIR}) reached", level="WARN", sym=sym)
                 return
+        reserved_inflight = False
+        if inflight_map is not None:
+            inflight_map[delta_sym] = now_lock
+            reserved_inflight = True
         try:
             from liquidation_terminal.engine import delta_z2_executor as dz2
             d_mod = dz2.load_delta_pa_helpers()
@@ -6466,12 +6554,13 @@ class CG3058Engine:
             if any(o.get("product_symbol") == delta_sym for o in ord_res):
                 self.store.log("DELTA_SKIP", f"{sym}: open/pending order already resting on {delta_sym}", level="WARN", sym=sym)
                 return
+            other_inflight = {k for k in (inflight_map or {}) if k != delta_sym}
             live_ex_syms = {
                 str(p.get("product_symbol")) for p in pos_res if abs(float(p.get("size") or 0.0)) > 0.0
             } | {
                 str(o.get("product_symbol")) for o in ord_res
-                if (not bool(o.get("reduce_only", False))) and str(o.get("state") or "").lower() == "open"
-            }
+                if (not bool(o.get("reduce_only", False))) and str(o.get("state") or "").lower() in ("open", "pending")
+            } | other_inflight
             db_delta_rows = self.store.get_open_live_trades(venue="DELTA")
             db_delta_syms = {
                 str((self._meta_by_sym.get(str(r.get("sym")).upper()) or {}).get("delta_sym") or (f"{str(r.get('sym')).upper()}USD"))
@@ -6486,8 +6575,8 @@ class CG3058Engine:
             if len(total_occupied) >= DELTA_MAX_HARD_SLOTS:
                 self.store.log("DELTA_HARD_CAP", f"{sym}: exchange+DB Delta hard cap ({len(total_occupied)}/{DELTA_MAX_HARD_SLOTS}) reached", level="WARN", sym=sym)
                 return
-            if len(at_risk_occupied) >= DELTA_GLOBAL_MAX_CONC:
-                self.store.log("DELTA_GLOBAL_CAP", f"{sym}: at-risk Delta cap ({len(at_risk_occupied)}/{DELTA_GLOBAL_MAX_CONC}, total={len(total_occupied)}) reached", level="WARN", sym=sym)
+            if len(at_risk_occupied) >= eff_global_cap:
+                self.store.log("DELTA_GLOBAL_CAP", f"{sym}: at-risk Delta cap ({len(at_risk_occupied)}/{eff_global_cap}, total={len(total_occupied)}) reached", level="WARN", sym=sym)
                 return
             if is_crypto_target and target_side in ("long", "short"):
                 db_dsym_by_base = {
@@ -6558,8 +6647,13 @@ class CG3058Engine:
                 if rsn == "DELTA_QUOTE_MISSING":
                     self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, rsn)
                 return
-            if ("RAY1D:" in sig_key or "BOS5M:" in sig_key) and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
-                self.store.log("DELTA_VETO", f"{sym}: min-lot risk ${plan['risk_usd']:.3f} exceeds 10% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+            stressed_risk = float(plan.get("stressed_risk_usd") if plan.get("stressed_risk_usd") is not None else plan["risk_usd"])
+            if "RAY1D:" in sig_key or "BOS5M:" in sig_key:
+                if min_lot_risk_exceeds_guard(stressed_risk, eq, inr_rate):
+                    self.store.log("DELTA_VETO", f"{sym}: stressed risk ${stressed_risk:.3f} exceeds min-lot equity/INR guard (eq=${eq:.2f})", level="WARN", sym=sym)
+                    return
+            elif eq <= 0.0 or stressed_risk > float(eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:
+                self.store.log("DELTA_VETO", f"{sym}: stressed risk ${stressed_risk:.3f} exceeds {int(round(DELTA_CATASTROPHE_MAX_EQ_PCT * 100))}% equity guard (${max(0.0, eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                 return
             if plan.get("risk_override"):
                 self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
@@ -6593,8 +6687,13 @@ class CG3058Engine:
                 )
                 if plan2 is not None:
                     plan = plan2
-                    if ("RAY1D:" in sig_key or "BOS5M:" in sig_key) and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
-                        self.store.log("DELTA_VETO", f"{sym}: retry{r_step} min-lot risk ${plan['risk_usd']:.3f} exceeds 10% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+                    stressed_risk2 = float(plan.get("stressed_risk_usd") if plan.get("stressed_risk_usd") is not None else plan["risk_usd"])
+                    if "RAY1D:" in sig_key or "BOS5M:" in sig_key:
+                        if min_lot_risk_exceeds_guard(stressed_risk2, eq, inr_rate):
+                            self.store.log("DELTA_VETO", f"{sym}: retry{r_step} stressed risk ${stressed_risk2:.3f} exceeds min-lot equity/INR guard (eq=${eq:.2f})", level="WARN", sym=sym)
+                            return
+                    elif eq <= 0.0 or stressed_risk2 > float(eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:
+                        self.store.log("DELTA_VETO", f"{sym}: retry{r_step} stressed risk ${stressed_risk2:.3f} exceeds {int(round(DELTA_CATASTROPHE_MAX_EQ_PCT * 100))}% equity guard (${max(0.0, eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                         return
                     if plan.get("risk_override"):
                         self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: retry{r_step} {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
@@ -6627,9 +6726,13 @@ class CG3058Engine:
                     size_mult=float(cfm.get("size_mult") if cfm.get("size_mult") is not None else 1.0),
                     filter_tags=cfm.get("filter_tags"),
                     mkt_imb_24h=cfm.get("mkt_imb_24h"),
+                    opened_bar_ts=(int(cfm["confirm_bar_ts"]) // 1800) * 1800,
                 )
         except Exception as exc:
             self.store.log("DELTA_EXC", f"{sym}: {exc}", level="ERROR", sym=sym)
+        finally:
+            if reserved_inflight and inflight_map is not None:
+                inflight_map.pop(delta_sym, None)
 
     def _dispatch_mt5_gui(self, sig_key: str, sym: str, mt5_sym: str, cfm: dict[str, Any]) -> None:
         if self.store.has_open_trade_for_sym(sym, venue="MT5_GUI"):
@@ -7107,8 +7210,9 @@ class CG3058Engine:
                             max_r_seen=float(r["max_r"]),
                             cur_px=mark,
                         )
-                    elif is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
-                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), "FIXED_2R", False
+                    elif is_fixed_exit_signal_key(str(r.get("signal_key") or "")):
+                        fx_ph = "FIXED_2R" if (is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d) else "FIXED_EXIT"
+                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), fx_ph, False
                     elif is_ray1d_live_d:
                         new_sl, max_r, phase, improved = compute_chand_trail(
                             side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
@@ -7212,24 +7316,33 @@ class CG3058Engine:
                             f"DELTA_EXP_ERR:{delta_sym}", 60, "DELTA_LIMIT_EXPIRE_ERR",
                             f"{delta_sym} cancel oid={ent_oid_i} failed: {_fmt_delta_err(del_r)}", level="ERROR", sym=sym,
                         )
-                    # 2. Tight non-chasing L1 auto-repeg inside first 180s if resting post_only drifted >=2 ticks & <=0.35R
+                    # 2. Tight non-chasing L1 auto-repeg inside first 180s if resting post_only drifted >=2 ticks & <=0.35R from immutable arrival
                     elif fully_unfilled and 0 <= age_s < DELTA_LIMIT_REPEG_SEC and risk > 1e-12 and hasattr(client, "get_public"):
+                        arr_px = float(r.get("arrival_px") or ent)
+                        init_sl = float(r.get("initial_sl") or sl_orig)
+                        init_risk = abs(arr_px - init_sl) if abs(arr_px - init_sl) > 1e-12 else risk
                         bb, ba = _fetch_delta_l1_quotes(client, delta_sym)
                         tick = float((prods.get(delta_sym) or {}).get("tick_size") or 0.0)
                         cur_lim = float(ent_ord.get("limit_price") or ent)
                         target_px = float(ba or 0.0) if is_s else float(bb or 0.0)
-                        if bb and ba and target_px > 0.0 and tick > 0.0 and abs(target_px - cur_lim) >= 2.0 * tick and abs(target_px - ent) <= DELTA_LIMIT_REPEG_MAX_R * risk:
-                            new_lim_str = str(rfn(target_px, tick))
-                            if is_s and float(new_lim_str) <= float(bb):
-                                new_lim_str = str(rfn(float(bb) + tick, tick))
-                            elif (not is_s) and float(new_lim_str) >= float(ba):
-                                new_lim_str = str(rfn(float(ba) - tick, tick))
+                        new_lim_cand = str(rfn(target_px, tick)) if (target_px > 0.0 and tick > 0.0) else ""
+                        if bb and ba and new_lim_cand:
+                            if is_s and float(new_lim_cand) <= float(bb):
+                                new_lim_cand = str(rfn(float(bb) + tick, tick))
+                            elif (not is_s) and float(new_lim_cand) >= float(ba):
+                                new_lim_cand = str(rfn(float(ba) - tick, tick))
+                        if (
+                            bb and ba and new_lim_cand and tick > 0.0
+                            and abs(float(new_lim_cand) - cur_lim) >= 2.0 * tick
+                            and abs(float(new_lim_cand) - arr_px) <= DELTA_LIMIT_REPEG_MAX_R * init_risk
+                        ):
+                            new_lim_str = new_lim_cand
                             new_ent = float(new_lim_str)
                             tp_r_cur = (((float(r["tp_px"]) - ent) * sgn) / risk) if risk > 1e-12 else 6.0
                             if not (1.0 <= tp_r_cur <= 20.0):
                                 tp_r_cur = 6.0
-                            new_sl_str = str(rfn(new_ent - sgn * risk, tick))
-                            new_tp_str = str(rfn(new_ent + sgn * tp_r_cur * risk, tick))
+                            new_sl_str = str(rfn(new_ent - sgn * init_risk, tick))
+                            new_tp_str = str(rfn(new_ent + sgn * tp_r_cur * init_risk, tick))
                             del_r = client.request("DELETE", "/v2/orders", body_obj={"id": ent_oid_i, "product_id": ent_pid_i})
                             if del_r.get("success"):
                                 rep_body = {
@@ -7247,13 +7360,27 @@ class CG3058Engine:
                                     "client_order_id": f"z2d_{sym}_{tid}_r{age_s}",
                                 }
                                 rep_r = client.request("POST", "/v2/orders", body_obj=rep_body)
+                                retry_bound_ok = True
                                 if (not rep_r.get("success")) and "immediate_execution_post_only" in str(rep_r.get("error") or ""):
                                     bb2, ba2 = _fetch_delta_l1_quotes(client, delta_sym)
                                     t2 = (float(ba2) + tick) if (is_s and ba2) else ((float(bb2) - tick) if ((not is_s) and bb2) else (new_ent + (-sgn * tick)))
                                     new_lim_str = str(rfn(t2, tick))
                                     new_ent = float(new_lim_str)
-                                    new_sl_str = str(rfn(new_ent - sgn * risk, tick))
-                                    new_tp_str = str(rfn(new_ent + sgn * tp_r_cur * risk, tick))
+                                    if abs(new_ent - arr_px) > DELTA_LIMIT_REPEG_MAX_R * init_risk:
+                                        retry_bound_ok = False
+                                        self.store.close_trade(
+                                            tid, exit_px=None, exit_reason="REPEG_ABORTED",
+                                            realized_r=0.0, realized_usd=0.0, trail_phase="REPEG_ABORTED", closed_ts=now_i,
+                                        )
+                                        self.store.log(
+                                            "DELTA_REPEG_BOUND_ABORT",
+                                            f"{delta_sym} cancelled {ent_oid_i}: post-only fallback {new_lim_str} exceeds {DELTA_LIMIT_REPEG_MAX_R:.2f}R from arrival {arr_px:.6g}",
+                                            level="WARN", sym=sym,
+                                        )
+                                        out["closed"] += 1
+                                        continue
+                                    new_sl_str = str(rfn(new_ent - sgn * init_risk, tick))
+                                    new_tp_str = str(rfn(new_ent + sgn * tp_r_cur * init_risk, tick))
                                     rep_body.update({
                                         "limit_price": new_lim_str,
                                         "bracket_stop_loss_price": new_sl_str,
@@ -7261,14 +7388,14 @@ class CG3058Engine:
                                         "client_order_id": f"z2d_{sym}_{tid}_r{age_s}p",
                                     })
                                     rep_r = client.request("POST", "/v2/orders", body_obj=rep_body)
-                                if rep_r.get("success"):
+                                if retry_bound_ok and rep_r.get("success"):
                                     new_oid = str((rep_r.get("result") or {}).get("id") or "")
                                     self.store.update_live_trade_state(
                                         tid, entry_px=new_ent, sl_orig=float(new_sl_str), sl_cur=float(new_sl_str),
                                         tp_px=float(new_tp_str), sl_order_id=new_oid,
                                         realized_r=0.0, realized_usd=0.0, trail_phase="LIMIT_OPEN", last_sync_ts=now_i,
                                     )
-                                    self.store.log("DELTA_LIMIT_REPEG", f"{delta_sym} oid={ent_oid_i}->{new_oid} lim {cur_lim:.6g}->{new_lim_str} SL={new_sl_str} TP={new_tp_str} (age={age_s}s)", sym=sym)
+                                    self.store.log("DELTA_LIMIT_REPEG", f"{delta_sym} oid={ent_oid_i}->{new_oid} lim {cur_lim:.6g}->{new_lim_str} SL={new_sl_str} TP={new_tp_str} (age={age_s}s arr={arr_px:.6g})", sym=sym)
                                     continue
                                 self.store.close_trade(
                                     tid, exit_px=None, exit_reason="REPEG_ABORTED",
@@ -7619,8 +7746,9 @@ class CG3058Engine:
                             self._log_throttled(f"B4_M_20D:{tid}", 3600, "BRK4H_LIVE_TIME_20D", f"{pos.symbol} 4H S275 live trade open >=20d (manual review)", level="WARN", sym=sym)
                         if (is_vwap4h_live_m or is_vwap6h_live_m) and (now_i - int(r.get("opened_ts") or now_i)) >= VWAP4H_MAX_HOLD_SEC:
                             self._log_throttled(f"W9_M_20D:{tid}", 3600, "VWAP4H_LIVE_TIME_20D", f"{pos.symbol} HTF W9B live trade open >=20d (manual review)", level="WARN", sym=sym)
-                        if is_brk4h_live_m or is_vwap4h_live_m or is_vwap6h_live_m:
-                            new_logical_sl, max_r, phase, improved = logical_sl, max(float(r["max_r"]), cur_r), "FIXED_2R", False
+                        if is_fixed_exit_signal_key(str(r.get("signal_key") or "")):
+                            fx_ph_m = "FIXED_2R" if (is_brk4h_live_m or is_vwap4h_live_m or is_vwap6h_live_m) else "FIXED_EXIT"
+                            new_logical_sl, max_r, phase, improved = logical_sl, max(float(r["max_r"]), cur_r), fx_ph_m, False
                         else:
                             with self._lock:
                                 ar_m = self.asset_rows.get(sym) or {}
@@ -7822,6 +7950,7 @@ class CG3058Engine:
                 if ev_b.get("price"):
                     prices[btc_meta["sym"]] = {
                         "high": ev_b["high"], "low": ev_b["low"], "close": ev_b["price"],
+                        "bar_ts": int(ev_b.get("last_bar_ts") or 0),
                         "atr": ev_b.get("atr"), "atr_h4": ev_b.get("h4_atr"),
                         "fund_bp_24h": ev_b.get("fund_bp_24h"),
                         "fund_age_s": ev_b.get("fund_age_s"),
@@ -7845,6 +7974,7 @@ class CG3058Engine:
                     if ev.get("price"):
                         prices[meta["sym"]] = {
                             "high": ev["high"], "low": ev["low"], "close": ev["price"],
+                            "bar_ts": int(ev.get("last_bar_ts") or 0),
                             "atr": ev.get("atr"), "atr_h4": ev.get("h4_atr"),
                             "fund_bp_24h": ev.get("fund_bp_24h"),
                             "fund_age_s": ev.get("fund_age_s"),

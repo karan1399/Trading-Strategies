@@ -512,6 +512,13 @@ def compute_order_plan(
         "sl_dist": sl_dist,
         "atr": atr if atr > 0.0 else sl_dist / 2.25,
         "risk_usd": round(cts * cv * sl_dist, 4),
+        "stressed_risk_usd": round(
+            cts * cv * (
+                abs(float(sl_str) - float(lim_str))
+                + float(lim_str) * max(rt_bps * 1.25, 4.0) / 10000.0
+            ),
+            4,
+        ),
         "notional_usd": round(cts * cv * entry_px, 2),
         "cost_sl_ratio": round(cost_sl, 4),
         "order_mode": order_mode,

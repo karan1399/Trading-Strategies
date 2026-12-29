@@ -5,7 +5,7 @@ Exact parity with `scripts/coinglass_legend_1d_naked_lines.js`:
     plus live Binance `fapi` completed 1D close breach-checking.
   - `detectMode=0` (`Rank% >= 72% OR posmed_Z >= 1.25`), `dom >= 1.50`, `lookbackDays=60`,
     `minWarmupDays=10`, `minAgeDays=2`, `breachMode=0` (1D close breach), `maxPerSide=4`,
-    `dedupPct=0.35%`, `maxDistPct=35%`.
+    `dedupPct=0.10%`, `maxDistPct=35%`.
   - Evaluates all active CFT/BrightFunded assets in `:3058` using live `engine` prices
     and emits deduplicated touch/cross alerts for browser Web Audio sound alerts.
   - Strictly read-only relative to broker execution & `cg3058.db` (alerts stored in
@@ -43,7 +43,7 @@ MIN_DOM_RATIO = 1.50
 MIN_AGE_DAYS = 2
 MAX_PER_SIDE = 4
 MAX_DIST_PCT = 35.0
-DEDUP_PCT = 0.35
+DEDUP_PCT = 0.10
 
 # Bidirectional 30m 1D-Ray Rejection + Liq-Z -> 5M BOS Watch & Shadow Dry Paper defaults
 # Empirically anchored on 407-asset replay (`research/out_30m_ray_5m_bos.json`):
@@ -751,22 +751,21 @@ def update_shadow_position_5m(
             r = round(((cl5 - entry_px) if side == "LONG" else (entry_px - cl5)) / risk, 3)
             return {"exit_reason": "TIMEOUT", "exit_px": round(cl5, 8), "r_mult": r, "exit_ts": ts5 + 300}
 
-        # Post-bar causal STEP4R_8R ratchet for bar j+1 (+2.0R->+0.35R, +2.5R->+1.50R, +3.5R->+2.50R)
+        # Post-bar causal STEP4R_8R ratchet for bar j+1 (+2.0R->+0.35R, +2.5R->+1.50R, +3.5R->+2.50R);
+        # fall through to lower rungs if cur_px has already pulled back across the highest locked level.
         mr = float(pos.get("mfe_r") or 0.0)
         for trig_r, lock_r in ((3.5, 2.50), (2.5, 1.50), (2.0, 0.35)):
-            if mr >= trig_r:
-                if side == "LONG":
-                    cand = round(entry_px + lock_r * risk, 8)
-                    if cand > sl_px + 1e-12 and cand < cl5:
-                        sl_px = cand
-                        pos["sl_px"] = cand
-                        pos["trail_phase"] = f"LOCK_{lock_r:.2f}R"
-                else:
-                    cand = round(entry_px - lock_r * risk, 8)
-                    if cand < sl_px - 1e-12 and cand > cl5:
-                        sl_px = cand
-                        pos["sl_px"] = cand
-                        pos["trail_phase"] = f"LOCK_{lock_r:.2f}R"
+            if mr < trig_r:
+                continue
+            cand = round(entry_px + lock_r * risk, 8) if side == "LONG" else round(entry_px - lock_r * risk, 8)
+            tighter = (cand > sl_px + 1e-12) if side == "LONG" else (cand < sl_px - 1e-12)
+            if not tighter:
+                break
+            safe_side = (cand < cl5) if side == "LONG" else (cand > cl5)
+            if safe_side:
+                sl_px = cand
+                pos["sl_px"] = cand
+                pos["trail_phase"] = f"LOCK_{lock_r:.2f}R"
                 break
 
         pos["mark_px"] = round(cl5, 8)
@@ -1422,23 +1421,20 @@ class RayTracker:
     def _loop(self) -> None:
         last_refresh = 0.0
         rebuilt_dk = 0
-        caught_up = False
+        rebuilt_after_cycle = False
         while not self._stop.is_set():
             now = time.time()
+            engine_cycle_ready = int(getattr(self.engine, "cycle_count", 0) or 0) >= 1
             cur_dk = int(now) - (int(now) % 86400)
             if rebuilt_dk and cur_dk > rebuilt_dk and (now - cur_dk) >= 20.0:
                 self._refresh_evt.set()
-            if not caught_up and (now - last_refresh) >= 15.0:
-                live_ready = sum(1 for v in self._engine_30m_snapshot().values() if v.get("candles"))
-                active_cnt = len(self._active_syms())
-                target_ready = max(10, int(0.8 * active_cnt)) if active_cnt else 10
-                if live_ready > self._rebuilt_live_syms and (self._rebuilt_live_syms < target_ready or live_ready >= target_ready):
-                    if live_ready >= target_ready:
-                        caught_up = True
-                    self._refresh_evt.set()
+            needs_startup_refresh = engine_cycle_ready and not rebuilt_after_cycle
+            if needs_startup_refresh and (now - last_refresh) >= 15.0:
+                self._refresh_evt.set()
             if self._refresh_evt.is_set() or (now - last_refresh) >= self.refresh_sec:
                 self._refresh_evt.clear()
                 self._rebuild_rays()
+                rebuilt_after_cycle = rebuilt_after_cycle or engine_cycle_ready
                 last_refresh = time.time()
                 rebuilt_dk = int(last_refresh) - (int(last_refresh) % 86400)
             try:
@@ -2010,7 +2006,7 @@ class RayTracker:
                             hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
                             llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
                         ).reset_index()
-                        d_c4 = d_c4[d_c4["cnt"] >= 5].reset_index(drop=True)
+                        d_c4 = d_c4[d_c4["cnt"] >= 6].reset_index(drop=True)
 
                 # Merge completed UTC daily candles built from live closed 30m engine bars
                 # so frozen _hf_cache_407 trailing/missing days (e.g. 12-26 5-bar / 12-27+) roll forward automatically.
@@ -2047,7 +2043,7 @@ class RayTracker:
                             hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
                             llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
                         ).reset_index()
-                        d_live = d_live[d_live["cnt"] >= 40].reset_index(drop=True)
+                        d_live = d_live[d_live["cnt"] >= 48].reset_index(drop=True)
 
                 if not d_live.empty and not d_c4.empty:
                     if cg_used:

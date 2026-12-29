@@ -5,7 +5,7 @@
 Exact indicator parity:
   - 1D Naked Rays: completed UTC 1D candles built from 30M bars, detectMode=0
     (Rank% >= 72 OR posmed_Z >= 1.25), dom >= 1.50, lookback=60d, warmup=10d,
-    minAge=2d, breachMode=0 (1D close), dedup=0.35% keeping outermost/earliest origin,
+    minAge=2d, breachMode=0 (1D close), dedup=0.10% keeping outermost/earliest origin,
     sidePx = last completed 1D close.
   - 30m Liq-Z: exact `posmed_log1p_z(win=288, min_hist=48)` matching
     `scripts/coinglass_legend_agg_liq_zscore.js` (`Z > 1.75` primary, `Z > 1.25` ablation).
@@ -139,7 +139,7 @@ def causal_4h_ema233(ts: np.ndarray, cl: np.ndarray) -> np.ndarray:
     return out
 
 
-def _pick_outer_zones(lvls: list[dict[str, Any]], side_px: float, want_above: bool, dedup_frac: float = 0.0035, max_dist_frac: float = 0.35, max_side: int = 4) -> list[dict[str, Any]]:
+def _pick_outer_zones(lvls: list[dict[str, Any]], side_px: float, want_above: bool, dedup_frac: float = 0.0010, max_dist_frac: float = 0.35, max_side: int = 4) -> list[dict[str, Any]]:
     if side_px <= 0.0 or not lvls:
         return []
     filt = [
