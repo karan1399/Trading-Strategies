@@ -323,7 +323,7 @@ def compute_safe_contracts(
         return 0, "invalid_margin_inputs"
     notional_1ct = contract_value * entry_px
     loss_1ct = contract_value * sl_dist + notional_1ct * stress_bps / 10_000.0
-    eff_im_pct = max(float(initial_margin_pct or 5.0), 5.0)
+    eff_im_pct = max(float(initial_margin_pct or 5.0), 1.0)
     mgn_1ct = notional_1ct * (eff_im_pct / 100.0)
 
     eff_pct_cap = max(0.0, float(max_risk_pct))
@@ -658,11 +658,10 @@ def run_cycle(client: DeltaClient, cfg: dict[str, str], tier_a: list[dict[str, A
 
             sl_dist = sl_m * atr14
             sl_pct = sl_dist / max(close_px, 1e-9)
-            # Ensure Delta liquidation distance (>~90%/lev) clears SL distance by >=2.25x
-            safe_lev = max(1, min(10, int(math.floor(0.40 / max(sl_pct, 1e-4)))))
+            from liquidation_terminal.engine.delta_z2_executor import compute_sl_safe_leverage
+            safe_lev, im_pct = compute_sl_safe_leverage(prod, sl_pct)
             tp_mult = max(2.0, float(parts.get("tp", 0.0) or 0.0) or 6.0)
             cv = float(prod.get("contract_value") or 1.0)
-            im_pct = max(float(prod.get("initial_margin") or 5.0), 100.0 / safe_lev)
             tick = float(prod.get("tick_size") or 0.01)
 
             cts, reason = compute_safe_contracts(eq_usd, free_usd, close_px, sl_dist, cv, im_pct)

@@ -249,10 +249,10 @@ class TestRayTracker(unittest.TestCase):
             self.assertEqual(evs1[0]["edge_gate"], "EDGE_PASS")
             self.assertEqual(len(rt.payload()["bos5m"]["watches"]), 1)
 
-            # Step 2: 5m closes < bos_lvl (99.0) -> next 5m opens at 98.8 -> hits 3.0R TP!
+            # Step 2: 5m closes < bos_lvl (99.0) -> next 5m opens at 98.8 -> reaches 3.59R low, locks STEP4R +2.50R!
             bars_5m = [
                 (bar_close, 99.9, 100.1, 98.7, 98.8, True),          # confirm BOS < 99.0
-                (bar_close + 300, 98.8, 98.9, 90.0, 91.0, True),    # entry 98.8, hits 3R TP
+                (bar_close + 300, 98.8, 98.9, 90.0, 91.0, True),    # entry 98.8, MFE 3.59R -> STEP4R LOCK_2.50R (92.675)
                 (bar_close + 600, 91.0, 91.2, 90.9, 91.1, False),
             ]
             evs2 = rt.evaluate_bos5m(
@@ -260,12 +260,29 @@ class TestRayTracker(unittest.TestCase):
                 bars_5m_by_sym={"SOL": bars_5m},
                 now_ts=float(bar_close + 650),
             )
-            self.assertEqual(evs2[-1]["kind"], "SHADOW_CLOSED")
+            self.assertEqual(evs2[-1]["kind"], "BOS_CONFIRMED")
+            p_mid = rt.payload()["bos5m"]
+            self.assertEqual(p_mid["open_count"], 1)
+            self.assertEqual(p_mid["open_positions"][0]["trail_phase"], "LOCK_2.50R")
+            exp_sl = round(float(p_mid["open_positions"][0]["entry_px"]) - 2.5 * float(p_mid["open_positions"][0]["risk_px"]), 8)
+            self.assertAlmostEqual(float(p_mid["open_positions"][0]["sl_px"]), exp_sl, places=5)
+
+            # Step 3: Subsequent 5m bar hits LOCK_2.50R trailing stop cleanly -> closes as TRAIL_LOCK (+2.50R)!
+            bars_5m_exit = bars_5m[:2] + [
+                (bar_close + 600, 91.0, 94.0, 90.9, 93.8, True),
+            ]
+            evs3 = rt.evaluate_bos5m(
+                candles_by_sym={},
+                bars_5m_by_sym={"SOL": bars_5m_exit},
+                now_ts=float(bar_close + 950),
+            )
+            self.assertEqual(evs3[-1]["kind"], "SHADOW_CLOSED")
             p = rt.payload()["bos5m"]
             self.assertEqual(p["armed_count"], 0)
             self.assertEqual(p["closed_count"], 1)
-            self.assertEqual(p["closed_trades"][0]["exit_reason"], "TP")
-            self.assertGreater(p["summary"]["edge_pass_r"], 2.5)
+            self.assertEqual(p["closed_trades"][0]["exit_reason"], "TRAIL_LOCK")
+            self.assertAlmostEqual(float(p["closed_trades"][0]["r_mult"]), 2.5, places=3)
+            self.assertAlmostEqual(float(p["summary"]["edge_pass_r"]), 2.5, places=2)
 
             # Reload from disk
             rt2 = RayTracker(eng, alerts_path=Path(td) / "alerts.json", bos5m_path=bos_p)
@@ -333,58 +350,60 @@ class TestRayTracker(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db_p = Path(td) / "test3058.db"
             st = CG3058Store(db_path=db_p)
-            eng = CG3058Engine(st)
-            st.set_kv("delta_exec_enabled", True)
-            st.set_kv("ray_day_exec_enabled", True)
-            st.set_kv("sp_ema1597_exec_enabled", False)
-            st.set_kv("sp_ema1597_only_mode", True)
+            try:
+                eng = CG3058Engine(st)
+                st.set_kv("delta_exec_enabled", True)
+                st.set_kv("ray_day_exec_enabled", True)
+                st.set_kv("sp_ema1597_exec_enabled", False)
+                st.set_kv("sp_ema1597_only_mode", True)
 
-            dispatched = []
-            def fake_disp(sig_key, sym, delta_sym, cfm):
-                dispatched.append((sig_key, sym, delta_sym, cfm["tp_r"]))
-                st.open_trade(
-                    signal_key=f"DELTA:{sig_key}", sym=sym, side="short", venue="DELTA", mode="LIVE",
-                    entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
-                    risk_usd=0.70, trail_phase="LIMIT_OPEN",
+                dispatched = []
+                def fake_disp(sig_key, sym, delta_sym, cfm):
+                    dispatched.append((sig_key, sym, delta_sym, cfm["tp_r"]))
+                    st.open_trade(
+                        signal_key=f"DELTA:{sig_key}", sym=sym, side="short", venue="DELTA", mode="LIVE",
+                        entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+                        risk_usd=0.70, trail_phase="LIMIT_OPEN",
+                    )
+                eng._dispatch_delta = fake_disp
+
+                now_bar = (int(_t.time()) // 900 - 1) * 900
+                b_t = (now_bar // 1800) * 1800
+                eng._caches["BTC"] = {"candles": [{"time": b_t - 3600, "close": 90.0}, {"time": b_t - 1800, "close": 90.0}, {"time": b_t, "close": 90.0}], "h4_ts": [b_t - 3600], "h4_ema": [100.0]}
+                eng._caches["ETH"] = {"candles": [{"time": b_t - 3600, "close": 90.0}, {"time": b_t - 1800, "close": 90.0}, {"time": b_t, "close": 90.0}], "h4_ts": [b_t - 3600], "h4_ema": [100.0]}
+
+                # ETH >= 4H EMA233 must veto cleanly
+                for c in eng._caches["ETH"]["candles"]:
+                    c["close"] = 105.0
+                sigs_one = [{"sym": "SOL", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": now_bar,
+                             "sweep_bar_ts": now_bar - 900, "age_bars": 1, "entry_px": 100.0, "sl_px": 102.0, "tp_px": 90.0,
+                             "atr": 0.5, "ema233_4h": 110.0, "z_val": 2.4, "ray_lvl": 101.5}]
+                eng.dispatch_ray1d_basket(sigs_one)
+                self.assertEqual(len(dispatched), 0)
+
+                # Restore ETH < 4H EMA233; tight stop (< 1%) must veto; valid signals capped at 6 (RAY1D_LIVE_DELTA_MAX_CONC)
+                for c in eng._caches["ETH"]["candles"]:
+                    c["close"] = 90.0
+                sigs = [
+                    {"sym": s, "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": now_bar,
+                     "sweep_bar_ts": now_bar - 900, "age_bars": 1, "entry_px": 100.0, "sl_px": (100.5 if s == "XRP" else 102.0),
+                     "tp_px": 90.0, "atr": 0.5, "ema233_4h": 110.0, "z_val": 2.4, "ray_lvl": 101.5}
+                    for s in ("BTC", "ETH", "SOL", "LINK", "XRP", "ADA", "DOGE", "LTC")
+                ]
+                eng.dispatch_ray1d_basket(sigs)
+                self.assertEqual(len(dispatched), 6)
+                self.assertNotIn("XRP", [x[1] for x in dispatched])
+                self.assertTrue(all(x[0].startswith("RAY1D:") and x[3] == 5.0 for x in dispatched))
+
+                nsl, mr, ph, imp = compute_chand_trail(
+                    side="short", entry_px=100.0, sl_orig=102.0, sl_cur=102.0,
+                    fav_px=95.0, atr=0.8, max_r_seen=0.0, cur_px=95.5,
+                    mult=2.5, start_r=2.0, floor_r=0.50, pre_rungs=(),
                 )
-            eng._dispatch_delta = fake_disp
-
-            now_bar = (int(_t.time()) // 900 - 1) * 900
-            b_t = (now_bar // 1800) * 1800
-            eng._caches["BTC"] = {"candles": [{"time": b_t - 3600, "close": 90.0}, {"time": b_t - 1800, "close": 90.0}, {"time": b_t, "close": 90.0}], "h4_ts": [b_t - 3600], "h4_ema": [100.0]}
-            eng._caches["ETH"] = {"candles": [{"time": b_t - 3600, "close": 90.0}, {"time": b_t - 1800, "close": 90.0}, {"time": b_t, "close": 90.0}], "h4_ts": [b_t - 3600], "h4_ema": [100.0]}
-
-            # ETH >= 4H EMA233 must veto cleanly
-            for c in eng._caches["ETH"]["candles"]:
-                c["close"] = 105.0
-            sigs_one = [{"sym": "SOL", "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": now_bar,
-                         "sweep_bar_ts": now_bar - 900, "age_bars": 1, "entry_px": 100.0, "sl_px": 102.0, "tp_px": 90.0,
-                         "atr": 0.5, "ema233_4h": 110.0, "z_val": 2.4, "ray_lvl": 101.5}]
-            eng.dispatch_ray1d_basket(sigs_one)
-            self.assertEqual(len(dispatched), 0)
-
-            # Restore ETH < 4H EMA233; tight stop (< 1%) must veto; valid signals capped at 4
-            for c in eng._caches["ETH"]["candles"]:
-                c["close"] = 90.0
-            sigs = [
-                {"sym": s, "leg": "REJ_15M_BOS", "side": "short", "regime": "BEAR", "confirm_bar_ts": now_bar,
-                 "sweep_bar_ts": now_bar - 900, "age_bars": 1, "entry_px": 100.0, "sl_px": (100.5 if s == "XRP" else 102.0),
-                 "tp_px": 90.0, "atr": 0.5, "ema233_4h": 110.0, "z_val": 2.4, "ray_lvl": 101.5}
-                for s in ("BTC", "ETH", "SOL", "LINK", "XRP", "ADA")
-            ]
-            eng.dispatch_ray1d_basket(sigs)
-            self.assertEqual(len(dispatched), 4)
-            self.assertNotIn("XRP", [x[1] for x in dispatched])
-            self.assertTrue(all(x[0].startswith("RAY1D:") and x[3] == 5.0 for x in dispatched))
-
-            nsl, mr, ph, imp = compute_chand_trail(
-                side="short", entry_px=100.0, sl_orig=102.0, sl_cur=102.0,
-                fav_px=95.0, atr=0.8, max_r_seen=0.0, cur_px=95.5,
-                mult=2.5, start_r=2.0, floor_r=0.50, pre_rungs=(),
-            )
-            self.assertTrue(imp)
-            self.assertEqual(nsl, 97.0)
-            st.close()
+                self.assertTrue(imp)
+                self.assertEqual(nsl, 97.0)
+            finally:
+                st.close()
 
     def test_d60_expansion_global_cap_twin_and_dry_ray1d_perf(self):
         from coinglass_live_3058.store import CG3058Store
@@ -392,7 +411,7 @@ class TestRayTracker(unittest.TestCase):
             CG3058Engine, DELTA_GLOBAL_MAX_CONC, DELTA_TOP60_EXTRA_SYMS, factor_twin_siblings,
         )
 
-        self.assertEqual(DELTA_GLOBAL_MAX_CONC, 5)
+        self.assertEqual(DELTA_GLOBAL_MAX_CONC, 8)
         self.assertEqual(len(DELTA_TOP60_EXTRA_SYMS), 37)
         self.assertEqual(set(factor_twin_siblings("PAXG")), {"XAU", "XAUT"})
 
@@ -406,8 +425,8 @@ class TestRayTracker(unittest.TestCase):
                     self.assertIn(req_sym, syms)
                     self.assertEqual(eng._meta_by_sym[req_sym]["delta_sym"], f"{req_sym}USD")
 
-                # Open 5 mock LIVE DELTA trades across distinct symbols -> 6th blocked cleanly at global cap
-                for i, s in enumerate(("BTC", "ETH", "SOL", "AVAX", "HYPE")):
+                # Open 8 mock at-risk LIVE DELTA trades across distinct symbols -> 9th blocked cleanly at global at-risk cap
+                for i, s in enumerate(("BTC", "ETH", "SOL", "AVAX", "HYPE", "LINK", "XRP", "DOGE")):
                     st.open_trade(
                         signal_key=f"RAY1D:REJ_15M_BOS:{s}:short:{1000+i}",
                         sym=s, side="short", venue="DELTA", mode="LIVE",
@@ -416,6 +435,13 @@ class TestRayTracker(unittest.TestCase):
                 eng._dispatch_delta("SP_EMA1597:ADA:long:2000", "ADA", "ADAUSD", {"side": "long", "entry_px": 1.0, "sl_px": 0.95, "tp_px": 1.4, "atr": 0.02})
                 logs = st.recent_logs(20)
                 self.assertTrue(any(l["event_type"] == "DELTA_GLOBAL_CAP" and l["sym"] == "ADA" for l in logs))
+
+                # Trailing BTC's stop to BE/profit (+0.35R lock) releases an at-risk slot!
+                with st._lock:
+                    st._conn.execute("UPDATE trades SET sl_cur=99.3, trail_phase='LOCK_0.35R' WHERE sym='BTC' AND venue='DELTA'")
+                    st._conn.commit()
+                open_delta = st.get_open_live_trades(venue="DELTA")
+                self.assertEqual(sum(1 for r in open_delta if eng._is_delta_trade_at_risk(r)), 7)
 
                 # DRY_RAY1D must be present in snapshot_strategy_perf()
                 st.open_trade(
@@ -670,7 +696,7 @@ class TestRayTracker(unittest.TestCase):
         self.assertEqual(sig_l["side"], "long")
         self.assertEqual(int(sig_l["sweep_bar_ts"]), int(candles[35]["time"]))
         self.assertEqual(sig_l["edge_tag"], "WATCH_SHADOW_NEG")
-        self.assertAlmostEqual(float(sig_l["tp_r"]), 2.0, places=2)
+        self.assertAlmostEqual(float(sig_l["tp_r"]), 8.0, places=2)
 
         with tempfile.TemporaryDirectory() as td:
             st = CG3058Store(Path(td) / "cg3058.db")
@@ -682,21 +708,35 @@ class TestRayTracker(unittest.TestCase):
                     "sym": "ADA", "side": "short", "regime": "BEAR", "edge_tag": "POS_SHADOW",
                     "liq_dir": "LLQ", "touched_kind": "RES",
                     "confirm_bar_ts": int(candles[36]["time"]), "sweep_bar_ts": int(candles[35]["time"]),
-                    "entry_px": 100.0, "sl_px": 102.0, "tp_px": 96.0, "atr": 0.5, "z_val": 3.0,
+                    "entry_px": 100.0, "sl_px": 102.0, "tp_px": 84.0, "atr": 0.5, "z_val": 3.0,
                 }
-                disp = eng.dispatch_orb1230_basket([sig_l, sig_s])
-                self.assertEqual(len(disp), 2)
-                self.assertEqual(st.count_open_orb1230(), 2)
+                sig_sl1 = {
+                    "sym": "XRP", "side": "short", "regime": "BEAR", "edge_tag": "WATCH_SHADOW_SL1",
+                    "liq_dir": "LLQ", "touched_kind": "RES",
+                    "confirm_bar_ts": int(candles[36]["time"]), "sweep_bar_ts": int(candles[35]["time"]),
+                    "entry_px": 100.0, "sl_px": 100.5, "tp_px": 96.0, "atr": 0.1, "z_val": 3.0,
+                }
+                # Only POS_SHADOW (Short-in-Bear + SL >= 1.0%) opens DRY paper; Longs and sub-1% SLs stay Watch-Only
+                disp = eng.dispatch_orb1230_basket([sig_l, sig_sl1, sig_s])
+                self.assertEqual(len(disp), 1)
+                self.assertEqual(st.count_open_orb1230(), 1)
                 # Strictly shadow dry only: zero DELTA or MT5 live trades created
                 self.assertEqual(len(st.get_open_live_trades()), 0)
                 perf = st.snapshot_strategy_perf()
                 self.assertIn("DRY_ORB1230", perf["lanes"])
-                self.assertEqual(perf["lanes"]["DRY_ORB1230"]["open_cnt"], 2)
+                self.assertEqual(perf["lanes"]["DRY_ORB1230"]["open_cnt"], 1)
 
-                # Test monotonic trail on ADA SHORT (entry=100, sl=102 => 1R=2.0): at +1.25R (low=97.4), SL locks +0.50R (99.0)
-                st.update_open_trades_step3({"SOL": {"close": 100.4, "high": 100.5, "low": 100.0}, "ADA": {"close": 97.5, "high": 99.8, "low": 97.4}}, now_ts=int(_time.time()) + 60)
+                # Test CHAND 2.5x ATR @ +2.0R (floor +0.50R) on ADA SHORT (entry=100, sl=102 => 1R=2.0):
+                # At +1.30R (low=97.4), no early 1.0R BE choke; stays INITIAL (sl=102.0).
+                st.update_open_trades_step3({"ADA": {"close": 97.5, "high": 99.8, "low": 97.4, "atr": 2.0}}, now_ts=int(_time.time()) + 60)
                 ada_open = [r for r in st.snapshot_signals_trades(limit=20)["trades"] if r["sym"] == "ADA" and r["venue"] == "ORB1230_DRY"]
                 self.assertEqual(len(ada_open), 1)
+                self.assertEqual(ada_open[0]["trail_phase"], "INITIAL")
+                self.assertAlmostEqual(float(ada_open[0]["sl_cur"]), 102.0, places=4)
+
+                # At +2.25R (low=95.5) with atr=2.0 (95.5 + 2.5*2.0 = 100.5 -> clamped to +0.50R floor = 99.0)
+                st.update_open_trades_step3({"ADA": {"close": 96.0, "high": 97.5, "low": 95.5, "atr": 2.0}}, now_ts=int(_time.time()) + 120)
+                ada_open = [r for r in st.snapshot_signals_trades(limit=20)["trades"] if r["sym"] == "ADA" and r["venue"] == "ORB1230_DRY"]
                 self.assertEqual(ada_open[0]["trail_phase"], "LOCK_0.50R")
                 self.assertAlmostEqual(float(ada_open[0]["sl_cur"]), 99.0, places=4)
             finally:
@@ -765,7 +805,7 @@ class TestRayTracker(unittest.TestCase):
                 self.assertGreaterEqual(float(vrel or 0.0), 1.50)
                 self.assertLess(float(fdr or 0.0), 0.0)
 
-                # 4) Exchange-truth global slot cap: 3 DB DELTA trades + 2 unmanaged exchange positions (BTCUSD, ETHUSD) = 5 -> blocks SOLUSD!
+                # 4) Exchange-truth global slot cap: 3 DB DELTA trades + 5 unmanaged exchange positions = 8 -> blocks SOLUSD!
                 for sym_db in ("DOGE", "SUI", "ARB"):
                     st.open_trade(
                         signal_key=f"DELTA:SP:{sym_db}:short:100", sym=sym_db, side="short", venue="DELTA", mode="LIVE",
@@ -784,7 +824,17 @@ class TestRayTracker(unittest.TestCase):
 
                     def request(self, m, path, query=None, body_obj=None):
                         if m == "GET" and path == "/v2/positions/margined":
-                            return {"success": True, "result": [{"product_symbol": "SOLUSD", "size": 0}, {"product_symbol": "BTCUSD", "size": 1}, {"product_symbol": "ETHUSD", "size": -2}]}
+                            return {
+                                "success": True,
+                                "result": [
+                                    {"product_symbol": "SOLUSD", "size": 0},
+                                    {"product_symbol": "BTCUSD", "size": 1},
+                                    {"product_symbol": "ETHUSD", "size": -2},
+                                    {"product_symbol": "ADAUSD", "size": 10},
+                                    {"product_symbol": "XRPUSD", "size": -5},
+                                    {"product_symbol": "LINKUSD", "size": 3},
+                                ],
+                            }
                         if m == "GET" and path == "/v2/orders":
                             return {"success": True, "result": []}
                         return {"success": False}
@@ -795,7 +845,7 @@ class TestRayTracker(unittest.TestCase):
                         "RAY1D:REJ_15M_BOS:SOL:short:999", "SOL", "SOLUSD",
                         {"side": "short", "entry_px": 59.0, "sl_px": 60.2, "tp_px": 53.0, "atr": 0.5, "confirm_bar_ts": t0, "confirm_tf": "15m", "tp_r": 5.0},
                     )
-                # Still only 3 DB DELTA trades (SOLUSD blocked by exchange+DB global cap 5/5)
+                # Still only 3 DB DELTA trades (SOLUSD blocked by exchange+DB global cap 8/8)
                 self.assertEqual(len(st.get_open_live_trades(venue="DELTA")), 3)
                 self.assertTrue(any(e["event_type"] == "DELTA_GLOBAL_CAP" for e in st.recent_logs(5)))
             finally:
@@ -1075,6 +1125,393 @@ class TestRayTracker(unittest.TestCase):
                 self.assertEqual(disp_bad, [])
             finally:
                 st.close()
+
+    def test_audit_bugfixes_server_store_and_ray_tracker(self):
+        import json as _json
+        import threading as _threading
+        import urllib.request as _ur
+        from http.server import ThreadingHTTPServer as _Srv
+        import quantdesk.risk as _qrisk
+        from coinglass_live_3058 import engine as _eng_mod
+        from coinglass_live_3058 import store as _store_mod
+        from coinglass_live_3058.ray_tracker import RayTracker, aggregate_5m_to_15m
+        from coinglass_live_3058.server import make_handler
+
+        # 1) Cross-module SP_EMA1597_MAX_CONC parity
+        self.assertEqual(_store_mod.SP_EMA1597_MAX_CONC, _eng_mod.SP_EMA1597_MAX_CONC)
+        self.assertEqual(_store_mod.SP_EMA1597_MAX_CONC, 8)
+
+        # 2) compute_chand_trail must not report LOCK_* when SL cannot move (safe_side=False)
+        sl_new, _mr, ph, moved = _store_mod.compute_chand_trail(
+            side="short", entry_px=100.0, sl_orig=105.0, sl_cur=105.0,
+            fav_px=85.0, atr=1.0, cur_px=106.0,
+        )
+        self.assertFalse(moved)
+        self.assertEqual(sl_new, 105.0)
+        self.assertFalse(ph.startswith("LOCK_"))
+
+        # 3) aggregate_5m_to_15m must reject duplicate timestamps
+        dup_5m = [
+            (1700000100, 10.0, 11.0, 9.0, 10.5, True),
+            (1700000100, 10.0, 11.0, 9.0, 10.5, True),
+            (1700000100, 10.0, 11.0, 9.0, 10.5, True),
+        ]
+        self.assertEqual(aggregate_5m_to_15m(dup_5m, now_ts=1700010000.0), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            st = _store_mod.CG3058Store(Path(td) / "t.db")
+            try:
+                # 4) store CVaR(0.05) and Sortino(periods=1)
+                rs_sample = [-1.2, -1.0, -0.8, 0.5, 1.5, 2.0, 3.0, 4.0]
+                for idx, rv in enumerate(rs_sample):
+                    sk = f"RAY1D:REJ_15M_BOS:ETH:short:{1700000000 + idx * 3600}"
+                    st.open_trade(
+                        signal_key=sk, sym="ETH", side="short", venue="RAY1D_DRY", mode="DRY",
+                        entry_px=100.0, sl_px=101.0, tp_px=95.0, risk_usd=15.0,
+                    )
+                    tid = next(int(r["id"]) for r in st.snapshot_signals_trades(limit=5)["trades"] if r["signal_key"] == sk)
+                    st.close_trade(tid, exit_px=100.0 - rv, exit_reason="TP_HIT" if rv > 0 else "SL_HIT", realized_r=rv, realized_usd=rv * 15.0)
+                perf = st.snapshot_strategy_perf()["lanes"]["DRY_RAY1D"]
+                self.assertAlmostEqual(perf["qd_cvar_r"], round(float(_qrisk.cvar(rs_sample, 0.05)), 2), places=2)
+                self.assertGreater(perf["qd_cvar_r"], 0.0)
+                self.assertAlmostEqual(perf["qd_sortino"], round(float(_qrisk.sortino(rs_sample, periods=1)), 2), places=2)
+
+                # 5) payload() safe when engine.status_payload() raises
+                class _BoomEngine:
+                    def status_payload(self):
+                        raise RuntimeError("boom")
+                rt = RayTracker(_BoomEngine(), cache_path=Path(td) / "missing.pkl")
+                pl = rt.payload()
+                self.assertIn("bos5m", pl)
+                self.assertIn("ray_day", pl)
+
+                # 5b) CoinGlass 1D feed overrides CryptoHFT c4 when _cg_1d_enabled=True AND never gets overwritten by snap_30m on covered days (also works for COMM_SYMS e.g. XAU)
+                from unittest.mock import patch as _patch
+                import pickle as _pickle
+                import pandas as _pd
+                now_dk = int(1798502400)
+                c4_ts, c4_hi, c4_lo, c4_cl, c4_llq, c4_slq = [], [], [], [], [], []
+                cg_rows = []
+                snap_30m_fake = []
+                for k in range(20):
+                    dk = now_dk - (20 - k) * 86400
+                    for b in range(6):
+                        c4_ts.append(dk + b * 14400)
+                        c4_hi.append(805.0); c4_lo.append(795.0); c4_cl.append(800.0)
+                        c4_llq.append(10.0); c4_slq.append(10.0)
+                    for b30 in range(48):
+                        snap_30m_fake.append({
+                            "time": dk + b30 * 1800,
+                            "high": 805.0,
+                            "low": 777.77 if k == 16 else 795.0,
+                            "close": 800.0,
+                            "long_liq": 10.0,
+                            "short_liq": 99_000_000.0 if (k == 16 and b30 == 0) else 10.0,
+                        })
+                    hi_cg = 834.99 if k == 15 else 805.0
+                    llq_cg = 10_000_000.0 if k == 15 else 10.0
+                    cg_rows.append((dk, hi_cg, 795.0, 800.0, llq_cg, 10.0, 6))
+                pkl_p = Path(td) / "cg_test.pkl"
+                pkl_p.write_bytes(_pickle.dumps({"c4": {"XAU": {"ts": c4_ts, "hi": c4_hi, "lo": c4_lo, "cl": c4_cl, "llq": c4_llq, "slq": c4_slq}}}))
+
+                class _XauEng:
+                    assets = [{"sym": "XAU", "cg_pair": "Binance_XAUUSDT"}]
+                    _caches = {"XAU": {"candles": snap_30m_fake}}
+                    def status_payload(self):
+                        return {"assets": [{"sym": "XAU", "price": 820.0, "delta_sym": "XAUTUSD"}]}
+
+                rt_cg = RayTracker(_XauEng(), cache_path=pkl_p, alerts_path=Path(td) / "a.json", bos5m_path=Path(td) / "b.json")
+                rt_cg._cg_1d_enabled = True
+                cg_df = _pd.DataFrame(cg_rows, columns=["dk", "hi", "lo", "cl", "llq", "slq", "cnt"])
+                with _patch.object(rt_cg, "_fetch_coinglass_1d_df", return_value=cg_df), \
+                     _patch.object(rt_cg, "_fetch_binance_closed_1d", return_value=[]):
+                    rt_cg._rebuild_rays()
+                res_lvls = [round(float(x["lvl"]), 2) for x in rt_cg._rays["XAU"]["res"]]
+                sup_lvls = [round(float(x["lvl"]), 2) for x in rt_cg._rays["XAU"]["sup"]]
+                self.assertIn(834.99, res_lvls)
+                self.assertNotIn(777.77, sup_lvls)
+
+                # 5c) sync_live_delta_trails reflects updated exchange TP price in DB AND handles open RAY1D / BOS5M trades without NameError
+                st.open_trade(
+                    signal_key="DELTA:SP_EMA1597:ADA:short:1798529400",
+                    sym="ADA", side="short", venue="DELTA", mode="LIVE",
+                    entry_px=0.1231, sl_px=0.12603, tp_px=0.09969, risk_usd=0.8,
+                    venue_pos_id="16614:ADAUSD", sl_order_id="10", tp_order_id="11", trail_phase="INITIAL",
+                )
+                st.open_trade(
+                    signal_key="DELTA:RAY1D:REJ_15M_BOS:ZEC:short:1798529400",
+                    sym="ZEC", side="short", venue="DELTA", mode="LIVE",
+                    entry_px=830.0, sl_px=845.0, tp_px=755.0, risk_usd=0.8,
+                    venue_pos_id="22222:ZECUSD", sl_order_id="20", tp_order_id="21", trail_phase="INITIAL",
+                )
+                st.open_trade(
+                    signal_key="DELTA:BOS5M:SOL:short:1798529400",
+                    sym="SOL", side="short", venue="DELTA", mode="LIVE",
+                    entry_px=62.0, sl_px=63.0, tp_px=59.0, risk_usd=0.8,
+                    venue_pos_id="33333:SOLUSD", sl_order_id="30", tp_order_id="31", trail_phase="INITIAL",
+                )
+                class _FakeTpClient:
+                    def request(self, method, path, query=None, body_obj=None):
+                        if "/v2/positions/margined" in path:
+                            return {"success": True, "result": [
+                                {"product_symbol": "ADAUSD", "product_id": 16614, "size": -275, "mark_price": 0.1235, "entry_price": 0.1231, "unrealized_pnl": -0.11},
+                                {"product_symbol": "ZECUSD", "product_id": 22222, "size": -1, "mark_price": 828.0, "entry_price": 830.0, "unrealized_pnl": 0.2},
+                                {"product_symbol": "SOLUSD", "product_id": 33333, "size": -1, "mark_price": 61.5, "entry_price": 62.0, "unrealized_pnl": 0.5},
+                            ]}
+                        if "/v2/orders" in path:
+                            return {"success": True, "result": [
+                                {"id": 10, "product_symbol": "ADAUSD", "product_id": 16614, "side": "buy", "stop_order_type": "stop_loss_order", "stop_price": "0.12603", "stop_trigger_method": "mark_price", "state": "open", "reduce_only": True},
+                                {"id": 11, "product_symbol": "ADAUSD", "product_id": 16614, "side": "buy", "stop_order_type": "take_profit_order", "stop_price": "0.11288", "stop_trigger_method": "mark_price", "state": "open", "reduce_only": True},
+                                {"id": 20, "product_symbol": "ZECUSD", "product_id": 22222, "side": "buy", "stop_order_type": "stop_loss_order", "stop_price": "845.0", "stop_trigger_method": "mark_price", "state": "open", "reduce_only": True},
+                                {"id": 21, "product_symbol": "ZECUSD", "product_id": 22222, "side": "buy", "stop_order_type": "take_profit_order", "stop_price": "755.0", "stop_trigger_method": "mark_price", "state": "open", "reduce_only": True},
+                                {"id": 30, "product_symbol": "SOLUSD", "product_id": 33333, "side": "buy", "stop_order_type": "stop_loss_order", "stop_price": "63.0", "stop_trigger_method": "mark_price", "state": "open", "reduce_only": True},
+                                {"id": 31, "product_symbol": "SOLUSD", "product_id": 33333, "side": "buy", "stop_order_type": "take_profit_order", "stop_price": "59.0", "stop_trigger_method": "mark_price", "state": "open", "reduce_only": True},
+                            ]}
+                        return {"success": True, "result": []}
+                eng_tp = _eng_mod.CG3058Engine(st, summary_path=Path(td) / "none.json")
+                res_sync = eng_tp.sync_live_delta_trails(client_override=_FakeTpClient(), prod_map_override={"ADAUSD": {"tick_size": 0.00001}, "ZECUSD": {"tick_size": 0.01}, "SOLUSD": {"tick_size": 0.01}}, now_ts=1798536000)
+                self.assertTrue(res_sync["ok"])
+                self.assertEqual(res_sync["managed"], 3)
+                ada_tr = next(r for r in st.get_open_live_trades(venue="DELTA") if r["sym"] == "ADA")
+                self.assertAlmostEqual(float(ada_tr["tp_px"]), 0.11288, places=5)
+
+                # 6) /api/toggle accepts bos5m
+                class _StubEng:
+                    def status_payload(self):
+                        return {"ok": True}
+                srv = _Srv(("127.0.0.1", 0), make_handler(_StubEng(), st))
+                port = srv.server_address[1]
+                th = _threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    req = _ur.Request(
+                        f"http://127.0.0.1:{port}/api/toggle",
+                        data=_json.dumps({"venue": "bos5m", "enabled": True, "confirm": True}).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with _ur.urlopen(req, timeout=5) as resp:
+                        body = _json.loads(resp.read().decode())
+                        self.assertEqual(resp.status, 200)
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(body["venue"], "bos5m")
+                    self.assertTrue(bool(st.get_kv("bos5m_exec_enabled", False)))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                st.close()
+
+
+def test_sans_ui_tabs_and_hedge_always_on_rules() -> None:
+    """Lock Sans UI fonts, Claude sidebar/setup-diagrams UX, per-study 4-tab nav, static image serving, and <46KB Hedge rules."""
+    from pathlib import Path
+    import importlib.util
+    import threading
+    import tempfile
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from coinglass_live_3058.engine import CG3058Engine
+    from coinglass_live_3058.server import make_handler
+    from coinglass_live_3058.store import CG3058Store
+
+    root = Path(__file__).resolve().parents[2]
+    html = (root / "coinglass_live_3058" / "static" / "index.html").read_text(encoding="utf-8")
+    for marker in (
+        'font-family: var(--sans);',
+        'family=Inter',
+        'class="sidebar"',
+        'id="studyNav"',
+        'id="workTabs"',
+        'id="tabMetrics"',
+        'id="tabLive"',
+        'id="tabPerf"',
+        'id="tabTrades"',
+        'id="setupGalleryBody"',
+        '/static/setups/ray_short_long.png',
+        '/static/setups/orb_short_long.png',
+        '/static/setups/liq_trend_short_long.png',
+        '/static/setups/swing_breakout_setups.png',
+        'openRayWorkspace()',
+        'Plain-English Metric Guide',
+    ):
+        assert marker in html, f"Missing UI marker: {marker}"
+
+    for bad_label in ("BrightFunded 39-Asset", "Study 0 ·", "Study 12 ·", ">LIVE_DELTA<", ">SHADOW ONLY<", ">SHADOW_ONLY<", "SHADOW_DRY_ONLY"):
+        assert bad_label not in html, f"Unexpected cryptic label still present in UI: {bad_label}"
+
+    # Verify static setup diagrams exist and HTTP handler serves them while blocking traversal
+    for img_name in ("ray_short_long.png", "orb_short_long.png", "liq_trend_short_long.png", "swing_breakout_setups.png"):
+        assert (root / "coinglass_live_3058" / "static" / "setups" / img_name).is_file()
+
+    with tempfile.TemporaryDirectory() as td:
+        st = CG3058Store(Path(td) / "ui_static.db")
+        eng = CG3058Engine(st, summary_path=Path(td) / "none.json")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng, st))
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/static/setups/ray_short_long.png", timeout=5) as r:
+                assert r.status == 200
+                assert r.headers.get("Content-Type", "").startswith("image/png")
+                assert len(r.read()) > 10_000
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/static/../server.py", timeout=5)
+                raise AssertionError("Expected 404 for static path traversal")
+            except urllib.error.HTTPError as he:
+                assert he.code == 404
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            st.close()
+
+    spec = importlib.util.spec_from_file_location("verify_hedge_rules", root / "scripts" / "verify_hedge_rules.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    audit = mod.audit_hedge_rules()
+    assert audit["ok"] is True, f"Hedge rule audit failed: {audit}"
+    assert audit["total_bytes"] < 46 * 1024
+
+    for ui_tok in ("sidebarToggleBtn", "toggleSidebar", "applySidebarState", "30m Structure Confirmation", "_fmtBarUtcLocal", "Short-in-Bear + SL >= 1.0%", "rayFltMkBear", "rayMarkovSummary", "fmtMarkovCell"):
+        assert ui_tok in html, f"Missing upgraded UI token: {ui_tok}"
+
+
+def test_liq_day_markov_regime_and_intraday_early_shift():
+    import numpy as np
+    from coinglass_live_3058.ray_tracker import (
+        compute_liq_day_markov_state,
+        update_liq_markov_intraday,
+    )
+
+    # 30 daily bars: first 25 quiet bars, bar 25 = Blue Long-Liq Day (H=3580), bar 26 = breaks > 3580 (SHIFT_BULL)
+    n = 28
+    base_dk = 1796083200
+    dk = np.array([base_dk + i * 86400 for i in range(n)], dtype=np.int64)
+    hi = np.full(n, 3550.0, dtype=np.float64)
+    lo = np.full(n, 3500.0, dtype=np.float64)
+    cl = np.full(n, 3525.0, dtype=np.float64)
+    llq = np.full(n, 10_000.0, dtype=np.float64)
+    slq = np.full(n, 10_000.0, dtype=np.float64)
+    # Vary first 25 history slightly so sd >= 0.15
+    for idx in range(25):
+        llq[idx] = 8_000.0 + (idx % 5) * 2_000.0
+        slq[idx] = 8_000.0 + (idx % 5) * 2_000.0
+
+    # Day 25: Blue Day H=3580
+    llq[25] = 450_000.0
+    hi[25] = 3580.0
+    lo[25] = 3510.0
+    cl[25] = 3563.0
+    st_blue = compute_liq_day_markov_state(dk, hi, lo, cl, llq, slq, now_dk=int(dk[26]))
+    assert st_blue["state"] == "BEAR_HOLD"
+    assert st_blue["blue_hi"] == 3580.0
+    assert st_blue["p_persist"] == 0.963
+
+    # Intraday check before Day 26 close: 1 closed 30m bar > 3580 should NOT trigger H1_2
+    t26 = int(dk[26])
+    c_m30_1 = [{"time": t26, "close": 3590.0}]
+    er_one = update_liq_markov_intraday(st_blue, c_m30_1, now_ts=t26 + 1805)
+    assert er_one["early_shift"] == "NONE"
+
+    # 2 consecutive closed 1H bars (> 3580 at 00:30Z->01:00Z close & 01:30Z->02:00Z close) -> EARLY_BULL_H1_2
+    c_h1_2 = [
+        {"time": t26, "close": 3585.0},
+        {"time": t26 + 1800, "close": 3588.0},
+        {"time": t26 + 3600, "close": 3590.0},
+        {"time": t26 + 5400, "close": 3592.0},
+    ]
+    er_h1 = update_liq_markov_intraday(st_blue, c_h1_2, now_ts=t26 + 7205)
+    assert er_h1["early_shift"] == "EARLY_BULL_H1_2"
+    assert er_h1["eff_side"] == "BULL"
+
+    # Day 26 closes 3620 > 3580 -> SHIFT_BULL (BULL_HOLD); Day 27 Yellow Day L=3721 -> Day 28 closes 3670 < 3721 -> SHIFT_BEAR
+    cl[26] = 3620.0
+    hi[26] = 3630.0
+    st_bull = compute_liq_day_markov_state(dk, hi, lo, cl, llq, slq, now_dk=int(dk[27]))
+    assert st_bull["state"] == "BULL_HOLD"
+    assert st_bull["mstate"] == "SHIFT_BULL"
+    assert st_bull["p_persist"] == 0.939
+
+    # Day 27 Yellow Short-Liq Day L=3721
+    slq[27] = 550_000.0
+    hi[27] = 3857.0
+    lo[27] = 3721.0
+    cl[27] = 3826.0
+    st_yel = compute_liq_day_markov_state(dk, hi, lo, cl, llq, slq, now_dk=int(dk[27]) + 86400)
+    assert st_yel["state"] == "BULL_HOLD"
+    assert st_yel["yel_lo"] == 3721.0
+
+    # Extra Day 28 closes 3670 < 3721 -> SHIFT_BEAR
+    dk2 = np.append(dk, int(dk[27]) + 86400)
+    hi2 = np.append(hi, 3826.0)
+    lo2 = np.append(lo, 3650.0)
+    cl2 = np.append(cl, 3670.0)
+    llq2 = np.append(llq, 10_000.0)
+    slq2 = np.append(slq, 10_000.0)
+    st_bear = compute_liq_day_markov_state(dk2, hi2, lo2, cl2, llq2, slq2, now_dk=int(dk2[-1]) + 86400)
+    assert st_bear["state"] == "BEAR_HOLD"
+    assert st_bear["mstate"] == "SHIFT_BEAR"
+    assert st_bear["p_persist"] == 0.954
+
+
+def test_delta_iv_lane_mults_pb_short_live_routing_and_crypto_dir_cap(tmp_path):
+    """Verify D5_IV_WIRED_6 live Delta routing (InvVol multipliers, PB_SHORT route, and DELTA_MAX_CRYPTO_DIR=5)."""
+    from unittest.mock import patch
+    from coinglass_live_3058.engine import CG3058Engine, DELTA_IV_LANE_MULTS, DELTA_MAX_CRYPTO_DIR
+    from coinglass_live_3058.store import CG3058Store
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+
+    assert DELTA_MAX_CRYPTO_DIR == 5
+    st = CG3058Store(db_path=tmp_path / "d5_iv.db")
+    eng = CG3058Engine(st)
+    try:
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("pb_short_exec_enabled", True)
+        st.set_kv("vwap6h_exec_enabled", True)
+        st.set_kv("tl4h_exec_enabled", True)
+        st.set_kv("nest4h1h_exec_enabled", True)
+        st.set_kv("sp_ema1597_exec_enabled", True)
+        assert eng.status_payload()["pb_short_status"]["mode"] == "LIVE_DELTA"
+
+        calls: list[tuple[str, float]] = []
+        eng._dispatch_delta = lambda sk, sym, dsym, cfm: calls.append((sk, float(cfm.get("size_mult") or 1.0)))
+
+        ev_pb = {"qvol24_usd": 50_000_000.0, "pb_short_confirmed": {"sym": "ETH", "side": "short", "confirm_bar_ts": 1798380000, "bars_ago_from_now": 0, "entry_px": 3000.0, "sl_px": 3100.0, "tp_px": 2750.0, "atr": 50.0}}
+        eng._maybe_dispatch_pb_short(ev_pb, {"sym": "ETH", "delta_sym": "ETHUSD"})
+        ev_w6 = {"qvol24_usd": 50_000_000.0, "vwap6h_confirmed": {"sym": "ADA", "side": "short", "confirm_bar_ts": 1798380000, "spike_bar_ts": 1798358400, "bars_ago_from_now": 0, "entry_px": 0.50, "sl_px": 0.55, "tp_px": 0.40, "atr": 0.02, "age_bars": 1}}
+        eng._maybe_dispatch_vwap6h(ev_w6, {"sym": "ADA", "delta_sym": "ADAUSD"})
+        assert any(sk.startswith("PB_SHORT:") and abs(m - DELTA_IV_LANE_MULTS["PB_SHORT"]) < 1e-6 for sk, m in calls)
+        assert any(sk.startswith("VWAP6H:") and abs(m - DELTA_IV_LANE_MULTS["VWAP6H"]) < 1e-6 for sk, m in calls)
+
+        # Restore real _dispatch_delta and verify DELTA_MAX_CRYPTO_DIR=5 blocks 6th same-side crypto short while allowing PAXG
+        del eng._dispatch_delta
+        for i, s in enumerate(("BTC", "ETH", "SOL", "XRP", "ADA")):
+            st.open_trade(
+                signal_key=f"RAY1D:REJ_15M_BOS:{s}:short:{2000+i}",
+                sym=s, side="short", venue="DELTA", mode="LIVE",
+                entry_px=100.0, sl_px=103.0, tp_px=85.0, risk_usd=0.65,
+            )
+        eng._dispatch_delta("PB_SHORT:LINK:short:3000", "LINK", "LINKUSD", {"side": "short", "entry_px": 15.0, "sl_px": 15.5, "tp_px": 13.75, "atr": 0.25})
+        assert any(l["event_type"] == "DELTA_CRYPTO_DIR_CAP" and l["sym"] == "LINK" for l in st.recent_logs(10))
+
+        # PAXG bypasses crypto-dir cap cleanly (hits FakeDelta only, not blocked by DELTA_CRYPTO_DIR_CAP)
+        real_d_mod = dz2.load_delta_pa_helpers()
+
+        class _FakePaxgClient:
+            def __init__(self, k, s): pass
+            def get_public(self, p): return {"success": False}
+            def request(self, m, p, query=None, body_obj=None):
+                if m == "GET" and p in ("/v2/positions/margined", "/v2/orders"): return {"success": True, "result": []}
+                return {"success": False}
+
+        with patch.object(real_d_mod, "load_env_config", lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"}), \
+             patch.object(real_d_mod, "DeltaClient", _FakePaxgClient):
+            eng._dispatch_delta("SP_EMA1597:PAXG:short:3000", "PAXG", "PAXGUSD", {"side": "short", "entry_px": 2700.0, "sl_px": 2750.0, "tp_px": 2500.0, "atr": 10.0, "confirm_bar_ts": 3000})
+        assert not any(l["event_type"] == "DELTA_CRYPTO_DIR_CAP" and l["sym"] == "PAXG" for l in st.recent_logs(10))
+    finally:
+        st.close()
 
 
 if __name__ == "__main__":

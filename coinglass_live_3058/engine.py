@@ -38,6 +38,7 @@ from coinglass_live_3058.store import (
     FUND_STALE_MAX_SEC,
     PB_SHORT_MAX_CONC,
     PORTFOLIO_MAX_DIR,
+    RAY1D_MAX_HOLD_SEC,
     VOLEXP_MAX_CONC,
     compute_chand_trail,
     compute_step4r_trail,
@@ -117,8 +118,8 @@ def _norm_ts(v: Any) -> int:
     return iv // 1000 if iv > 1_000_000_000_000 else iv
 
 
-DELTA_MIN_RISK_INR = 60.0
-DELTA_MAX_RISK_INR = 70.0
+DELTA_MIN_RISK_INR = 50.0
+DELTA_MAX_RISK_INR = 60.0
 MT5_MIN_RISK_USD = 20.0
 MT5_MAX_RISK_USD = 25.0
 MT5_MIN_LOT_MAX_RISK_USD = 45.0
@@ -1572,7 +1573,7 @@ SP_EMA1597_SYMS_21: frozenset[str] = frozenset({
 SP_EMA1597_SYMS_19 = SP_EMA1597_SYMS_21  # backward-compatible alias
 SP_EMA1597_SYMS_25 = SP_EMA1597_SYMS_21  # backward-compatible alias
 SP_EMA1597_MAX_CONC = 8
-SP_LIVE_DELTA_MAX_CONC = 4  # protects ~$30 Delta India wallet (₹60-₹70/trade, maker-first)
+SP_LIVE_DELTA_MAX_CONC = 6  # Unlocks wider SP coverage with SL-safe leverage & ₹50-₹60 sizing
 SP_LIVE_MT5_SYMS: frozenset[str] = frozenset({"BTC", "ETH", "XLM"})  # tight-spread MT5 only (XRP 37bp/ADA 293bp/LTC 302bp excluded)
 SP_EMA1597_RISK_USD = 15.0
 SP_EMA1597_LIQZ_MIN = 1.75
@@ -1595,11 +1596,23 @@ RAY1D_SYNC_WIN_SEC = 4 * 3600
 RAY1D_SYNC_MIN_OTHERS = 2  # CAUSAL_SYNC_4h >= 2 distinct other D60 assets in trailing 4h (cuts MDD -48%, PF 2.55, DSR145 84.7%)
 RAY1D_CLIMAX_VOL_REL = 1.50
 RAY1D_CLIMAX_MULT = 1.25
-ORB1230_MODEL = "ORB1230_BOS_2R_TRAIL"
+ORB1230_MODEL = "ORB1230_S_BEAR_SL1_CH25_8R"
 ORB1230_MAX_CONC = 8
-ORB1230_TP_R = 2.0
+ORB1230_TP_R = 8.0
+ORB1230_MIN_SL_PCT = 0.01
+ORB1230_CHAND_MULT = 2.5
 ORB1230_RISK_USD = 15.0
-DELTA_GLOBAL_MAX_CONC = 5  # Shared across LIVE Delta sleeves (RAY1D + SP_SMA2200) to protect ~$34 wallet
+DELTA_GLOBAL_MAX_CONC = 8   # Max concurrent AT-RISK Delta trades (BE/profit-locked trades recycle slot!)
+DELTA_MAX_HARD_SLOTS = 12   # Hard ceiling across all open+BE Delta positions
+DELTA_MAX_CRYPTO_DIR = 5    # Max same-side at-risk non-commodity Delta trades (20K-MC verified correlation cap)
+# IS-calibrated Inverse-Volatility Delta lane multipliers (D5_IV_WIRED_6 20K-MC: DSR 0.84, P5 $54.56 vs $24.99, Sh 2.55)
+DELTA_IV_LANE_MULTS: dict[str, float] = {
+    "SP_EMA1597": 0.75,
+    "VWAP6H": 1.21,
+    "TL4H": 0.66,
+    "NEST4H1H": 1.35,
+    "PB_SHORT": 0.71,
+}
 DELTA_TOP60_EXTRA_SYMS: tuple[str, ...] = (
     # Verified D60_F5_C4 Top-60 liquid Delta USD perps outside legacy BF39 (Binance TRADING + CG m30/liq + Delta {sym}USD)
     "1000BONK", "1000PEPE", "1000SHIB", "ASTER", "AVAX", "BCH", "BEAT", "BTW",
@@ -1618,20 +1631,20 @@ RAY1D_D60_SYMS: frozenset[str] = frozenset({
     "VVV", "WIF", "WLD", "WLFI", "XAUT", "XLM", "XMR", "XPL",
     "XRP", "ZEC", "ZEN", "ZRO",
 })
-RAY1D_LIVE_DELTA_MAX_CONC = 4
-RAY1D_LIVE_DELTA_SMALL_WALLET_CAP = 2  # Tight 2-slot F6 cap when equity<$60 or unmanaged positions>=2 (PF 3.10, MDD -10.3R)
-RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT = 0.05   # Hard single-lot risk ceiling even under enforce_risk_caps=False (blocks $1.89 AAVE min-lot on $30 wallet)
+RAY1D_LIVE_DELTA_MAX_CONC = 6
+RAY1D_LIVE_DELTA_SMALL_WALLET_CAP = 5  # SL-safe dynamic leverage (~15-30x) halves IM/trade to accommodate more D60 assets
+RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT = 0.10   # Hard single-lot catastrophe guard (10% equity ~= ₹283 on $33 wallet)
 RAY1D_MAX_CONC = 8
 RAY1D_TP_R = 5.0
 RAY1D_CHAND_MULT = 2.5
 RAY1D_MIN_SL_PCT = 0.01
 RAY1D_RISK_USD = 15.0
 RAY1D_LOSS_COOLDOWN_SEC = 4 * 3600
-BOS5M_MODEL = "BOS5M_Z175_S_BEAR_3R"
-BOS5M_LIVE_DELTA_MAX_CONC = 4
-BOS5M_LIVE_DELTA_SMALL_WALLET_CAP = 2
+BOS5M_MODEL = "BOS5M_Z175_S_BEAR_STEP4R_8R"
+BOS5M_LIVE_DELTA_MAX_CONC = 6
+BOS5M_LIVE_DELTA_SMALL_WALLET_CAP = 4
 BOS5M_MIN_SL_PCT = 0.01
-BOS5M_TP_R = 3.0
+BOS5M_TP_R = 8.0
 BOS5M_LOSS_COOLDOWN_SEC = 4 * 3600
 BOS5M_MAX_HOLD_SEC = 48 * 3600
 BOS5M_FRESH_MAX_SEC = 900
@@ -2527,6 +2540,7 @@ def evaluate_fib_gp_short(
 PB_SHORT_MODEL = "PB_SHORT_4H_E89_BTC200"
 PB_SHORT_SL_ATR_MULT = 2.0
 PB_SHORT_TP_R = 2.5
+PB_SHORT_LIVE_DELTA_MAX_CONC = 3
 
 BTC_LAG_MODEL = "BTC_LAG_4H_18_05_BOTH"
 BTC_LAG_BTC_THR = 0.018
@@ -3459,8 +3473,23 @@ def evaluate_sp_ema1597_30m(
                 "oi_chg4": round(float(oi_chg4), 2), "rsi14": round(float(rsis[i]), 1),
             }
 
-    active_w = watch_s or watch_l
-    side_w = "short" if watch_s is not None else ("long" if watch_l is not None else None)
+    last_btc_d = btc_ema_dist_map.get(last_t)
+    if watch_s is not None and watch_l is not None:
+        active_w = watch_s if (last_btc_d is not None and float(last_btc_d) <= 0.0) else watch_l
+        side_w = "short" if active_w is watch_s else "long"
+    else:
+        active_w = watch_s or watch_l
+        side_w = "short" if watch_s is not None else ("long" if watch_l is not None else None)
+    macro_aligned_w = False
+    if active_w is not None and last_btc_d is not None:
+        if side_w == "short":
+            macro_aligned_w = float(last_btc_d) <= SP_EMA1597_SHORT_BTC_MAX
+        elif side_w == "long":
+            macro_aligned_w = (
+                float(last_btc_d) > SP_EMA1597_LONG_BTC_MIN
+                and last_dist is not None
+                and float(last_dist) > SP_EMA1597_LONG_ASSET_MIN
+            )
     return {
         "sp_ema1597_dist_pct": round(last_dist, 2) if last_dist is not None else None,
         "sp_watch": (
@@ -3471,6 +3500,8 @@ def evaluate_sp_ema1597_30m(
                 "trigger_px": active_w["low"] if side_w == "short" else active_w["high"],
                 "z": active_w["z"],
                 "bars_left": max(0, SP_EMA1597_TTL - ((n - 1) - int(active_w["idx"]))),
+                "macro_aligned": macro_aligned_w,
+                "btc_dist_pct": round(float(last_btc_d), 2) if last_btc_d is not None else None,
             }
             if active_w is not None
             else None
@@ -5195,7 +5226,10 @@ class CG3058Engine:
                 eq_hint = float(self._trail_status.get("delta_eq_usd") or 0.0)
                 unm_cnt = len(self._trail_status.get("delta_unmanaged") or ())
             eff_ray_cap = RAY1D_LIVE_DELTA_SMALL_WALLET_CAP if ((0.0 < eq_hint < 60.0) or unm_cnt >= 2) else RAY1D_LIVE_DELTA_MAX_CONC
-            open_d_ray = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "RAY1D:" in str(r.get("signal_key") or ""))
+            open_d_ray = sum(
+                1 for r in self.store.get_open_live_trades(venue="DELTA")
+                if "RAY1D:" in str(r.get("signal_key") or "") and self._is_delta_trade_at_risk(r)
+            )
             if open_d_ray >= eff_ray_cap:
                 self.store.log("RAY1D_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_ray}/{eff_ray_cap})", level="WARN", sym=sym)
                 continue
@@ -5219,7 +5253,7 @@ class CG3058Engine:
         return dispatched
 
     def dispatch_bos5m_basket(self, signals: list[dict[str, Any]]) -> list[str]:
-        """Dispatch `EDGE_PASS` (`SHORT | 4H BEAR`) 30m Ray Reject -> 5M BOS signals to live Delta (`D60`, `SL>=1%`, `3R`)."""
+        """Dispatch `EDGE_PASS` (`SHORT | 4H BEAR`) 30m Ray Reject -> 5M BOS signals to live Delta (`D60`, `SL>=1%`, `STEP4R/8R`)."""
         if not signals:
             return []
         ordered = sorted(
@@ -5294,7 +5328,10 @@ class CG3058Engine:
                 eq_hint = float(self._trail_status.get("delta_eq_usd") or 0.0)
                 unm_cnt = len(self._trail_status.get("delta_unmanaged") or ())
             eff_cap = BOS5M_LIVE_DELTA_SMALL_WALLET_CAP if ((0.0 < eq_hint < 60.0) or unm_cnt >= 2) else BOS5M_LIVE_DELTA_MAX_CONC
-            open_b5 = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "BOS5M:" in str(r.get("signal_key") or ""))
+            open_b5 = sum(
+                1 for r in self.store.get_open_live_trades(venue="DELTA")
+                if "BOS5M:" in str(r.get("signal_key") or "") and self._is_delta_trade_at_risk(r)
+            )
             if open_b5 >= eff_cap:
                 self.store.log("BOS5M_DELTA_CAP", f"{sym}: skipped live Delta ({open_b5}/{eff_cap})", level="WARN", sym=sym)
                 continue
@@ -5311,26 +5348,30 @@ class CG3058Engine:
                 "bos_tf": "5m",
                 "bos_bars": 1,
                 "size_mult": 1.0,
-                "filter_tags": f"BOS5M,S_BEAR,3R_TP,Z{float(sig.get('z_val') or 0.0):.2f}",
+                "filter_tags": f"BOS5M,S_BEAR,STEP4R_8R,Z{float(sig.get('z_val') or 0.0):.2f}",
             }
             self._dispatch_delta(sig_key, sym, str(delta_sym), cfm_live)
             dispatched.append(sig_key)
         return dispatched
 
     def dispatch_orb1230_basket(self, signals: list[dict[str, Any]]) -> list[str]:
-        """Dispatch `12:30`-type Liq-Ray ORB BOS (1:2 RR + trailing SL) strictly to `ORB1230_DRY` (SHADOW_DRY_ONLY)."""
+        """Dispatch upgraded `12:30`-type Liq-Ray ORB BOS (Short-in-Bear + SL>=1% + CHAND 2.5x/8R) strictly to `ORB1230_DRY`."""
         if not signals:
             return []
         dispatched: list[str] = []
         for sig in sorted(signals, key=lambda s: (int(s.get("confirm_bar_ts") or 0), str(s.get("sym") or ""))):
             sym = str(sig.get("sym") or "").upper()
             side = str(sig.get("side") or "").lower()
+            regime = str(sig.get("regime") or "").upper()
+            edge_tag = str(sig.get("edge_tag") or "WATCH_SHADOW_NEG")
             confirm_ts = int(sig.get("confirm_bar_ts") or 0)
             entry_px = float(sig.get("entry_px") or 0.0)
             sl_px = float(sig.get("sl_px") or 0.0)
             tp_px = float(sig.get("tp_px") or 0.0)
             if side not in ("long", "short") or confirm_ts <= 0 or entry_px <= 0.0 or tp_px <= 0.0:
                 continue
+            sl_pct = abs(entry_px - sl_px) / entry_px
+            qualifies = (side == "short" and regime == "BEAR" and sl_pct >= ORB1230_MIN_SL_PCT and edge_tag == "POS_SHADOW")
             sig_key = f"ORB1230:{sym}:{side}:{confirm_ts}"
             cfm_rec = {
                 "side": side,
@@ -5339,7 +5380,7 @@ class CG3058Engine:
                 "entry_px": entry_px,
                 "sl_px": sl_px,
                 "tp_px": tp_px,
-                "tp_r": ORB1230_TP_R,
+                "tp_r": float(sig.get("tp_r") or ORB1230_TP_R),
                 "atr": float(sig.get("atr") or 0.0),
                 "short_z": float(sig.get("z_val") or 0.0) if side == "short" else 0.0,
                 "long_z": float(sig.get("z_val") or 0.0) if side == "long" else 0.0,
@@ -5348,10 +5389,17 @@ class CG3058Engine:
                 "ema233_4h": sig.get("ema233_4h"),
                 "signal_key": sig_key,
                 "sym": sym,
-                "venue_plan": "ORB1230_DRY",
-                "status": "ORB1230_SHADOW",
+                "venue_plan": "ORB1230_DRY" if qualifies else "ORB1230_WATCH_ONLY",
+                "status": "ORB1230_SHADOW" if qualifies else f"ORB1230_{edge_tag}",
             }
             if not self.store.record_signal_if_new(cfm_rec):
+                continue
+            if not qualifies:
+                self.store.log(
+                    "ORB1230_WATCH_ONLY_SKIP",
+                    f"{sym} {side.upper()} [{regime}] SL={sl_pct*100:.2f}% ({edge_tag}): watch-only (requires Short-in-Bear & SL>=1.0%)",
+                    sym=sym,
+                )
                 continue
             if self.store.has_open_trade_for_sym(sym, venue="ORB1230_DRY"):
                 continue
@@ -5360,7 +5408,7 @@ class CG3058Engine:
                     signal_key=sig_key, sym=sym, side=side, venue="ORB1230_DRY", mode="DRY",
                     entry_px=entry_px, sl_px=sl_px, tp_px=tp_px,
                     risk_usd=ORB1230_RISK_USD, bos_tf="30m",
-                    filter_tags=f"ORB1230,{sig.get('edge_tag', 'SHADOW')},{sig.get('liq_dir', '')},{sig.get('touched_kind', '')}",
+                    filter_tags=f"ORB1230,{edge_tag},{sig.get('liq_dir', '')},{sig.get('touched_kind', '')}",
                 )
                 dispatched.append(sig_key)
         return dispatched
@@ -5390,7 +5438,12 @@ class CG3058Engine:
             self._confirmed_sp_spikes.add(sp_key_dedup)
             if len(self._confirmed_sp_spikes) > 2000:
                 self._confirmed_sp_spikes = set(sorted(self._confirmed_sp_spikes, key=lambda x: x[2])[-1500:])
+        # 0. Global fail-closed macro liquidation imbalance veto (blocks BOTH Paper & Live!)
+        if side == "short" and (mkt_liq := self._market_liq_regime(confirm_ts=confirm_ts, bar_sec=1800)).get("imb_24h") is not None and float(mkt_liq["imb_24h"]) > MKT_IMB_24H_SHORT_VETO:
+            self.store.log("SP_EMA1597_MKT_VETO", f"{sym} SHORT vetoed: mkt_imb_24h={float(mkt_liq['imb_24h']):+.3f} > +{MKT_IMB_24H_SHORT_VETO:.2f} (L1_live_4h_mkt030 parity)", level="WARN", sym=sym)
+            return
         # 1. Always track C8 DRY shadow parity lane
+        paper_veto_r: str | None = None
         if self.store.has_open_trade_for_sym(sym, venue="SP_EMA1597_DRY"):
             self.store.log("SP_EMA1597_SKIP", f"{sym}: SP_EMA1597_DRY already open", sym=sym)
         elif (twin := self._has_open_factor_twin(sym, "SP_EMA1597_DRY")):
@@ -5398,9 +5451,8 @@ class CG3058Engine:
         elif (open_sp := self.store.count_open_sp_ema1597()) >= SP_EMA1597_MAX_CONC:
             self.store.log("SP_EMA1597_CAP", f"{sym}: skipped SP_EMA1597 shadow (cap {open_sp}/{SP_EMA1597_MAX_CONC})", level="WARN", sym=sym)
         elif (veto_r := self._core_anti_squeeze_veto("SP_EMA1597_DRY", sym, side, ev, min_qvol24=0.0)):
+            paper_veto_r = veto_r
             self.store.log("SP_EMA1597_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
-        elif side == "short" and (mkt_liq := self._market_liq_regime(confirm_ts=confirm_ts, bar_sec=1800)).get("imb_24h") is not None and float(mkt_liq["imb_24h"]) > MKT_IMB_24H_SHORT_VETO:
-            self.store.log("SP_EMA1597_MKT_VETO", f"{sym} SHORT vetoed: mkt_imb_24h={float(mkt_liq['imb_24h']):+.3f} > +{MKT_IMB_24H_SHORT_VETO:.2f} (L1_live_4h_mkt030 parity)", level="WARN", sym=sym)
         else:
             ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
                 signal_key=sp_sig_key, venue="SP_EMA1597_DRY", sym=sym, side=side,
@@ -5418,17 +5470,24 @@ class CG3058Engine:
         # 2. Live execution routing (requires sp_ema1597_exec_enabled AND venue exec flag!)
         if not bool(self.store.get_kv("sp_ema1597_exec_enabled", False)):
             return
+        if paper_veto_r and paper_veto_r.startswith("qvol24"):
+            return
+        if paper_veto_r:
+            self.store.log("SP_EMA1597_LIVE_DECOUPLE", f"{sym}: paper veto ({paper_veto_r}) ignored by independent Live venue budget", sym=sym)
         cfm_live = {
             **cfm,
             "bos_tf": "30m",
             "bos_bars": max(0, (confirm_ts - spike_ts) // 1800),
             "tp_r": float(cfm.get("tp_r") or SP_EMA1597_TP_R),
-            "size_mult": 1.0,
-            "filter_tags": "SMA2200,PURE_OI,CHAND325_TP8",
+            "size_mult": float(DELTA_IV_LANE_MULTS.get("SP_EMA1597", 1.0)),
+            "filter_tags": "SMA2200,PURE_OI,CHAND325_TP8,IV075",
         }
         delta_sym = meta.get("delta_sym")
         if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
-            open_d_sp = sum(1 for r in self.store.get_open_live_trades(venue="DELTA") if "SP_EMA1597:" in str(r.get("signal_key") or ""))
+            open_d_sp = sum(
+                1 for r in self.store.get_open_live_trades(venue="DELTA")
+                if "SP_EMA1597:" in str(r.get("signal_key") or "") and self._is_delta_trade_at_risk(r)
+            )
             if open_d_sp >= SP_LIVE_DELTA_MAX_CONC:
                 self.store.log("SP_DELTA_CAP", f"{sym}: skipped live Delta ({open_d_sp}/{SP_LIVE_DELTA_MAX_CONC})", level="WARN", sym=sym)
             else:
@@ -5599,6 +5658,7 @@ class CG3058Engine:
         sym: str,
         meta: dict[str, Any],
         cfm: dict[str, Any],
+        size_mult: float = 1.0,
     ) -> None:
         if not bool(self.store.get_kv(kv_key, False)):
             return
@@ -5607,7 +5667,7 @@ class CG3058Engine:
             "bos_tf": bos_tf,
             "bos_bars": int(cfm.get("age_bars") or 0),
             "tp_r": float(cfm.get("tp_r") or tp_r),
-            "size_mult": 1.0,
+            "size_mult": float(size_mult),
             "filter_tags": filter_tags,
         }
         delta_sym = meta.get("delta_sym")
@@ -5668,8 +5728,9 @@ class CG3058Engine:
                 )
         self._route_htf_live(
             kv_key="tl4h_exec_enabled", lane_prefix="TL4H", bos_tf="6h", tp_r=TL4H_TP_R,
-            filter_tags="6H_S183,TL6H_BRK,LIQ6_Z125,E4_SLP,PREM24_2BP,OI1D_NEG,FIXED_25R",
+            filter_tags="6H_S183,TL6H_BRK,LIQ6_Z125,E4_SLP,PREM24_2BP,OI1D_NEG,FIXED_25R,IV066",
             delta_max_conc=TL4H_LIVE_DELTA_MAX_CONC, sig_key=sig_key, sym=sym, meta=meta, cfm=cfm,
+            size_mult=float(DELTA_IV_LANE_MULTS.get("TL4H", 1.0)),
         )
 
     def _maybe_dispatch_nest4h1h(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
@@ -5719,8 +5780,9 @@ class CG3058Engine:
                 )
         self._route_htf_live(
             kv_key="nest4h1h_exec_enabled", lane_prefix="NEST4H1H", bos_tf="1h", tp_r=NEST_TP_R,
-            filter_tags="NEST_4H1H,E233,LIQ24_Z125,BF7_POS,OI1D_NEG,FIXED_35R_EC24H",
+            filter_tags="NEST_4H1H,E233,LIQ24_Z125,BF7_POS,OI1D_NEG,FIXED_35R_EC24H,IV135",
             delta_max_conc=NEST_LIVE_DELTA_MAX_CONC, sig_key=sig_key, sym=sym, meta=meta, cfm=cfm,
+            size_mult=float(DELTA_IV_LANE_MULTS.get("NEST4H1H", 1.0)),
         )
 
     def _maybe_dispatch_fib_gp(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
@@ -5856,6 +5918,12 @@ class CG3058Engine:
                 return
             if ok_a:
                 self.store.log("PB_SHORT_DRY_OPEN", f"{sym} SHORT [{PB_SHORT_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
+        self._route_htf_live(
+            kv_key="pb_short_exec_enabled", lane_prefix="PB_SHORT", bos_tf="4h", tp_r=PB_SHORT_TP_R,
+            filter_tags="PB_SHORT,4H_E89_BTC200,SL2ATR_25R,IV071",
+            delta_max_conc=PB_SHORT_LIVE_DELTA_MAX_CONC, sig_key=sig_key, sym=sym, meta=meta, cfm=cfm,
+            size_mult=float(DELTA_IV_LANE_MULTS.get("PB_SHORT", 1.0)),
+        )
 
     def _maybe_dispatch_btc_lag(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """10 · 4H Bitcoin-Led Catch-Up (SHADOW_DRY_ONLY, 31 alts excl BTC, SL 2.0 ATR, TP 3.0R)."""
@@ -6038,8 +6106,9 @@ class CG3058Engine:
             return
         cfm_live = {
             **cfm, "bos_tf": "6h", "bos_bars": int(cfm.get("age_bars") or 0),
-            "tp_r": float(cfm.get("tp_r") or VWAP6H_TP_R), "size_mult": 1.0,
-            "filter_tags": "6H_S183,VWAP_1_2.5,BAND_0.25_1.5,BF7_POS,OI1D_NEG,FIXED_2R",
+            "tp_r": float(cfm.get("tp_r") or VWAP6H_TP_R),
+            "size_mult": float(DELTA_IV_LANE_MULTS.get("VWAP6H", 1.0)),
+            "filter_tags": "6H_S183,VWAP_1_2.5,BAND_0.25_1.5,BF7_POS,OI1D_NEG,FIXED_2R,IV121",
         }
         delta_sym = meta.get("delta_sym")
         if delta_sym and bool(self.store.get_kv("delta_exec_enabled", False)):
@@ -6323,6 +6392,19 @@ class CG3058Engine:
                 return sib
         return None
 
+    @staticmethod
+    def _is_delta_trade_at_risk(row: dict[str, Any]) -> bool:
+        """True unless filled position has already trailed stop cleanly to Breakeven or Profit (`>= 0R` locked)."""
+        if str(row.get("trail_phase") or "") == "LIMIT_OPEN":
+            return True
+        ent = float(row.get("entry_px") or 0.0)
+        slc = float(row.get("sl_cur") or 0.0)
+        if ent <= 0.0 or slc <= 0.0:
+            return True
+        if str(row.get("side") or "").lower() == "short":
+            return slc > (ent - 1e-12)
+        return slc < (ent + 1e-12)
+
     def _dispatch_delta(self, sig_key: str, sym: str, delta_sym: str, cfm: dict[str, Any]) -> None:
         if self.store.has_open_trade_for_sym(sym, venue="DELTA"):
             self.store.log("DELTA_SKIP", f"{sym}: already OPEN on :3058 DELTA", level="WARN", sym=sym)
@@ -6331,10 +6413,28 @@ class CG3058Engine:
         if twin:
             self.store.log("DELTA_TWIN_SKIP", f"{sym}: blocked by open factor-twin {twin} on DELTA (prevents duplicate exposure/margin lockup)", level="WARN", sym=sym)
             return
-        open_d_tot = len(self.store.get_open_live_trades(venue="DELTA"))
-        if open_d_tot >= DELTA_GLOBAL_MAX_CONC:
-            self.store.log("DELTA_GLOBAL_CAP", f"{sym}: global Delta cap ({open_d_tot}/{DELTA_GLOBAL_MAX_CONC}) reached", level="WARN", sym=sym)
+        open_delta_rows = self.store.get_open_live_trades(venue="DELTA")
+        open_d_tot = len(open_delta_rows)
+        open_d_risk = sum(1 for r in open_delta_rows if self._is_delta_trade_at_risk(r))
+        if open_d_tot >= DELTA_MAX_HARD_SLOTS:
+            self.store.log("DELTA_HARD_CAP", f"{sym}: hard Delta slot cap ({open_d_tot}/{DELTA_MAX_HARD_SLOTS}) reached", level="WARN", sym=sym)
             return
+        if open_d_risk >= DELTA_GLOBAL_MAX_CONC:
+            self.store.log("DELTA_GLOBAL_CAP", f"{sym}: at-risk Delta cap ({open_d_risk}/{DELTA_GLOBAL_MAX_CONC}, total={open_d_tot}) reached", level="WARN", sym=sym)
+            return
+        non_comm_exempt = BF_COMM_7 | {"PAXG", "XAUT", "COPPER"}
+        is_crypto_target = str(sym).upper() not in non_comm_exempt
+        target_side = str(cfm.get("side") or "").lower()
+        if is_crypto_target and target_side in ("long", "short"):
+            open_cry_dir = sum(
+                1 for r in open_delta_rows
+                if str(r.get("side") or "").lower() == target_side
+                and str(r.get("sym") or "").upper() not in non_comm_exempt
+                and self._is_delta_trade_at_risk(r)
+            )
+            if open_cry_dir >= DELTA_MAX_CRYPTO_DIR:
+                self.store.log("DELTA_CRYPTO_DIR_CAP", f"{sym}: at-risk crypto {target_side.upper()} cap ({open_cry_dir}/{DELTA_MAX_CRYPTO_DIR}) reached", level="WARN", sym=sym)
+                return
         try:
             from liquidation_terminal.engine import delta_z2_executor as dz2
             d_mod = dz2.load_delta_pa_helpers()
@@ -6372,14 +6472,47 @@ class CG3058Engine:
                 str(o.get("product_symbol")) for o in ord_res
                 if (not bool(o.get("reduce_only", False))) and str(o.get("state") or "").lower() == "open"
             }
+            db_delta_rows = self.store.get_open_live_trades(venue="DELTA")
             db_delta_syms = {
                 str((self._meta_by_sym.get(str(r.get("sym")).upper()) or {}).get("delta_sym") or (f"{str(r.get('sym')).upper()}USD"))
-                for r in self.store.get_open_live_trades(venue="DELTA")
+                for r in db_delta_rows
+            }
+            be_locked_syms = {
+                str((self._meta_by_sym.get(str(r.get("sym")).upper()) or {}).get("delta_sym") or (f"{str(r.get('sym')).upper()}USD"))
+                for r in db_delta_rows if not self._is_delta_trade_at_risk(r)
             }
             total_occupied = live_ex_syms | db_delta_syms
-            if len(total_occupied) >= DELTA_GLOBAL_MAX_CONC:
-                self.store.log("DELTA_GLOBAL_CAP", f"{sym}: exchange+DB Delta cap ({len(total_occupied)}/{DELTA_GLOBAL_MAX_CONC}) reached", level="WARN", sym=sym)
+            at_risk_occupied = total_occupied - be_locked_syms
+            if len(total_occupied) >= DELTA_MAX_HARD_SLOTS:
+                self.store.log("DELTA_HARD_CAP", f"{sym}: exchange+DB Delta hard cap ({len(total_occupied)}/{DELTA_MAX_HARD_SLOTS}) reached", level="WARN", sym=sym)
                 return
+            if len(at_risk_occupied) >= DELTA_GLOBAL_MAX_CONC:
+                self.store.log("DELTA_GLOBAL_CAP", f"{sym}: at-risk Delta cap ({len(at_risk_occupied)}/{DELTA_GLOBAL_MAX_CONC}, total={len(total_occupied)}) reached", level="WARN", sym=sym)
+                return
+            if is_crypto_target and target_side in ("long", "short"):
+                db_dsym_by_base = {
+                    str((self._meta_by_sym.get(str(r.get("sym")).upper()) or {}).get("delta_sym") or (f"{str(r.get('sym')).upper()}USD")): r
+                    for r in db_delta_rows
+                }
+                cry_same_dir_syms = set()
+                for ps in pos_res:
+                    ps_sz = float(ps.get("size") or 0.0)
+                    if ps_sz == 0.0:
+                        continue
+                    ps_sym = str(ps.get("product_symbol") or "")
+                    base_p = ps_sym[:-3] if ps_sym.endswith("USD") else ps_sym
+                    if base_p.upper() in non_comm_exempt or ps_sym in be_locked_syms:
+                        continue
+                    if (ps_sz < 0 and target_side == "short") or (ps_sz > 0 and target_side == "long"):
+                        cry_same_dir_syms.add(ps_sym)
+                for ds_k, row_k in db_dsym_by_base.items():
+                    if str(row_k.get("sym") or "").upper() in non_comm_exempt or ds_k in be_locked_syms:
+                        continue
+                    if str(row_k.get("side") or "").lower() == target_side and self._is_delta_trade_at_risk(row_k):
+                        cry_same_dir_syms.add(ds_k)
+                if len(cry_same_dir_syms) >= DELTA_MAX_CRYPTO_DIR:
+                    self.store.log("DELTA_CRYPTO_DIR_CAP", f"{sym}: exchange+DB crypto {target_side.upper()} cap ({len(cry_same_dir_syms)}/{DELTA_MAX_CRYPTO_DIR}) reached", level="WARN", sym=sym)
+                    return
 
             prods = self._load_delta_products_cached(client)
             prod = prods.get(delta_sym)
@@ -6426,7 +6559,7 @@ class CG3058Engine:
                     self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, rsn)
                 return
             if ("RAY1D:" in sig_key or "BOS5M:" in sig_key) and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
-                self.store.log("DELTA_VETO", f"{sym}: min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+                self.store.log("DELTA_VETO", f"{sym}: min-lot risk ${plan['risk_usd']:.3f} exceeds 10% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                 return
             if plan.get("risk_override"):
                 self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
@@ -6461,7 +6594,7 @@ class CG3058Engine:
                 if plan2 is not None:
                     plan = plan2
                     if ("RAY1D:" in sig_key or "BOS5M:" in sig_key) and eq > 0.0 and float(plan["risk_usd"]) > max(float(eq) * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT, float(DELTA_MAX_RISK_INR) * 1.25 / inr_rate):
-                        self.store.log("DELTA_VETO", f"{sym}: retry{r_step} min-lot risk ${plan['risk_usd']:.3f} exceeds 5% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
+                        self.store.log("DELTA_VETO", f"{sym}: retry{r_step} min-lot risk ${plan['risk_usd']:.3f} exceeds 10% equity guard (${eq * RAY1D_LIVE_MIN_LOT_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                         return
                     if plan.get("risk_override"):
                         self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: retry{r_step} {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
@@ -6476,7 +6609,7 @@ class CG3058Engine:
             l1_note = ""
             if l1_depth.get("microprice") is not None and l1_depth.get("obi") is not None:
                 l1_note = f" mp={l1_depth['microprice']:.6g} obi={l1_depth['obi']:+.2f}"
-            self.store.log("DELTA_ORDER" if ok else "DELTA_ERR", f"{sym} {delta_sym} ok={ok} px={plan['entry_px']} risk=${plan['risk_usd']:.3f}{l1_note} lat={lat_s}s resp={str(resp)[:200]}", level="INFO" if ok else "ERROR", sym=sym)
+            self.store.log("DELTA_ORDER" if ok else "DELTA_ERR", f"{sym} {delta_sym} ok={ok} px={plan['entry_px']} lev={plan['leverage']}x im={plan.get('im_pct', 0):.1f}% risk=${plan['risk_usd']:.3f}{l1_note} lat={lat_s}s resp={str(resp)[:200]}", level="INFO" if ok else "ERROR", sym=sym)
             if ok:
                 _sync_delta_state_3057(delta_sym, int(cfm["confirm_bar_ts"]))
                 res_obj = resp.get("result") or {}
@@ -6487,6 +6620,7 @@ class CG3058Engine:
                     entry_px=float(plan["entry_px"]), sl_px=float(plan["sl_px"]), tp_px=float(plan["tp_px"]),
                     risk_usd=float(plan["risk_usd"]),
                     venue_pos_id=vpid, sl_order_id=ent_oid, trail_phase="LIMIT_OPEN",
+                    server_sl=float(plan["sl_px"]),
                     bos_tf=cfm.get("bos_tf"), bos_bars=cfm.get("bos_bars"),
                     risk_pct=cfm.get("risk_pct"), cost_r=cfm.get("cost_r"),
                     btc_r24h=cfm.get("btc_r24h"), btc_de233=cfm.get("btc_de233"),
@@ -6963,9 +7097,18 @@ class CG3058Engine:
                         self._log_throttled(f"R1D_96H:{tid}", 3600, "RAY1D_LIVE_TIME_96H", f"{delta_sym} RAY1D live trade open >=96h (matched DRY horizon review)", level="WARN", sym=sym)
                     if is_bos5m_live_d and (now_i - int(r.get("opened_ts") or now_i)) >= BOS5M_MAX_HOLD_SEC:
                         self._log_throttled(f"B5M_48H:{tid}", 3600, "BOS5M_LIVE_TIME_48H", f"{delta_sym} BOS5M live trade open >=48h (matched 5M BOS horizon review)", level="WARN", sym=sym)
-                    if is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d or is_bos5m_live_d:
-                        phase_d = "FIXED_3R" if is_bos5m_live_d else "FIXED_2R"
-                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), phase_d, False
+                    if is_bos5m_live_d:
+                        new_sl, max_r, phase, improved = compute_step4r_trail(
+                            side=str(r["side"]),
+                            entry_px=ent,
+                            sl_orig=float(r["sl_orig"]),
+                            sl_cur=eff_sl,
+                            fav_px=mark,
+                            max_r_seen=float(r["max_r"]),
+                            cur_px=mark,
+                        )
+                    elif is_brk4h_live_d or is_vwap4h_live_d or is_vwap6h_live_d:
+                        new_sl, max_r, phase, improved = eff_sl, max(float(r["max_r"]), ((ent - mark) if is_s else (mark - ent)) / risk), "FIXED_2R", False
                     elif is_ray1d_live_d:
                         new_sl, max_r, phase, improved = compute_chand_trail(
                             side=side, entry_px=ent, sl_orig=sl_orig, sl_cur=eff_sl,
@@ -7015,8 +7158,16 @@ class CG3058Engine:
                                     f"{delta_sym} PUT /v2/orders failed: {str(resp)[:200]}", level="ERROR", sym=sym,
                                 )
 
+                    tp_sp_raw = tp_ord.get("stop_price") if tp_ord else None
+                    if tp_sp_raw not in (None, ""):
+                        try:
+                            tp_ex = float(tp_sp_raw)
+                            if tp_ex > 0.0 and abs(tp_ex - float(r.get("tp_px") or 0.0)) > 1e-12:
+                                extra_ent["tp_px"] = tp_ex
+                        except Exception:
+                            pass
                     self.store.update_live_trade_state(
-                        tid, sl_cur=final_sl, max_r=round(max_r, 4),
+                        tid, sl_cur=final_sl, server_sl=final_sl, max_r=round(max_r, 4),
                         realized_r=round(cur_r, 4), realized_usd=round(cur_usd, 2),
                         venue_pos_id=vpid, sl_order_id=str(sl_ord["id"]), tp_order_id=tp_oid,
                         trail_phase=final_phase, last_sync_ts=now_i, **extra_ent,
@@ -7925,6 +8076,8 @@ class CG3058Engine:
                     ),
                     "live_delta_max_conc": RAY1D_LIVE_DELTA_MAX_CONC,
                     "delta_global_max_conc": DELTA_GLOBAL_MAX_CONC,
+                    "delta_max_hard_slots": DELTA_MAX_HARD_SLOTS,
+                    "delta_risk_inr_band": [DELTA_MIN_RISK_INR, DELTA_MAX_RISK_INR],
                     "sync_min_others": RAY1D_SYNC_MIN_OTHERS,
                     "sync_win_sec": RAY1D_SYNC_WIN_SEC,
                     "climax_mult": RAY1D_CLIMAX_MULT,
@@ -7944,17 +8097,19 @@ class CG3058Engine:
                     ),
                     "live_delta_max_conc": BOS5M_LIVE_DELTA_MAX_CONC,
                     "tp_r": BOS5M_TP_R,
-                    "exit_rule": "FIXED_3R (S|BEAR EDGE_PASS only, D60, SL>=1.0%, 5% min-lot guard; L / S|BULL SHADOW_ONLY)",
-                    "verdict": "M5_Z175_S_BEAR_3R_N1613_WR35_PF125_TOT275R_OOS123R_STR171R",
+                    "exit_rule": "STEP4R_8R (+2.0R->+0.35R, +2.5R->+1.50R, +3.5R->+2.50R, TP 8.0R | D60 S|BEAR C4: PF 1.22 +61.2R | 407a C8: PF 1.25 +193.1R DSR 74.3%)",
+                    "verdict": "BOS5M_Z175_S_BEAR_STEP4R_8R_D60_PF122_NET61R_OOS34R",
                 },
                 "orb1230_status": {
                     "model": ORB1230_MODEL,
                     "live_enabled": False,
                     "mode": "SHADOW_DRY_ONLY",
                     "max_conc": ORB1230_MAX_CONC,
+                    "min_sl_pct": ORB1230_MIN_SL_PCT,
                     "tp_r": ORB1230_TP_R,
-                    "exit_rule": "1:2 RR + Trail (+1.0R->BE, +1.25R->+0.50R, 96h max)",
-                    "verdict": "SHADOW_S_BEAR_PF108_NET220R_L_WATCH_NEG_PF077",
+                    "chand_mult": ORB1230_CHAND_MULT,
+                    "exit_rule": "Short-in-Bear + SL>=1.0% only | CHAND 2.5x ATR30 @ +2.0R (floor +0.50R), TP 8.0R (D60 C4 +112.3R OOS +42.5R PF 1.12); Longs Watch-Only",
+                    "verdict": "SHADOW_D60_S_BEAR_SL1_CH25_8R_PF112_NET112R_OOS43R",
                 },
                 "sp_ema1597_status": {
                     "model": SP_EMA1597_MODEL,
@@ -8168,12 +8323,17 @@ class CG3058Engine:
                 "pb_short_status": {
                     "model": PB_SHORT_MODEL,
                     "trend_filter": "4H EMA89<EMA200 + BTC<EMA200",
-                    "live_enabled": False,
-                    "mode": "SHADOW_DRY_ONLY",
+                    "live_enabled": bool(self.store.get_kv("pb_short_exec_enabled", False)),
+                    "mode": (
+                        "LIVE_DELTA"
+                        if (bool(self.store.get_kv("pb_short_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
+                        else "SHADOW_DRY_ONLY"
+                    ),
                     "universe_size": len(BF_CRYPTO_32 & sym_set),
                     "max_conc": PB_SHORT_MAX_CONC,
+                    "live_delta_max_conc": PB_SHORT_LIVE_DELTA_MAX_CONC,
                     "tp_r": PB_SHORT_TP_R,
-                    "exit_rule": "FIXED_2.5R (SL 2.0 ATR, touch & red close below EMA89, 8d max)",
+                    "exit_rule": "FIXED_2.5R (SL 2.0 ATR, touch & red close below EMA89, 8d max, IV 0.71x)",
                     "verdict": "CORE9_BF32_110R_1H_110R_EXT40_107R_SH179_Q5_6",
                 },
                 "btc_lag_status": {

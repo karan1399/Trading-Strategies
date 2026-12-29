@@ -54,9 +54,29 @@ BOS5M_LIQ_Z_MIN = 1.75
 BOS5M_LIQ_WIN = 288
 BOS5M_TTL_BARS = 24          # 24 x 5m = 2h watch lifetime
 BOS5M_SL_ATR_PAD = 0.25      # 0.25 * ATR14_30m beyond sweep wick extreme
-BOS5M_TP_R = 3.0
+BOS5M_TP_R = 8.0
 BOS5M_MAX_HOLD_SEC = 48 * 3600
 BOS5M_COOLDOWN_SEC = 4 * 3600
+ORB1230_TP_R = 8.0
+ORB1230_MIN_SL_PCT = 0.01
+
+# 1D Blue-High / Yellow-Low Liquidation Markov State + Intraday H1_2/H4_1 Early Shift Detector
+# Empirically validated across 56k+ daily obs (`27` Crypto IS 2021-24 -> OOS 2025-26):
+#   - BEAR_HOLD (C <= BlueHi @ Z>=1.75): OOS 5d -0.608% (WR 57.2%, HAC t=+3.65, p_fdr=2.03e-3)
+#   - 6-state Markov transition: P(stay Bull after SHIFT_BULL)=93.9%, P(stay Bear after SHIFT_BEAR)=95.4%, OOS dir acc=94.9%
+#   - Intraday early triggers: H1_2 (72.3%-73.2% 1D confirm, ~10.6h lead), H4_1 (71.4%-73.5%, ~10.7h lead) vs M30_1 (58.4%)
+LIQ_MARKOV_WIN_DAYS = 60
+LIQ_MARKOV_MIN_HIST = 20
+LIQ_MARKOV_Z_MIN = 1.25
+LIQ_MARKOV_STAY_PROB: dict[str, float] = {
+    "BEAR_HOLD": 0.963,
+    "BEAR_CHALLENGE": 0.945,
+    "SHIFT_BEAR": 0.954,
+    "BULL_HOLD": 0.953,
+    "BULL_CHALLENGE": 0.914,
+    "SHIFT_BULL": 0.939,
+    "NEUTRAL": 0.500,
+}
 
 # Commodities in :3058 (checked via :3058 price/ATR; no Binance USDT-M perp for breach fetch)
 COMM_SYMS = frozenset({"BZ", "CL", "NATGAS", "XAG", "XAU", "XPD", "XPT"})
@@ -102,6 +122,205 @@ def calc_rank_pct(y: np.ndarray, idx: int, win: int = LOOKBACK_DAYS, min_w: int 
     if len(seg) == 0:
         return float("nan")
     return float(np.sum(seg <= y[idx])) / len(seg) * 100.0
+
+
+def compute_liq_day_markov_state(
+    dk_arr: np.ndarray,
+    hi_arr: np.ndarray,
+    lo_arr: np.ndarray,
+    cl_arr: np.ndarray,
+    llq_arr: np.ndarray,
+    slq_arr: np.ndarray,
+    *,
+    now_dk: int | None = None,
+    z_min: float = LIQ_MARKOV_Z_MIN,
+    win_days: int = LIQ_MARKOV_WIN_DAYS,
+    min_hist: int = LIQ_MARKOV_MIN_HIST,
+) -> dict[str, Any]:
+    """Compute causal 1D Blue-High (Long Liq) / Yellow-Low (Short Liq) Markov regime state."""
+    if now_dk is None:
+        nt = int(time.time())
+        now_dk = nt - (nt % 86400)
+    mask = dk_arr < now_dk
+    dk = np.asarray(dk_arr[mask], dtype=np.int64)
+    hi = np.asarray(hi_arr[mask], dtype=np.float64)
+    lo = np.asarray(lo_arr[mask], dtype=np.float64)
+    cl = np.asarray(cl_arr[mask], dtype=np.float64)
+    llq = np.asarray(llq_arr[mask], dtype=np.float64)
+    slq = np.asarray(slq_arr[mask], dtype=np.float64)
+    n = len(dk)
+    state = "NEUTRAL"
+    mstate = "NEUTRAL"
+    last_event = "NONE"
+    blue_hi: float | None = None
+    blue_day: str | None = None
+    yel_lo: float | None = None
+    yel_day: str | None = None
+    streak_days = 0
+    last_dk = int(dk[-1]) if n > 0 else 0
+    last_cl = float(cl[-1]) if n > 0 else 0.0
+    last_zl = float("nan")
+    last_zs = float("nan")
+
+    for i in range(n):
+        zl = posmed_z(llq, i, win=win_days, min_w=min_hist) if i >= min_hist else float("nan")
+        zs = posmed_z(slq, i, win=win_days, min_w=min_hist) if i >= min_hist else float("nan")
+        if math.isfinite(zl):
+            last_zl = zl
+        if math.isfinite(zs):
+            last_zs = zs
+        is_blue = math.isfinite(zl) and zl >= z_min
+        is_yel = math.isfinite(zs) and zs >= z_min
+        day_s = datetime.datetime.fromtimestamp(int(dk[i]), tz=datetime.timezone.utc).strftime("%m-%d")
+        prev_side = "BULL" if state == "BULL_HOLD" else ("BEAR" if state == "BEAR_HOLD" else "NEUTRAL")
+        event = "NONE"
+
+        if state in ("BEAR_HOLD", "NEUTRAL") and blue_hi is not None and cl[i] > blue_hi:
+            state = "BULL_HOLD"
+            event = "SHIFT_BULL"
+            blue_hi = None
+            blue_day = None
+        elif state in ("BULL_HOLD", "NEUTRAL") and yel_lo is not None and cl[i] < yel_lo:
+            state = "BEAR_HOLD"
+            event = "SHIFT_BEAR"
+            yel_lo = None
+            yel_day = None
+
+        if is_blue:
+            if state != "BULL_HOLD":
+                state = "BEAR_HOLD"
+            blue_hi = float(hi[i])
+            blue_day = day_s
+        if is_yel:
+            if state != "BEAR_HOLD":
+                state = "BULL_HOLD"
+            yel_lo = float(lo[i])
+            yel_day = day_s
+
+        cur_side = "BULL" if state == "BULL_HOLD" else ("BEAR" if state == "BEAR_HOLD" else "NEUTRAL")
+        if cur_side != "NEUTRAL":
+            streak_days = (streak_days + 1) if cur_side == prev_side else 1
+        else:
+            streak_days = 0
+        if event != "NONE":
+            last_event = event
+
+        if event == "SHIFT_BULL":
+            mstate = "SHIFT_BULL"
+        elif event == "SHIFT_BEAR":
+            mstate = "SHIFT_BEAR"
+        elif state == "BULL_HOLD" and blue_hi is not None:
+            mstate = "BULL_CHALLENGE"
+        elif state == "BEAR_HOLD" and yel_lo is not None:
+            mstate = "BEAR_CHALLENGE"
+        else:
+            mstate = state
+
+    base_side = "BULL" if state == "BULL_HOLD" else ("BEAR" if state == "BEAR_HOLD" else "NEUTRAL")
+    return {
+        "state": state,
+        "mstate": mstate,
+        "side": base_side,
+        "last_event": last_event,
+        "blue_hi": round(blue_hi, 8) if blue_hi is not None else None,
+        "blue_day": blue_day,
+        "yel_lo": round(yel_lo, 8) if yel_lo is not None else None,
+        "yel_day": yel_day,
+        "streak_days": streak_days,
+        "p_persist": LIQ_MARKOV_STAY_PROB.get(mstate, 0.5),
+        "last_dk": last_dk,
+        "last_cl": round(last_cl, 8) if last_cl > 0 else None,
+        "last_zl": round(last_zl, 2) if math.isfinite(last_zl) else None,
+        "last_zs": round(last_zs, 2) if math.isfinite(last_zs) else None,
+    }
+
+
+def update_liq_markov_intraday(
+    base: dict[str, Any] | None,
+    candles_30m: list[dict[str, Any]] | None,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Overlay live closed 1H (`H1_2`, 72–73% confirm) & 4H (`H4_1`, 71–74% confirm) early shift status."""
+    if not base:
+        return {
+            "state": "NEUTRAL", "mstate": "NEUTRAL", "side": "NEUTRAL",
+            "early_shift": "NONE", "early_conf": None, "p_persist": 0.5,
+            "blue_hi": None, "blue_day": None, "yel_lo": None, "yel_day": None,
+            "streak_days": 0,
+        }
+    out = dict(base)
+    out["early_shift"] = "NONE"
+    out["early_conf"] = None
+    out["eff_side"] = out.get("side") or "NEUTRAL"
+    base_state = str(out.get("state") or "NEUTRAL")
+    bh = out.get("blue_hi")
+    yl = out.get("yel_lo")
+    last_dk = int(out.get("last_dk") or 0)
+    if base_state == "NEUTRAL" or not candles_30m:
+        return out
+
+    if now_ts is None:
+        now_ts = time.time()
+    cur_30m_open = (int(now_ts) // 1800) * 1800
+    day_start = last_dk + 86400 if last_dk > 0 else (cur_30m_open - (cur_30m_open % 86400))
+
+    # Build strictly closed 1H & 4H closes within the post-daily-close intraday window
+    h1_bars: dict[int, tuple[int, float]] = {}
+    h4_bars: dict[int, tuple[int, float]] = {}
+    cur_h1_open = (int(now_ts) // 3600) * 3600
+    cur_h4_open = (int(now_ts) // 14400) * 14400
+    for c in sorted(candles_30m, key=lambda x: int(x.get("time") or 0)):
+        t_c = int(c.get("time") or 0)
+        if t_c > 10**12:
+            t_c //= 1000
+        if t_c < day_start or t_c >= cur_30m_open:
+            continue
+        cl_c = float(c.get("close") or 0.0)
+        if cl_c <= 0.0:
+            continue
+        k1 = t_c - (t_c % 3600)
+        if k1 < cur_h1_open:
+            h1_bars[k1] = (t_c, cl_c)
+        k4 = t_c - (t_c % 14400)
+        if k4 < cur_h4_open:
+            h4_bars[k4] = (t_c, cl_c)
+
+    if base_state == "BEAR_HOLD" and bh is not None and float(bh) > 0.0:
+        bh_f = float(bh)
+        h4_hit = any(cl_v > bh_f for _t, cl_v in sorted(h4_bars.values()))
+        con1 = 0
+        h1_2_hit = False
+        for _k1, (_t, cl_v) in sorted(h1_bars.items()):
+            con1 = (con1 + 1) if cl_v > bh_f else 0
+            if con1 >= 2:
+                h1_2_hit = True
+        if h4_hit:
+            out["early_shift"] = "EARLY_BULL_H4_1"
+            out["early_conf"] = 0.735
+            out["eff_side"] = "BULL"
+        elif h1_2_hit:
+            out["early_shift"] = "EARLY_BULL_H1_2"
+            out["early_conf"] = 0.732
+            out["eff_side"] = "BULL"
+    elif base_state == "BULL_HOLD" and yl is not None and float(yl) > 0.0:
+        yl_f = float(yl)
+        h4_hit = any(cl_v < yl_f for _t, cl_v in sorted(h4_bars.values()))
+        con1 = 0
+        h1_2_hit = False
+        for _k1, (_t, cl_v) in sorted(h1_bars.items()):
+            con1 = (con1 + 1) if cl_v < yl_f else 0
+            if con1 >= 2:
+                h1_2_hit = True
+        if h1_2_hit:
+            out["early_shift"] = "EARLY_BEAR_H1_2"
+            out["early_conf"] = 0.723
+            out["eff_side"] = "BEAR"
+        elif h4_hit:
+            out["early_shift"] = "EARLY_BEAR_H4_1"
+            out["early_conf"] = 0.714
+            out["eff_side"] = "BEAR"
+    return out
 
 
 def compute_1d_naked_rays(
@@ -476,7 +695,7 @@ def update_shadow_position_5m(
     live_px: float | None = None,
     max_hold_sec: int = BOS5M_MAX_HOLD_SEC,
 ) -> dict[str, Any] | None:
-    """Update an OPEN shadow dry trade on completed 5m bars using gap-aware SL-first rules."""
+    """Update an OPEN shadow dry trade on completed 5m bars using gap-aware SL-first + causal STEP4R trail."""
     side = str(pos["side"]).upper()
     entry_ts = int(pos["entry_ts"])
     entry_px = float(pos["entry_px"])
@@ -498,31 +717,58 @@ def update_shadow_position_5m(
             pos["mae_r"] = round(min(float(pos.get("mae_r") or 0.0), (lo5 - entry_px) / risk), 3)
             if op5 <= sl_px:
                 r = round((op5 - entry_px) / risk, 3)
-                return {"exit_reason": "SL_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+                rsn = "TRAIL_LOCK" if sl_px > entry_px + 1e-12 else "SL_GAP"
+                return {"exit_reason": rsn, "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
             if lo5 <= sl_px:
-                return {"exit_reason": "SL", "exit_px": round(sl_px, 8), "r_mult": -1.0, "exit_ts": ts5 + 300}
+                r = round((sl_px - entry_px) / risk, 3)
+                rsn = "TRAIL_LOCK" if r > 0.0 else "SL"
+                return {"exit_reason": rsn, "exit_px": round(sl_px, 8), "r_mult": r, "exit_ts": ts5 + 300}
             if op5 >= tp_px:
                 r = round((op5 - entry_px) / risk, 3)
                 return {"exit_reason": "TP_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
             if hi5 >= tp_px:
-                return {"exit_reason": "TP", "exit_px": round(tp_px, 8), "r_mult": round(BOS5M_TP_R, 3), "exit_ts": ts5 + 300}
+                r = round((tp_px - entry_px) / risk, 3)
+                return {"exit_reason": "TP", "exit_px": round(tp_px, 8), "r_mult": r, "exit_ts": ts5 + 300}
         else:
             pos["mfe_r"] = round(max(float(pos.get("mfe_r") or 0.0), (entry_px - lo5) / risk), 3)
             pos["mae_r"] = round(min(float(pos.get("mae_r") or 0.0), (entry_px - hi5) / risk), 3)
             if op5 >= sl_px:
                 r = round((entry_px - op5) / risk, 3)
-                return {"exit_reason": "SL_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+                rsn = "TRAIL_LOCK" if sl_px < entry_px - 1e-12 else "SL_GAP"
+                return {"exit_reason": rsn, "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
             if hi5 >= sl_px:
-                return {"exit_reason": "SL", "exit_px": round(sl_px, 8), "r_mult": -1.0, "exit_ts": ts5 + 300}
+                r = round((entry_px - sl_px) / risk, 3)
+                rsn = "TRAIL_LOCK" if r > 0.0 else "SL"
+                return {"exit_reason": rsn, "exit_px": round(sl_px, 8), "r_mult": r, "exit_ts": ts5 + 300}
             if op5 <= tp_px:
                 r = round((entry_px - op5) / risk, 3)
                 return {"exit_reason": "TP_GAP", "exit_px": round(op5, 8), "r_mult": r, "exit_ts": ts5 + 300}
             if lo5 <= tp_px:
-                return {"exit_reason": "TP", "exit_px": round(tp_px, 8), "r_mult": round(BOS5M_TP_R, 3), "exit_ts": ts5 + 300}
+                r = round((entry_px - tp_px) / risk, 3)
+                return {"exit_reason": "TP", "exit_px": round(tp_px, 8), "r_mult": r, "exit_ts": ts5 + 300}
 
         if (ts5 + 300 - entry_ts) >= max_hold_sec:
             r = round(((cl5 - entry_px) if side == "LONG" else (entry_px - cl5)) / risk, 3)
             return {"exit_reason": "TIMEOUT", "exit_px": round(cl5, 8), "r_mult": r, "exit_ts": ts5 + 300}
+
+        # Post-bar causal STEP4R_8R ratchet for bar j+1 (+2.0R->+0.35R, +2.5R->+1.50R, +3.5R->+2.50R)
+        mr = float(pos.get("mfe_r") or 0.0)
+        for trig_r, lock_r in ((3.5, 2.50), (2.5, 1.50), (2.0, 0.35)):
+            if mr >= trig_r:
+                if side == "LONG":
+                    cand = round(entry_px + lock_r * risk, 8)
+                    if cand > sl_px + 1e-12 and cand < cl5:
+                        sl_px = cand
+                        pos["sl_px"] = cand
+                        pos["trail_phase"] = f"LOCK_{lock_r:.2f}R"
+                else:
+                    cand = round(entry_px - lock_r * risk, 8)
+                    if cand < sl_px - 1e-12 and cand > cl5:
+                        sl_px = cand
+                        pos["sl_px"] = cand
+                        pos["trail_phase"] = f"LOCK_{lock_r:.2f}R"
+                break
+
         pos["mark_px"] = round(cl5, 8)
         pos["cur_r"] = round(((cl5 - entry_px) if side == "LONG" else (entry_px - cl5)) / risk, 3)
 
@@ -561,7 +807,7 @@ def aggregate_5m_to_15m(
     if now_ts is None:
         now_ts = time.time()
     cur_15m_open = (int(now_ts) // 900) * 900
-    buckets: dict[int, list[tuple[int, float, float, float, float]]] = {}
+    buckets: dict[int, dict[int, tuple[int, float, float, float, float]]] = {}
     for b in bars_5m:
         if isinstance(b, dict):
             t5 = int(b.get("time") or b.get("ts") or 0)
@@ -576,11 +822,11 @@ def aggregate_5m_to_15m(
         b15 = (t5 // 900) * 900
         if b15 >= cur_15m_open:
             continue
-        buckets.setdefault(b15, []).append((t5, o, h, l, c))
+        buckets.setdefault(b15, {})[t5] = (t5, o, h, l, c)
 
     out: list[dict[str, float | int]] = []
     for b15 in sorted(buckets.keys()):
-        grp = sorted(buckets[b15], key=lambda x: x[0])
+        grp = sorted(buckets[b15].values(), key=lambda x: x[0])
         if len(grp) < 3:
             continue
         out.append({
@@ -886,10 +1132,11 @@ def eval_30m_liq_orb1230(
     tol_frac: float = BOS5M_TOL_FRAC,
     win: int = BOS5M_LIQ_WIN,
     ttl_bars: int = 24,
-    tp_r: float = 2.0,
+    tp_r: float = ORB1230_TP_R,
+    min_sl_pct: float = ORB1230_MIN_SL_PCT,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Evaluate `12:30`-type Liquidation-Ray ORB BOS (any Z>1.75 bar touching/crossing a 1D Ray -> 1:2 RR + trailing SL).
+    """Evaluate `12:30`-type Liquidation-Ray ORB BOS (Short-in-Bear + SL>=1.0% + CHAND 2.5x ATR / 8.0R TP).
 
     Shifts active unbroken ORB box on the same `(ray_dk, touched_kind)` to the latest consecutive Z>1.75 bar.
     Leaves `BTC 23:00` complete rejection (`REJ_15M_BOS` / `BOS5M`) untouched.
@@ -943,11 +1190,16 @@ def eval_30m_liq_orb1230(
                 risk = (ci - sl_px) if fire_side == "long" else (sl_px - ci)
                 if i == last_idx and risk > 0.0 and (bar_ts - last_emit_ts) >= 4 * 3600:
                     last_emit_ts = bar_ts
+                    sl_pct = risk / ci
                     tp_px = ci + float(tp_r) * risk if fire_side == "long" else ci - float(tp_r) * risk
-                    edge_tag = (
-                        "WATCH_SHADOW_NEG" if fire_side == "long"
-                        else ("POS_SHADOW" if regime == "BEAR" else "WATCH_SHADOW_FLAT")
-                    )
+                    if fire_side == "long":
+                        edge_tag = "WATCH_SHADOW_NEG"
+                    elif regime != "BEAR":
+                        edge_tag = "WATCH_SHADOW_FLAT"
+                    elif sl_pct < ORB1230_MIN_SL_PCT:
+                        edge_tag = "WATCH_SHADOW_SL1"
+                    else:
+                        edge_tag = "POS_SHADOW"
                     out["confirmed"].append({
                         "sym": sym,
                         "leg": "ORB1230_BOS",
@@ -1073,6 +1325,8 @@ class RayTracker:
         self._bos_cooldowns: dict[str, float] = {}
         self._last_5m_poll: dict[str, float] = {}
         self._fapi_backoff_until: float = 0.0
+        self._cg_1d_enabled: bool = (self.cache_path == DEFAULT_CACHE_PATH)
+        self._cg_1d_cache: dict[str, tuple[float, pd.DataFrame]] = {}
         self._ray1d_watches: list[dict[str, Any]] = []
         self._ray1d_recent_confirmed: list[dict[str, Any]] = []
         self._ray1d_seen_sigs: dict[str, float] = {}
@@ -1174,9 +1428,13 @@ class RayTracker:
             cur_dk = int(now) - (int(now) % 86400)
             if rebuilt_dk and cur_dk > rebuilt_dk and (now - cur_dk) >= 20.0:
                 self._refresh_evt.set()
-            if not caught_up and self._rebuilt_live_syms < 10 and (now - last_refresh) >= 15.0:
-                if sum(1 for v in self._engine_30m_snapshot().values() if v.get("candles")) >= 10:
-                    caught_up = True
+            if not caught_up and (now - last_refresh) >= 15.0:
+                live_ready = sum(1 for v in self._engine_30m_snapshot().values() if v.get("candles"))
+                active_cnt = len(self._active_syms())
+                target_ready = max(10, int(0.8 * active_cnt)) if active_cnt else 10
+                if live_ready > self._rebuilt_live_syms and (self._rebuilt_live_syms < target_ready or live_ready >= target_ready):
+                    if live_ready >= target_ready:
+                        caught_up = True
                     self._refresh_evt.set()
             if self._refresh_evt.is_set() or (now - last_refresh) >= self.refresh_sec:
                 self._refresh_evt.clear()
@@ -1388,6 +1646,7 @@ class RayTracker:
                     h4_ts=cinfo.get("h4_ts"),
                     h4_ema=cinfo.get("h4_ema"),
                     ema233_4h=cinfo.get("ema233_4h"),
+                    tp_r=ORB1230_TP_R,
                     now_ts=now_ts,
                 )
                 all_watches.extend(res["watches"])
@@ -1521,7 +1780,7 @@ class RayTracker:
                 fetched_5m[sym] = bars_5m_by_sym.get(sym) or []
         elif poll_syms:
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-                for sym, rows in ex.map(lambda s: (s, self._fetch_binance_5m_bars(s, 45)), poll_syms):
+                for sym, rows in ex.map(lambda s: (s, self._fetch_binance_5m_bars(s, 120)), poll_syms):
                     if rows:
                         fetched_5m[sym] = rows
 
@@ -1565,6 +1824,7 @@ class RayTracker:
                         "tp_px": res["tp_px"],
                         "risk_px": res["risk_px"],
                         "mark_px": res["entry_px"],
+                        "trail_phase": "INITIAL",
                         "cur_r": 0.0,
                         "mfe_r": 0.0,
                         "mae_r": 0.0,
@@ -1650,6 +1910,41 @@ class RayTracker:
         rows = json.loads(urllib.request.urlopen(url, timeout=8).read())
         return [(int(r[0] // 1000), float(r[2]), float(r[3]), float(r[4])) for r in rows[:-1]]
 
+    def _fetch_coinglass_1d_df(self, sym: str, pair: str, now_dk: int) -> pd.DataFrame:
+        now_t = time.time()
+        cached = self._cg_1d_cache.get(sym)
+        if cached is not None and (now_t - cached[0]) < 3600.0 and not cached[1].empty:
+            return cached[1]
+        from scripts.cg_legend_cdp_pull import fetch_coinglass_series
+        kl = fetch_coinglass_series(f"{pair}#kline", "d1", pages=1, sleep_sec=0.02)
+        lq = fetch_coinglass_series(f"{pair}#aggregated_liq_kline", "d1", pages=1, sleep_sec=0.02)
+        if not kl or not lq:
+            return cached[1] if cached is not None else pd.DataFrame()
+        lq_map: dict[int, tuple[float, float]] = {}
+        for r in lq:
+            if len(r) < 3 or r[0] is None:
+                continue
+            t = int(r[0])
+            t = t // 1000 if t > 10**12 else t
+            lq_map[t - (t % 86400)] = (max(0.0, float(r[1] or 0.0)), max(0.0, float(r[2] or 0.0)))
+        rows_1d = []
+        for r in kl:
+            if len(r) < 5 or r[0] is None:
+                continue
+            t = int(r[0])
+            t = t // 1000 if t > 10**12 else t
+            dk = t - (t % 86400)
+            if dk >= now_dk:
+                continue
+            slq, llq = lq_map.get(dk, (0.0, 0.0))
+            rows_1d.append((dk, float(r[2]), float(r[3]), float(r[4]), llq, slq))
+        if not rows_1d:
+            return pd.DataFrame()
+        out = pd.DataFrame(rows_1d, columns=["dk", "hi", "lo", "cl", "llq", "slq"]).sort_values("dk").drop_duplicates("dk", keep="last").reset_index(drop=True)
+        out["cnt"] = 6
+        self._cg_1d_cache[sym] = (now_t, out)
+        return out
+
     def _rebuild_rays(self) -> None:
         with self._lock:
             self._loading = True
@@ -1670,11 +1965,31 @@ class RayTracker:
             now_sec = int(time.time())
             now_dk = now_sec - (now_sec % 86400)
 
+            pair_map: dict[str, str] = {}
+            for a in (getattr(self.engine, "assets", []) or []):
+                if isinstance(a, dict) and a.get("sym") and a.get("cg_pair"):
+                    pair_map[str(a["sym"]).upper()] = str(a["cg_pair"])
+
+            cg_1d_frames: dict[str, pd.DataFrame] = {}
+            if self._cg_1d_enabled:
+                cg_targets = sorted(active)
+                def _cg_worker(s: str):
+                    try:
+                        return s, self._fetch_coinglass_1d_df(s, pair_map.get(s, f"Binance_{s}USDT"), now_dk)
+                    except Exception:
+                        return s, pd.DataFrame()
+                if cg_targets:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                        for s, df_cg in ex.map(_cg_worker, cg_targets):
+                            if df_cg is not None and len(df_cg) >= MIN_WARMUP_DAYS + 2:
+                                cg_1d_frames[s] = df_cg
+
             built: dict[str, dict[str, Any]] = {}
             max_last_dk = 0
             for sym in sorted(active):
-                d_c4 = pd.DataFrame()
-                val = c4.get(sym)
+                cg_used = sym in cg_1d_frames
+                d_c4 = cg_1d_frames.get(sym, pd.DataFrame())
+                val = c4.get(sym) if not cg_used else None
                 if isinstance(val, dict):
                     ts_raw = val.get("ts")
                     ts = np.asarray([] if ts_raw is None else ts_raw, dtype=np.int64)
@@ -1683,13 +1998,14 @@ class RayTracker:
                             ts = ts // 1000
                         dk = ts - (ts % 86400)
                         df = pd.DataFrame({
+                            "ts": ts,
                             "dk": dk,
                             "hi": np.asarray(val["hi"], dtype=np.float64),
                             "lo": np.asarray(val["lo"], dtype=np.float64),
                             "cl": np.asarray(val["cl"], dtype=np.float64),
                             "llq": np.nan_to_num(np.asarray(val["llq"], dtype=np.float64), nan=0.0),
                             "slq": np.nan_to_num(np.asarray(val["slq"], dtype=np.float64), nan=0.0),
-                        })
+                        }).sort_values("ts").drop_duplicates("ts", keep="last")
                         d_c4 = df.groupby("dk", sort=True).agg(
                             hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
                             llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
@@ -1726,7 +2042,7 @@ class RayTracker:
                             float(c.get("short_liq") or 0.0),
                         ))
                     if rows_30m:
-                        df_live = pd.DataFrame(rows_30m, columns=["ts", "dk", "hi", "lo", "cl", "llq", "slq"]).sort_values("ts")
+                        df_live = pd.DataFrame(rows_30m, columns=["ts", "dk", "hi", "lo", "cl", "llq", "slq"]).sort_values("ts").drop_duplicates("ts", keep="last")
                         d_live = df_live.groupby("dk", sort=True).agg(
                             hi=("hi", "max"), lo=("lo", "min"), cl=("cl", "last"),
                             llq=("llq", "sum"), slq=("slq", "sum"), cnt=("cl", "count"),
@@ -1734,8 +2050,13 @@ class RayTracker:
                         d_live = d_live[d_live["cnt"] >= 40].reset_index(drop=True)
 
                 if not d_live.empty and not d_c4.empty:
-                    live_dks = set(d_live["dk"].astype(int).tolist())
-                    d = pd.concat([d_c4[~d_c4["dk"].isin(live_dks)], d_live], ignore_index=True).sort_values("dk").reset_index(drop=True)
+                    if cg_used:
+                        max_cg_dk = int(d_c4["dk"].max())
+                        d_tail = d_live[d_live["dk"] > max_cg_dk]
+                        d = pd.concat([d_c4, d_tail], ignore_index=True).sort_values("dk").reset_index(drop=True) if not d_tail.empty else d_c4
+                    else:
+                        live_dks = set(d_live["dk"].astype(int).tolist())
+                        d = pd.concat([d_c4[~d_c4["dk"].isin(live_dks)], d_live], ignore_index=True).sort_values("dk").reset_index(drop=True)
                 elif not d_live.empty:
                     d = d_live
                 else:
@@ -1755,10 +2076,14 @@ class RayTracker:
                     "last_cl": float(d["cl"].iloc[-1]),
                     "res": res_lvls,
                     "sup": sup_lvls,
+                    "d_markov_base": (
+                        d["dk"].values, d["hi"].values, d["lo"].values, d["cl"].values,
+                        d["llq"].values, d["slq"].values,
+                    ),
                 }
 
-            # Live breach check against completed Binance UTC 1D closes after cache last_dk
-            crypto_syms = [s for s in built.keys() if s not in COMM_SYMS]
+            # Live breach check against completed Binance UTC 1D closes after cache/CG last_dk
+            breach_syms = list(built.keys())
             closed_map: dict[str, list[tuple[int, float, float, float]]] = {}
 
             def _worker(sym: str):
@@ -1767,52 +2092,63 @@ class RayTracker:
                 except Exception:
                     return sym, None
 
-            if crypto_syms:
+            if breach_syms:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                    for sym, rows in ex.map(_worker, crypto_syms):
+                    for sym, rows in ex.map(_worker, breach_syms):
                         if rows:
                             closed_map[sym] = rows
 
             for sym, entry in built.items():
+                dk_b, hi_b, lo_b, cl_b, ll_b, sl_b = entry.pop("d_markov_base")
                 live_closed = closed_map.get(sym)
-                if not live_closed:
-                    continue
-                last_dk = entry["last_dk"]
-                res_ok = []
-                for o in entry["res"]:
-                    breached = False
-                    tested = o["tested"]
-                    for dk1, h1, _l1, c1 in live_closed:
-                        if dk1 <= last_dk:
-                            continue
-                        if c1 > o["lvl"]:
-                            breached = True
-                            break
-                        if h1 >= o["lvl"]:
-                            tested = True
-                    if not breached:
-                        o["tested"] = tested
-                        res_ok.append(o)
-                sup_ok = []
-                for o in entry["sup"]:
-                    breached = False
-                    tested = o["tested"]
-                    for dk1, _h1, l1, c1 in live_closed:
-                        if dk1 <= last_dk:
-                            continue
-                        if c1 < o["lvl"]:
-                            breached = True
-                            break
-                        if l1 <= o["lvl"]:
-                            tested = True
-                    if not breached:
-                        o["tested"] = tested
-                        sup_ok.append(o)
-                entry["res"] = res_ok
-                entry["sup"] = sup_ok
-                newest_closed = [r for r in live_closed if r[0] > last_dk]
-                if newest_closed:
-                    entry["last_cl"] = float(max(newest_closed, key=lambda r: r[0])[3])
+                if live_closed:
+                    last_dk = entry["last_dk"]
+                    res_ok = []
+                    for o in entry["res"]:
+                        breached = False
+                        tested = o["tested"]
+                        for dk1, h1, _l1, c1 in live_closed:
+                            if dk1 <= last_dk:
+                                continue
+                            if c1 > o["lvl"]:
+                                breached = True
+                                break
+                            if h1 >= o["lvl"]:
+                                tested = True
+                        if not breached:
+                            o["tested"] = tested
+                            res_ok.append(o)
+                    sup_ok = []
+                    for o in entry["sup"]:
+                        breached = False
+                        tested = o["tested"]
+                        for dk1, _h1, l1, c1 in live_closed:
+                            if dk1 <= last_dk:
+                                continue
+                            if c1 < o["lvl"]:
+                                breached = True
+                                break
+                            if l1 <= o["lvl"]:
+                                tested = True
+                        if not breached:
+                            o["tested"] = tested
+                            sup_ok.append(o)
+                    entry["res"] = res_ok
+                    entry["sup"] = sup_ok
+                    newest_closed = [r for r in live_closed if r[0] > last_dk]
+                    if newest_closed:
+                        newest_sorted = sorted(newest_closed, key=lambda r: r[0])
+                        entry["last_cl"] = float(newest_sorted[-1][3])
+                        dk_b = np.concatenate([dk_b, np.asarray([int(r[0]) for r in newest_sorted], dtype=np.int64)])
+                        hi_b = np.concatenate([hi_b, np.asarray([float(r[1]) for r in newest_sorted], dtype=np.float64)])
+                        lo_b = np.concatenate([lo_b, np.asarray([float(r[2]) for r in newest_sorted], dtype=np.float64)])
+                        cl_b = np.concatenate([cl_b, np.asarray([float(r[3]) for r in newest_sorted], dtype=np.float64)])
+                        zeros_add = np.zeros(len(newest_sorted), dtype=np.float64)
+                        ll_b = np.concatenate([ll_b, zeros_add])
+                        sl_b = np.concatenate([sl_b, zeros_add])
+                entry["liq_markov"] = compute_liq_day_markov_state(
+                    dk_b, hi_b, lo_b, cl_b, ll_b, sl_b, now_dk=now_dk,
+                )
 
             with self._lock:
                 self._rays = built
@@ -1922,15 +2258,22 @@ class RayTracker:
 
     def payload(self) -> dict[str, Any]:
         """Return compact JSON payload for `GET /api/rays`."""
+        st: dict[str, Any] | None = None
         try:
             st = self.engine.status_payload()
             live_assets = {str(a.get("sym") or "").upper(): a for a in (st.get("assets") or []) if a.get("sym")}
         except Exception:
             live_assets = {}
 
+        snap_30m = self._engine_30m_snapshot() if self.engine is not None else {}
+        now_f = time.time()
         rows: list[dict[str, Any]] = []
         touch_cnt = 0
         near_cnt = 0
+        mk_counts: dict[str, int] = {
+            "BEAR_HOLD": 0, "BEAR_CHALLENGE": 0, "BULL_HOLD": 0, "BULL_CHALLENGE": 0,
+            "EARLY_BULL": 0, "EARLY_BEAR": 0, "NEUTRAL": 0,
+        }
         with self._lock:
             for sym in sorted(live_assets.keys()):
                 a = live_assets[sym]
@@ -1950,6 +2293,26 @@ class RayTracker:
                 ns_pct = round(abs(ns["lvl"] - px) / px * 100.0, 2) if ns else None
                 nr_atr = round(abs(nr["lvl"] - px) / float(atr4), 2) if (nr and atr4 and float(atr4) > 0) else None
                 ns_atr = round(abs(ns["lvl"] - px) / float(atr4), 2) if (ns and atr4 and float(atr4) > 0) else None
+                mk = update_liq_markov_intraday(
+                    entry.get("liq_markov") if entry else None,
+                    (snap_30m.get(sym) or {}).get("candles"),
+                    now_ts=now_f,
+                )
+                ms_key = str(mk.get("mstate") or "NEUTRAL")
+                if ms_key in ("SHIFT_BULL", "BULL_HOLD"):
+                    mk_counts["BULL_HOLD"] += 1
+                elif ms_key == "BULL_CHALLENGE":
+                    mk_counts["BULL_CHALLENGE"] += 1
+                elif ms_key in ("SHIFT_BEAR", "BEAR_HOLD"):
+                    mk_counts["BEAR_HOLD"] += 1
+                elif ms_key == "BEAR_CHALLENGE":
+                    mk_counts["BEAR_CHALLENGE"] += 1
+                else:
+                    mk_counts["NEUTRAL"] += 1
+                if str(mk.get("early_shift") or "").startswith("EARLY_BULL"):
+                    mk_counts["EARLY_BULL"] += 1
+                elif str(mk.get("early_shift") or "").startswith("EARLY_BEAR"):
+                    mk_counts["EARLY_BEAR"] += 1
 
                 watch_l = self._bos_watches.get(f"{sym}:LONG")
                 watch_s = self._bos_watches.get(f"{sym}:SHORT")
@@ -2000,6 +2363,7 @@ class RayTracker:
                     "nearest_sup": {**ns, "dist_pct": ns_pct, "dist_atr": ns_atr} if ns else None,
                     "res_rays": res_pick,
                     "sup_rays": sup_pick,
+                    "markov": mk,
                 })
 
             rows.sort(key=lambda r: (
@@ -2042,6 +2406,7 @@ class RayTracker:
                 "near_count": near_cnt,
                 "latest_seq": self._seq,
                 "alerts": list(self._alerts[:25]),
+                "markov_summary": mk_counts,
                 "rows": rows,
                 "bos5m": {
                     "dry_only": not bool(

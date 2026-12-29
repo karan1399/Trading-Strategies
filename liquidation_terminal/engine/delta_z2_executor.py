@@ -344,6 +344,30 @@ def _default_signal_provider(
     return None
 
 
+def compute_sl_safe_leverage(
+    prod: dict[str, Any],
+    sl_pct: float,
+    *,
+    cushion_mult: float = 1.45,
+    fee_buf: float = 0.005,
+    max_lev_cap: int = 50,
+) -> tuple[int, float]:
+    """Compute highest Delta leverage keeping isolated liquidation strictly outside SL (`1.45x*SL + MM + 0.5%`)."""
+    ex_im = float(prod.get("initial_margin") or 5.0)
+    if not math.isfinite(ex_im) or ex_im <= 0.0:
+        ex_im = 5.0
+    mm_raw = prod.get("maintenance_margin")
+    mm_pct = float(mm_raw) if (mm_raw is not None and float(mm_raw) >= 0.0) else (0.5 * ex_im)
+    ex_max_lev = max(1, int(round(100.0 / max(0.2, ex_im))))
+    req_im_frac = max(
+        ex_im / 100.0,
+        float(cushion_mult) * max(float(sl_pct), 1e-4) + (mm_pct / 100.0) + float(fee_buf),
+    )
+    safe_lev = max(1, min(ex_max_lev, int(max_lev_cap), int(math.floor(1.0 / req_im_frac))))
+    im_pct = max(ex_im, 100.0 / float(safe_lev))
+    return safe_lev, round(im_pct, 4)
+
+
 def compute_order_plan(
     *,
     base_sym: str,
@@ -419,8 +443,7 @@ def compute_order_plan(
     if cv <= 0.0 or tick <= 0.0 or prod_id <= 0:
         return None, "PRODUCT_META_MISSING"
 
-    safe_lev = max(1, min(10, int(math.floor(0.40 / max(sl_pct, 1e-4)))))
-    im_pct = max(float(prod.get("initial_margin") or 5.0), 100.0 / safe_lev)
+    safe_lev, im_pct = compute_sl_safe_leverage(prod, sl_pct)
     eff_risk_cap = min(float(max_risk_usd), float(target_risk_usd), float(equity_usd) * float(max_equity_pct))
 
     cts, reason = d_mod.compute_safe_contracts(
@@ -482,6 +505,7 @@ def compute_order_plan(
         "contracts": int(cts),
         "risk_override": reason if reason.startswith("min_ct_over_risk") else "",
         "leverage": safe_lev,
+        "im_pct": im_pct,
         "entry_px": float(lim_str),
         "sl_px": float(sl_str),
         "tp_px": float(tp_str),
@@ -719,7 +743,7 @@ def run_cycle(
                     "size": plan["contracts"],
                 }
                 occupied.add(delta_sym)
-                eff_free = max(0.0, eff_free - plan["notional_usd"] * (max(float(prod.get("initial_margin") or 5.0), 100.0 / plan["leverage"]) / 100.0))
+                eff_free = max(0.0, eff_free - plan["notional_usd"] * (float(plan.get("im_pct") or max(float(prod.get("initial_margin") or 5.0), 100.0 / plan["leverage"])) / 100.0))
                 state["last_signals"][delta_sym] = cfm_ts
                 summary["actions"].append({"status": "LIVE_SUBMITTED", **plan})
                 d_mod.send_alert("DELTA_Z2_ENTRY", f"Delta LIVE {plan['side'].upper()} {delta_sym}", f"{plan['contracts']}ct @ {plan['entry_px']} SL={plan['sl_px']} TP={plan['tp_px']} Risk=${plan['risk_usd']}", cfg, severity="TRADE", toast=False)

@@ -345,11 +345,22 @@ class PersistentTabKeeper:
                         r"Short Z\s*([+-]?[0-9.]+)\s*Short ModZ(?:\s*\([^)]*\))?\s*([+-]?[0-9.]+)\s*Long Z\s*\(inv\)\s*([+-]?[0-9.]+)(?:\s*Long ModZ(?:\s*\([^)]*\))?\s*([+-]?[0-9.]+))?",
                         txt,
                     )
+                    m_sz = None if m_z else re.search(r"Short Z\s*([+-]?[0-9.]+)", txt)
+                    m_smz = None if m_z else re.search(r"Short ModZ(?:\s*\([^)]*\))?\s*([+-]?[0-9.]+)", txt)
+                    m_lz = None if m_z else re.search(r"Long Z\s*\(inv\)\s*([+-]?[0-9.]+)", txt)
+                    m_lmz = None if m_z else re.search(r"Long ModZ(?:\s*\([^)]*\))?\s*([+-]?[0-9.]+)", txt)
                     m_px = re.search(r"\b30m\s*\|\s*·?\s*Binance\s*\|\s*([0-9.,]+)", txt) or re.search(
                         r"\b([0-9]+(?:\.[0-9]+)?)\s*[+-][0-9.]+%", txt
                     )
+                    has_live_z = bool(m_z or m_sz or m_lz) and (
+                        "Stopped" not in txt
+                        and "timed out" not in txt
+                        and "Script error" not in txt
+                        and "Loading" not in txt
+                        and "Paused" not in txt
+                    )
                     pane_status = (
-                        "LIVE" if m_z else (
+                        "LIVE" if has_live_z else (
                             "STOPPED" if ("Stopped" in txt or "timed out" in txt) else (
                                 "ERR" if "Script error" in txt else ("LOADING" if "Loading" in txt else "PAUSED")
                             )
@@ -361,10 +372,13 @@ class PersistentTabKeeper:
                         "last_px": float(m_px.group(1).replace(",", "")) if m_px else None,
                         "long_liq_usd": _parse_usd_abbrev(m_liq.group(1)) if m_liq else None,
                         "short_liq_usd": _parse_usd_abbrev(m_liq.group(2)) if m_liq else None,
-                        "short_z": float(m_z.group(1)) if m_z else None,
-                        "short_modz": float(m_z.group(2)) if m_z else None,
-                        "long_z_inv": float(m_z.group(3)) if m_z else None,
-                        "long_modz_inv": float(m_z.group(4)) if (m_z and m_z.group(4) is not None) else None,
+                        "short_z": float(m_z.group(1)) if m_z else (float(m_sz.group(1)) if m_sz else None),
+                        "short_modz": float(m_z.group(2)) if m_z else (float(m_smz.group(1)) if m_smz else None),
+                        "long_z_inv": float(m_z.group(3)) if m_z else (float(m_lz.group(1)) if m_lz else None),
+                        "long_modz_inv": (
+                            float(m_z.group(4)) if (m_z and m_z.group(4) is not None)
+                            else (float(m_lmz.group(1)) if m_lmz else None)
+                        ),
                         "updated_ts": now_ts,
                     }
                 # Single source of truth: per-tab live_z matches parsed LIVE panes (same definition as live_z_total)

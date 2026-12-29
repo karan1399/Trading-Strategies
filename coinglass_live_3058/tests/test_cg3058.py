@@ -116,7 +116,7 @@ def test_http_endpoints_and_toggle_confirm(tmp_path: Path) -> None:
     th.start()
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
-            assert r.status == 200 and b"BrightFunded 39-Asset" in r.read()
+            assert r.status == 200 and b"Quant Trading Desk" in r.read()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
             js = json.loads(r.read().decode("utf-8"))
             assert js["ok"] is True and js["delta_exec_enabled"] is False and js["mt5_exec_enabled"] is False
@@ -539,7 +539,7 @@ def test_mt5_sizing_20_25_band_min_lot_and_delta_60_70_inr() -> None:
     from types import SimpleNamespace
     from coinglass_live_3058.engine import DELTA_MAX_RISK_INR, DELTA_MIN_RISK_INR, compute_mt5_order_lots
 
-    assert DELTA_MIN_RISK_INR == 60.0 and DELTA_MAX_RISK_INR == 70.0
+    assert DELTA_MIN_RISK_INR == 50.0 and DELTA_MAX_RISK_INR == 60.0
 
     class FakeMT5Profit:
         ORDER_TYPE_BUY = 0
@@ -3174,7 +3174,7 @@ def test_tl4h_and_nest4h1h_shadow_lanes_and_ui(tmp_path: Path) -> None:
         st.close()
 
     html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
-    for tok in ("CORE6_DRY_V2_DEBIASED", "DRY_TL4H", "DRY_NEST", "DRY_FIB_GP", "DRY_COMM7", "strategyInspector", "Strategy Performance", "Strategy Rules", "Active Alpha Basket", "LIVE DRY RUN"):
+    for tok in ("CORE6_DRY_V2_DEBIASED", "DRY_TL4H", "DRY_NEST", "DRY_FIB_GP", "DRY_COMM7", "strategyInspector", "Strategy Performance", "Strategy Rules", "Active Alpha Basket", "Live Paper"):
         assert tok in html
 
     # Verify L6 EMA233 upgrade math parity (`2/(span+1)` recursion), strict BF32 shadow guard (HYPE/RIVER excluded), and L5/L6 live routing
@@ -3562,9 +3562,9 @@ def test_core6_paper5k_priority_be_recycling_and_demotion(tmp_path):
         with st._lock:
             st._conn.execute("DELETE FROM trades WHERE signal_key='SIG_PB_DED'")
             st._conn.commit()
-        # Verify UI HTML contains Paper $5K dashboard hooks, batch label, and Core-9 / Demoted labels
+        # Verify UI HTML contains Paper $5K dashboard hooks, batch label, and proper strategy names
         html = Path("coinglass_live_3058/static/index.html").read_text(encoding="utf-8")
-        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "DEMOTED", "PRIO #1", "CORE9_CAP3_045_5K", "CORE6_DRY_V2_DEBIASED", "5 · 6H Line"):
+        for tok in ("paper5kBadge", "k5kEq", "k5kHeat", "k5kBoost", "SIM_5K", "/api/equity-curve-5k", "Watch Only", "Priority #1", "CORE6_DRY_V2_DEBIASED", "6H Trendline Breakout"):
             assert tok in html
     finally:
         st.close()
@@ -3731,7 +3731,7 @@ def test_core9_new_shadow_lanes_and_baskets(tmp_path: Path) -> None:
         st.close()
 
     html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
-    for tok in ("DRY_PB_SHORT", "DRY_BTC_LAG", "DRY_VOLEXP", "9 · 4H Pullback Short", "10 · 4H BTC Catch-Up", "11 · 4H Vol Breakdown"):
+    for tok in ("DRY_PB_SHORT", "DRY_BTC_LAG", "DRY_VOLEXP", "4H EMA89 Pullback Short", "BTC Lead-Lag Catch-Up", "4H Volume Breakdown"):
         assert tok in html
 
 
@@ -4114,4 +4114,107 @@ def test_opus_r7_ticketless_fill_pending_reconcile_and_sl0_hard_veto(tmp_path: P
         assert row is not None and row[0] is None and row[1] == "PENDING_RECONCILE"
     finally:
         st.close()
+
+
+def test_forensic_sp_mkt_veto_maxr_tp_bos5m_step4r_and_live_link(tmp_path: Path, monkeypatch) -> None:
+    """Lock 4 audit bug fixes: (1) SP_EMA1597_MKT_VETO blocks LIVE dispatch too, (2) sp_watch tags counter-trend, (3) max_r updates on TP_HIT, (4) BOS5M live uses STEP4R + DRY_SP live_open link."""
+    import time as _time
+    from coinglass_live_3058.engine import CG3058Engine, evaluate_sp_ema1597_30m
+    from coinglass_live_3058.store import CG3058Store
+
+    st = CG3058Store(db_path=tmp_path / "forensic.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        now_i = int(_time.time())
+        t_bar = ((now_i - 1800) // 1800) * 1800
+        # 1. SP_EMA1597_MKT_VETO must return BEFORE live Delta dispatch
+        st.set_kv("sp_ema1597_exec_enabled", True)
+        st.set_kv("delta_exec_enabled", True)
+        live_calls: list[Any] = []
+        monkeypatch.setattr(eng, "_market_liq_regime", lambda **kw: {"imb_24h": 0.45})
+        monkeypatch.setattr(eng, "_dispatch_delta", lambda *a, **kw: live_calls.append(a))
+        ev = {
+            "sym": "ADA", "qvol24_usd": 50_000_000.0,
+            "sp_confirmed": {
+                "side": "short", "confirm_bar_ts": t_bar, "spike_bar_ts": t_bar - 1800,
+                "entry_px": 0.12, "sl_px": 0.125, "tp_px": 0.08, "tp_r": 8.0, "atr": 0.002,
+                "short_z": 3.0, "short_liq_usd": 10000.0, "bars_ago_from_now": 0,
+            },
+        }
+        eng._maybe_dispatch_sp_ema1597(ev, {"sym": "ADA", "delta_sym": "ADAUSD"})
+        assert len(live_calls) == 0
+
+        # 2. evaluate_sp_ema1597_30m tags Long sp_watch in Bear regime as macro_aligned=False
+        t0 = 1798000000
+        candles = []
+        ctx = {}
+        ema_m = {}
+        btc_d = {}
+        for k in range(36):
+            tk = t0 + k * 1800
+            cl = 48000.0 - k * 10.0
+            candles.append({
+                "time": tk, "open": cl + 20.0, "high": cl + 50.0, "low": cl - 50.0, "close": cl,
+                "short_liq": 0.0, "long_liq": 500000.0 if k == 34 else (1000.0 + k * 10.0),
+            })
+            ctx[tk] = {"oi_chg4": 1.2}
+            ema_m[tk] = 52000.0
+            btc_d[tk] = -8.5
+        sp_out = evaluate_sp_ema1597_30m("BTC", candles, ctx, ema_m, btc_d, now_ts=t0 + 36 * 1800 + 60)
+        assert sp_out["sp_watch"] is not None
+        assert sp_out["sp_watch"]["side"] == "long"
+        assert sp_out["sp_watch"]["macro_aligned"] is False
+
+        # 3. store.update_open_trades_step3 updates max_r BEFORE closing on TP_HIT (#200 PUMP parity)
+        st.open_trade(
+            signal_key="SIG_TP_MAXR", sym="PUMP", side="long", venue="ORB1230_DRY", mode="DRY",
+            entry_px=100.0, sl_px=98.0, tp_px=104.0, risk_usd=15.0, opened_ts=now_i - 600,
+        )
+        st.update_open_trades_step3({"PUMP": {"close": 104.5, "high": 105.0, "low": 99.5, "atr": 0.5}}, now_ts=now_i)
+        closed_pump = [r for r in st.snapshot_signals_trades(limit=10)["trades"] if r["signal_key"] == "SIG_TP_MAXR"]
+        assert len(closed_pump) == 1 and closed_pump[0]["status"] == "CLOSED"
+        assert float(closed_pump[0]["max_r"]) >= 2.0
+
+        # 4. snapshot_strategy_perf reports live_open_cnt on DRY_SP for DELTA:SP_EMA1597 trades
+        st.open_trade(
+            signal_key="DELTA:SP_EMA1597:ADA:short:1798529400", sym="ADA", side="short", venue="DELTA", mode="LIVE",
+            entry_px=0.1231, sl_px=0.1260, tp_px=0.0999, risk_usd=0.80, server_sl=0.1260, opened_ts=now_i - 60,
+        )
+        perf = st.snapshot_strategy_perf()
+        assert perf["lanes"]["DRY_SP"]["live_open_cnt"] == 1
+        assert perf["lanes"]["DRY_SP"]["open_cnt"] == 0
+    finally:
+        st.close()
+
+
+def test_delta_be_slot_recycling_and_hard_cap_12(tmp_path: Path) -> None:
+    """BE/profit-locked DELTA trades release at-risk slots (8 at-risk), bounded cleanly by 12 hard slots."""
+    from coinglass_live_3058.engine import CG3058Engine, DELTA_GLOBAL_MAX_CONC, DELTA_MAX_HARD_SLOTS
+    from coinglass_live_3058.store import CG3058Store
+
+    assert DELTA_GLOBAL_MAX_CONC == 8 and DELTA_MAX_HARD_SLOTS == 12
+    st = CG3058Store(db_path=tmp_path / "be_slots.db")
+    try:
+        eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
+        assert eng._is_delta_trade_at_risk({"side": "short", "entry_px": 100.0, "sl_cur": 102.0, "trail_phase": "INITIAL"}) is True
+        assert eng._is_delta_trade_at_risk({"side": "short", "entry_px": 100.0, "sl_cur": 99.5, "trail_phase": "LOCK_0.50R"}) is False
+        assert eng._is_delta_trade_at_risk({"side": "short", "entry_px": 100.0, "sl_cur": 99.5, "trail_phase": "LIMIT_OPEN"}) is True
+        assert eng._is_delta_trade_at_risk({"side": "long", "entry_px": 100.0, "sl_cur": 100.5, "trail_phase": "LOCK_0.50R"}) is False
+
+        # Open 12 trades all BE-locked -> hits DELTA_HARD_CAP cleanly on 13th
+        for i in range(DELTA_MAX_HARD_SLOTS):
+            st.open_trade(
+                signal_key=f"DELTA:RAY1D:SYM{i}:short:{1000+i}",
+                sym=f"SYM{i}", side="short", venue="DELTA", mode="LIVE",
+                entry_px=100.0, sl_px=102.0, tp_px=90.0, risk_usd=0.60, trail_phase="LOCK_0.35R",
+            )
+            with st._lock:
+                st._conn.execute("UPDATE trades SET sl_cur=99.3 WHERE signal_key=?", (f"DELTA:RAY1D:SYM{i}:short:{1000+i}",))
+                st._conn.commit()
+        assert sum(1 for r in st.get_open_live_trades(venue="DELTA") if eng._is_delta_trade_at_risk(r)) == 0
+        eng._dispatch_delta("RAY1D:ADA:short:9999", "ADA", "ADAUSD", {"side": "short", "entry_px": 1.0, "sl_px": 1.02, "tp_px": 0.90, "atr": 0.01})
+        assert any(l["event_type"] == "DELTA_HARD_CAP" for l in st.recent_logs(10))
+    finally:
+        st.close()
+
 

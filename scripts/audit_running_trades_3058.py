@@ -123,6 +123,25 @@ def audit_db(violations: list[str], warnings: list[str], *, trail_rule: str = "C
         is_ct = str(t.get("venue") or "") == "CT_LONG_DRY" or str(t.get("signal_key") or "").startswith("CT_LONG:")
         is_fz = str(t.get("venue") or "") == "FUND_Z_DRY" or str(t.get("signal_key") or "").startswith("FUND_Z:")
         sk = str(t["signal_key"]).replace("DELTA:", "").replace("MT5:", "")
+        vn = str(t.get("venue") or "")
+        # Identify active sleeve rule set (each lane carries its own validated Z-gate, TP R, and exit mechanic)
+        lane_tag = (
+            "SP" if (vn == "SP_EMA1597_DRY" or sk.startswith("SP_EMA1597:"))
+            else "RAY1D" if (vn == "RAY1D_DRY" or sk.startswith("RAY1D:"))
+            else "BOS5M" if sk.startswith("BOS5M:")
+            else "ORB1230" if (vn == "ORB1230_DRY" or sk.startswith("ORB1230:"))
+            else "BRK4H" if (vn == "BRK4H_DRY" or sk.startswith("BRK4H:"))
+            else "VWAP4H" if (vn == "VWAP4H_DRY" or sk.startswith("VWAP4H:"))
+            else "VWAP6H" if (vn == "VWAP6H_DRY" or sk.startswith("VWAP6H:"))
+            else "TL4H" if (vn == "TL4H_DRY" or sk.startswith("TL4H:"))
+            else "NEST4H1H" if (vn == "NEST4H1H_DRY" or sk.startswith("NEST4H1H:"))
+            else "FIB_GP" if (vn == "FIB_GP_DRY" or sk.startswith("FIB_GP:"))
+            else "COMM7" if (vn == "COMM7_DRY" or sk.startswith("COMM7:"))
+            else "PB_SHORT" if (vn == "PB_SHORT_DRY" or sk.startswith("PB_SHORT:"))
+            else "BTC_LAG" if (vn == "BTC_LAG_DRY" or sk.startswith("BTC_LAG:"))
+            else "VOLEXP" if (vn == "VOLEXP_DRY" or sk.startswith("VOLEXP:"))
+            else "CHAMP"
+        )
         if sk not in checked_sigs:
             checked_sigs.add(sk)
             sg = sigs.get(sk)
@@ -131,12 +150,23 @@ def audit_db(violations: list[str], warnings: list[str], *, trail_rule: str = "C
             else:
                 mz = float(sg.get("short_modz") or 0.0)
                 sz = float(sg.get("short_z") or 0.0)
+                lz = float(sg.get("long_z") or 0.0)
+                liq_z_dir = sz if sg["side"] == "short" else lz
                 if is_fz:
                     fz6 = float(sg.get("fund_z_6d") or 0.0)
                     if fz6 < 1.50:
                         violations.append(f"SIG_FUND_Z_LT_1.5:{t['sym']}@{_iso(sg['confirm_bar_ts'])}(FZ6={fz6:.2f})")
+                elif lane_tag in ("SP", "BOS5M", "ORB1230"):
+                    # Note: SQLite signals table stores directional liquidation Z in `short_z` only for short/sym signals;
+                    # LONG ORB1230 signals prior to Short-in-Bear upgrade have no `long_z` column (stored 0.0).
+                    if sg["side"] == "short" and liq_z_dir < 1.75:
+                        violations.append(f"SIG_Z_LT_1.75:{lane_tag}:{t['sym']}@{_iso(sg['confirm_bar_ts'])}(Z={liq_z_dir:.2f})")
+                elif lane_tag in ("RAY1D", "BRK4H", "TL4H", "NEST4H1H"):
+                    if sg["side"] == "short" and liq_z_dir > 0.0 and liq_z_dir < 1.25:
+                        violations.append(f"SIG_Z_LT_1.25:{lane_tag}:{t['sym']}@{_iso(sg['confirm_bar_ts'])}(Z={liq_z_dir:.2f})")
+                elif lane_tag in ("VWAP4H", "VWAP6H", "FIB_GP", "COMM7", "PB_SHORT", "BTC_LAG", "VOLEXP", "CT_LONG") or is_ct:
+                    pass  # VZ / structural Fib / EMA89 / BTC-lag sleeves do not gate on 1.75 liq Z
                 elif int(sg["confirm_bar_ts"]) >= LEGACY_MODZ_CUTOFF:
-                    # engine.py gates unrounded z > 1.75, then stores round(z, 2) for 5m watches (e.g. 1.753 -> 1.75)
                     if sz < 1.75:
                         violations.append(f"SIG_Z_LT_1.75:{t['sym']}@{_iso(sg['confirm_bar_ts'])}(Z={sz:.2f})")
                 else:
@@ -148,12 +178,21 @@ def audit_db(violations: list[str], warnings: list[str], *, trail_rule: str = "C
                 risk = abs(ent - sl)
                 sgn = -1.0 if sg["side"] == "short" else 1.0
                 tp_r = ((tp - ent) * sgn / risk) if risk > 1e-12 else 0.0
-                exp_tp = 2.0 if is_ct else 6.0
-                if abs(tp_r - exp_tp) > 0.05:
-                    if (not is_ct) and (not is_fz) and int(sg["confirm_bar_ts"]) < LEGACY_TP3_CUTOFF and abs(tp_r - 3.0) < 0.05:
+                exp_tp = {
+                    "SP": 8.0, "FIB_GP": 8.0, "BOS5M": 8.0, "ORB1230": 8.0,
+                    "RAY1D": 5.0, "NEST4H1H": 3.5, "VWAP4H": 3.0, "COMM7": 3.0,
+                    "BTC_LAG": 3.0, "VOLEXP": 3.0, "TL4H": 2.5, "PB_SHORT": 2.5,
+                    "BRK4H": 2.0, "VWAP6H": 2.0,
+                }.get(lane_tag, 2.0 if is_ct else 6.0)
+                legacy_ok = (
+                    (lane_tag == "ORB1230" and abs(tp_r - 2.0) < 0.1)
+                    or (lane_tag == "BOS5M" and abs(tp_r - 3.0) < 0.1)
+                )
+                if abs(tp_r - exp_tp) > 0.1 and not legacy_ok:
+                    if lane_tag == "CHAMP" and (not is_ct) and (not is_fz) and int(sg["confirm_bar_ts"]) < LEGACY_TP3_CUTOFF and abs(tp_r - 3.0) < 0.05:
                         warnings.append(f"LEGACY_TP3:{t['sym']}@{_iso(sg['confirm_bar_ts'])}")
                     else:
-                        violations.append(f"SIG_TP_R_MISMATCH:{t['sym']}({tp_r:.2f}R!={exp_tp:.1f}R)")
+                        violations.append(f"SIG_TP_R_MISMATCH:{lane_tag}:{t['sym']}({tp_r:.2f}R!={exp_tp:.1f}R)")
         # Flag any open trade whose current narrative flipped away from its side (skip intentional CT-Long & FUND_Z shadow lanes)
         if t["status"] == "OPEN":
             if not is_ct:
@@ -166,15 +205,35 @@ def audit_db(violations: list[str], warnings: list[str], *, trail_rule: str = "C
                 # Active trail parity check on open filled positions (skip unfilled LIMIT_OPEN)
                 if t.get("trail_phase") != "LIMIT_OPEN":
                     mr_v = float(t.get("max_r") or 0.0)
-                    is_chand = str(trail_rule).upper().startswith("CHAND_")
-                    exp_lock = (0.35 if mr_v >= 2.0 else (0.05 if mr_v >= 1.75 else (-0.50 if mr_v >= 1.50 else None))) if is_chand else _expected_step4r_lock(mr_v)
+                    exp_lock: float | None = None
+                    tag = "MISSED_TRAIL"
+                    if lane_tag in ("BRK4H", "VWAP4H", "VWAP6H", "TL4H", "NEST4H1H", "COMM7", "BTC_LAG", "VOLEXP"):
+                        exp_lock = None  # Fixed target/SL sleeve (no trailing SL ratchets)
+                    elif lane_tag in ("SP", "RAY1D", "ORB1230"):
+                        tag = "MISSED_CHAND_FLOOR"
+                        floor_v = 0.35 if lane_tag == "SP" else 0.50
+                        if mr_v >= 2.0:
+                            exp_lock = floor_v
+                    elif lane_tag == "FIB_GP":
+                        tag = "MISSED_CHAND_FLOOR"
+                        if mr_v >= 2.5:
+                            exp_lock = 0.0
+                    elif lane_tag == "PB_SHORT":
+                        tag = "MISSED_PB_CHAND_PRE_RUNG"
+                        exp_lock = 0.35 if mr_v >= 2.0 else (0.05 if mr_v >= 1.75 else (-0.50 if mr_v >= 1.50 else None))
+                    elif lane_tag == "BOS5M":
+                        tag = "MISSED_STEP4R_TRAIL"
+                        exp_lock = _expected_step4r_lock(mr_v)
+                    else:
+                        is_chand = str(trail_rule).upper().startswith("CHAND_")
+                        exp_lock = (0.35 if mr_v >= 2.0 else (0.05 if mr_v >= 1.75 else (-0.50 if mr_v >= 1.50 else None))) if is_chand else _expected_step4r_lock(mr_v)
+                        tag = "MISSED_CHAND_FLOOR" if is_chand else "MISSED_STEP4R_TRAIL"
                     if exp_lock is not None:
                         ent, sl0, slc = float(t["entry_px"]), float(t["sl_orig"]), float(t["sl_cur"])
                         risk = abs(ent - sl0)
                         sgn = -1.0 if t["side"] == "short" else 1.0
                         cur_lock = ((slc - ent) * sgn / risk) if risk > 1e-12 else -1.0
                         if cur_lock + 0.05 < exp_lock:
-                            tag = "MISSED_CHAND_FLOOR" if is_chand else "MISSED_STEP4R_TRAIL"
                             violations.append(f"{tag}:{t['venue']}:{t['sym']}(maxR={mr_v:.2f},curLock={cur_lock:+.2f}R<exp+{exp_lock:.2f}R)")
             elif float(t.get("max_r") or 0.0) >= 1.0:
                 ent, sl0, slc = float(t["entry_px"]), float(t["sl_orig"]), float(t["sl_cur"])

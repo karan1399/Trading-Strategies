@@ -38,7 +38,7 @@ CHAND_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.75, 0.05), (1.50, -0.50))
 H4_SHORT_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.50, 0.05),)
 H4_BIDIR_MAX_HOLD_SEC = 180 * 14400
 SP_EMA1597_MAX_HOLD_SEC = 5 * 86400
-SP_EMA1597_MAX_CONC = 6
+SP_EMA1597_MAX_CONC = 8
 SP_EMA1597_FLOOR_R = 0.35  # aligned with L1_live_4h_mkt030 backtest floor_r=0.35
 BRK4H_MAX_HOLD_SEC = 120 * 14400
 BRK4H_MAX_CONC = 8
@@ -243,7 +243,7 @@ def compute_chand_trail(
         safe_side = (cand > float(cur_px)) if is_s else (cand < float(cur_px))
     if tighter and step_ok and safe_side:
         return cand, max_r, f"LOCK_{cand_lock_r:.2f}R", True
-    ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else f"LOCK_{eff_floor_r:.2f}R"
+    ph = f"LOCK_{cur_lock_r:.2f}R" if cur_lock_r >= 0.05 else (f"CUT_{cur_lock_r:+.2f}R" if cur_lock_r > -0.95 else "INITIAL")
     return float(sl_cur), max_r, ph, False
 
 
@@ -729,6 +729,7 @@ class CG3058Store:
                     continue
                 is_s = r["side"] == "short"
                 sgn = -1.0 if is_s else 1.0
+                bar_fav_r = max(float(r["max_r"]), ((ent - bl) if is_s else (bh - ent)) / risk)
                 # Check SL first (conservative)
                 hit_sl = (bh >= sl_cur) if is_s else (bl <= sl_cur)
                 hit_tp = (bl <= tp_px) if is_s else (bh >= tp_px)
@@ -736,8 +737,8 @@ class CG3058Store:
                     rr = ((sl_cur - ent) * sgn) / risk
                     rsn = "SL_HIT" if (is_s and sl_cur >= sl_orig) or ((not is_s) and sl_cur <= sl_orig) else "TRAIL_LOCK"
                     self._conn.execute(
-                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
-                        (sl_cur, rsn, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, max_r=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (sl_cur, rsn, round(max(bar_fav_r, rr), 4), round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
                     )
                     updated += 1
                     continue
@@ -745,8 +746,8 @@ class CG3058Store:
                     rr = ((tp_px - ent) * sgn) / risk
                     tp_rsn = "CT_TP_2R_HIT" if is_ct else f"TP_{max(1, int(round(rr)))}R_HIT"
                     self._conn.execute(
-                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
-                        (tp_px, tp_rsn, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, max_r=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (tp_px, tp_rsn, round(max(bar_fav_r, rr), 4), round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
                     )
                     updated += 1
                     continue
@@ -918,10 +919,10 @@ class CG3058Store:
                         atr=float(px_info.get("atr") or risk),
                         max_r_seen=float(r["max_r"]),
                         cur_px=last_c,
-                        mult=99.0,
-                        start_r=99.0,
+                        mult=2.5,
+                        start_r=2.0,
                         floor_r=0.50,
-                        pre_rungs=((1.25, 0.50), (1.0, 0.0)),
+                        pre_rungs=(),
                     )
                 elif is_fib_gp:
                     new_sl, max_r, phase, _ = compute_chand_trail(
@@ -1808,7 +1809,7 @@ class CG3058Store:
             qd_half_kelly_pct: float | None = None
             if _qrisk is not None and len(rs) >= 2:
                 try:
-                    cv = float(_qrisk.cvar(rs, 0.95))
+                    cv = float(_qrisk.cvar(rs, 0.05))
                     if math.isfinite(cv):
                         qd_cvar_r = round(cv, 2)
                 except Exception:
@@ -1825,7 +1826,7 @@ class CG3058Store:
                             pass
                     if any(x < 0.0 for x in rs):
                         try:
-                            so = float(_qrisk.sortino(rs, periods=len(rs)))
+                            so = float(_qrisk.sortino(rs, periods=1))
                             if math.isfinite(so):
                                 qd_sortino = round(so, 2)
                         except Exception:
@@ -1877,6 +1878,8 @@ class CG3058Store:
         live_delta = [r for r in live_all if r.get("venue") == "DELTA"]
         live_mt5 = [r for r in live_all if r.get("venue") == "MT5_GUI"]
         dry_all = [r for r in rows if r.get("mode") == "DRY"]
+        live_sp_linked = [r for r in live_all if "SP_EMA1597:" in str(r.get("signal_key") or "")]
+        live_ray1d_linked = [r for r in live_all if any(tag in str(r.get("signal_key") or "") for tag in ("RAY1D:", "BOS5M:"))]
         dry_champ = [r for r in dry_all if r.get("venue") not in SHADOW_VENUES]
         dry_ct = [r for r in rows if r.get("venue") == "CT_LONG_DRY"]
         dry_fz = [r for r in rows if r.get("venue") == "FUND_Z_DRY"]
@@ -1896,14 +1899,24 @@ class CG3058Store:
         dry_volexp = [r for r in rows if r.get("venue") == "VOLEXP_DRY"]
         dry_orb1230 = [r for r in rows if r.get("venue") == "ORB1230_DRY"]
 
+        def _with_live_link(base_obj: dict[str, Any], linked: list[dict[str, Any]]) -> dict[str, Any]:
+            l_op = [r for r in linked if r.get("status") == "OPEN"]
+            l_cl = [r for r in linked if r.get("status") == "CLOSED" and not _is_void(r)]
+            base_obj["live_open_cnt"] = len(l_op)
+            base_obj["live_closed_cnt"] = len(l_cl)
+            base_obj["live_open_r"] = round(sum(float(r.get("realized_r") or 0.0) for r in l_op), 2)
+            base_obj["live_closed_r"] = round(sum(float(r.get("realized_r") or 0.0) for r in l_cl), 2)
+            base_obj["live_total_usd"] = round(sum(float(r.get("realized_usd") or 0.0) for r in (l_op + l_cl)), 2)
+            return base_obj
+
         lanes = [
             _calc_lane("LIVE_TOTAL", "LIVE · Total", "LIVE", live_all),
             _calc_lane("LIVE_DELTA", "LIVE · Delta India", "LIVE", live_delta),
             _calc_lane("LIVE_MT5", "LIVE · MT5 GUI", "LIVE", live_mt5),
             _calc_lane("DRY_TOTAL", "DRY · Total (All Sim)", "DRY", dry_all),
             _calc_lane("DRY_CHAMP", "DRY · Champion C", "DRY", dry_champ),
-            _calc_lane("DRY_RAY1D", "0 · 1D-Ray F6_SYNC2 Bear", "DRY", dry_ray1d),
-            _calc_lane("DRY_SP", "1 · 30m Liq Trend", "DRY", dry_sp),
+            _with_live_link(_calc_lane("DRY_RAY1D", "0 · 1D-Ray F6_SYNC2 Bear", "DRY", dry_ray1d), live_ray1d_linked),
+            _with_live_link(_calc_lane("DRY_SP", "1 · 30m Liq Trend", "DRY", dry_sp), live_sp_linked),
             _calc_lane("DRY_BRK4H", "2 · 4H Range Break", "DRY", dry_brk4h),
             _calc_lane("DRY_VWAP4H", "3 · 4H VWAP Break", "DRY", dry_vwap4h),
             _calc_lane("DRY_VWAP6H", "4 · 6H VWAP Break", "DRY", dry_vwap6h),
@@ -1914,7 +1927,7 @@ class CG3058Store:
             _calc_lane("DRY_PB_SHORT", "9 · 4H Pullback Short", "DRY", dry_pb_short),
             _calc_lane("DRY_BTC_LAG", "10 · 4H BTC Catch-Up", "DRY", dry_btc_lag),
             _calc_lane("DRY_VOLEXP", "11 · 4H Vol Breakdown", "DRY", dry_volexp),
-            _calc_lane("DRY_ORB1230", "12 · 30m Liq-ORB 1:2 Trail", "DRY", dry_orb1230),
+            _calc_lane("DRY_ORB1230", "12 · 30m Liq-ORB 8R Trail", "DRY", dry_orb1230),
             _calc_lane("DRY_H4", "DRY · H4-Bidir", "DRY", dry_h4),
             _calc_lane("DRY_PD", "DRY · PerpDisc", "DRY", dry_pd),
             _calc_lane("DRY_CT", "DRY · CT-Long", "DRY", dry_ct),

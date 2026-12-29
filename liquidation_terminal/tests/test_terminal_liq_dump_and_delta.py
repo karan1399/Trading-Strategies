@@ -222,3 +222,29 @@ def test_delta_client_auto_resyncs_expired_signature(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(d_mod.urllib.request, "urlopen", _fake_open)
     out = cl.request("GET", "/v2/wallet/balances")
     assert out["success"] is True and attempts["n"] == 2
+
+
+def test_sl_safe_dynamic_leverage_and_low_im_floor() -> None:
+    """SL-safe dynamic leverage raises 10x cap while keeping isolated liquidation strictly outside SL."""
+    d_mod = dze.load_delta_pa_helpers()
+
+    # ADA (im=1%, mm=0.5%) @ 2.5% SL -> 21x (liq_dist ~ 4.11% > 2.5%)
+    lev_ada, im_ada = dze.compute_sl_safe_leverage({"initial_margin": 1.0, "maintenance_margin": 0.5}, 0.025)
+    assert lev_ada == 21 and im_ada < 5.0
+    assert (1.0 / lev_ada - 0.005) > 0.025
+
+    # ZEC (im=5%, mm=2.5%) @ 2.5% SL -> 15x (20x would liquidate at 2.35% < 2.5% SL!)
+    lev_zec, _ = dze.compute_sl_safe_leverage({"initial_margin": 5.0, "maintenance_margin": 2.5}, 0.025)
+    assert lev_zec == 15 and (1.0 / lev_zec - 0.025) > 0.025
+
+    # BTC (im=0.5%, mm=0.25%) @ 1.2% SL -> 40x (im=2.5%)
+    lev_btc, im_btc = dze.compute_sl_safe_leverage({"initial_margin": 0.5, "maintenance_margin": 0.25}, 0.012)
+    assert lev_btc == 40 and im_btc == 2.5
+
+    # compute_safe_contracts respects <5% IM (2.5% / 40x) without clamping up to 5%
+    cts_hi, rsn_hi = d_mod.compute_safe_contracts(
+        equity_usd=33.30, free_margin_usd=0.80, entry_px=0.123, sl_dist=0.003,
+        contract_value=1.0, initial_margin_pct=2.5, risk_pct=3.0, max_risk_usd=0.71,
+        max_margin_usd=26.0, stress_bps=4.0, max_risk_pct=3.0,
+    )
+    assert cts_hi > 0 and rsn_hi == "ok"

@@ -37,20 +37,81 @@ from coinglass_live_3058.ray_tracker import (
     LOOKBACK_DAYS,
     MIN_AGE_DAYS,
 )
+from scripts.cg_legend_cdp_pull import fetch_coinglass_series
 
 CACHE_PATH = REPO_ROOT / "research" / "_hf_cache_407.pkl"
+SUMMARY_PATH = REPO_ROOT / "coinglass_live_3058" / "data" / "runtime" / "backtest_summary.json"
 TARGET_JS = REPO_ROOT / "scripts" / "coinglass_legend_1d_naked_lines.js"
 START_MARK = "// <PINNED_1D_START>"
 END_MARK = "// <PINNED_1D_END>"
 
-# Always prioritize all active CFT / BF32 / Majors assets
+
+def _load_active_3058_syms() -> set[str]:
+    syms: set[str] = set()
+    try:
+        from coinglass_live_3058.engine import DELTA_TOP60_EXTRA_SYMS, DEFAULT_FALLBACK_ALPHA16
+        syms.update(s.upper() for s in DELTA_TOP60_EXTRA_SYMS)
+        syms.update(s.upper() for s in DEFAULT_FALLBACK_ALPHA16)
+    except Exception:
+        pass
+    try:
+        if SUMMARY_PATH.exists():
+            sm = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
+            for key in ("all48_syms", "all36_syms", "all32_syms", "top16_syms"):
+                for s in (sm.get(key) or []):
+                    syms.add(str(s).upper())
+    except Exception:
+        pass
+    try:
+        rays_raw = json.loads(urllib.request.urlopen("http://127.0.0.1:3058/api/rays", timeout=3).read().decode("utf-8"))
+        for r in (rays_raw.get("rows") or []):
+            if r.get("sym"):
+                syms.add(str(r["sym"]).upper())
+    except Exception:
+        pass
+    return syms
+
+
+# Always prioritize all active CFT / BF32 / D60 / Majors / :3058 assets
 MUST_INCLUDE = {
     "BTC", "ETH", "BNB", "SOL", "XRP", "ADA", "DOGE", "TRX", "LTC", "LINK", "AVAX",
     "DOT", "NEAR", "UNI", "ATOM", "XLM", "ETC", "FIL", "ICP", "HBAR", "APT", "ARB",
     "OP", "SUI", "SEI", "INJ", "TIA", "VET", "ALGO", "AAVE", "TON", "BCH", "STX",
-    "PEPE", "SHIB", "TAO", "WIF", "ONDO", "FET", "RENDER", "JUP", "PENGU", "TRUMP",
+    "PEPE", "1000PEPE", "SHIB", "1000SHIB", "BONK", "1000BONK", "TAO", "WIF", "ONDO",
+    "FET", "RENDER", "JUP", "PENGU", "TRUMP", "ZEC", "DASH", "ZEN", "XMR", "ZRO",
+    "HYPE", "ENA", "EIGEN", "VIRTUAL", "WLD", "WLFI", "PUMP", "PAXG", "XAUT",
     "BZ", "CL", "NATGAS", "XAG", "XAU", "XPD", "XPT",
-}
+} | _load_active_3058_syms()
+
+
+def _fetch_coinglass_1d(sym: str, today_dk: int) -> tuple[list[int], list[list[float]]] | None:
+    pair = f"Binance_{sym}USDT"
+    kl = fetch_coinglass_series(f"{pair}#kline", "d1", pages=1, sleep_sec=0.02)
+    lq = fetch_coinglass_series(f"{pair}#aggregated_liq_kline", "d1", pages=1, sleep_sec=0.02)
+    if not kl or not lq:
+        return None
+    lq_map: dict[int, tuple[float, float]] = {}
+    for r in lq:
+        if len(r) < 3 or r[0] is None:
+            continue
+        t = int(r[0])
+        t = t // 1000 if t > 10**12 else t
+        lq_map[t - (t % 86400)] = (max(0.0, float(r[1] or 0.0)), max(0.0, float(r[2] or 0.0)))
+    dm: dict[int, list[float]] = {}
+    for r in kl:
+        if len(r) < 5 or r[0] is None:
+            continue
+        t = int(r[0])
+        t = t // 1000 if t > 10**12 else t
+        dk = t - (t % 86400)
+        if dk >= today_dk:
+            continue
+        slq, llq = lq_map.get(dk, (0.0, 0.0))
+        dm[dk] = [float(r[2]), float(r[3]), float(r[4]), llq, slq]
+    if len(dm) < MIN_WARMUP_DAYS + 2:
+        return None
+    dks = sorted(dm.keys())
+    return dks, [dm[k] for k in dks]
 
 
 def _fetch_binance_closed_1d(sym: str) -> list[tuple[int, float, float, float]]:
@@ -70,47 +131,77 @@ def _fetch_binance_closed_1d(sym: str) -> list[tuple[int, float, float, float]]:
 
 def build_pinned_map(max_assets: int = 160) -> tuple[int, dict[str, Any]]:
     raw_d = pickle.load(open(CACHE_PATH, "rb"))["c4"]
-    scored: list[tuple[str, float, dict[str, Any]]] = []
+    scored: list[tuple[str, float, dict[str, Any] | None]] = []
+    seen_c4: set[str] = set()
     for sym, v in raw_d.items():
         if not (isinstance(v, dict) and "ts" in v and len(v["ts"]) >= 60):
             continue
+        su = sym.upper()
+        seen_c4.add(su)
         qv24 = float(np.nanmedian(v["qvol24"][-24:])) if "qvol24" in v else 0.0
-        prio = (1e15 if sym.upper() in MUST_INCLUDE else 0.0) + (qv24 if np.isfinite(qv24) else 0.0)
-        scored.append((sym.upper(), prio, v))
+        prio = (1e15 if su in MUST_INCLUDE else 0.0) + (qv24 if np.isfinite(qv24) else 0.0)
+        scored.append((su, prio, v))
+    for su in sorted(MUST_INCLUDE - seen_c4):
+        scored.append((su, 1e15, None))
     scored.sort(key=lambda x: -x[1])
-    chosen = scored[:max_assets]
+    eff_max = max(int(max_assets), len(MUST_INCLUDE) + 40)
+    chosen = scored[:eff_max]
 
     now_utc = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp())
     today_dk = now_utc - (now_utc % 86400)
     pinned_as_of = today_dk - 86400  # latest completed UTC day
 
+    cg_1d_map: dict[str, tuple[list[int], list[list[float]]]] = {}
+
+    def _cg_work(s: str):
+        try:
+            return s, _fetch_coinglass_1d(s, today_dk)
+        except Exception:
+            return s, None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        for s, cg_res in ex.map(_cg_work, [x[0] for x in chosen]):
+            if cg_res:
+                cg_1d_map[s] = cg_res
+
     built: dict[str, Any] = {}
     for sym, _prio, v in chosen:
-        ts = v["ts"]
-        dk_arr = (ts.astype(np.int64) // 86400) * 86400
-        dm: dict[int, list[Any]] = {}
-        for i in range(len(ts)):
-            dk = int(dk_arr[i])
-            r = dm.get(dk)
-            if r is None:
-                dm[dk] = [float(v["hi"][i]), float(v["lo"][i]), float(v["cl"][i]), max(0.0, float(v["llq"][i])), max(0.0, float(v["slq"][i])), 1]
-            else:
-                if v["hi"][i] > r[0]: r[0] = float(v["hi"][i])
-                if v["lo"][i] < r[1]: r[1] = float(v["lo"][i])
-                r[2] = float(v["cl"][i])
-                r[3] += max(0.0, float(v["llq"][i]))
-                r[4] += max(0.0, float(v["slq"][i]))
-                r[5] += 1
-        dks = sorted(k for k, r in dm.items() if r[5] >= 5 and k < today_dk)
-        if len(dks) < MIN_WARMUP_DAYS + 2:
-            continue
+        if sym in cg_1d_map:
+            dks, rows = cg_1d_map[sym]
+            dk_a = np.array(dks, dtype=np.int64)
+            hi_a = np.array([r[0] for r in rows], dtype=np.float64)
+            lo_a = np.array([r[1] for r in rows], dtype=np.float64)
+            cl_a = np.array([r[2] for r in rows], dtype=np.float64)
+            raw_l = np.array([r[3] for r in rows], dtype=np.float64)
+            raw_s = np.array([r[4] for r in rows], dtype=np.float64)
+        elif isinstance(v, dict):
+            ts = v["ts"]
+            dk_arr = (ts.astype(np.int64) // 86400) * 86400
+            dm: dict[int, list[Any]] = {}
+            for i in range(len(ts)):
+                dk = int(dk_arr[i])
+                r = dm.get(dk)
+                if r is None:
+                    dm[dk] = [float(v["hi"][i]), float(v["lo"][i]), float(v["cl"][i]), max(0.0, float(v["llq"][i])), max(0.0, float(v["slq"][i])), 1]
+                else:
+                    if v["hi"][i] > r[0]: r[0] = float(v["hi"][i])
+                    if v["lo"][i] < r[1]: r[1] = float(v["lo"][i])
+                    r[2] = float(v["cl"][i])
+                    r[3] += max(0.0, float(v["llq"][i]))
+                    r[4] += max(0.0, float(v["slq"][i]))
+                    r[5] += 1
+            dks = sorted(k for k, r in dm.items() if r[5] >= 5 and k < today_dk)
+            if len(dks) < MIN_WARMUP_DAYS + 2:
+                continue
 
-        dk_a = np.array(dks, dtype=np.int64)
-        hi_a = np.array([dm[k][0] for k in dks], dtype=np.float64)
-        lo_a = np.array([dm[k][1] for k in dks], dtype=np.float64)
-        cl_a = np.array([dm[k][2] for k in dks], dtype=np.float64)
-        raw_l = np.nan_to_num(np.array([dm[k][3] for k in dks], dtype=np.float64), nan=0.0)
-        raw_s = np.nan_to_num(np.array([dm[k][4] for k in dks], dtype=np.float64), nan=0.0)
+            dk_a = np.array(dks, dtype=np.int64)
+            hi_a = np.array([dm[k][0] for k in dks], dtype=np.float64)
+            lo_a = np.array([dm[k][1] for k in dks], dtype=np.float64)
+            cl_a = np.array([dm[k][2] for k in dks], dtype=np.float64)
+            raw_l = np.nan_to_num(np.array([dm[k][3] for k in dks], dtype=np.float64), nan=0.0)
+            raw_s = np.nan_to_num(np.array([dm[k][4] for k in dks], dtype=np.float64), nan=0.0)
+        else:
+            continue
         y_l = np.log1p(np.maximum(0.0, raw_l))
         y_s = np.log1p(np.maximum(0.0, raw_s))
 
@@ -169,8 +260,8 @@ def build_pinned_map(max_assets: int = 160) -> tuple[int, dict[str, Any]]:
             "fsup": flip_sup,
         }
 
-    # Live Binance UTC 1D close breach check for post-cache days
-    crypto_syms = [s for s in built.keys() if s not in {"BZ", "CL", "NATGAS", "XAG", "XAU", "XPD", "XPT"}]
+    # Live Binance UTC 1D close breach check for post-CG/cache days (crypto + TradFi commodities)
+    breach_syms = list(built.keys())
 
     def _work(s: str):
         try:
@@ -179,7 +270,7 @@ def build_pinned_map(max_assets: int = 160) -> tuple[int, dict[str, Any]]:
             return s, None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        for s, rows in ex.map(_work, crypto_syms):
+        for s, rows in ex.map(_work, breach_syms):
             if not rows:
                 continue
             ent = built[s]
@@ -211,22 +302,33 @@ def build_pinned_map(max_assets: int = 160) -> tuple[int, dict[str, Any]]:
             if dk1 > pinned_as_of:
                 pinned_as_of = dk1
 
-    # Serialize ultra-compact per-symbol entries (keep nearest 6 R, 6 S, 3 FR, 3 FS)
+    # Serialize ultra-compact per-symbol entries within CoinGlass Legend's hard 65,000-char editor cap
+    active_3058 = _load_active_3058_syms()
+    ordered_syms = sorted(built.keys(), key=lambda s: (0 if s in active_3058 else (1 if s in MUST_INCLUDE else 2), s))
+    base_len = len(TARGET_JS.read_text(encoding="utf-8").split(START_MARK)[0]) + len(TARGET_JS.read_text(encoding="utf-8").split(END_MARK)[1]) + 160
+    budget = max(12000, 63500 - base_len)
     out: dict[str, Any] = {}
-    for sym, ent in sorted(built.items()):
+    used = 2
+    for sym in ordered_syms:
+        ent = built[sym]
         cl_ref = ent["last_cl"]
         res_s = sorted(ent["res"], key=lambda o: abs(o["lvl"] - cl_ref))[:6]
         sup_s = sorted(ent["sup"], key=lambda o: abs(o["lvl"] - cl_ref))[:6]
-        fr_s = sorted(ent["fres"], key=lambda o: abs(o["lvl"] - cl_ref))[:3]
-        fs_s = sorted(ent["fsup"], key=lambda o: abs(o["lvl"] - cl_ref))[:3]
-        out[sym] = {
+        fr_s = sorted(ent["fres"], key=lambda o: abs(o["lvl"] - cl_ref))[:2]
+        fs_s = sorted(ent["fsup"], key=lambda o: abs(o["lvl"] - cl_ref))[:2]
+        entry_obj = {
             "c": round(cl_ref, 6),
             "r": [[round(o["lvl"], 6), o["dk"], o["day"], int(o["tested"])] for o in res_s],
             "s": [[round(o["lvl"], 6), o["dk"], o["day"], int(o["tested"])] for o in sup_s],
             "fr": [[round(o["lvl"], 6), o["dk"], o["day"]] for o in fr_s],
             "fs": [[round(o["lvl"], 6), o["dk"], o["day"]] for o in fs_s],
         }
-    return pinned_as_of, out
+        item_cost = len(json.dumps(sym)) + 1 + len(json.dumps(entry_obj, separators=(",", ":"))) + 1
+        if used + item_cost > budget and sym not in active_3058:
+            continue
+        out[sym] = entry_obj
+        used += item_cost
+    return pinned_as_of, {k: out[k] for k in sorted(out.keys())}
 
 
 def main() -> None:
@@ -242,8 +344,11 @@ def main() -> None:
         raise SystemExit(f"Markers {START_MARK} / {END_MARK} not found in {TARGET_JS}")
     pre = txt.split(START_MARK)[0]
     post = txt.split(END_MARK)[1]
-    TARGET_JS.write_text(pre + block + post, encoding="utf-8")
-    print(f"Synced {len(pinned)} symbols (as_of={datetime.datetime.fromtimestamp(as_of_dk, tz=datetime.timezone.utc).strftime('%Y-%m-%d')}) -> total JS bytes={TARGET_JS.stat().st_size}")
+    final_txt = pre + block + post
+    if len(final_txt) > 64800:
+        raise SystemExit(f"Output JS length {len(final_txt)} exceeds CoinGlass 65,000-char editor cap")
+    TARGET_JS.write_text(final_txt, encoding="utf-8")
+    print(f"Synced {len(pinned)} symbols (as_of={datetime.datetime.fromtimestamp(as_of_dk, tz=datetime.timezone.utc).strftime('%Y-%m-%d')}) -> total JS chars={len(final_txt)}")
 
 
 if __name__ == "__main__":

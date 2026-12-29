@@ -16,7 +16,8 @@ from coinglass_live_3058.engine import CG3058Engine
 from coinglass_live_3058.ray_tracker import RayTracker
 from coinglass_live_3058.store import CG3058Store
 
-STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_INDEX = STATIC_DIR / "index.html"
 
 
 def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTracker | None = None):
@@ -47,6 +48,27 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                 return
             if path == "/":
                 self._safe_send(200, "text/html; charset=utf-8", STATIC_INDEX.read_bytes())
+                return
+            if path.startswith("/static/"):
+                rel = path[len("/static/"):].lstrip("/")
+                try:
+                    static_root = STATIC_DIR.resolve()
+                    target = (static_root / rel).resolve()
+                    if target.is_relative_to(static_root) and target.is_file():
+                        ext = target.suffix.lower()
+                        ctype = {
+                            ".png": "image/png",
+                            ".svg": "image/svg+xml",
+                            ".jpg": "image/jpeg",
+                            ".webp": "image/webp",
+                            ".css": "text/css; charset=utf-8",
+                        }.get(ext)
+                        if ctype:
+                            self._safe_send(200, ctype, target.read_bytes())
+                            return
+                except Exception:
+                    pass
+                self._json(404, {"ok": False, "error": "static_not_found"})
                 return
             if path == "/api/status":
                 self._json(200, engine.status_payload())
@@ -133,7 +155,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                     return
                 venue = str(body.get("venue") or "").lower()
                 enabled = bool(body.get("enabled"))
-                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h", "fib_gp", "comm7", "ray_day"):
+                if venue not in ("delta", "mt5", "ct_long", "fund_z", "h4_bidir", "perpdisc", "sp_ema1597", "sp_ema1597_only", "brk4h", "vwap4h", "vwap6h", "tl4h", "nest4h1h", "fib_gp", "comm7", "pb_short", "ray_day", "bos5m"):
                     self._json(400, {"ok": False, "error": "invalid_venue"})
                     return
                 if enabled and venue != "sp_ema1597_only" and not bool(body.get("confirm")):
@@ -155,6 +177,7 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                     "nest4h1h": "nest4h1h_exec_enabled",
                     "fib_gp": "fib_gp_exec_enabled",
                     "comm7": "comm7_exec_enabled",
+                    "pb_short": "pb_short_exec_enabled",
                     "ray_day": "ray_day_exec_enabled",
                     "bos5m": "bos5m_exec_enabled",
                 }[venue]
