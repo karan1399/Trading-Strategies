@@ -1472,6 +1472,7 @@ def test_delta_iv_lane_mults_pb_short_live_routing_and_crypto_dir_cap(tmp_path):
     eng = CG3058Engine(st)
     try:
         st.set_kv("delta_exec_enabled", True)
+        st.set_kv("ewma94_gate_enabled", False)
         st.set_kv("pb_short_exec_enabled", True)
         st.set_kv("vwap6h_exec_enabled", True)
         st.set_kv("tl4h_exec_enabled", True)
@@ -1514,6 +1515,105 @@ def test_delta_iv_lane_mults_pb_short_live_routing_and_crypto_dir_cap(tmp_path):
              patch.object(real_d_mod, "DeltaClient", _FakePaxgClient):
             eng._dispatch_delta("SP_EMA1597:PAXG:short:3000", "PAXG", "PAXGUSD", {"side": "short", "entry_px": 2700.0, "sl_px": 2750.0, "tp_px": 2500.0, "atr": 10.0, "confirm_bar_ts": 3000})
         assert not any(l["event_type"] == "DELTA_CRYPTO_DIR_CAP" and l["sym"] == "PAXG" for l in st.recent_logs(10))
+    finally:
+        st.close()
+
+
+def test_htf_real_evaluator_atr_fields_dispatch_to_delta(tmp_path):
+    """Regression: PB_SHORT/VWAP6H/TL4H/VWAP4H (atr_h4) and NEST4H1H (atr_1h) must dispatch without KeyError('atr')."""
+    from unittest.mock import patch
+    from coinglass_live_3058.engine import CG3058Engine
+    from coinglass_live_3058.store import CG3058Store
+    from liquidation_terminal.engine import delta_z2_executor as dz2
+
+    st = CG3058Store(db_path=tmp_path / "htf_atr.db")
+    eng = CG3058Engine(st)
+    try:
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("enforce_risk_caps", True)
+        st.set_kv("ewma94_gate_enabled", False)
+        st.set_kv("vwap4h_sqz_gate_enabled", False)
+        for k in ("pb_short_exec_enabled", "vwap6h_exec_enabled", "tl4h_exec_enabled", "nest4h1h_exec_enabled", "vwap4h_exec_enabled"):
+            st.set_kv(k, True)
+
+        real_d_mod = dz2.load_delta_pa_helpers()
+        posted: list[dict] = []
+
+        class _MockOrderClient:
+            def __init__(self, k, s): pass
+            def get_public(self, path):
+                if path == "/v2/products":
+                    return {"success": True, "result": [
+                        {"id": 101, "symbol": "ADAUSD", "tick_size": "0.001", "contract_value": "0.01", "trading_status": "operational", "state": "live", "impact_size": 100},
+                        {"id": 102, "symbol": "SOLUSD", "tick_size": "0.001", "contract_value": "0.01", "trading_status": "operational", "state": "live", "impact_size": 100},
+                        {"id": 103, "symbol": "DOGEUSD", "tick_size": "0.001", "contract_value": "0.01", "trading_status": "operational", "state": "live", "impact_size": 100},
+                        {"id": 104, "symbol": "XRPUSD", "tick_size": "0.001", "contract_value": "0.01", "trading_status": "operational", "state": "live", "impact_size": 100},
+                        {"id": 105, "symbol": "ETHUSD", "tick_size": "0.001", "contract_value": "0.01", "trading_status": "operational", "state": "live", "impact_size": 100},
+                    ]}
+                if path.startswith("/v2/tickers/"):
+                    return {"success": True, "result": {"quotes": {"best_bid": "99.98", "best_ask": "100.00", "bid_size": "50", "ask_size": "50"}}}
+                return {"success": False}
+            def request(self, m, path, query=None, body_obj=None):
+                if m == "GET" and path in ("/v2/positions/margined", "/v2/orders"):
+                    return {"success": True, "result": []}
+                if m == "GET" and path == "/v2/wallet/balances":
+                    return {"success": True, "result": [{"asset_symbol": "USD", "balance": "33.30", "available_balance": "30.00"}]}
+                if m == "POST" and "/leverage" in path:
+                    return {"success": True, "result": {}}
+                if m == "POST" and path == "/v2/orders":
+                    posted.append(body_obj)
+                    return {"success": True, "result": {"id": len(posted), "state": "open"}}
+                return {"success": True, "result": []}
+
+        with patch.object(real_d_mod, "load_env_config", lambda: {"DELTA_API_KEY": "k", "DELTA_API_SECRET": "s"}), \
+             patch.object(real_d_mod, "DeltaClient", _MockOrderClient):
+            eng._maybe_dispatch_pb_short({"qvol24_usd": 50e6, "pb_short_confirmed": {"sym": "ADA", "side": "short", "confirm_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 100.0, "sl_px": 103.0, "tp_px": 92.5, "atr_h4": 1.5}}, {"sym": "ADA", "delta_sym": "ADAUSD"})
+            eng._maybe_dispatch_vwap6h({"qvol24_usd": 50e6, "vwap6h_confirmed": {"sym": "SOL", "side": "short", "confirm_bar_ts": 1798560000, "spike_bar_ts": 1798538400, "bars_ago_from_now": 0, "entry_px": 100.0, "sl_px": 103.5, "tp_px": 93.0, "atr_h4": 1.0, "age_bars": 1}}, {"sym": "SOL", "delta_sym": "SOLUSD"})
+            eng._maybe_dispatch_tl4h({"qvol24_usd": 50e6, "tl4h_confirmed": {"sym": "DOGE", "side": "short", "confirm_bar_ts": 1798560000, "spike_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 100.0, "sl_px": 103.5, "tp_px": 91.25, "atr_h4": 1.0}}, {"sym": "DOGE", "delta_sym": "DOGEUSD"})
+            eng._maybe_dispatch_nest4h1h({"qvol24_usd": 50e6, "nest_confirmed": {"sym": "XRP", "side": "short", "confirm_bar_ts": 1798560000, "spike_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 100.0, "sl_px": 103.5, "tp_px": 87.75, "atr_1h": 1.0}}, {"sym": "XRP", "delta_sym": "XRPUSD"})
+            eng._maybe_dispatch_vwap4h({"qvol24_usd": 50e6, "vwap4h_confirmed": {"sym": "ETH", "side": "short", "confirm_bar_ts": 1798560000, "spike_bar_ts": 1798545600, "bars_ago_from_now": 0, "entry_px": 100.0, "sl_px": 103.5, "tp_px": 89.5, "atr_h4": 1.0, "age_bars": 1}}, {"sym": "ETH", "delta_sym": "ETHUSD"})
+
+        errs = [l for l in st.recent_logs(25) if l["event_type"] == "DELTA_EXC"]
+        assert errs == [], f"Unexpected DELTA_EXC errors: {errs}"
+        assert {p["product_symbol"] for p in posted} == {"ADAUSD", "SOLUSD", "DOGEUSD", "XRPUSD", "ETHUSD"}, f"logs={[(l['event_type'], l['sym'], l['message']) for l in st.recent_logs(25)]}"
+    finally:
+        st.close()
+
+
+def test_hard_core_veto_blocks_pb_short_live_and_dry_max_dir_does_not_starve_live(tmp_path: Path) -> None:
+    """Verify qvol24<$15M blocks PB_SHORT live, while saturated DRY MAX_DIR=10 still allows live TL4H/PB_SHORT within Delta caps."""
+    from pathlib import Path as _P
+    from coinglass_live_3058.engine import CG3058Engine
+    from coinglass_live_3058.store import CG3058Store
+
+    ar_src = (_P(__file__).resolve().parents[2] / "scripts" / "cg_legend_autoretry.py").read_text(encoding="utf-8")
+    assert "Paused after the page closed unexpectedly" in ar_src
+
+    st = CG3058Store(tmp_path / "veto_split.db")
+    eng = CG3058Engine(st)
+    try:
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("pb_short_exec_enabled", True)
+        st.set_kv("tl4h_exec_enabled", True)
+        st.set_kv("nest4h1h_exec_enabled", True)
+        live_calls: list[tuple[str, str]] = []
+        eng._dispatch_delta = lambda sk, sym, dsym, cfm: live_calls.append((sk, sym))
+
+        # Fill 10 DRY core shorts via demoted BRK4H_DRY to saturate PORTFOLIO_MAX_DIR=10
+        for idx, s in enumerate(("BTC", "ETH", "SOL", "XRP", "BNB", "LINK", "ADA", "AVAX", "SUI", "TON")):
+            st.open_trade(signal_key=f"BRK4H:{s}:short:{idx+1}", sym=s, side="short", venue="BRK4H_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000 + idx)
+        assert st.count_open_core_side("short") == 10
+
+        # 1. Illiquid DASH (qvol24=$12.9M < $15M) MUST block BOTH DRY and LIVE PB_SHORT
+        eng._maybe_dispatch_pb_short({"qvol24_usd": 12.9e6, "pb_short_confirmed": {"sym": "DASH", "side": "short", "confirm_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 30.0, "sl_px": 31.0, "tp_px": 27.5, "atr_h4": 0.5}}, {"sym": "DASH", "delta_sym": "DASHUSD"})
+        assert live_calls == []
+        assert any(l["event_type"] == "PB_SHORT_VETO" and "qvol24" in l["message"] for l in st.recent_logs(10))
+
+        # 2. Saturated DRY MAX_DIR=10 (from BRK4H_DRY) skips DRY open on DOGE/FIL yet STILL routes live TL4H & PB_SHORT
+        eng._maybe_dispatch_tl4h({"qvol24_usd": 50e6, "tl4h_confirmed": {"sym": "DOGE", "side": "short", "confirm_bar_ts": 1798560000, "spike_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 0.1, "sl_px": 0.105, "tp_px": 0.0875, "atr_h4": 0.002}}, {"sym": "DOGE", "delta_sym": "DOGEUSD"})
+        eng._maybe_dispatch_pb_short({"qvol24_usd": 50e6, "pb_short_confirmed": {"sym": "FIL", "side": "short", "confirm_bar_ts": 1798560001, "bars_ago_from_now": 0, "entry_px": 0.45, "sl_px": 0.47, "tp_px": 0.40, "atr_h4": 0.01}}, {"sym": "FIL", "delta_sym": "FILUSD"})
+        assert live_calls == [("TL4H:DOGE:short:1798560000", "DOGE"), ("PB_SHORT:FIL:short:1798560001", "FIL")]
+        assert st.count_open_tl4h() == 0
     finally:
         st.close()
 

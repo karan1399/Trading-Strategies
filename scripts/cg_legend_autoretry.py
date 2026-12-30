@@ -283,10 +283,17 @@ class PersistentTabKeeper:
                 await self._ev("window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));")
                 await asyncio.sleep(0.8)
 
-            # Click Retry buttons sequentially so CoinGlass workers don't contend
+            # Click Retry (or crash-paused Run) buttons sequentially so CoinGlass workers don't contend
             for _ in range(16):
                 pair_clicked = await self._ev("""(() => {
-                    const b = Array.from(document.querySelectorAll('button')).find(x => (x.textContent || '').trim() === 'Retry');
+                    const b = Array.from(document.querySelectorAll('button')).find(x => {
+                        const txt = (x.textContent || '').trim();
+                        if (txt === 'Retry') return true;
+                        if (txt !== 'Run') return false;
+                        let r = x.parentElement;
+                        while (r && r.querySelectorAll('.ChartTitle_pair__7OHIE').length === 0 && r.parentElement) r = r.parentElement;
+                        return /Paused after the page closed unexpectedly/i.test(r?.innerText || '');
+                    });
                     if (!b) return null;
                     let root = b.parentElement;
                     while (root && root.querySelectorAll('.ChartTitle_pair__7OHIE').length === 0 && root.parentElement) {

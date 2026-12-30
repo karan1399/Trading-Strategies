@@ -314,6 +314,15 @@ def signal_rank_score(cfm: dict[str, Any], ev: dict[str, Any]) -> tuple[float, f
     return (z * vz, cu)
 
 
+def _resolve_cfm_atr(cfm: dict[str, Any]) -> float:
+    """Resolve ATR across 30m/1H/4H confirmed payloads without KeyError on atr_h4/atr_1h."""
+    raw = cfm.get("atr") or cfm.get("atr_h4") or cfm.get("atr_1h") or 0.0
+    val = float(raw)
+    if val > 0.0:
+        return val
+    return abs(float(cfm.get("entry_px") or 0.0) - float(cfm.get("sl_px") or 0.0)) / 2.5
+
+
 def delta_basis_cap_pct(sym: str, cg_entry_px: float, atr: float) -> float:
     """Return max allowed |Delta_mid - CG_px| / CG_px (handles XAUTUSD/BZ/INTC structural basis vs 1.0% default)."""
     s_u = str(sym).upper()
@@ -5140,6 +5149,11 @@ class CG3058Engine:
             return f"global MAX_DIR {side.upper()} cap ({n_dir}/{PORTFOLIO_MAX_DIR})"
         return None
 
+    @staticmethod
+    def _is_hard_core_veto(veto_r: str | None) -> bool:
+        """True when veto is liquidity/dedup (blocks DRY & LIVE); False for DRY MAX_DIR cap."""
+        return bool(veto_r and (veto_r.startswith("qvol24") or veto_r.startswith("cross-lane dedup")))
+
     def _confirm_climax_bear_delta(self, sym: str, known_at: int) -> tuple[bool, float | None, float | None]:
         """Check backtest-parity CLIMAX (vol_rel >= 1.50 vs 24h mean 30m qvol) + Bear Futures Taker Delta (fd_ratio < 0) at closed confirmation 30m bar."""
         vol_rel: float | None = None
@@ -5840,6 +5854,7 @@ class CG3058Engine:
             return
         cfm_live = {
             **cfm,
+            "atr": _resolve_cfm_atr(cfm),
             "bos_tf": "4h",
             "bos_bars": int(cfm.get("age_bars") or 0),
             "tp_r": float(cfm.get("tp_r") or VWAP4H_TP_R),
@@ -5876,6 +5891,7 @@ class CG3058Engine:
             return
         cfm_live = {
             **cfm,
+            "atr": _resolve_cfm_atr(cfm),
             "bos_tf": bos_tf,
             "bos_bars": int(cfm.get("age_bars") or 0),
             "tp_r": float(cfm.get("tp_r") or tp_r),
@@ -5923,7 +5939,8 @@ class CG3058Engine:
             self.store.log("TL4H_CAP", f"{sym}: skipped 4H-TL-BRK shadow (cap {open_c}/{TL4H_MAX_CONC})", level="WARN", sym=sym)
         elif (veto_r := self._core_anti_squeeze_veto("TL4H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("TL4H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
-            return
+            if self._is_hard_core_veto(veto_r):
+                return
         else:
             ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
                 signal_key=sig_key, venue="TL4H_DRY", sym=sym, side=side,
@@ -5976,7 +5993,8 @@ class CG3058Engine:
             self.store.log("NEST4H1H_CAP", f"{sym}: skipped NEST-4H1H shadow (cap {open_c}/{NEST_MAX_CONC})", level="WARN", sym=sym)
         elif (veto_r := self._core_anti_squeeze_veto("NEST4H1H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("NEST4H1H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
-            return
+            if self._is_hard_core_veto(veto_r):
+                return
         else:
             ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
                 signal_key=sig_key, venue="NEST4H1H_DRY", sym=sym, side=side,
@@ -6122,6 +6140,8 @@ class CG3058Engine:
             self.store.log("PB_SHORT_CAP", f"{sym}: cap {open_c}/{PB_SHORT_MAX_CONC}", level="WARN", sym=sym)
         elif (veto_r := self._core_anti_squeeze_veto("PB_SHORT_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
             self.store.log("PB_SHORT_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            if self._is_hard_core_veto(veto_r):
+                return
         else:
             ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
                 signal_key=sig_key, venue="PB_SHORT_DRY", sym=sym, side=side,
@@ -6299,20 +6319,21 @@ class CG3058Engine:
             self._confirmed_vwap6h_spikes.add(dedup_k)
             if len(self._confirmed_vwap6h_spikes) > 2000:
                 self._confirmed_vwap6h_spikes = set(sorted(self._confirmed_vwap6h_spikes, key=lambda x: x[2])[-1500:])
-        if self.store.has_open_trade_for_sym(sym, venue="VWAP6H_DRY"):
-            self.store.log("VWAP6H_SKIP", f"{sym}: VWAP6H_DRY already open", sym=sym)
-        elif (open_w := self.store.count_open_vwap6h()) >= VWAP6H_MAX_CONC:
-            self.store.log("VWAP6H_CAP", f"{sym}: skipped 6H W9B shadow (cap {open_w}/{VWAP6H_MAX_CONC})", level="WARN", sym=sym)
-        elif (veto_r := self._core_anti_squeeze_veto("VWAP6H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
-            self.store.log("VWAP6H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
-            return
-        elif bool(self.store.get_kv("ewma94_gate_enabled", True)) and (
+        if bool(self.store.get_kv("ewma94_gate_enabled", True)) and (
             (ew94_6 := self._get_btc_ewma94_pct()) is not None
             and ew94_6 > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
         ):
             q75_t6 = float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
             self.store.log("VWAP6H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94_6:.3f}% > Q75={q75_t6:.3f}% [HIGH_VOL_SKIP]", level="WARN", sym=sym)
             return
+        if self.store.has_open_trade_for_sym(sym, venue="VWAP6H_DRY"):
+            self.store.log("VWAP6H_SKIP", f"{sym}: VWAP6H_DRY already open", sym=sym)
+        elif (open_w := self.store.count_open_vwap6h()) >= VWAP6H_MAX_CONC:
+            self.store.log("VWAP6H_CAP", f"{sym}: skipped 6H W9B shadow (cap {open_w}/{VWAP6H_MAX_CONC})", level="WARN", sym=sym)
+        elif (veto_r := self._core_anti_squeeze_veto("VWAP6H_DRY", sym, side, ev, min_qvol24=CORE_LANE_MIN_QVOL24_USD)):
+            self.store.log("VWAP6H_VETO", f"{sym}: {veto_r}", level="WARN", sym=sym)
+            if self._is_hard_core_veto(veto_r):
+                return
         else:
             ok_a, alloc_usd, tot_mult, veto_5k = self.store.admit_and_open_paper_trade(
                 signal_key=sig_key, venue="VWAP6H_DRY", sym=sym, side=side,
@@ -6331,7 +6352,8 @@ class CG3058Engine:
         if not bool(self.store.get_kv("vwap6h_exec_enabled", False)):
             return
         cfm_live = {
-            **cfm, "bos_tf": "6h", "bos_bars": int(cfm.get("age_bars") or 0),
+            **cfm, "atr": _resolve_cfm_atr(cfm),
+            "bos_tf": "6h", "bos_bars": int(cfm.get("age_bars") or 0),
             "tp_r": float(cfm.get("tp_r") or VWAP6H_TP_R),
             "size_mult": float(DELTA_IV_LANE_MULTS.get("VWAP6H", 1.0)),
             "filter_tags": "6H_S183,VWAP_1_2.5,BAND_0.25_1.5,BF7_POS,OI1D_NEG,FIXED_2R,IV121",
@@ -6845,8 +6867,9 @@ class CG3058Engine:
             delta_target_inr = round(delta_target_inr * size_mult, 2)
             l1_depth = _fetch_delta_l1_depth(client, delta_sym)
             best_bid, best_ask = l1_depth["best_bid"], l1_depth["best_ask"]
-            sig_dict = {"side": cfm["side"], "confirmClose": cfm["entry_px"], "sl": cfm["sl_px"], "atr": cfm["atr"], "confirmedAt": cfm["confirm_bar_ts"]}
-            basis_cap = delta_basis_cap_pct(sym, float(cfm["entry_px"]), float(cfm["atr"]))
+            atr_val = _resolve_cfm_atr(cfm)
+            sig_dict = {"side": cfm["side"], "confirmClose": cfm["entry_px"], "sl": cfm["sl_px"], "atr": atr_val, "confirmedAt": cfm["confirm_bar_ts"]}
+            basis_cap = delta_basis_cap_pct(sym, float(cfm["entry_px"]), atr_val)
             enforce_risk_caps = bool(self.store.get_kv("enforce_risk_caps", True))
             plan, rsn = dz2.compute_order_plan(
                 base_sym=sym, delta_sym=delta_sym, signal=sig_dict,
@@ -7003,7 +7026,7 @@ class CG3058Engine:
                 is_s = cfm["side"] == "short"
                 fill_px = float(tk.bid if is_s else tk.ask)
                 mt5_mid = 0.5 * (float(tk.bid) + float(tk.ask))
-                atr = float(cfm["atr"])
+                atr = _resolve_cfm_atr(cfm)
                 raw_sl_dist = abs(float(cfm["entry_px"]) - float(cfm["sl_px"]))
                 max_basis, sl_dist = mt5_basis_cap_and_sl_dist(sym, mt5_mid, float(cfm["entry_px"]), raw_sl_dist, atr)
                 if abs(mt5_mid - float(cfm["entry_px"])) > max_basis:
