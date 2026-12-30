@@ -149,16 +149,34 @@ def main() -> None:
             "pay_full": payouts["full"]["wealth_curve"][raw_i],
         })
 
+    # Compute honest post-F-03 OOS DSR(M=564) from exact safe daily return vector (fixes hardcoded 14.9)
+    from scipy.stats import kurtosis as _kurt, norm as _norm, skew as _skew
+    _safe_idx = pd.to_datetime(runs["safe"]["daily_days"], utc=True)
+    _oos_mask = _safe_idx >= pd.Timestamp(cms.TS_OOS_START, unit="s", tz="UTC")
+    _r_oos = np.asarray(runs["safe"]["daily_rets"], dtype=float)[_oos_mask]
+    _dsr_oos_pct = 0.0
+    if len(_r_oos) >= 10 and _r_oos.std(ddof=1) > 1e-12:
+        _sr = float(_r_oos.mean() / _r_oos.std(ddof=1))
+        _g3 = float(_skew(_r_oos, bias=False))
+        _g4 = float(_kurt(_r_oos, fisher=True, bias=False))
+        _den = float(np.sqrt(max(1e-12, 1.0 - _g3 * _sr + (_g4 - 1.0) / 4.0 * _sr * _sr)))
+        _euler = 0.5772156649015329
+        _m = 564
+        _emax = float(np.sqrt(1.0 / max(2, len(_r_oos))) * ((1.0 - _euler) * _norm.ppf(1.0 - 1.0 / _m) + _euler * _norm.ppf(1.0 - 1.0 / (_m * np.e))))
+        _dsr_oos_pct = round(100.0 * float(_norm.cdf((_sr - _emax) * np.sqrt(len(_r_oos) - 1) / _den)), 1)
+
     # Write clean honest equity_curve_5k.json for live :3058
     payload = {
         "generated_utc": pd.Timestamp.now(tz="UTC").isoformat(),
         "batch_id": "CORE9_CAP3_045_5K",
-        "simulator": "research/canonical_mtm_simulator.py (1H MTM, core9_rules.admit, gap-aware SL-first, exact 8h funding, fee-at-open)",
+        "simulator": "research/canonical_mtm_simulator.py (1H MTM, core9_rules.admit, gap-aware SL-first, exact 8h funding, fee-at-open, F-03 slip on ALL stop exits)",
+        "f03_all_stop_slip": True,
+        "mc_combo_source": "research/out_mc_20k_combo_post_f03.json",
         "start_balance": 5000.0,
-        "recommended": "CAP3_045_CORE9 (0.45% unit, 3.5% heat, 12 open, 4 dir, 3 crypto/dir | MDD_ib -8.44% | 0 BrD | DRY ONLY)",
-        "max_cft_legal": "CAP3_055_H40_CORE9 (0.55% unit, 4.0% heat, 3 crypto/dir | MDD_ib -9.91% | 0.09pp buffer vs 10% wall!)",
-        "warning_old_095": "OLD_095_H55_O18_D5 hits MDD_ib -21.52% (>2x CFT 10% static wall!) — NOT safe.",
-        "dsr564_oos_pct": 14.9,
+        "recommended": "CAP3_045_CORE9 (0.45% unit, 3.5% heat, 12 open, 4 dir, 3 crypto/dir | post-F03 | DRY ONLY)",
+        "max_cft_legal": "CAP3_055_H40_CORE9 (0.55% unit, 4.0% heat, 3 crypto/dir | DRY ONLY — thin static margin!)",
+        "warning_old_095": "OLD_095_H55_O18_D5 breaches CFT 10% static wall — NOT safe.",
+        "dsr564_oos_pct": _dsr_oos_pct,
         "replaced_stale_json": old_meta,
         "cft_payout_summary": {k: {kk: vv for kk, vv in v.items() if kk != "wealth_curve"} for k, v in payouts.items()},
         "metrics": {

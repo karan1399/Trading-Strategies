@@ -23,6 +23,18 @@ try:
 except Exception:
     _qexec = _qmm = _qvol = None  # type: ignore[assignment]
 
+
+def _garman_klass_vol_fallback(open_: Any, high: Any, low: Any, close: Any, periods: int = 252) -> float:
+    """Causal Garman-Klass (1980) range volatility fallback matching quantdesk.volatility.garman_klass_vol."""
+    c_ln2 = 2.0 * math.log(2.0) - 1.0
+    vals = [
+        0.5 * (math.log(float(h) / float(l)) ** 2) - c_ln2 * (math.log(float(c) / float(o)) ** 2)
+        for o, h, l, c in zip(open_, high, low, close)
+    ]
+    if not vals:
+        return 0.0
+    return float(math.sqrt(max(0.0, float(periods) * (sum(vals) / float(len(vals))))))
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -711,6 +723,7 @@ def evaluate_cg_asset_state(
                 "last_bar_ts": t,
                 "last_bar_utc": datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
                 "closed_price": px,
+                "closed_open": float(c["open"]),
                 "price": px,
                 "high": float(c["high"]),
                 "low": float(c["low"]),
@@ -5203,8 +5216,6 @@ class CG3058Engine:
 
     def _quantdesk_gk_invvol_mult(self, sym: str, known_at: int) -> tuple[float, float | None]:
         """Causal Garman-Klass capped inverse-vol multiplier [0.55, 1.35] across D60 closed 4H bars."""
-        if _qvol is None:
-            return 1.0, None
         sym_u = str(sym or "").upper()
         bars_by_sym: dict[str, list[tuple[float, float, float, float]]] = {}
         with self._lock:
@@ -5227,13 +5238,22 @@ class CG3058Engine:
         gks: dict[str, float] = {}
         for s, seq in bars_by_sym.items():
             try:
-                gv = float(_qvol.garman_klass_vol(
-                    [x[0] for x in seq],
-                    [x[1] for x in seq],
-                    [x[2] for x in seq],
-                    [x[3] for x in seq],
-                    periods=2190,
-                ))
+                if _qvol is not None:
+                    gv = float(_qvol.garman_klass_vol(
+                        [x[0] for x in seq],
+                        [x[1] for x in seq],
+                        [x[2] for x in seq],
+                        [x[3] for x in seq],
+                        periods=2190,
+                    ))
+                else:
+                    gv = _garman_klass_vol_fallback(
+                        [x[0] for x in seq],
+                        [x[1] for x in seq],
+                        [x[2] for x in seq],
+                        [x[3] for x in seq],
+                        periods=2190,
+                    )
                 if math.isfinite(gv) and gv > 1e-6:
                     gks[s] = gv
             except Exception:
@@ -5821,23 +5841,24 @@ class CG3058Engine:
             self._confirmed_vwap4h_spikes.add(dedup_k)
             if len(self._confirmed_vwap4h_spikes) > 2000:
                 self._confirmed_vwap4h_spikes = set(sorted(self._confirmed_vwap4h_spikes, key=lambda x: x[2])[-1500:])
+        # Run fail-closed qvol24, EWMA94, and SQZ gates BEFORE DRY duplicate/cap checks so live routes never bypass them
+        qvol_ok = float(ev.get("qvol24_usd") or 0.0) >= CORE_LANE_MIN_QVOL24_USD
+        if not qvol_ok:
+            self.store.log("VWAP4H_VETO", f"{sym}: qvol24 below $15M floor [DEMOTED]", level="WARN", sym=sym)
+            return
+        if bool(self.store.get_kv("ewma94_gate_enabled", True)):
+            ew94 = self._get_btc_ewma94_pct()
+            q75_t = float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
+            if ew94 is None or ew94 > q75_t:
+                self.store.log("VWAP4H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94} vs Q75={q75_t:.3f}% [FAIL_CLOSED_SKIP]", level="WARN", sym=sym)
+                return
+        if bool(self.store.get_kv("vwap4h_sqz_gate_enabled", True)) and cfm.get("sp_sqz_on") is not True:
+            self.store.log("VWAP4H_SQZ_VETO", f"{sym}: spike bar not confirmed in LazyBear Squeeze (sp_sqz_on={cfm.get('sp_sqz_on')})", level="WARN", sym=sym)
+            return
         if self.store.has_open_trade_for_sym(sym, venue="VWAP4H_DRY"):
             self.store.log("VWAP4H_SKIP", f"{sym}: VWAP4H_DRY already open", sym=sym)
         elif (open_w := self.store.count_open_vwap4h()) >= VWAP4H_MAX_CONC:
             self.store.log("VWAP4H_CAP", f"{sym}: skipped 4H W9B shadow (cap {open_w}/{VWAP4H_MAX_CONC})", level="WARN", sym=sym)
-        elif float(ev.get("qvol24_usd") or 0.0) < CORE_LANE_MIN_QVOL24_USD:
-            self.store.log("VWAP4H_VETO", f"{sym}: qvol24 below $15M floor [DEMOTED]", level="WARN", sym=sym)
-            return
-        elif bool(self.store.get_kv("ewma94_gate_enabled", True)) and (
-            (ew94 := self._get_btc_ewma94_pct()) is not None
-            and ew94 > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
-        ):
-            q75_t = float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
-            self.store.log("VWAP4H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94:.3f}% > Q75={q75_t:.3f}% [HIGH_VOL_SKIP]", level="WARN", sym=sym)
-            return
-        elif bool(self.store.get_kv("vwap4h_sqz_gate_enabled", True)) and cfm.get("sp_sqz_on") is False:
-            self.store.log("VWAP4H_SQZ_VETO", f"{sym}: spike bar not in LazyBear Squeeze (sp_sqz_on=False)", level="WARN", sym=sym)
-            return
         else:
             self.store.open_trade(
                 signal_key=sig_key, sym=sym, side=side, venue="VWAP4H_DRY", mode="DRY",
@@ -6150,8 +6171,7 @@ class CG3058Engine:
             )
             if veto_5k:
                 self.store.log("CORE9_5K_VETO", f"{sym} [9·PB Short]: {veto_5k}", level="WARN", sym=sym)
-                return
-            if ok_a:
+            elif ok_a:
                 self.store.log("PB_SHORT_DRY_OPEN", f"{sym} SHORT [{PB_SHORT_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
         self._route_htf_live(
             kv_key="pb_short_exec_enabled", lane_prefix="PB_SHORT", bos_tf="4h", tp_r=PB_SHORT_TP_R,
@@ -6319,13 +6339,12 @@ class CG3058Engine:
             self._confirmed_vwap6h_spikes.add(dedup_k)
             if len(self._confirmed_vwap6h_spikes) > 2000:
                 self._confirmed_vwap6h_spikes = set(sorted(self._confirmed_vwap6h_spikes, key=lambda x: x[2])[-1500:])
-        if bool(self.store.get_kv("ewma94_gate_enabled", True)) and (
-            (ew94_6 := self._get_btc_ewma94_pct()) is not None
-            and ew94_6 > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
-        ):
+        if bool(self.store.get_kv("ewma94_gate_enabled", True)):
+            ew94_6 = self._get_btc_ewma94_pct()
             q75_t6 = float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT))
-            self.store.log("VWAP6H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94_6:.3f}% > Q75={q75_t6:.3f}% [HIGH_VOL_SKIP]", level="WARN", sym=sym)
-            return
+            if ew94_6 is None or ew94_6 > q75_t6:
+                self.store.log("VWAP6H_EWMA94_VETO", f"{sym}: BTC D-1 EWMA94={ew94_6} vs Q75={q75_t6:.3f}% [FAIL_CLOSED_SKIP]", level="WARN", sym=sym)
+                return
         if self.store.has_open_trade_for_sym(sym, venue="VWAP6H_DRY"):
             self.store.log("VWAP6H_SKIP", f"{sym}: VWAP6H_DRY already open", sym=sym)
         elif (open_w := self.store.count_open_vwap6h()) >= VWAP6H_MAX_CONC:
@@ -6681,7 +6700,9 @@ class CG3058Engine:
             "FIB_GP": "fib_gp_exec_enabled",
             "COMM7": "comm7_exec_enabled",
         }.get(pref)
-        if sw is not None and not bool(self.store.get_kv(sw, False)):
+        if sw is None:
+            return False, f"UNKNOWN_DELTA_PREFIX:{pref}"
+        if not bool(self.store.get_kv(sw, False)):
             return False, f"{sw}=False"
         return True, "OK"
 
@@ -6897,7 +6918,8 @@ class CG3058Engine:
                 self.store.log("DELTA_VETO", f"{sym}: stressed risk ${stressed_risk:.3f} exceeds {int(round(DELTA_CATASTROPHE_MAX_EQ_PCT * 100))}% equity guard (${max(0.0, eq) * DELTA_CATASTROPHE_MAX_EQ_PCT:.3f})", level="WARN", sym=sym)
                 return
             arr0 = float(plan["entry_px"])
-            init_r0 = abs(arr0 - float(plan["sl_px"]))
+            init_sl0 = float(plan["sl_px"])
+            init_r0 = abs(arr0 - init_sl0)
             if plan.get("risk_override"):
                 self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
             ok_gate2, deny_rsn2 = self._is_delta_entry_allowed(sig_key, str(cfm.get("side") or ""))
@@ -6909,6 +6931,11 @@ class CG3058Engine:
                 self.store.log("DELTA_LEV_ERR", f"{sym} {delta_sym} leverage={plan['leverage']}x failed (order aborted!): {str(lev_resp)[:200]}", level="ERROR", sym=sym)
                 if int(lev_resp.get("status") or 0) in (0, 429, 500, 502, 503, 504):
                     self._queue_retry("DELTA", sig_key, sym, delta_sym, cfm, f"lev:{_fmt_delta_err(lev_resp)}")
+                return
+            # Re-check switch/allowlist AFTER leverage network round-trip, immediately before POST /v2/orders
+            ok_gate3, deny_rsn3 = self._is_delta_entry_allowed(sig_key, str(cfm.get("side") or ""))
+            if not ok_gate3:
+                self.store.log("DELTA_GATE_BLOCKED", f"{sym}: post-leverage {deny_rsn3}", level="WARN", sym=sym)
                 return
             resp = client.request("POST", "/v2/orders", body_obj=plan["payload"])
             # Up to 2 passive retries if book flickered across post_only price in flight
@@ -6951,6 +6978,10 @@ class CG3058Engine:
                         return
                     if plan.get("risk_override"):
                         self.store.log("DELTA_RISK_OVERRIDDEN", f"{sym}: retry{r_step} {plan['risk_override']} (enforce_risk_caps=False)", level="WARN", sym=sym)
+                    ok_gate_r2, deny_rsn_r2 = self._is_delta_entry_allowed(sig_key, str(cfm.get("side") or ""))
+                    if not ok_gate_r2:
+                        self.store.log("DELTA_GATE_BLOCKED", f"{sym}: retry{r_step}-submit {deny_rsn_r2}", level="WARN", sym=sym)
+                        return
                     resp = client.request("POST", "/v2/orders", body_obj=plan["payload"])
                 else:
                     self.store.log("DELTA_VETO", f"{sym}: post_only retry {r_step} skipped ({rsn2})", level="WARN", sym=sym)
@@ -6981,6 +7012,8 @@ class CG3058Engine:
                     filter_tags=cfm.get("filter_tags"),
                     mkt_imb_24h=cfm.get("mkt_imb_24h"),
                     opened_bar_ts=(int(cfm["confirm_bar_ts"]) // 1800) * 1800,
+                    arrival_px=arr0,
+                    initial_sl=init_sl0,
                 )
         except Exception as exc:
             self.store.log("DELTA_EXC", f"{sym}: {exc}", level="ERROR", sym=sym)
@@ -7448,23 +7481,38 @@ class CG3058Engine:
                     else:
                         trig_seen.add("mark_price")
                     eff_sl = min(sl_cur, ex_sl) if is_s else max(sl_cur, ex_sl)
-                    # Sync exact exchange fill entry price when transitioning out of LIMIT_OPEN
+                    # Sync exact exchange fill entry price & actual partial-fill risk_usd when transitioning out of LIMIT_OPEN
                     fill_ent = float(pos.get("entry_price") or 0.0)
+                    pos_sz_fill = abs(float(pos.get("size") or 0.0))
+                    cv_fill = float((prods.get(delta_sym) or {}).get("contract_value") or 0.0)
                     extra_ent: dict[str, Any] = {}
-                    if str(r.get("trail_phase") or "") == "LIMIT_OPEN" and fill_ent > 0.0 and abs(fill_ent - ent) / max(ent, 1e-9) > 1e-5:
-                        dec_ent = float(r.get("arrival_px") or ent)
-                        extra_ent["entry_px"] = fill_ent
-                        ent = fill_ent
-                        risk = abs(ent - sl_orig) or risk
-                        is_txt = ""
-                        if _qexec is not None and dec_ent > 0.0:
-                            try:
-                                is_bps = float(_qexec.implementation_shortfall_bps(dec_ent, [fill_ent], [1.0], side=(-1 if is_s else 1)))
-                                if math.isfinite(is_bps):
-                                    is_txt = f" IS={is_bps:+.1f}bps"
-                            except Exception:
-                                pass
-                        self.store.log("DELTA_FILL_SYNC", f"{delta_sym} limit filled @ {fill_ent:.6g}{is_txt} (db synced)", sym=sym)
+                    if str(r.get("trail_phase") or "") == "LIMIT_OPEN":
+                        ent_changed = fill_ent > 0.0 and abs(fill_ent - ent) / max(ent, 1e-9) > 1e-5
+                        if ent_changed:
+                            dec_ent = float(r.get("arrival_px") or ent)
+                            extra_ent["entry_px"] = fill_ent
+                            ent = fill_ent
+                            risk = abs(ent - sl_orig) or risk
+                            cur_r = ((mark - ent) * sgn) / risk
+                            if upnl_raw in (None, ""):
+                                cur_usd = cur_r * risk_usd
+                            is_txt = ""
+                            if _qexec is not None and dec_ent > 0.0:
+                                try:
+                                    is_bps = float(_qexec.implementation_shortfall_bps(dec_ent, [fill_ent], [1.0], side=(-1 if is_s else 1)))
+                                    if math.isfinite(is_bps):
+                                        is_txt = f" IS={is_bps:+.1f}bps"
+                                except Exception:
+                                    pass
+                            self.store.log("DELTA_FILL_SYNC", f"{delta_sym} limit filled @ {fill_ent:.6g}{is_txt} (db synced)", sym=sym)
+                        if cv_fill > 0.0 and pos_sz_fill > 0.0:
+                            actual_risk_usd = round(pos_sz_fill * cv_fill * abs(ent - sl_orig), 4)
+                            if actual_risk_usd > 1e-9 and abs(actual_risk_usd - risk_usd) / max(risk_usd, 1e-9) > 0.02:
+                                extra_ent["risk_usd"] = actual_risk_usd
+                                risk_usd = actual_risk_usd
+                                if upnl_raw in (None, ""):
+                                    cur_usd = cur_r * risk_usd
+                                self.store.log("DELTA_RISK_SYNC", f"{delta_sym} partial-fill risk synced to ${actual_risk_usd:.4f} (sz={pos_sz_fill:g})", sym=sym)
                     live_atr = self._latest_closed_atr(sym)
                     with self._lock:
                         ar_d = self.asset_rows.get(sym) or {}
@@ -7640,7 +7688,13 @@ class CG3058Engine:
                                 elif isinstance(del_obj, dict) and del_obj.get("filled_size") is not None:
                                     rem_sz = int(round(ord_sz - float(del_obj["filled_size"])))
                                 else:
-                                    rem_sz = int(round(ord_sz))
+                                    # Fail closed on ambiguous cancel: defer re-peg to next position/order reconciliation
+                                    self.store.log(
+                                        "DELTA_REPEG_CANCEL_UNCONFIRMED",
+                                        f"{delta_sym} oid={ent_oid_i} cancel returned no fill/unfilled evidence; deferring re-peg until readback",
+                                        level="WARN", sym=sym,
+                                    )
+                                    continue
                                 if rem_sz <= 0:
                                     self.store.log("DELTA_REPEG_ALREADY_FILLED", f"{delta_sym} oid={ent_oid_i} filled during cancel; skipping repost", sym=sym)
                                     continue
@@ -7658,6 +7712,20 @@ class CG3058Engine:
                                     "bracket_stop_trigger_method": "mark_price",
                                     "client_order_id": f"z2d_{sym}_{tid}_r{age_s}",
                                 }
+                                # Recheck live switch/allowlist immediately before replacement POST on re-peg
+                                orig_sk = str(r.get("signal_key") or "").removeprefix("DELTA:")
+                                ok_rp, deny_rp = self._is_delta_entry_allowed(orig_sk, side)
+                                if not ok_rp:
+                                    if rem_sz < int(round(ord_sz)):
+                                        self.store.log("DELTA_REPEG_PARTIAL_FILL_HOLD", f"{delta_sym} switch off ({deny_rp}) with partial fill ({ord_sz - rem_sz:g}/{ord_sz:g}); holding for readback", level="WARN", sym=sym)
+                                        continue
+                                    self.store.close_trade(
+                                        tid, exit_px=None, exit_reason="REPEG_ABORTED",
+                                        realized_r=0.0, realized_usd=0.0, trail_phase="REPEG_ABORTED", closed_ts=now_i,
+                                    )
+                                    self.store.log("DELTA_GATE_BLOCKED", f"{delta_sym} re-peg blocked ({deny_rp}); order cancelled cleanly", level="WARN", sym=sym)
+                                    out["closed"] += 1
+                                    continue
                                 rep_r = client.request("POST", "/v2/orders", body_obj=rep_body)
                                 retry_bound_ok = True
                                 if (not rep_r.get("success")) and "immediate_execution_post_only" in str(rep_r.get("error") or ""):
@@ -7667,6 +7735,9 @@ class CG3058Engine:
                                     new_ent = float(new_lim_str)
                                     if abs(new_ent - arr_px) > DELTA_LIMIT_REPEG_MAX_R * init_risk:
                                         retry_bound_ok = False
+                                        if rem_sz < int(round(ord_sz)):
+                                            self.store.log("DELTA_REPEG_PARTIAL_FILL_HOLD", f"{delta_sym} fallback out-of-bound with partial fill ({ord_sz - rem_sz:g}/{ord_sz:g}); holding for readback", level="WARN", sym=sym)
+                                            continue
                                         self.store.close_trade(
                                             tid, exit_px=None, exit_reason="REPEG_ABORTED",
                                             realized_r=0.0, realized_usd=0.0, trail_phase="REPEG_ABORTED", closed_ts=now_i,
@@ -8248,8 +8319,12 @@ class CG3058Engine:
                     self.asset_rows[btc_meta["sym"]] = ev_b
                 if ev_b.get("price"):
                     prices[btc_meta["sym"]] = {
-                        "high": ev_b["high"], "low": ev_b["low"], "close": ev_b["price"],
+                        "open": float(ev_b.get("closed_open") or ev_b["price"]),
+                        "high": float(ev_b.get("closed_high") or ev_b["high"]),
+                        "low": float(ev_b.get("closed_low") or ev_b["low"]),
+                        "close": ev_b["price"],
                         "bar_ts": int(ev_b.get("last_bar_ts") or 0),
+                        "obs_ts": int(time.time()),
                         "atr": ev_b.get("atr"), "atr_h4": ev_b.get("h4_atr"),
                         "fund_bp_24h": ev_b.get("fund_bp_24h"),
                         "fund_age_s": ev_b.get("fund_age_s"),
@@ -8272,6 +8347,7 @@ class CG3058Engine:
                         self.asset_rows[meta["sym"]] = ev
                     if ev.get("price"):
                         prices[meta["sym"]] = {
+                            "open": float(ev.get("closed_open") or ev["price"]),
                             "high": float(ev.get("closed_high") or ev["high"]),
                             "low": float(ev.get("closed_low") or ev["low"]),
                             "close": ev["price"],

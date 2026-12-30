@@ -642,8 +642,12 @@ class CG3058Store:
         filter_tags: str | None = None,
         mkt_imb_24h: float | None = None,
         opened_bar_ts: int = 0,
+        arrival_px: float | None = None,
+        initial_sl: float | None = None,
     ) -> bool:
         now_i = int(time.time() if opened_ts is None else opened_ts)
+        arr_v = float(entry_px if arrival_px is None else arrival_px)
+        isl_v = float(sl_px if initial_sl is None else initial_sl)
         with self._lock:
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO trades("
@@ -658,7 +662,7 @@ class CG3058Store:
                     venue_pos_id, sl_order_id, tp_order_id, trail_phase, now_i,
                     server_sl, float(entry_spread), float(entry_sp_bps), int(sl_armed_tick_msc),
                     bos_tf, bos_bars, risk_pct, cost_r, btc_r24h, btc_de233, float(size_mult), filter_tags, mkt_imb_24h,
-                    float(entry_px), float(sl_px), int(opened_bar_ts),
+                    arr_v, isl_v, int(opened_bar_ts),
                 ),
             )
             self._conn.commit()
@@ -796,11 +800,19 @@ class CG3058Store:
                     hit_sl = (bh >= sl_cur) if is_s else (bl <= sl_cur)
                     hit_tp = (bl <= tp_px) if is_s else (bh >= tp_px)
                 if hit_sl:
-                    rr = ((sl_cur - ent) * sgn) / risk
+                    # Fresh completed-bar gap through stop fills at open (parity with canonical_mtm_simulator);
+                    # pre-entry/repeat bars and legacy callers without `open` keep sl_cur so pre-entry candle opens never leak.
+                    raw_open = px_info.get("open")
+                    if raw_open is not None and not same_cum_obs and not pre_entry_bar and not repeat_bar:
+                        bar_open = float(raw_open)
+                        exit_sl = max(sl_cur, bar_open) if is_s else min(sl_cur, bar_open)
+                    else:
+                        exit_sl = sl_cur
+                    rr = ((exit_sl - ent) * sgn) / risk
                     rsn = "SL_HIT" if (is_s and sl_cur >= sl_orig) or ((not is_s) and sl_cur <= sl_orig) else "TRAIL_LOCK"
                     self._conn.execute(
                         "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason=?, max_r=?, realized_r=?, realized_usd=?, closed_ts=?, last_sync_ts=? WHERE id=?",
-                        (sl_cur, rsn, round(max(bar_fav_r, rr), 4), round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                        (exit_sl, rsn, round(max(bar_fav_r, rr), 4), round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
                     )
                     updated += 1
                     continue
@@ -1306,8 +1318,8 @@ class CG3058Store:
         next_risk_usd = min(
             max(1.0, eq) * PAPER_5K_BASE_UNIT_PCT * booster * (0.50 if dd_shield else 1.0),
             max(0.0, max_heat_usd - active_heat_usd),
-            daily_headroom_usd,
-            static_headroom_usd,
+            max(0.0, daily_headroom_usd - active_heat_usd),
+            max(0.0, static_headroom_usd - active_heat_usd),
         )
         return {
             "start_usd": round(start_usd, 2),
@@ -1822,7 +1834,7 @@ class CG3058Store:
 
         def _is_void(r: dict[str, Any]) -> bool:
             er = str(r.get("exit_reason") or "").upper()
-            return er.startswith("CANCELLED") or er == "LIMIT_EXPIRED"
+            return er.startswith("CANCELLED") or er in ("LIMIT_EXPIRED", "REPEG_ABORTED", "CLOSED_ON_VENUE_UNRECONCILED")
 
         def _calc_lane(key: str, label: str, mode_grp: str, subset: list[dict[str, Any]]) -> dict[str, Any]:
             opn = [r for r in subset if r.get("status") == "OPEN"]

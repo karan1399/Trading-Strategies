@@ -1111,7 +1111,7 @@ def test_delta_limit_repeg_expire_and_fill_sync(tmp_path: Path) -> None:
                 return {"success": True, "result": [self.open_ord], "meta": {"after": None}}
             if method == "DELETE" and path == "/v2/orders":
                 self.deleted.append(dict(body_obj or {}))
-                return {"success": True, "result": {}}
+                return {"success": True, "result": {"unfilled_size": 31}}
             if method == "POST" and path == "/v2/orders":
                 self.posted.append(dict(body_obj or {}))
                 return {"success": True, "result": {"id": 9002}}
@@ -1120,9 +1120,11 @@ def test_delta_limit_repeg_expire_and_fill_sync(tmp_path: Path) -> None:
     st = CG3058Store(tmp_path / "cg_repeg.db")
     try:
         eng = CG3058Engine(st, summary_path=tmp_path / "none.json")
-        now_i = 1797956000
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("ray_day_exec_enabled", True)
+        now_i = int(time.time())
         # 1. Repeg inside 180s when L1 moves -2.00 (~0.08R <= 0.35R)
-        st.open_trade(signal_key="D:XAU:1", sym="XAU", side="short", venue="DELTA", mode="LIVE",
+        st.open_trade(signal_key="DELTA:RAY1D:XAU:short:1", sym="XAU", side="short", venue="DELTA", mode="LIVE",
                       entry_px=3593.00, sl_px=3617.00, tp_px=3449.00, risk_usd=0.74, opened_ts=now_i - 60,
                       venue_pos_id="131253:XAUTUSD", sl_order_id="9001", trail_phase="LIMIT_OPEN")
         fc = FakeRepegDelta(bb=3590.95, ba=3591.00)
@@ -4367,21 +4369,23 @@ def test_sol_audit_all_nine_regression_guards(tmp_path: Path) -> None:
                     }], "meta": {"after": None}}
                 if method == "DELETE":
                     self.deleted.append(dict(body_obj or {}))
-                    return {"success": True, "result": {}}
+                    return {"success": True, "result": {"unfilled_size": 1}}
                 if method == "POST":
                     self.posts.append(float((body_obj or {})["limit_price"]))
                     return {"success": False, "error": "immediate_execution_post_only"}
                 return {"success": False}
 
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("ray_day_exec_enabled", True)
         st.open_trade(
-            signal_key="D:SOL:REPEG_BOUND", sym="SOL", side="short", venue="DELTA", mode="LIVE",
+            signal_key="DELTA:RAY1D:SOL:short:REPEG_BOUND", sym="SOL", side="short", venue="DELTA", mode="LIVE",
             entry_px=100.0, sl_px=101.0, tp_px=95.0, risk_usd=1.0, opened_ts=now_i - 20,
             venue_pos_id="4:SOLUSD", sl_order_id="3", trail_phase="LIMIT_OPEN",
         )
         fdr = _FakeDriftRepeg()
         eng.sync_live_delta_trails(client_override=fdr, prod_map_override={"SOLUSD": {"tick_size": 0.01}}, now_ts=now_i)
         assert fdr.posts == [99.8]  # Second chasing POST at 97.01 (2.99R drift) MUST NOT fire!
-        row_rp = [r for r in st.snapshot_tables()["trades"] if r["signal_key"] == "D:SOL:REPEG_BOUND"][0]
+        row_rp = [r for r in st.snapshot_tables()["trades"] if r["signal_key"] == "DELTA:RAY1D:SOL:short:REPEG_BOUND"][0]
         assert row_rp["status"] == "CLOSED" and row_rp["exit_reason"] == "REPEG_ABORTED"
         assert float(row_rp["arrival_px"]) == 100.0 and float(row_rp["initial_sl"]) == 101.0
 
@@ -4747,6 +4751,8 @@ def test_sol_504815_adversarial_blocks_all_six(tmp_path: Path, monkeypatch: pyte
 
     # 3 & 4. Re-peg partial-fill size reconciliation (3 unfilled of 4 -> repost size 3) AND missing SL auto-restore
     st3 = CG3058Store(tmp_path / "sol_6d.db")
+    st3.set_kv("delta_exec_enabled", True)
+    st3.set_kv("ray_day_exec_enabled", True)
     eng3 = CG3058Engine(store=st3)
     # 3a: Partial cancel->replace posts remaining unfilled_size=3 (not original 4)
     st3.open_trade(
@@ -4890,6 +4896,215 @@ def test_ewma94_sqzmom_and_inflight_cleanup(tmp_path: Path, monkeypatch) -> None
         assert "OLDUSD" not in eng._inflight_delta_syms and "OLDUSD" not in eng._inflight_delta_sides
     finally:
         st.close()
+
+
+def test_kimi_muse_audit_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Verify F-01 ambiguous re-peg fail-closed, F-02 DRY gap open fill, F-03 trail slip, F-04 GK fallback, F-05 unrec perf isolation, F-06 partial-fill risk_usd sync, F-10 next_risk_usd headroom."""
+    import importlib.util
+    import numpy as np
+    import sys
+    import types
+    import coinglass_live_3058.engine as eng_mod
+    from coinglass_live_3058 import core9_rules as c9r
+    from coinglass_live_3058.engine import CG3058Engine, RAY1D_D60_SYMS, _garman_klass_vol_fallback, _qvol
+    from coinglass_live_3058.store import CG3058Store
+
+    now_i = int(time.time())
+
+    # 1. F-01: Ambiguous DELETE /v2/orders without unfilled_size/filled_size MUST NOT repost duplicate order
+    st1 = CG3058Store(tmp_path / "f01.db")
+    try:
+        eng1 = CG3058Engine(st1, summary_path=tmp_path / "none.json")
+        st1.open_trade(
+            signal_key="DELTA:SP_EMA1597:SOL:short:1", sym="SOL", side="short", venue="DELTA", mode="LIVE",
+            entry_px=100.0, sl_px=105.0, tp_px=85.0, risk_usd=1.0,
+            venue_pos_id="27:SOLUSD", sl_order_id="1", trail_phase="LIMIT_OPEN", opened_ts=now_i - 30,
+        )
+        repeg_posts: list[dict] = []
+
+        class _AmbiguousDeleteClient:
+            def get_public(self, path: str) -> dict:
+                return {"success": True, "result": {"quotes": {"best_bid": "98.90", "best_ask": "99.00"}}}
+
+            def request(self, method: str, path: str, query: str = "", body_obj=None) -> dict:
+                if method == "GET" and path == "/v2/positions/margined":
+                    return {"success": True, "result": []}
+                if method == "GET" and path == "/v2/orders":
+                    return {"success": True, "result": [{
+                        "id": 1, "product_id": 27, "product_symbol": "SOLUSD", "size": "10",
+                        "unfilled_size": "10", "limit_price": "100.0", "side": "sell", "state": "open",
+                        "reduce_only": False, "client_order_id": "z2d_SOL_1",
+                    }], "meta": {}}
+                if method == "DELETE":
+                    return {"success": True, "result": {}}
+                if method == "POST" and path == "/v2/orders":
+                    repeg_posts.append(dict(body_obj or {}))
+                    return {"success": True, "result": {"id": 2}}
+                return {"success": True, "result": []}
+
+        eng1.sync_live_delta_trails(
+            client_override=_AmbiguousDeleteClient(),
+            prod_map_override={"SOLUSD": {"id": 27, "tick_size": 0.01}},
+            now_ts=now_i,
+        )
+        assert repeg_posts == []
+        assert any(ev["event_type"] == "DELTA_REPEG_CANCEL_UNCONFIRMED" for ev in st1.recent_logs(10))
+    finally:
+        st1.close()
+
+    # 2. F-02: Fresh closed bar gap-through-stop fills at open; pre-entry bar does NOT leak pre-entry open
+    st2 = CG3058Store(tmp_path / "f02.db")
+    try:
+        st2.open_trade(
+            signal_key="SP_EMA1597:BTC:long:1", sym="BTC", side="long", venue="SP_EMA1597_DRY", mode="DRY",
+            entry_px=100.0, sl_px=95.0, tp_px=140.0, risk_usd=25.0,
+            opened_ts=now_i - 7200, opened_bar_ts=1700000000,
+        )
+        st2.update_open_trades_step3(
+            {"BTC": {"open": 90.0, "high": 91.0, "low": 89.0, "close": 90.0, "bar_ts": 1700003600, "obs_ts": now_i, "atr": 1.0}},
+            now_ts=now_i,
+        )
+        r_gap = [r for r in st2.snapshot_signals_trades(limit=5)["trades"] if r["sym"] == "BTC"][0]
+        assert r_gap["exit_px"] == 90.0 and r_gap["realized_r"] == -2.0
+
+        st2.open_trade(
+            signal_key="SP_EMA1597:ETH:long:2", sym="ETH", side="long", venue="SP_EMA1597_DRY", mode="DRY",
+            entry_px=100.0, sl_px=95.0, tp_px=140.0, risk_usd=25.0,
+            opened_ts=1700000900, opened_bar_ts=1700000000,
+        )
+        st2.update_open_trades_step3(
+            {"ETH": {"open": 88.0, "high": 101.0, "low": 88.0, "close": 94.0, "bar_ts": 1700000000, "obs_ts": 1700001000, "atr": 1.0}},
+            now_ts=1700001000,
+        )
+        r_pre = [r for r in st2.snapshot_signals_trades(limit=5)["trades"] if r["sym"] == "ETH"][0]
+        assert r_pre["status"] == "CLOSED" and r_pre["exit_px"] == 95.0 and r_pre["realized_r"] == -1.0
+    finally:
+        st2.close()
+
+    # 3. F-03: Canonical simulator charges configured sl_slip_r even when TRAIL_LOCK SL is profitable
+    _repo_root = Path(__file__).resolve().parents[2]
+    _old_res_mods = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "research" or k.startswith("research.")}
+    _res_pkg = types.ModuleType("research")
+    _res_pkg.__path__ = [str(_repo_root / "research")]
+    sys.modules["research"] = _res_pkg
+    try:
+        _cms_spec = importlib.util.spec_from_file_location("research.canonical_mtm_simulator", _repo_root / "research" / "canonical_mtm_simulator.py")
+        assert _cms_spec is not None and _cms_spec.loader is not None
+        cms = importlib.util.module_from_spec(_cms_spec)
+        sys.modules["research.canonical_mtm_simulator"] = cms
+        _cms_spec.loader.exec_module(cms)
+    finally:
+        for k in list(sys.modules):
+            if k == "research" or k.startswith("research."):
+                sys.modules.pop(k, None)
+        sys.modules.update(_old_res_mods)
+    grid_f3 = np.array([1700000000, 1700003600, 1700007200], dtype=np.int64)
+    cand_f3 = cms.Candidate("SP_EMA1597_DRY", "X", "long", True, int(grid_f3[0]), 0, 99.0, 8.0, 1.0, 2.0, 0.5,
+                            1.0, 0, 0.0, 48, 1e8, 0.0, 0.15, 0.0, 1, 100.0)
+    panel_f3 = {"X": {"op": np.array([100.0, 100.0, 101.9]), "hi": np.array([100.1, 103.0, 102.0]),
+                      "lo": np.array([99.9, 100.0, 101.5]), "cl": np.array([100.0, 103.0, 101.8]), "fb": np.zeros(3)}}
+    res_f3 = cms.simulate(grid_f3, panel_f3, [cand_f3], c9r.RulesConfig(start_usd=5000.0))
+    assert res_f3["closed_trades"][0]["reason"] == "SL" and res_f3["closed_trades"][0]["r_net"] == 1.75
+
+    # 4. F-04: Vendored GK fallback matches quantdesk exactly when _qvol is unavailable
+    if _qvol is not None:
+        seq_o = [100.0 + 0.5 * i for i in range(24)]
+        seq_h = [o + 2.0 + 0.1 * (i % 3) for i, o in enumerate(seq_o)]
+        seq_l = [o - 1.5 - 0.1 * (i % 2) for i, o in enumerate(seq_o)]
+        seq_c = [o + 0.3 for o in seq_o]
+        assert abs(_garman_klass_vol_fallback(seq_o, seq_h, seq_l, seq_c, periods=2190) - float(_qvol.garman_klass_vol(seq_o, seq_h, seq_l, seq_c, periods=2190))) < 1e-12
+    st4 = CG3058Store(tmp_path / "f04.db")
+    try:
+        eng4 = CG3058Engine(st4, summary_path=tmp_path / "none.json")
+        t_gk0 = 1790000000
+        for idx_s, s_gk in enumerate(sorted(RAY1D_D60_SYMS)[:14]):
+            scale = 0.004 if s_gk == "BTC" else 0.025 + 0.001 * idx_s
+            bars = [
+                {"time": t_gk0 + k * 14400, "open": 100.0, "high": 100.0 * (1.0 + scale), "low": 100.0 * (1.0 - scale), "close": 100.0}
+                for k in range(20)
+            ]
+            eng4._caches[s_gk] = {"h4_candles": bars}
+        m_with, g_with = eng4._quantdesk_gk_invvol_mult("BTC", t_gk0 + 25 * 14400)
+        monkeypatch.setattr(eng_mod, "_qvol", None)
+        m_no, g_no = eng4._quantdesk_gk_invvol_mult("BTC", t_gk0 + 25 * 14400)
+        assert m_with == m_no == 1.35 and g_with == g_no
+    finally:
+        monkeypatch.undo()
+        st4.close()
+
+    # 5 & 6 & 10: F-05 unrec excluded from perf stats (still counted in unrec ledger), F-06 partial-fill risk_usd sync, F-10 next_risk_usd headroom
+    st5 = CG3058Store(tmp_path / "f05610.db")
+    try:
+        eng5 = CG3058Engine(st5, summary_path=tmp_path / "none.json")
+        st5.open_trade(
+            signal_key="DELTA:RAY1D:BTC:short:1", sym="BTC", side="short", venue="DELTA", mode="LIVE",
+            entry_px=100.0, sl_px=102.0, tp_px=90.0, risk_usd=4.0,
+            venue_pos_id="1:BTCUSD", sl_order_id="10", trail_phase="LIMIT_OPEN", opened_ts=now_i - 40,
+        )
+        # F-06: Partial fill of 1 contract (vs planned 4) at exact limit price -> risk_usd drops from $4.00 to $2.00 (1 * 1.0 * |100-102|)
+        class _PartialSyncClient:
+            def request(self, method: str, path: str, query: str = "", body_obj=None) -> dict:
+                if method == "GET" and path == "/v2/positions/margined":
+                    return {"success": True, "result": [{"product_id": 1, "product_symbol": "BTCUSD", "size": -1, "entry_price": "100.0", "mark_price": "99.0"}]}
+                if method == "GET" and path == "/v2/orders":
+                    return {"success": True, "result": [{"id": 91, "product_id": 1, "product_symbol": "BTCUSD", "state": "open", "reduce_only": True, "stop_order_type": "stop_loss_order", "side": "buy", "stop_price": "102.0", "stop_trigger_method": "mark_price"}], "meta": {}}
+                return {"success": True, "result": []}
+
+        eng5.sync_live_delta_trails(
+            client_override=_PartialSyncClient(),
+            prod_map_override={"BTCUSD": {"id": 1, "tick_size": 0.1, "contract_value": "1.0"}},
+            now_ts=now_i,
+        )
+        tr_pf = [r for r in st5.snapshot_tables()["trades"] if r["sym"] == "BTC"][0]
+        assert float(tr_pf["risk_usd"]) == 2.0 and float(tr_pf["realized_r"]) == 0.5
+
+        # F-05: Unreconciled close flagged in snapshot_live_ledger().unrec, excluded from perf closed_cnt/wr_pct
+        st5.open_trade(
+            signal_key="DELTA:SP_EMA1597:SOL:short:2", sym="SOL", side="short", venue="DELTA", mode="LIVE",
+            entry_px=50.0, sl_px=52.0, tp_px=40.0, risk_usd=1.0, opened_ts=now_i - 100,
+        )
+        sol_id = [r["id"] for r in st5.snapshot_tables()["trades"] if r["sym"] == "SOL"][0]
+        st5.close_trade(sol_id, exit_px=None, exit_reason="CLOSED_ON_VENUE_UNRECONCILED", realized_r=0.0, realized_usd=0.0, closed_ts=now_i)
+        assert st5.snapshot_live_ledger()["unrec"] == 1
+        assert st5.snapshot_strategy_perf()["lanes"]["LIVE_DELTA"]["closed_cnt"] == 0
+
+        # F-10: Paper 5K next_risk_usd subtracts active_heat_usd from daily/static headroom cleanly
+        st5.open_trade(
+            signal_key="SP_EMA1597:ADA:short:5", sym="ADA", side="short", venue="SP_EMA1597_DRY", mode="DRY",
+            entry_px=1.0, sl_px=1.1, tp_px=0.5, risk_usd=160.0, opened_ts=now_i - 10,
+        )
+        p5k = st5.paper_5k_snapshot(persist=False, now_ts=now_i)
+        assert p5k["next_risk_usd"] <= max(0.0, round(p5k["daily_headroom_usd"] - p5k["active_heat_usd"], 2) + 0.01)
+
+        # SOL c0b939202 hardening checks: unknown prefix fails closed, EWMA None fails closed on V4/V6, static breach freezes close equity
+        st5.set_kv("delta_exec_enabled", True)
+        ok_unk, rsn_unk = eng5._is_delta_entry_allowed("MYSTERY:BTC:short:1", "short")
+        assert ok_unk is False and "UNKNOWN_DELTA_PREFIX" in rsn_unk
+        st5.set_kv("vwap4h_exec_enabled", True)
+        st5.set_kv("vwap6h_exec_enabled", True)
+        st5.set_kv("ewma94_gate_enabled", True)
+        monkeypatch.setattr(eng5, "_get_btc_ewma94_pct", lambda now_ts=None: None)
+        live_calls: list[str] = []
+        eng5._dispatch_delta = lambda sk, *a, **k: live_calls.append(sk)  # type: ignore[method-assign]
+        st5.open_trade(signal_key="VWAP4H:ADA:short:99", sym="ADA", side="short", venue="VWAP4H_DRY", mode="DRY", entry_px=1.0, sl_px=1.05, tp_px=0.9, risk_usd=15.0)
+        st5.open_trade(signal_key="VWAP6H:ADA:short:99", sym="ADA", side="short", venue="VWAP6H_DRY", mode="DRY", entry_px=1.0, sl_px=1.05, tp_px=0.9, risk_usd=15.0)
+        cfm_vw = {"side": "short", "confirm_bar_ts": now_i, "spike_bar_ts": now_i - 14400, "bars_ago_from_now": 0, "entry_px": 1.0, "sl_px": 1.05, "tp_px": 0.9, "tp_r": 2.0, "sp_sqz_on": True}
+        eng5._maybe_dispatch_vwap4h({"qvol24_usd": 50_000_000.0, "last_bar_ts": now_i, "vwap4h_confirmed": cfm_vw}, {"sym": "ADA", "delta_sym": "ADAUSD"})
+        eng5._maybe_dispatch_vwap6h({"qvol24_usd": 50_000_000.0, "last_bar_ts": now_i, "vwap6h_confirmed": {**cfm_vw, "confirm_bar_ts": now_i + 1}}, {"sym": "ADA", "delta_sym": "ADAUSD"})
+        assert live_calls == []
+    finally:
+        st5.close()
+
+    # SOL #4: halt_on_breach=True freezes terminal close equity at first breach mark (cannot recover to $5,600)
+    from unittest.mock import patch as _patch
+    cfg_frz = c9r.RulesConfig(start_usd=5000.0, static_dd_pct=0.10, daily_lim_pct=0.05)
+    grid_frz = np.array([1700002800, 1700006400], dtype=np.int64)
+    cand_frz = cms.Candidate("PB_SHORT_DRY", "X", "long", True, int(grid_frz[0]), 0, 80.0, 1.0, 0.0, 99.0, 0.0, 2.0, 0, 0.0, 48, 2e7, 0.0, 0.0, 0.0, 1, 100.0)
+    hist_frz = {"op": np.array([100.0, 120.0]), "hi": np.array([120.0, 121.0]), "lo": np.array([81.0, 119.0]), "cl": np.array([120.0, 120.0]), "fb": np.array([0.0, 0.0])}
+    with _patch.object(cms.c9r, "admit", return_value=(600.0, 600.0, None)):
+        rm_frz = cms.simulate(grid_frz, {"X": hist_frz}, [cand_frz], cfg_frz, halt_on_breach=True, reset_on_breach=False)
+    assert float(rm_frz["eq_close"][-1]) == 4430.0 and rm_frz["static_breached_ib"] is True
+
 
 
 

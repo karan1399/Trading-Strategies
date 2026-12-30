@@ -563,7 +563,7 @@ def simulate(
             if exit_px is not None:
                 gross_r = (sgn * (exit_px - ep)) / dist
                 exit_fee_usd = (0.5 * p["fee_bp_rt"] / 10000.0) * p["notional"]
-                slip_usd = (p["sl_slip_r"] * risk_usd) if (stop_hit and gross_r <= 0.0) else 0.0
+                slip_usd = (p["sl_slip_r"] * risk_usd) if stop_hit else 0.0
                 pnl_ex_fund = gross_r * risk_usd - exit_fee_usd - slip_usd
                 if stop_hit:
                     w_pnl_ex = pnl_ex_fund
@@ -597,12 +597,19 @@ def simulate(
         open_pos = still_open
 
         # ── 4) MARKS & BREACH LATCHES AT BAR CLOSE ──
-        eq_c = bal + close_open_pnl
-        eq_w = min(eq_c, bal_pre + worst_exited_pnl + worst_open_pnl)
+        prev_failed = bool(static_breached or static_breach_ib or daily_breach_days or daily_breach_days_ib)
+        eq_c_raw = bal + close_open_pnl
+        eq_w_raw = min(eq_c_raw, bal_pre + worst_exited_pnl + worst_open_pnl)
+        if halt_on_breach and (not reset_on_breach) and prev_failed and step_i > 0:
+            eq_c = eq_close[step_i - 1]
+            eq_w = eq_worst[step_i - 1]
+        else:
+            eq_c = eq_c_raw
+            eq_w = eq_w_raw
         peak_eq = max(peak_eq, eq_c)
         eq_close[step_i] = eq_c
         eq_worst[step_i] = eq_w
-        bal_arr[step_i] = bal
+        bal_arr[step_i] = bal_arr[step_i - 1] if (halt_on_breach and (not reset_on_breach) and prev_failed and step_i > 0) else bal
         days_arr.append(cur_dk)
         day_min_close[cur_dk] = min(day_min_close.get(cur_dk, eq_c), eq_c)
         day_min_worst[cur_dk] = min(day_min_worst.get(cur_dk, eq_w), eq_w)
@@ -625,6 +632,11 @@ def simulate(
             daily_breach_days_ib.add(cur_dk)
         if eq_w <= s_floor + 1e-9:
             static_breach_ib = True
+        if halt_on_breach and (not reset_on_breach) and (not prev_failed) and (static_breached or static_breach_ib or daily_breach_days or daily_breach_days_ib):
+            # Freeze terminal close equity at exact first-breach mark so winning exits cannot erase failure
+            eq_close[step_i] = min(eq_c_raw, eq_w_raw)
+            bal_arr[step_i] = min(eq_c_raw, eq_w_raw)
+            day_end_eq[cur_dk] = eq_close[step_i]
 
     # Summary statistics
     pk_c = np.maximum.accumulate(eq_close)

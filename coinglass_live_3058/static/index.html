@@ -510,8 +510,14 @@
   .setup-diagram-frame {
     border: 1px solid var(--border);
     border-radius: 10px;
-    background: #191816;
+    background: var(--bg);
     overflow: hidden;
+  }
+  .setup-diagram-frame svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    cursor: zoom-in;
   }
   .setup-diagram-frame img {
     width: 100%;
@@ -519,6 +525,12 @@
     height: auto;
     display: block;
     cursor: zoom-in;
+  }
+  .setup-pills-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 10px 18px 2px;
   }
   .setup-two-col {
     display: grid;
@@ -1005,15 +1017,25 @@
         <section class="card" aria-label="Short and Long Setup Visual Diagrams">
           <div class="card-hdr">
             <div>
-              <h2 id="setupGuideTitle">Short &amp; Long Setup Guide · Visual Chart Reference</h2>
-              <span class="m" id="setupGuideSub" style="font-size:12px">Click any diagram image to inspect full size</span>
+              <h2 id="setupGuideTitle">All 13 Strategy Playbooks · Interactive Candlestick Diagrams</h2>
+              <span class="m" id="setupGuideSub" style="font-size:12px">Select any strategy below (or click a strategy card) to view its dedicated entry, stop-loss, trailing &amp; invalidation schematic</span>
             </div>
-            <div class="pill-group" id="setupSelectorBtns">
-              <button class="flt-btn active-all" data-diag="ray_short_long" onclick="setSetupDiagram('ray_short_long')">Daily Ray Reversal</button>
-              <button class="flt-btn" data-diag="orb_short_long" onclick="setSetupDiagram('orb_short_long')">30m Breakout Box</button>
-              <button class="flt-btn" data-diag="liq_trend_short_long" onclick="setSetupDiagram('liq_trend_short_long')">30m Liquidation Trend</button>
-              <button class="flt-btn" data-diag="swing_breakout_setups" onclick="setSetupDiagram('swing_breakout_setups')">Swing &amp; Breakout</button>
-            </div>
+            <span class="badge st-IDLE" id="setupDiagBadge">13/13 Mapped</span>
+          </div>
+          <div class="setup-pills-bar" id="setupSelectorBtns">
+            <button class="flt-btn active-all" data-diag="ray_short_long" onclick="setSetupDiagram('ray_short_long')">1. Daily Naked Rays</button>
+            <button class="flt-btn" data-diag="comm7_setups" onclick="setSetupDiagram('comm7_setups')">2. Commodities</button>
+            <button class="flt-btn" data-diag="liq_trend_short_long" onclick="setSetupDiagram('liq_trend_short_long')">3. 30m Liq Trend</button>
+            <button class="flt-btn" data-diag="nest_wedge" onclick="setSetupDiagram('nest_wedge')">4. 1H Multi-TF Wedge</button>
+            <button class="flt-btn" data-diag="vwap6h_band" onclick="setSetupDiagram('vwap6h_band')">5. 6H VWAP</button>
+            <button class="flt-btn" data-diag="tl6h_break" onclick="setSetupDiagram('tl6h_break')">6. 6H Trendline</button>
+            <button class="flt-btn" data-diag="fib_gp_short" onclick="setSetupDiagram('fib_gp_short')">7. 4H Golden Pocket</button>
+            <button class="flt-btn" data-diag="pb_short_ema89" onclick="setSetupDiagram('pb_short_ema89')">8. 4H EMA89 Pullback</button>
+            <button class="flt-btn" data-diag="btc_lag_catchup" onclick="setSetupDiagram('btc_lag_catchup')">9. BTC Lead-Lag</button>
+            <button class="flt-btn" data-diag="volexp_breakdown" onclick="setSetupDiagram('volexp_breakdown')">10. 4H Vol Breakdown</button>
+            <button class="flt-btn" data-diag="orb_short_long" onclick="setSetupDiagram('orb_short_long')">11. 30m Ray Box</button>
+            <button class="flt-btn" data-diag="brk4h_compress" onclick="setSetupDiagram('brk4h_compress')">12. 4H Compression</button>
+            <button class="flt-btn" data-diag="vwap4h_mom" onclick="setSetupDiagram('vwap4h_mom')">13. 4H VWAP Mom</button>
           </div>
           <div class="setup-gallery" id="setupGalleryBody"></div>
         </section>
@@ -1443,73 +1465,618 @@ const fmtExit = (er, st) => {
   }[er] || String(er || st || '').replace(/_/g, ' '));
 }
 
+const LEGACY_SETUP_SHEETS = ['/static/setups/swing_breakout_setups.png'];
+
+function _svgPnl(p, ox, pw) {
+  const mapY = v => 232 - (Math.max(0, Math.min(100, v)) * 1.66);
+  const mapX = r => ox + 22 + (r / 100) * (pw - 44);
+  const isShort = p.tone === 'short';
+  const isWarn = p.tone === 'warn';
+  const hdrCol = isShort ? 'var(--red)' : (isWarn ? 'var(--amber)' : 'var(--green)');
+  let s = `<rect x="${ox}" y="12" width="${pw}" height="292" rx="8" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1"/>`;
+  s += `<rect x="${ox}" y="12" width="${pw}" height="28" rx="8" fill="var(--panel)"/>`;
+  s += `<circle cx="${ox + 16}" cy="26" r="4" fill="${hdrCol}"/>`;
+  s += `<text x="${ox + 26}" y="30" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--display)">${escHtml(p.title)}</text>`;
+  if (p.tag) {
+    s += `<text x="${ox + pw - 12}" y="30" text-anchor="end" fill="${hdrCol}" font-size="10" font-weight="700" font-family="var(--mono)">${escHtml(p.tag)}</text>`;
+  }
+  // Subtle gridlines
+  for (const gy of [75, 130, 185]) {
+    s += `<line x1="${ox + 12}" y1="${gy}" x2="${ox + pw - 12}" y2="${gy}" stroke="var(--border-soft)" stroke-width="1"/>`;
+  }
+  // Zones / boxes / bands
+  for (const z of (p.zones || [])) {
+    const y1 = mapY(z.y2), y2 = mapY(z.y1);
+    const x1 = mapX(z.x1 ?? 0), x2 = mapX(z.x2 ?? 100);
+    const fill = z.c === 'r' ? 'rgba(224,108,108,0.14)' : z.c === 'g' ? 'rgba(78,168,116,0.14)' : z.c === 'a' ? 'rgba(224,168,75,0.15)' : 'rgba(106,155,204,0.15)';
+    const str = z.c === 'r' ? 'var(--red)' : z.c === 'g' ? 'var(--green)' : z.c === 'a' ? 'var(--amber)' : 'var(--blue)';
+    s += `<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${Math.max(4, x2 - x1).toFixed(1)}" height="${Math.max(4, y2 - y1).toFixed(1)}" fill="${fill}" stroke="${z.dashed ? str : 'none'}" stroke-dasharray="${z.dashed ? '4,3' : ''}" rx="3"/>`;
+    if (z.lbl) s += `<text x="${(x1 + 5).toFixed(1)}" y="${(y1 + 12).toFixed(1)}" fill="${str}" font-size="9.5" font-weight="600" font-family="var(--mono)">${escHtml(z.lbl)}</text>`;
+  }
+  // Lines / trendlines / EMAs
+  for (const l of (p.lines || [])) {
+    const col = l.c === 'r' ? 'var(--red)' : l.c === 'g' ? 'var(--green)' : l.c === 'a' ? 'var(--amber)' : l.c === 'b' ? 'var(--blue)' : 'var(--text-dim)';
+    const da = l.dash ? `stroke-dasharray="${l.dash}"` : '';
+    const sw = l.w || 1.6;
+    if (l.pts) {
+      const dStr = l.pts.map((pt, idx) => `${idx === 0 ? 'M' : 'L'}${mapX(pt[0]).toFixed(1)},${mapY(pt[1]).toFixed(1)}`).join(' ');
+      s += `<path d="${dStr}" fill="none" stroke="${col}" stroke-width="${sw}" ${da}/>`;
+    } else {
+      const x1 = mapX(l.x1 ?? 0), y1 = mapY(l.y1), x2 = mapX(l.x2 ?? 100), y2 = mapY(l.y2 ?? l.y1);
+      s += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${col}" stroke-width="${sw}" ${da}/>`;
+    }
+    if (l.lbl) {
+      const lx = mapX(l.lx ?? 98), ly = mapY(l.ly ?? l.y2 ?? l.y1) - 4;
+      s += `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${(l.lx ?? 98) > 60 ? 'end' : 'start'}" fill="${col}" font-size="9.5" font-weight="700" font-family="var(--mono)">${escHtml(l.lbl)}</text>`;
+    }
+  }
+  // Candlesticks: [x%, o, h, l, c, tag?]
+  for (const cdl of (p.candles || [])) {
+    const [xp, o, h, l, c, tag] = cdl;
+    const cx = mapX(xp);
+    const yo = mapY(o), yh = mapY(h), yl = mapY(l), yc = mapY(c);
+    const bull = c >= o;
+    const col = tag === 'liq' ? 'var(--amber)' : (bull ? 'var(--green)' : 'var(--red)');
+    const top = Math.min(yo, yc), bh = Math.max(3, Math.abs(yc - yo));
+    s += `<line x1="${cx.toFixed(1)}" y1="${yh.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yl.toFixed(1)}" stroke="${col}" stroke-width="1.4"/>`;
+    s += `<rect x="${(cx - 4.5).toFixed(1)}" y="${top.toFixed(1)}" width="9" height="${bh.toFixed(1)}" fill="${col}" rx="1.2"/>`;
+    if (tag === 'liq') {
+      s += `<circle cx="${cx.toFixed(1)}" cy="${(yh - 6).toFixed(1)}" r="2.8" fill="var(--amber)"/>`;
+    }
+  }
+  // Sub-bars (liq Z / volume / secondary BTC panel) at y=244..294
+  if (p.subLabel) {
+    s += `<line x1="${ox + 12}" y1="242" x2="${ox + pw - 12}" y2="242" stroke="var(--border)" stroke-width="1"/>`;
+    s += `<text x="${ox + 16}" y="254" fill="var(--muted)" font-size="9.2" font-weight="600" font-family="var(--mono)">${escHtml(p.subLabel)}</text>`;
+  }
+  for (const b of (p.bars || [])) {
+    const bx = mapX(b[0]), bh = Math.max(3, b[1] * 0.42);
+    const col = b[2] === 'a' ? 'var(--amber)' : b[2] === 'g' ? 'var(--green)' : b[2] === 'r' ? 'var(--red)' : 'var(--blue)';
+    s += `<rect x="${(bx - 4).toFixed(1)}" y="${(296 - bh).toFixed(1)}" width="8" height="${bh.toFixed(1)}" fill="${col}" opacity="0.88" rx="1"/>`;
+  }
+  for (const sl of (p.subLines || [])) {
+    const col = sl.c === 'g' ? 'var(--green)' : sl.c === 'r' ? 'var(--red)' : 'var(--amber)';
+    const dStr = sl.pts.map((pt, idx) => `${idx === 0 ? 'M' : 'L'}${mapX(pt[0]).toFixed(1)},${(295 - pt[1] * 0.46).toFixed(1)}`).join(' ');
+    s += `<path d="${dStr}" fill="none" stroke="${col}" stroke-width="1.8"/>`;
+  }
+  // Callout chips / arrows
+  for (const m of (p.markers || [])) {
+    const mx = mapX(m.x), my = mapY(m.y);
+    const col = m.c === 'r' ? 'var(--red)' : m.c === 'g' ? 'var(--green)' : m.c === 'a' ? 'var(--amber)' : 'var(--blue)';
+    s += `<circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="3.6" fill="${col}" stroke="var(--bg)" stroke-width="1.2"/>`;
+    if (m.lbl) {
+      const tx = mx + (m.dx ?? 6), ty = my + (m.dy ?? -6);
+      const pwLbl = Math.max(24, m.lbl.length * 5.8 + 8);
+      const rx = (m.anchor === 'end') ? (tx - pwLbl + 4) : (m.anchor === 'middle' ? (tx - pwLbl / 2) : (tx - 4));
+      s += `<rect x="${rx.toFixed(1)}" y="${(ty - 9.5).toFixed(1)}" width="${pwLbl.toFixed(1)}" height="13" rx="3" fill="var(--bg)" fill-opacity="0.90"/>`;
+      s += `<text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" text-anchor="${m.anchor || 'start'}" fill="${col}" font-size="9.5" font-weight="700" font-family="var(--mono)">${escHtml(m.lbl)}</text>`;
+    }
+  }
+  return s;
+}
+
+function buildPlaybookSvg(d) {
+  const sL = d.svg ? _svgPnl(d.svg.L, 16, 454) : '';
+  const sR = d.svg ? _svgPnl(d.svg.R, 490, 454) : '';
+  return `<svg id="activePlaybookSvg" viewBox="0 0 960 314" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${escHtml(d.title)}">${sL}${sR}</svg>`;
+}
+
 const SETUP_DIAGRAMS = {
   ray_short_long: {
     img: '/static/setups/ray_short_long.png',
-    title: 'Daily Naked Ray Reversal · Short Resistance vs Long Support',
-    shortTitle: 'Short Setup · Resistance Ray Rejection',
+    title: '1. Daily Naked Rays (RAY1D F6_SYNC2) · 15m Sweep BOS & 30m Failed Reclaim',
+    shortTitle: 'Primary Short · Resistance Sweep + Failed Reclaim (DELTA LIVE)',
     shortSteps: [
-      'Both the asset and Bitcoin/Ethereum sit below the 4-hour 233 EMA downtrend filter.',
-      'Price rallies into an untouched Daily Resistance Ray and prints a forced liquidation spike (Z > 1.75) or failed reclaim.',
-      'Enter short when a closed 5-minute candle breaks below the spike candle low (30m close as fallback).',
-      'Place stop-loss cleanly above the swing high plus 0.25 ATR (at least 1.0% distance); target 3R–5R with trailing stop after +2.0R.',
+      'Asset, BTC & ETH trade below 4H EMA233 (BEAR), plus causal SYNC >= 2 other D60 coins within 4h.',
+      'REJ_15M_BOS: 30m Short-Liq spike (Z > 1.75) sweeps untouched 1D Res Ray & closes < lvl -> Short on 15m BOS break.',
+      'REC_30M_BRK: 30m close above 1D Res Ray arming [brk_lo, brk_hi] -> reclaims < lvl -> Short on close < brk_lo.',
+      'SL >= 1.0% (+0.25 ATR), size scaled by CLIMAX (>=1.5x vol & neg futDelta -> 1.25x) x Garman-Klass vol -> 2.5x Chan / 5R.',
     ],
-    longTitle: 'Long Setup · Support Ray Flush & Reclaim',
+    longTitle: 'Long Setup · Support Ray Flush & Reclaim (WATCH ONLY)',
     longSteps: [
-      'Asset sits above the 4-hour 233 EMA uptrend filter (counter-trend bounces remain Watch-Only in bear regimes).',
-      'Price sweeps into a Daily Support Ray with a heavy long-liquidation spike (Z > 1.75) and bounces.',
-      'Enter long when a closed 5-minute candle breaks above the spike candle high.',
-      'Place stop-loss below the swept swing low minus 0.25 ATR; trail stop after +2.0R up to target.',
+      'Mirrors on untouched 1D Support Ray when asset & BTC trend above 4H EMA233.',
+      'Long-Liq sweep (Z > 1.75) holds above support and breaks 15m swing high.',
+      'Live Delta keeps F6_SYNC2 strictly Short-in-Bear while Longs remain research/watch-only.',
     ],
+    svg: {
+      L: {
+        title: 'REJ_15M_BOS · 1D Res Sweep (LIVE)', tag: 'SL>=1% · CHAND2.5/5R', tone: 'short',
+        lines: [
+          { y1: 72, lbl: '1D Naked Res Ray', c: 'a', dash: '5,3', lx: 98 },
+          { pts: [[4,82],[30,74],[55,66],[96,54]], lbl: '4H EMA233 (BEAR)', c: 'b', dash: '3,3', lx: 4, ly: 88 },
+          { x1: 42, y1: 58, x2: 72, y2: 58, lbl: '15m BOS lvl', c: 'r', dash: '2,2', lx: 73, ly: 58 },
+          { y1: 86, x1: 45, x2: 96, lbl: 'SL (+0.25 ATR)', c: 'r', lx: 98 },
+        ],
+        candles: [[8,38,44,34,42],[18,42,50,40,48],[28,48,58,46,56],[38,56,64,54,60],[48,60,82,58,68,'liq'],[58,68,70,55,56],[68,56,57,40,42],[80,42,45,25,28],[90,28,31,14,16]],
+        subLabel: 'Coinglass 30m Liq Z (>1.75) + SYNC>=2 + CLIMAX125',
+        bars: [[8,10,'b'],[18,16,'b'],[28,22,'b'],[38,20,'b'],[48,92,'a'],[58,28,'r'],[68,36,'r'],[80,22,'b']],
+        markers: [{ x: 48, y: 82, lbl: 'Z>1.75 Sweep', c: 'a', dy: -6 }, { x: 68, y: 54, lbl: '15m BOS SHORT', c: 'r', dx: 6, dy: -2 }],
+      },
+      R: {
+        title: 'REC_30M_BRK · False Close Reclaim Short', tag: '32x30m Box', tone: 'short',
+        zones: [{ x1: 28, x2: 68, y1: 58, y2: 83, c: 'a', dashed: true, lbl: 'Box [brk_lo..hi]' }],
+        lines: [
+          { y1: 68, lbl: '1D Naked Ray', c: 'a', dash: '5,3', lx: 98 },
+          { y1: 87, x1: 30, x2: 96, lbl: 'SL > brk_hi', c: 'r', lx: 98 },
+        ],
+        candles: [[10,45,52,43,50],[20,50,64,49,62],[32,62,80,58,76,'liq'],[44,76,78,63,64],[56,64,66,52,55],[68,55,56,36,38],[80,38,40,22,24],[90,24,26,12,15]],
+        subLabel: 'False Up-Close -> Reclaim < lvl -> Close < brk_lo',
+        bars: [[10,12,'b'],[20,18,'b'],[32,88,'a'],[44,30,'r'],[56,36,'r'],[68,44,'r']],
+        markers: [{ x: 44, y: 64, lbl: 'Reclaim < lvl', c: 'a', anchor: 'end', dx: -8, dy: 14 }, { x: 68, y: 38, lbl: 'SHORT < BoxLo', c: 'r', anchor: 'end', dx: -8, dy: 14 }],
+      },
+    },
   },
-  orb_short_long: {
-    img: '/static/setups/orb_short_long.png',
-    title: '30-Minute Ray Breakout Box · Short vs Long Continuation',
-    shortTitle: 'Short Setup · Box Breakdown (1:2 Target)',
+  comm7_setups: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '2. Commodities Breakout (COMM7) · 7 Metals & Energy 4H Continuation',
+    shortTitle: 'Short Setup · Commodities Bear Continuation (Paper #1)',
     shortSteps: [
-      'Identify a 30-minute Z > 1.75 liquidation candle that tags a Daily Naked Ray and record its High–Low box.',
-      'Monitor for up to 12 hours while market bias stays bearish.',
-      'Enter short on a closed candle breaking cleanly below the 12-hour box low.',
-      'Fixed 2.0R take-profit with breakeven stop move at +1.0R and +0.50R lock at +1.25R.',
+      'Universe: 7 non-crypto commodities (Brent, WTI, NatGas, Silver, Gold, Palladium, Platinum) to cut portfolio correlation.',
+      'Price trades cleanly below 4H EMA233 while a 4H liquidation spike prints (Z > 1.50).',
+      'Arms a 24-hour breakout watch; enters SHORT when price breaks spike low.',
+      'Stop-loss at 3.0× ATR, fixed 3.0R target, 10-day max hold (MT5 swap/spread parity unverified -> kept DRY).',
     ],
-    longTitle: 'Long Setup · Upside Box Breakout (Paper Track)',
+    longTitle: 'Long Setup · Commodities Bull Continuation',
     longSteps: [
-      'Uses the exact symmetric High–Low box of a Daily Ray liquidation candle during bullish conditions.',
-      'Triggers when a completed candle closes above the box high.',
-      'Kept in Paper Simulation so historical negative-drift longs do not dilute Live Delta equity.',
+      'Price holds above rising 4H EMA233 on any of the 7 commodity contracts.',
+      '4H liquidation flush (Z > 1.50) clears weak longs and arms upside trigger.',
+      'Enters LONG on breakout above spike high; 3.0× ATR stop, 3.0R fixed target.',
     ],
+    svg: {
+      L: {
+        title: 'COMM7 Short · Bearish 4H Flush + Break', tag: 'TP 3.0R · 3ATR SL', tone: 'short',
+        lines: [
+          { pts: [[4,84],[35,76],[65,67],[96,58]], lbl: '4H EMA233', c: 'b', dash: '4,3', lx: 98, ly: 63 },
+          { y1: 50, x1: 35, x2: 75, lbl: '24h Break Trigger', c: 'a', dash: '2,2', lx: 35 },
+          { y1: 72, x1: 40, x2: 96, lbl: 'SL 3.0x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[10,66,70,60,62],[20,62,65,55,57],[30,57,62,51,54],[42,54,66,50,56,'liq'],[54,56,58,47,48],[66,48,49,34,35],[78,35,37,22,23],[90,23,25,12,14]],
+        subLabel: 'CL / BZ / NATGAS / XAU / XAG / XPD / XPT · Corr +0.07 vs Cryptos',
+        bars: [[10,15,'b'],[20,18,'b'],[30,22,'b'],[42,84,'a'],[54,32,'r'],[66,45,'r']],
+        markers: [{ x: 66, y: 35, lbl: 'SHORT Break', c: 'r', dx: 6, dy: -6 }],
+      },
+      R: {
+        title: 'COMM7 Long · Bullish 4H Flush + Break', tag: '10d Max Hold', tone: 'long',
+        lines: [
+          { pts: [[4,22],[35,28],[65,36],[96,46]], lbl: '4H EMA233', c: 'b', dash: '4,3', lx: 98, ly: 41 },
+          { y1: 56, x1: 35, x2: 75, lbl: 'Breakout > Hi', c: 'g', dash: '2,2', lx: 35 },
+          { y1: 32, x1: 40, x2: 96, lbl: 'SL 3.0x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[10,36,42,33,40],[20,40,46,38,44],[30,44,49,40,45],[42,45,56,36,48,'liq'],[54,48,59,46,58],[66,58,72,56,70],[78,70,82,68,80],[90,80,92,78,90]],
+        subLabel: 'Uncorrelated Macro Commodity Alpha',
+        bars: [[10,14,'b'],[20,20,'b'],[42,86,'a'],[54,38,'g'],[66,46,'g']],
+        markers: [{ x: 66, y: 70, lbl: 'LONG Break', c: 'g', dx: -46, dy: -8 }],
+      },
+    },
   },
   liq_trend_short_long: {
     img: '/static/setups/liq_trend_short_long.png',
-    title: '30-Minute Liquidation Trend · Short & Long Playbook',
-    shortTitle: 'Short Setup · Squeeze into Downtrend',
+    title: '3. 30m Liquidation Trend (SP_EMA1597) · Forced Squeeze + 4H OI + 30m BOS',
+    shortTitle: 'Short Setup · Bear Squeeze Flush (DELTA LIVE)',
     shortSteps: [
-      'Coin trades below its 46-day average (4H EMA233) while Bitcoin stays weak (<= -5%).',
-      'Short liquidation spike (Z > 1.75) triggers with confirming volume and funding gates.',
-      'Enter short on a 5-minute close below the spike candle low; trail 3.25× ATR after +2.0R toward 8.0R target.',
+      'Price trades below 46d SMA2200 while BTC <= -5.0% and RSI(14) < 48.',
+      '30m Short-Liq spike (Z > 1.75) tags squeeze flush + 4H Open Interest drop (<= -0.5%) + MktImb <= +0.30.',
+      'Enter SHORT on first closed 30m candle breaking spike low (next open on Delta).',
+      'Trailing 3.25× ATR Chandelier after +2.0R (tightens to 1.0× ATR if 24h funding crowds) toward 8.0R TP.',
     ],
-    longTitle: 'Long Setup · Flush into Uptrend',
+    longTitle: 'Long Setup · Bull Flush + OI Reset (DRY ONLY on Delta)',
     longSteps: [
-      'Coin holds above its 46-day average with constructive Bitcoin momentum (> +0.5%).',
-      'Forced long liquidation flush (Z > 1.75) washes out weak hands.',
-      'Enter long on a 5-minute close above the spike candle high; stop clears swept low plus 0.25 ATR.',
+      'Price holds above 46d SMA2200 while BTC > +0.5%, asset > +0.5%, RSI > 52, and 4H OI <= 0%.',
+      'Long-Liq spike (Z > 1.75) flushes over-levered longs cleanly.',
+      'Enters LONG on 30m BOS break; locked DRY-only on Delta pending OOS stress recovery.',
     ],
+    svg: {
+      L: {
+        title: 'SP_EMA1597 Short · 46d SMA2200 + OI <= -0.5%', tag: 'DELTA LIVE (Short)', tone: 'short',
+        lines: [
+          { pts: [[4,86],[40,80],[96,74]], lbl: 'SMA2200 (46d)', c: 'b', dash: '4,3', lx: 98, ly: 78 },
+          { y1: 50, x1: 38, x2: 72, lbl: 'Spike Low BOS', c: 'a', dash: '2,2', lx: 38 },
+          { y1: 72, x1: 42, x2: 96, lbl: 'SL + CHAND 3.25ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[10,68,72,62,64],[20,64,67,58,60],[30,60,64,54,56],[42,56,70,50,58,'liq'],[54,58,60,46,47],[66,47,48,32,34],[78,34,36,22,23],[90,23,25,10,12]],
+        subLabel: 'Short-Liq Z > 1.75 & 4H OI <= -0.5% (21 Coins)',
+        bars: [[10,12,'b'],[20,16,'b'],[42,95,'a'],[54,30,'r'],[66,38,'r']],
+        markers: [{ x: 54, y: 47, lbl: '30m SHORT', c: 'r', dx: 6, dy: -6 }],
+      },
+      R: {
+        title: 'SP_EMA1597 Long · Flush Into Uptrend (DRY)', tag: 'MT5 / DRY ONLY', tone: 'warn',
+        lines: [
+          { pts: [[4,18],[45,24],[96,30]], lbl: 'SMA2200 Uptrend', c: 'b', dash: '4,3', lx: 98, ly: 24 },
+          { y1: 60, x1: 38, x2: 72, lbl: 'Spike High BOS', c: 'g', dash: '2,2', lx: 38 },
+          { y1: 38, x1: 42, x2: 96, lbl: 'SL > Swept Low', c: 'r', lx: 98 },
+        ],
+        candles: [[10,36,42,34,40],[20,40,47,38,45],[30,45,51,42,48],[42,48,60,39,51,'liq'],[54,51,64,49,62],[66,62,74,60,72],[78,72,84,70,82],[90,82,92,80,90]],
+        subLabel: 'Long-Liq Z > 1.75 & BTC > +0.5% (Blocked Live Delta)',
+        bars: [[10,14,'b'],[42,90,'a'],[54,34,'g'],[66,42,'g']],
+        markers: [{ x: 54, y: 62, lbl: 'DRY Long BOS', c: 'g', dx: 6, dy: -6 }],
+      },
+    },
   },
-  swing_breakout_setups: {
+  nest_wedge: {
     img: '/static/setups/swing_breakout_setups.png',
-    title: 'Structural Pullback & Momentum Breakout Setups',
-    shortTitle: 'Short Setup · Golden Pocket & EMA89 Pullback',
+    title: '4. 1H Multi-TF Wedge (NEST4H1H) · Coiled Inner Wedge Inside 4H Structure',
+    shortTitle: 'Short Setup · 1H Breakdown From Outer 4H Wedge (DELTA LIVE)',
     shortSteps: [
-      'Price trades in an established 4-hour downtrend below EMA233 and drops sharply (>= 3× ATR).',
-      'Wait for a controlled relief bounce into the 61.8%–78.6% Fibonacci Golden Pocket or 4H EMA89 resistance.',
-      'Enter short on a red rejection close; stop sits cleanly above the pocket/swing high with trailing stop to 2.5R–8.0R.',
+      'Detects tight 1-hour converging wedge coiled cleanly inside a wider 4-hour contraction.',
+      'Requires 24h Liq flush (Z > 1.25), falling 24h Open Interest (OI1D < 0), and bearish BTC/EMA233 alignment.',
+      'Enters SHORT immediately on 1H closing breakdown past the inner lower wedge line.',
+      '3.5× ATR stop, 3.5R fixed target, plus 24-hour stall exit if MFE fails to reach +0.25R.',
     ],
-    longTitle: 'Long & Short Setup · Compression Wedge, Trendline & Commodities',
+    longTitle: 'Long Setup · 1H Upside Wedge Expansion (DELTA LIVE)',
     longSteps: [
-      'Detects coiled 1H inner wedges, multi-swing 6H trendlines, or stretched 1.0–2.5 SD daily VWAP bands.',
-      'Requires aligned 4H trend, recent liquidation flush (Z > 1.25), and declining Open Interest.',
-      'Enters only on a confirmed breakout close (>= 0.1% past line) with 3.0–3.5× ATR stop protection.',
+      'Detects nested 1-hour compression coiled inside bullish 4-hour wedge structure above EMA233.',
+      'Confirms 1H close above upper inner trendline with supportive BTC futures flow.',
+      '3.5× ATR stop, 3.5R target; sluggish trades cut automatically at 24h if MFE < +0.25R.',
     ],
+    svg: {
+      L: {
+        title: '1H Inner Wedge Inside 4H Triangle (SHORT)', tag: '1.35x IV · TP 3.5R', tone: 'short',
+        lines: [
+          { x1: 6, y1: 88, x2: 90, y2: 52, lbl: '4H Outer Upper', c: 'b', dash: '4,3', lx: 8, ly: 91 },
+          { x1: 6, y1: 36, x2: 90, y2: 50, lbl: '4H Outer Lower', c: 'b', dash: '4,3', lx: 8, ly: 32 },
+          { x1: 28, y1: 72, x2: 64, y2: 55, c: 'a', w: 2 },
+          { x1: 28, y1: 48, x2: 64, y2: 53, lbl: '1H Inner Wedge', c: 'a', w: 2, lx: 30, ly: 43 },
+          { y1: 74, x1: 58, x2: 96, lbl: 'SL 3.5x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[14,68,78,52,60],[24,60,69,50,64],[36,64,68,51,54],[46,54,62,51,59,'liq'],[56,59,60,52,55],[66,55,56,38,40],[78,40,42,24,26],[90,26,28,12,15]],
+        subLabel: '24h Early Cut if MFE < +0.25R | OI1D < 0 & Liq24 Z>1.25',
+        bars: [[36,24,'b'],[46,78,'a'],[56,28,'b'],[66,55,'r']],
+        markers: [{ x: 66, y: 40, lbl: '1H Breakdown', c: 'r', dx: 6, dy: -4 }],
+      },
+      R: {
+        title: '1H Nested Wedge Bull Expansion (LONG)', tag: 'PF 2.23 · 24h EC', tone: 'long',
+        lines: [
+          { x1: 6, y1: 64, x2: 90, y2: 46, c: 'b', dash: '4,3' },
+          { x1: 6, y1: 20, x2: 90, y2: 44, c: 'b', dash: '4,3' },
+          { x1: 28, y1: 56, x2: 64, y2: 49, lbl: '1H Inner Upper', c: 'a', w: 2, lx: 28, ly: 60 },
+          { x1: 28, y1: 32, x2: 64, y2: 47, c: 'a', w: 2 },
+          { y1: 36, x1: 58, x2: 96, lbl: 'SL 3.5x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[14,32,52,26,44],[26,44,48,34,42],[38,42,50,37,48,'liq'],[48,48,51,42,46],[58,46,52,45,51],[68,51,68,50,65],[80,65,80,63,78],[90,78,92,76,89]],
+        subLabel: 'Coiled Compression Break -> 3.5R Target',
+        bars: [[38,76,'a'],[58,34,'b'],[68,58,'g']],
+        markers: [{ x: 68, y: 65, lbl: '1H Breakout', c: 'g', dx: -48, dy: -8 }],
+      },
+    },
+  },
+  vwap6h_band: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '5. 6H VWAP Breakout (VWAP6H) · UTC_00 1.0–2.5 SD Band + D-1 EWMA94 <= 2.45%',
+    shortTitle: 'Short & Long Setup · Stretched UTC VWAP Continuation (DELTA LIVE)',
+    shortSteps: [
+      'Captures 6H Z > 1.25 liquidation spikes inside the 1.0–2.5 SD zone from UTC_00 daily VWAP.',
+      'Requires aligned 7-day BTC futures CVD direction, 24h OI contraction (< 0%), and trending 4H S183 bias.',
+      'Enters on 6H breakout continuation; fixed 2.0R take-profit with 1.21× IV Delta multiplier.',
+    ],
+    longTitle: 'Mandatory Vol Regime Filter · D-1 BTC EWMA94 <= 2.45%',
+    longSteps: [
+      'Strict causal volatility gate blocks ALL new VWAP6H entries when D-1 BTC EWMA(0.94) > 2.451% (HIGH_VOL_Q75).',
+      'Backtest proved normal vol delivers +0.450R/trade vs -0.559R/trade during extreme BTC volatility.',
+      'LazyBear Squeeze (sp_sqz_on) is logged as passive telemetry only (6H A247 p=0.690 not gating).',
+    ],
+    svg: {
+      L: {
+        title: '6H Breakout Inside 1.0–2.5 SD VWAP Zone', tag: '1.21x IV · TP 2.0R', tone: 'long',
+        zones: [{ x1: 6, x2: 96, y1: 30, y2: 52, c: 'b', dashed: true, lbl: '1.0–2.5 SD Band' }],
+        lines: [
+          { pts: [[4,78],[45,68],[96,56]], lbl: 'UTC_00 VWAP', c: 'a', w: 2, lx: 98, ly: 60 },
+          { y1: 22, x1: 42, x2: 96, lbl: 'SL (ATR Band)', c: 'r', lx: 98 },
+        ],
+        candles: [[10,74,78,66,68],[22,68,71,56,58],[34,58,62,48,50],[46,50,55,34,42,'liq'],[58,42,45,30,32],[70,32,34,24,26],[84,26,28,12,15]],
+        subLabel: '6H Spike 1.0-2.5 SD + BTC 7d fCVD + OI<0',
+        bars: [[22,18,'b'],[46,84,'a'],[58,42,'r'],[70,36,'r']],
+        markers: [{ x: 58, y: 32, lbl: '6H Entry -> 2R', c: 'r', dx: 6, dy: -6 }],
+      },
+      R: {
+        title: 'Causal D-1 BTC EWMA94 Vol Gate', tag: 'Q75 = 2.451% Cap', tone: 'warn',
+        zones: [{ x1: 52, x2: 96, y1: 55, y2: 96, c: 'r', dashed: true, lbl: 'HIGH_VOL VETO (>2.45%)' }],
+        lines: [
+          { y1: 55, lbl: 'Q75 = 2.45%', c: 'a', dash: '5,3', lx: 50, ly: 59 },
+          { pts: [[6,24],[25,30],[45,42],[56,64],[74,82],[94,76]], lbl: 'D-1 EWMA94%', c: 'b', w: 2, lx: 96, ly: 82 },
+        ],
+        subLabel: 'EWMA <= 2.45% OPEN (+0.45R) | > 2.45% VETOED (-0.56R)',
+        bars: [[12,35,'g'],[28,42,'g'],[44,48,'g'],[60,12,'r'],[78,10,'r'],[90,14,'r']],
+        markers: [{ x: 30, y: 33, lbl: 'PASS (+0.45R)', c: 'g', dy: -8 }, { x: 74, y: 74, lbl: '3.56% BLOCKED', c: 'r', anchor: 'end', dx: -4, dy: 12 }],
+      },
+    },
+  },
+  tl6h_break: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '6. 6H Trendline Breakout (TL4H) · Multi-Swing Breakouts Only',
+    shortTitle: 'Short & Long Setup · >= 0.1% Swing Trendline Close (DELTA LIVE)',
+    shortSteps: [
+      'Constructs objective multi-swing 6-hour diagonal support/resistance trendlines across >= 2 confirmed pivots.',
+      'Requires aligned 24-hour 4H EMA233 slope, recent Z > 1.25 liquidation spike, and declining Open Interest.',
+      'Takes CONFIRMED BREAKOUTS ONLY (>= 0.1% close cleanly past the trendline); trendline bounces permanently retired.',
+      '3.5× ATR protective stop-loss, fixed 2.5R target, 20-day max hold.',
+    ],
+    longTitle: 'Retired Bounce Rule vs Breakout Isolation',
+    longSteps: [
+      'Pure trendline bounces bled consistently in OOS walk-forwards and were completely stripped out.',
+      'DRY saturation no longer starves Live Delta signals (fixed Dec 30: qvol24 >= $15M & dedup remain enforced).',
+    ],
+    svg: {
+      L: {
+        title: '6H Multi-Swing Trendline Breakdown (SHORT)', tag: 'PF 1.79 · TP 2.5R', tone: 'short',
+        lines: [
+          { x1: 6, y1: 28, x2: 86, y2: 68, lbl: 'Rising Swing Support', c: 'a', w: 2, lx: 84, ly: 73 },
+          { pts: [[4,84],[45,76],[96,68]], lbl: 'EMA233 24h Slope (-)', c: 'b', dash: '4,3', lx: 8, ly: 89 },
+          { y1: 62, x1: 58, x2: 96, lbl: 'SL 3.5x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[14,34,42,29,39],[26,46,54,36,49],[38,52,60,42,56],[50,58,64,49,54,'liq'],[62,54,55,38,40],[74,40,42,26,28],[86,28,30,14,16]],
+        subLabel: 'Close >= 0.1% Below Line + EMA Slope + OI<0',
+        bars: [[14,14,'b'],[38,20,'b'],[50,72,'a'],[62,52,'r']],
+        markers: [{ x: 14, y: 29, lbl: 'P1', c: 'a', dy: 12 }, { x: 38, y: 42, lbl: 'P2', c: 'a', dy: 12 }, { x: 62, y: 40, lbl: 'SHORT Break', c: 'r', dx: 6, dy: -4 }],
+      },
+      R: {
+        title: '6H Trendline Breakout (LONG) vs Retired Bounce', tag: 'NO BOUNCE TRADES', tone: 'long',
+        lines: [
+          { x1: 6, y1: 78, x2: 84, y2: 40, lbl: 'Falling Resistance TL', c: 'a', w: 2, lx: 8, ly: 83 },
+          { y1: 38, x1: 56, x2: 96, lbl: 'SL 3.5x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[14,70,76,62,65],[28,62,69,55,58],[42,56,62,48,54,'liq'],[54,54,56,48,53],[64,53,68,51,66],[76,66,80,64,78],[88,78,90,76,88]],
+        subLabel: 'Breakouts Work (+255.5R) | Bounces Retired',
+        bars: [[42,74,'a'],[64,56,'g']],
+        markers: [{ x: 28, y: 69, lbl: 'X No Bounce Short', c: 'r', dy: -8 }, { x: 64, y: 66, lbl: 'LONG >=0.1% Brk', c: 'g', dx: 6, dy: -4 }],
+      },
+    },
+  },
+  fib_gp_short: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '7. 4H Golden Pocket Short (FIB_GP) · 3-ATR Drop -> 61.8%–78.6% Rejection',
+    shortTitle: 'Short Setup · Deep Pullback Rejection Below EMA233 (Paper Portfolio)',
+    shortSteps: [
+      'Identifies a sharp >= 3× ATR downward impulse leg strictly below 4H EMA233.',
+      'Patiently waits for a relief rally back into the 61.8%–78.6% Fibonacci retracement zone.',
+      'Enters SHORT on a confirmed bearish red candle rejecting out of the Golden Pocket.',
+      'Stop clears pocket high + 1.5× ATR; moves to breakeven at +2.5R and trails 2.0× ATR toward 8.0R (low +0.23 corr).',
+    ],
+    longTitle: 'Invalidation · Reclaim Above 78.6% / EMA233',
+    longSteps: [
+      'Setup is strictly Short-Only trend continuation; no Long counterpart is traded.',
+      'If price closes cleanly above the 78.6% Fibonacci line or 4H EMA233, the setup cancels immediately.',
+    ],
+    svg: {
+      L: {
+        title: 'FIB_GP Short · 3-ATR Impulse + 0.618–0.786 Rejection', tag: 'BE@2.5R · CHAND 8R', tone: 'short',
+        zones: [{ x1: 36, x2: 78, y1: 54, y2: 72, c: 'a', dashed: true, lbl: 'Golden Pocket (61.8–78.6%)' }],
+        lines: [
+          { pts: [[4,88],[45,82],[96,76]], lbl: '4H EMA233', c: 'b', dash: '4,3', lx: 4, ly: 93 },
+          { y1: 79, x1: 42, x2: 96, lbl: 'SL > 78.6% + 1.5ATR', c: 'r', lx: 98, ly: 82 },
+        ],
+        candles: [[10,80,82,62,64],[18,64,66,42,45],[26,45,46,24,26],[36,26,42,25,40],[46,40,56,38,54],[56,54,67,52,65],[66,65,69,51,52],[78,52,54,32,34],[90,34,36,16,18]],
+        subLabel: 'Low Correlation (+0.23) Stabilizer in BF32 / Core 9',
+        bars: [[18,65,'r'],[26,80,'r'],[66,55,'r']],
+        markers: [{ x: 26, y: 24, lbl: '>=3ATR Drop', c: 'b', dy: 12 }, { x: 66, y: 52, lbl: 'SHORT Rejection', c: 'r', anchor: 'end', dx: -8, dy: 14 }],
+      },
+      R: {
+        title: 'FIB_GP Invalidation · Reclaim Past 78.6%', tag: 'SHORT-ONLY · NO LONG', tone: 'warn',
+        zones: [{ x1: 28, x2: 76, y1: 52, y2: 70, c: 'a', dashed: true, lbl: 'Golden Pocket' }],
+        lines: [{ pts: [[4,80],[45,78],[96,76]], lbl: 'EMA233 Ceiling', c: 'b', dash: '4,3', lx: 98, ly: 84 }],
+        candles: [[12,68,70,28,30],[24,30,48,29,46],[38,46,62,44,60],[52,60,72,58,70],[66,70,84,68,82],[80,82,92,79,89]],
+        subLabel: 'Closes Above 78.6% / EMA233 -> Setup Discarded',
+        markers: [{ x: 66, y: 82, lbl: 'INVALIDATED (No Trade)', c: 'r', anchor: 'end', dx: -6, dy: -6 }],
+      },
+    },
+  },
+  pb_short_ema89: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '8. 4H EMA89 Pullback Short (PB_SHORT) · Dual Downtrend Mean-Reversion Short',
+    shortTitle: 'Short Setup · 4H EMA89 Wick Rejection (DELTA LIVE)',
+    shortSteps: [
+      'Macro filter: BOTH the altcoin AND Bitcoin must sit cleanly below their 4H EMA200 baselines.',
+      'Coin stays below falling 4H EMA89, then stages an upward wick/relief pullback tagging EMA89.',
+      'Enters SHORT when the 4H candle rejects EMA89 and closes red back below it.',
+      'Hard qvol24 >= $15M & cross-lane dedup enforced (patched Dec 30); 2.0× ATR stop, 2.5R target, 0.71× IV mult.',
+    ],
+    longTitle: 'Strict Gates · Illiquid & Bull Market Veto',
+    longSteps: [
+      'Thin pairs (< $15M 24h volume) are hard-blocked from BOTH Paper and Live Delta.',
+      'Counter-trend bull bounces (BTC or Asset > 4H EMA200) are skipped automatically.',
+    ],
+    svg: {
+      L: {
+        title: 'PB_SHORT · Rejection Off Falling 4H EMA89', tag: '0.71x IV · TP 2.5R', tone: 'short',
+        lines: [
+          { pts: [[4,90],[45,84],[96,78]], lbl: '4H EMA200 (<BTC & Alt)', c: 'b', dash: '4,3', lx: 98, ly: 83 },
+          { pts: [[4,74],[35,66],[65,58],[96,49]], lbl: '4H EMA89', c: 'a', w: 2, lx: 8, ly: 77 },
+          { y1: 69, x1: 48, x2: 96, lbl: 'SL 2.0x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[12,62,64,48,50],[24,50,52,36,38],[36,38,50,36,48],[48,48,66,46,52],[60,52,61,44,45],[74,45,47,30,32],[88,32,34,18,20]],
+        subLabel: '4H Tag EMA89 + Red Close < EMA89 + qvol24>=$15M',
+        bars: [[48,38,'a'],[60,54,'r'],[74,42,'r']],
+        markers: [{ x: 48, y: 66, lbl: 'Wick @ EMA89', c: 'a', dy: -6 }, { x: 60, y: 45, lbl: 'SHORT Close', c: 'r', dx: 6, dy: -4 }],
+      },
+      R: {
+        title: 'PB_SHORT Gates · qvol24>=$15M & BTC<E200', tag: 'LIVE GATE PATCHED', tone: 'warn',
+        lines: [
+          { y1: 52, lbl: 'BTC 4H EMA200', c: 'b', dash: '4,3', lx: 96, ly: 56 },
+          { y1: 30, lbl: 'qvol24 >= $15M Floor', c: 'a', dash: '2,2', lx: 6, ly: 32 },
+        ],
+        candles: [[14,42,46,38,44],[26,44,54,42,52],[38,52,64,50,62],[52,62,74,60,71],[70,22,25,18,20],[84,20,23,16,18]],
+        subLabel: 'Bull Market OR Illiquid (<$15M) -> Hard VETO',
+        markers: [{ x: 38, y: 64, lbl: 'BTC > E200: VETO', c: 'r', dy: -6 }, { x: 78, y: 20, lbl: 'Thin <$15M: VETO', c: 'r', anchor: 'middle', dy: 14 }],
+      },
+    },
+  },
+  btc_lag_catchup: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '9. BTC Lead-Lag Catch-Up (BTC_LAG) · Sympathy Impulse Playbook',
+    shortTitle: 'Short Setup · BTC -1.8% Shock vs Lagging Weak Alt (Paper Track)',
+    shortSteps: [
+      'Scans 31 liquid altcoins excluding Bitcoin when 4H BTC prints a sharp downward shock (< -1.8%).',
+      'Finds alts still trading below 4H EMA200 that paused near flat (> -0.5% during the same 4H bar).',
+      'Enters SHORT at next open expecting sympathy catch-up liquidation; 2.0× ATR SL, 3.0R TP, 6d max.',
+    ],
+    longTitle: 'Long Setup · BTC +1.8% Surge vs Lagging Strong Alt',
+    longSteps: [
+      'Bitcoin jumps > +1.8% on a closed 4H bar while a strong alt (> 4H EMA200) lagged (< +0.5%).',
+      'Captures rotational catch-up rally to 3.0R target with 2.0× ATR stop-loss.',
+    ],
+    svg: {
+      L: {
+        title: 'Alt Catch-Up SHORT (Alt Lags Flat)', tag: 'SL 2ATR · TP 3.0R', tone: 'short',
+        lines: [
+          { y1: 82, lbl: '4H EMA200', c: 'b', dash: '4,3', lx: 96, ly: 86 },
+          { y1: 66, x1: 38, x2: 96, lbl: 'SL 2.0x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[14,60,62,56,58],[28,58,60,55,57],[42,57,59,54,56],[56,56,57,38,40],[70,40,42,24,26],[84,26,28,12,15]],
+        subLabel: 'BTC Leader 4H Bar: -1.8%+ Impulse (Top Driver)',
+        subLines: [{ pts: [[8,82],[28,78],[42,26],[58,20],[86,14]], c: 'r' }],
+        markers: [{ x: 42, y: 56, lbl: 'Alt Flat (SHORT)', c: 'r', dx: 6, dy: -8 }],
+      },
+      R: {
+        title: 'Alt Catch-Up LONG (Alt Lags Flat)', tag: 'SPA p=0.010', tone: 'long',
+        lines: [
+          { y1: 22, lbl: '4H EMA200', c: 'b', dash: '4,3', lx: 96, ly: 18 },
+          { y1: 34, x1: 38, x2: 96, lbl: 'SL 2.0x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[14,42,45,39,43],[28,43,46,41,44],[42,44,47,42,45],[56,45,62,44,60],[70,60,76,58,74],[84,74,88,72,86]],
+        subLabel: 'BTC Leader 4H Bar: +1.8%+ Surge (Top Driver)',
+        subLines: [{ pts: [[8,22],[28,26],[42,84],[60,88],[86,92]], c: 'g' }],
+        markers: [{ x: 42, y: 45, lbl: 'Alt Flat (LONG)', c: 'g', dx: 6, dy: -8 }],
+      },
+    },
+  },
+  volexp_breakdown: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '10. 4H Volume Breakdown (VOLEXP) · >2.2x Avg Volume + Dropping OI',
+    shortTitle: 'Short Setup · High-Volume Long Unwind Below EMA200 (Paper Track)',
+    shortSteps: [
+      'Price trades strictly below 4H EMA200 and breaks down with a strong wide bearish candle body.',
+      '4H quote volume MUST surge > 2.2× its 20-bar trailing average while Open Interest contracts.',
+      'Enters SHORT next bar open; 2.5× ATR stop, 3.0R fixed target, 8-day max hold (+0.11 low correlation).',
+    ],
+    longTitle: 'Filter Rule · Low-Volume & Rising-OI Exhaustion Skipped',
+    longSteps: [
+      'Pure bearish candles without >2.2× volume expansion or with rising OI short-crowding are rejected.',
+      'Kept strictly Short-Only across 32 liquid crypto pairs inside Core 9 Prop allocation.',
+    ],
+    svg: {
+      L: {
+        title: 'VOLEXP Short · 2.2x Vol Impulse + OI Drop', tag: 'SL 2.5ATR · TP 3.0R', tone: 'short',
+        lines: [
+          { pts: [[4,84],[45,78],[96,72]], lbl: '4H EMA200', c: 'b', dash: '4,3', lx: 98, ly: 77 },
+          { y1: 68, x1: 42, x2: 96, lbl: 'SL 2.5x ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[12,68,72,62,64],[24,64,67,58,60],[36,60,63,56,58],[48,58,59,36,38],[62,38,41,28,30],[76,30,32,16,18],[88,18,20,8,10]],
+        subLabel: '4H Volume Bar > 2.2x 20-Bar Avg (Yellow Spike)',
+        bars: [[12,24,'b'],[24,20,'b'],[36,18,'b'],[48,94,'a'],[62,38,'r'],[76,32,'r']],
+        markers: [{ x: 48, y: 38, lbl: '>2.2x Vol SHORT', c: 'r', dx: 6, dy: -6 }],
+      },
+      R: {
+        title: 'VOLEXP Filter · Low Volume / Rising OI Skip', tag: 'Corr +0.11 vs Brk', tone: 'warn',
+        lines: [{ y1: 78, lbl: '4H EMA200', c: 'b', dash: '4,3', lx: 98, ly: 83 }],
+        candles: [[18,64,66,56,58],[34,58,60,48,50],[50,50,54,48,52],[66,52,66,50,64],[82,64,74,62,72]],
+        subLabel: 'Weak Volume (<2.2x) or Rising OI -> Bounce Trap',
+        bars: [[18,22,'b'],[34,26,'b'],[50,20,'b'],[66,34,'g']],
+        markers: [{ x: 34, y: 48, lbl: 'Low Vol: SKIP', c: 'a', dy: 14 }, { x: 66, y: 66, lbl: 'Squeeze Snapback', c: 'r', anchor: 'end', dy: -8 }],
+      },
+    },
+  },
+  orb_short_long: {
+    img: '/static/setups/orb_short_long.png',
+    title: '11. 30m Ray Box Breakout (ORB1230) · Paper & Research Study Boundary',
+    shortTitle: 'Paper Setup · Short-in-Bear 12h Box Break (SL >= 1.0%)',
+    shortSteps: [
+      'When a 30m Z > 1.75 liquidation bar intersects an untouched 1D Ray, its [Hi, Lo] forms a 12h box.',
+      'Only opens Paper Shorts when 4H EMA233 is Bearish and stop distance >= 1.0% (Chandelier 2.5× ATR to 8R).',
+      'Backtest check (Dec 30): restricting ORB solely to 15:00-style close-through candles stayed negative under stress (-218R.. -1,071R).',
+    ],
+    longTitle: 'Why Kept Paper / Watch-Only (SOL Audit & 1H–4H Study)',
+    longSteps: [
+      'SOL C5 stressed replay (-99.53R), DRY performance (-4.52R, PF 0.45), and 1H–4H breach-retest tests (Str24 negative) fail promotion gates.',
+      'Kept strictly Paper-Only; failed breakouts are harvested instead by Daily Naked Rays (REC_30M_BRK).',
+    ],
+    svg: {
+      L: {
+        title: '30m Ray Box Breakdown (Short-in-Bear Paper)', tag: 'SL>=1% · CHAND 8R', tone: 'short',
+        zones: [{ x1: 28, x2: 72, y1: 42, y2: 68, c: 'a', dashed: true, lbl: '12h Ray Box [Lo..Hi]' }],
+        lines: [
+          { y1: 56, lbl: '1D Naked Ray', c: 'b', dash: '5,3', lx: 98 },
+          { y1: 72, x1: 30, x2: 96, lbl: 'SL > BoxHi + 0.15ATR', c: 'r', lx: 98 },
+        ],
+        candles: [[12,68,72,60,62],[22,62,65,55,58],[34,58,68,42,46,'liq'],[46,46,56,43,52],[58,52,58,44,47],[70,47,48,30,32],[82,32,34,18,20],[92,20,22,10,12]],
+        subLabel: '4H Bear + Z>1.75 + Close < Box Lo',
+        bars: [[34,88,'a'],[46,24,'b'],[70,44,'r']],
+        markers: [{ x: 70, y: 32, lbl: 'PAPER SHORT', c: 'r', dx: 6, dy: -4 }],
+      },
+      R: {
+        title: 'Research Audit · 15:00 Close-Thru & 1H-4H Retest', tag: 'STRESS NO-GO', tone: 'warn',
+        zones: [{ x1: 30, x2: 76, y1: 28, y2: 50, c: 'r', dashed: true, lbl: 'Stress Drain (24bp+0.15R)' }],
+        lines: [{ y1: 58, lbl: 'Breached 1D Ray', c: 'a', dash: '5,3', lx: 96, ly: 63 }],
+        candles: [[14,68,70,58,60],[28,60,62,40,42,'liq'],[42,42,45,28,32],[56,32,59,30,54],[70,54,66,50,62],[84,62,76,60,74]],
+        subLabel: '83.7% OINeg -> Snapback Squeezed Shorts (Str -271R)',
+        bars: [[28,90,'a'],[56,46,'g']],
+        markers: [{ x: 56, y: 66, lbl: 'OIRecover / Reclaim', c: 'g', anchor: 'middle', dx: 0, dy: -10 }],
+      },
+    },
+  },
+  brk4h_compress: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '12. 4H Compression Breakout (BRK4H) · Watch-Only Coiled Study',
+    shortTitle: 'Pattern · Narrow Tight-Range Consolidation After Z > 1.25 Spike',
+    shortSteps: [
+      'Scans 4-hour charts for liquidation spike (Z > 1.25) followed by compressed tight-body inside bars.',
+      'Triggers a 24-hour momentum continuation breakout targeting 2.0R (12h post-stop cooldown).',
+    ],
+    longTitle: 'Why Demoted to Watch-Only (Stress PF 0.93)',
+    longSteps: [
+      'Excluded from Core 9 $5K and Live Delta caps after 24bp stressed fee replay lowered Profit Factor to 0.93.',
+      'Remains in Watch-Only logs solely for telemetry comparison.',
+    ],
+    svg: {
+      L: {
+        title: 'BRK4H Pattern · Compressed Coiling Range', tag: 'WATCH ONLY · TP 2.0R', tone: 'warn',
+        zones: [{ x1: 30, x2: 64, y1: 42, y2: 58, c: 'b', dashed: true, lbl: 'Tight Coil Box' }],
+        candles: [[14,68,72,58,60],[26,60,64,44,48,'liq'],[36,48,55,44,50],[46,50,54,45,49],[56,49,53,46,48],[68,48,50,30,32],[82,32,34,18,20]],
+        subLabel: 'Base +19.3R (PF 1.08) -> Excluded From Core 9 Heat',
+        bars: [[26,76,'a'],[36,15,'b'],[46,12,'b'],[68,52,'r']],
+        markers: [{ x: 68, y: 32, lbl: '24h Watch Break', c: 'a', dx: 6, dy: -4 }],
+      },
+      R: {
+        title: 'Stress Cost Audit (PF 1.08 -> PF 0.93)', tag: 'DEMOTED OUT OF CORE', tone: 'short',
+        lines: [
+          { pts: [[8,35],[32,48],[56,56],[88,66]], lbl: '12bp Gross (+19.3R)', c: 'g', w: 2, lx: 8, ly: 72 },
+          { pts: [[8,35],[32,30],[56,22],[88,12]], lbl: '24bp Stress (PF 0.93)', c: 'r', w: 2, lx: 88, ly: 18 },
+        ],
+        subLabel: 'Does Not Clear 24bp Execution Cost Hurdle',
+      },
+    },
+  },
+  vwap4h_mom: {
+    img: '/static/setups/swing_breakout_setups.png',
+    title: '13. 4H VWAP Momentum (VWAP4H) · Watch-Only Squeeze Upgrade Study',
+    shortTitle: 'Pattern · 4H UTC_00 VWAP + sp_sqz_on Squeeze + EWMA94 <= 2.45%',
+    shortSteps: [
+      '4-hour UTC_00 VWAP stretch (1.0–2.5 SD) gated by LazyBear BB(20,2) inside KC(20,1.5) (sp_sqz_on=True).',
+      'Paired with causal D-1 BTC EWMA(0.94) <= 2.451% volatility filter (Squeeze cut p95DD from -33% to -22%).',
+    ],
+    longTitle: 'Why Watch-Only (Off Live Delta Dec 30)',
+    longSteps: [
+      'Carries +0.619 daily correlation with the stronger 6H VWAP Breakout (+22.30R stressed OOS vs +9.52R).',
+      'Switched OFF on Live Delta to prevent duplicate crypto-slot dilution; kept Watch-Only.',
+    ],
+    svg: {
+      L: {
+        title: 'VWAP4H Squeeze · BB(20,2) Inside KC(20,1.5)', tag: 'WATCH ONLY · SQZ+EWMA', tone: 'warn',
+        zones: [{ x1: 6, x2: 96, y1: 36, y2: 58, c: 'b', dashed: true, lbl: 'UTC_00 VWAP 1-2.5 SD' }],
+        lines: [{ pts: [[4,78],[48,68],[96,58]], lbl: 'UTC_00 VWAP', c: 'a', w: 1.8, lx: 96, ly: 63 }],
+        candles: [[14,66,70,58,60],[26,60,62,48,50],[38,50,55,44,46],[50,46,52,38,41,'liq'],[64,41,44,24,26],[78,26,28,14,16]],
+        subLabel: 'LazyBear Squeeze ON Dots (sp_sqz_on=True)',
+        bars: [[26,22,'b'],[38,24,'b'],[50,82,'a'],[64,46,'r']],
+        markers: [{ x: 50, y: 41, lbl: 'SQZ_ON Firing', c: 'a', dx: 6, dy: -6 }],
+      },
+      R: {
+        title: 'Why 6H VWAP Runs Live Instead (+0.619 Corr)', tag: 'OFF LIVE DELTA', tone: 'short',
+        lines: [
+          { y1: 52, lbl: 'Breakeven', c: 'b', dash: '3,3', lx: 96, ly: 56 },
+          { pts: [[8,52],[40,68],[90,88]], lbl: '6H VWAP (+22.3R OOS Str)', c: 'g', w: 2.2, lx: 90, ly: 92 },
+          { pts: [[8,52],[40,56],[90,62]], lbl: '4H VWAP (+9.5R OOS Str)', c: 'a', w: 1.8, lx: 90, ly: 66 },
+        ],
+        subLabel: 'High Slot Overlap -> Capital Prioritized Into 6H VWAP',
+      },
+    },
   },
 };
 
@@ -1583,7 +2150,7 @@ const LANE_META = {
     title: 'Commodities Breakout',
     plainSub: 'Diversified 4-hour liquidation breakouts across Gold, Silver, Crude Oil, Natural Gas, Platinum & Palladium.',
     rule: '<strong>Commodities Breakout (Priority #1)</strong> Uncorrelated Metals &amp; Energy 4H Trend Continuation',
-    diag: 'swing_breakout_setups', trade: 'DRY_COMM7', chart: 'DRY_COMM7', log: 'COMM7',
+    diag: 'comm7_setups', trade: 'DRY_COMM7', chart: 'DRY_COMM7', log: 'COMM7',
     bt: { n: '346 Trades', wr: '41.3%', pf: '1.28', r10: '+57.8R', r20: 'Stress PF 1.08', dd: '-10.7% Port', sh: '2.56', split: 'IS +20.8 -> OOS +49.9R', plac: '9/9 parity verified' },
     rules: [
       ['Portfolio Role', 'Non-crypto metals and energy lower overall portfolio correlation and smooth prop challenge drawdowns.'],
@@ -1596,7 +2163,7 @@ const LANE_META = {
     title: '1H Multi-TF Wedge',
     plainSub: 'Steep 1-hour compression wedge breaking out inside a wider 4-hour structure.',
     rule: '<strong>1H Multi-Timeframe Wedge (Priority #3)</strong> Nested Contraction Breakout with 24h Stall Protection',
-    diag: 'swing_breakout_setups', trade: 'DRY_NEST', chart: 'DRY_NEST', log: 'NEST',
+    diag: 'nest_wedge', trade: 'DRY_NEST', chart: 'DRY_NEST', log: 'NEST',
     bt: { n: '85 Trades', wr: '44.7%', pf: '2.23', r10: '+59.1R', r20: 'Stress PF 1.88', dd: '-9.0R', sh: '1.99', split: 'IS +46.2 -> OOS +16.8R', plac: 'Strict 1H exit · Zero leak' },
     rules: [
       ['Coiled Pattern', 'Identifies tight 1-hour converging trendlines coiled inside a larger 4-hour wedge pattern.'],
@@ -1608,7 +2175,7 @@ const LANE_META = {
     title: '6H VWAP Breakout',
     plainSub: '6-hour continuation breakout from 1.0–2.5 SD stretched UTC VWAP zones, gated by D-1 BTC EWMA94 ≤ 2.45%.',
     rule: '<strong>6H VWAP Breakout (Priority #4)</strong> UTC_00 Daily VWAP Band + BTC Flow + OI&lt;0 + D-1 EWMA94≤2.45%',
-    diag: 'swing_breakout_setups', trade: 'DRY_VWAP6H', chart: 'DRY_VWAP6H', log: 'VWAP6H',
+    diag: 'vwap6h_band', trade: 'DRY_VWAP6H', chart: 'DRY_VWAP6H', log: 'VWAP6H',
     bt: { n: '71 Trades (C5/3D)', wr: '58.9%', pf: '2.63*', r10: '+31.4R (str)', r20: '20K MC p50 +13.8%', dd: '-17.2% p95DD', sh: '1.84', split: 'V4+V6+EWMA: Sh 1.36 / 1.59 w/ SQZ', plac: 'EWMA94 p=0.0001 · UTC_00' },
     rules: [
       ['Stretched Band Entry', 'Targets liquidation spikes occurring 1.0 to 2.5 standard deviations away from UTC_00 daily VWAP (15Z p=0.249 not sig -> telemetry only).'],
@@ -1620,7 +2187,7 @@ const LANE_META = {
     title: '6H Trendline Breakout',
     plainSub: 'Clean breakouts through multi-swing 6-hour trendlines backed by 24h EMA233 slope.',
     rule: '<strong>6H Trendline Breakout (Priority #5)</strong> True Swing Trendline Break + EMA Slope + OI Contraction',
-    diag: 'swing_breakout_setups', trade: 'DRY_TL4H', chart: 'DRY_TL4H', log: 'TL4H',
+    diag: 'tl6h_break', trade: 'DRY_TL4H', chart: 'DRY_TL4H', log: 'TL4H',
     bt: { n: '751 Trades', wr: '55.4%', pf: '1.79', r10: '+255.5R', r20: 'Stress PF 1.52', dd: '-14.0R', sh: '1.42', split: 'IS +100.9 -> OOS +170.9R', plac: '24h slope verified' },
     rules: [
       ['Breakouts Exclusively', 'Takes confirmed trendline breaks only (>= 0.1% close through swing line); bounces were permanently retired.'],
@@ -1632,7 +2199,7 @@ const LANE_META = {
     title: '4H Golden Pocket Short',
     plainSub: 'Trend-continuation short entering off bearish rejection from the 61.8%–78.6% Fibonacci zone.',
     rule: '<strong>4H Golden Pocket Short (Priority #6)</strong> Sharp 3-ATR Drop + Relief Bounce Rejection Below EMA233',
-    diag: 'swing_breakout_setups', trade: 'DRY_FIB_GP', chart: 'DRY_FIB_GP', log: 'FIB_GP',
+    diag: 'fib_gp_short', trade: 'DRY_FIB_GP', chart: 'DRY_FIB_GP', log: 'FIB_GP',
     bt: { n: '560 Trades', wr: '49.1%', pf: '1.59', r10: '+168.4R', r20: 'Stress PF 1.35', dd: '-10.7% Port', sh: '2.56', split: 'IS +153.1 -> OOS +29.0R', plac: 'Corr +0.23 vs breakouts' },
     rules: [
       ['Diversifier Benefit', 'Carries low (+0.23) correlation with breakout strategies, stabilizing equity during chop.'],
@@ -1644,7 +2211,7 @@ const LANE_META = {
     title: '4H EMA89 Pullback Short',
     plainSub: 'Clean bearish pullback rejection at 4-hour EMA89 when both asset and Bitcoin trend down.',
     rule: '<strong>4H EMA89 Pullback Short (Priority #7)</strong> Dual-Downtrend Moving Average Rejection Close',
-    diag: 'swing_breakout_setups', trade: 'DRY_PB_SHORT', chart: 'DRY_PB_SHORT', log: 'PB_SHORT',
+    diag: 'pb_short_ema89', trade: 'DRY_PB_SHORT', chart: 'DRY_PB_SHORT', log: 'PB_SHORT',
     bt: { n: '400 Trades', wr: '44.3%', pf: '1.49', r10: '+110.6R', r20: '+110.4R (1H)', dd: '-26.1R', sh: '1.79', split: 'OOS +57.7R · EXT40 +107.1R', plac: 'SPA p=0.046 · verified' },
     rules: [
       ['Trend Confirmation', 'Both the asset 4H EMA89 and Bitcoin price sit clearly below their respective 4H EMA200 baselines.'],
@@ -1656,7 +2223,7 @@ const LANE_META = {
     title: 'BTC Lead-Lag Catch-Up',
     plainSub: 'Bidirectional momentum catch-up when Bitcoin impulses ±1.8% while an aligned altcoin pauses.',
     rule: '<strong>BTC Lead-Lag Catch-Up (Priority #8)</strong> Asymmetric Bitcoin Impulse vs Lagging Trending Altcoin',
-    diag: 'swing_breakout_setups', trade: 'DRY_BTC_LAG', chart: 'DRY_BTC_LAG', log: 'BTC_LAG',
+    diag: 'btc_lag_catchup', trade: 'DRY_BTC_LAG', chart: 'DRY_BTC_LAG', log: 'BTC_LAG',
     bt: { n: '156 Trades', wr: '46.8%', pf: '1.49', r10: '+43.0R', r20: '+44.5R (1H)', dd: '-18.0R', sh: '1.02', split: 'OOS +46.1R · EXT40 +46.9R', plac: 'SPA p=0.010 · verified' },
     rules: [
       ['Bidirectional Long & Short', 'Captures sympathy catch-up moves in both bull & bear expansions across 31 liquid altcoins.'],
@@ -1668,7 +2235,7 @@ const LANE_META = {
     title: '4H Volume Breakdown',
     plainSub: 'Heavy-volume (>2.2× avg) bearish impulse breakdown backed by falling Open Interest.',
     rule: '<strong>4H Volume Breakdown (Priority #9)</strong> High-Volume Trend Decomposition &amp; Long Unwind',
-    diag: 'swing_breakout_setups', trade: 'DRY_VOLEXP', chart: 'DRY_VOLEXP', log: 'VOLEXP',
+    diag: 'volexp_breakdown', trade: 'DRY_VOLEXP', chart: 'DRY_VOLEXP', log: 'VOLEXP',
     bt: { n: '327 Trades', wr: '44.3%', pf: '1.32', r10: '+59.2R', r20: '+60.0R (1H)', dd: '-28.0R', sh: '0.85', split: 'IS +42.1 -> OOS +22.8R', plac: 'EXT40 +58.6R · verified' },
     rules: [
       ['Uncorrelated Alpha', 'Carries +0.11 correlation with core breakout strategies while validating cleanly out-of-sample.'],
@@ -1692,7 +2259,7 @@ const LANE_META = {
     title: '4H Compression Breakout',
     plainSub: 'Former 4-hour tight-bar breakout study retired to Watch-Only monitoring after stress fees.',
     rule: '<strong>4H Compression Breakout (Watch Only)</strong> Excluded from active $5K allocation after fee stress test',
-    diag: 'swing_breakout_setups', trade: 'DRY_BRK4H', chart: 'DRY_BRK4H', log: 'BRK4H',
+    diag: 'brk4h_compress', trade: 'DRY_BRK4H', chart: 'DRY_BRK4H', log: 'BRK4H',
     bt: { n: '376 Trades', wr: '42.0%', pf: '1.08', r10: '+19.3R', r20: 'Stress PF 0.93', dd: '-27.9R', sh: '0.40', split: 'IS -3.8 -> OOS +15.3R', plac: 'Watch Only' },
     rules: [
       ['Watch-Only Status', 'Demoted out of live capital allocation after stressed execution fees lowered Profit Factor to 0.93.'],
@@ -1704,7 +2271,7 @@ const LANE_META = {
     title: '4H VWAP Momentum',
     plainSub: '4-hour UTC VWAP stretch breakout upgraded with LazyBear sp_sqz_on spike-bar squeeze & D-1 BTC EWMA94 ≤ 2.45%.',
     rule: '<strong>4H VWAP Momentum (Watch Only)</strong> UTC_00 VWAP + sp_sqz_on Squeeze + D-1 EWMA94≤2.45%',
-    diag: 'swing_breakout_setups', trade: 'DRY_VWAP4H', chart: 'DRY_VWAP4H', log: 'VWAP4H',
+    diag: 'vwap4h_mom', trade: 'DRY_VWAP4H', chart: 'DRY_VWAP4H', log: 'VWAP4H',
     bt: { n: '62 Trades (SQZ)', wr: '51.6%', pf: '2.20', r10: '+30.1R (str)', r20: '20K MC p50 +11.3%', dd: '-22.3% p95DD', sh: '1.44', split: 'V4(SQZ)+V6+EWMA: Sh 1.59 / OO +11.3R', plac: 'A247 SQZ p=0.033 · EWMA p=0.0000' },
     rules: [
       ['Coiled Squeeze Gate', 'Requires LazyBear BB(20,2) inside KC(20,1.5) on spike bar (sp_sqz_on=True; A247 wk_diff=+0.258R, p=0.0331; shorts p=0.0247).'],
@@ -1770,6 +2337,20 @@ function closeSetupModal() {
   if (lb) lb.classList.remove('open');
 }
 
+function openSetupSvgModal() {
+  const svgEl = document.getElementById('activePlaybookSvg');
+  if (!svgEl) return;
+  const cs = getComputedStyle(document.documentElement);
+  const vars = ['--bg', '--bg-elevated', '--panel', '--border', '--border-soft', '--text', '--text-dim', '--muted', '--red', '--green', '--amber', '--blue', '--accent'];
+  const cssText = ':root{' + vars.map(v => `${v}:${cs.getPropertyValue(v).trim()}`).join(';') + '}';
+  const clone = svgEl.cloneNode(true);
+  const st = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+  st.textContent = cssText;
+  clone.insertBefore(st, clone.firstChild);
+  const xml = new XMLSerializer().serializeToString(clone);
+  openSetupModal('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml));
+}
+
 function setSetupDiagram(key, rerender = true) {
   if (!SETUP_DIAGRAMS[key]) return;
   activeSetupDiag = key;
@@ -1785,17 +2366,16 @@ function renderSetupDiagrams() {
   if (!box) return;
   const d = SETUP_DIAGRAMS[activeSetupDiag] || SETUP_DIAGRAMS.ray_short_long;
   if (titleEl) titleEl.textContent = d.title;
+  const svgHtml = d.svg ? `<div class="setup-diagram-frame" onclick="openSetupSvgModal()">${buildPlaybookSvg(d)}</div>` : `<div class="setup-diagram-frame"><img src="${escHtml(d.img)}" alt="${escHtml(d.title)}" onclick="openSetupModal('${escHtml(d.img)}')" /></div>`;
   box.innerHTML = `
-    <div class="setup-diagram-frame">
-      <img src="${escHtml(d.img)}" alt="${escHtml(d.title)}" onclick="openSetupModal('${escHtml(d.img)}')" />
-    </div>
+    ${svgHtml}
     <div class="setup-two-col">
       <div class="setup-card short">
-        <div class="setup-card-title"><span class="r">${escHtml(d.shortTitle)}</span><span class="badge st-IDLE">Short Checklist</span></div>
+        <div class="setup-card-title"><span class="r">${escHtml(d.shortTitle)}</span><span class="badge st-IDLE">Setup / Execution</span></div>
         <ol class="setup-steps">${d.shortSteps.map(s => `<li>${escHtml(s)}</li>`).join('')}</ol>
       </div>
       <div class="setup-card long">
-        <div class="setup-card-title"><span class="g">${escHtml(d.longTitle)}</span><span class="badge st-IDLE">Long Checklist</span></div>
+        <div class="setup-card-title"><span class="g">${escHtml(d.longTitle)}</span><span class="badge st-IDLE">Mirror / Gate</span></div>
         <ol class="setup-steps">${d.longSteps.map(s => `<li>${escHtml(s)}</li>`).join('')}</ol>
       </div>
     </div>`;

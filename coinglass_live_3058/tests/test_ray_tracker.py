@@ -1338,6 +1338,9 @@ def test_sans_ui_tabs_and_hedge_always_on_rules() -> None:
         '/static/setups/swing_breakout_setups.png',
         'openRayWorkspace()',
         'Plain-English Metric Guide',
+        'buildPlaybookSvg(',
+        'comm7_setups', 'nest_wedge', 'vwap6h_band', 'tl6h_break', 'fib_gp_short',
+        'pb_short_ema89', 'btc_lag_catchup', 'volexp_breakdown', 'brk4h_compress', 'vwap4h_mom',
     ):
         assert marker in html, f"Missing UI marker: {marker}"
 
