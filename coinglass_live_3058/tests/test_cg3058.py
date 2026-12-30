@@ -3308,10 +3308,10 @@ def test_phase1_phase2_parity_and_anti_squeeze_veto(tmp_path: Path) -> None:
         assert st.has_open_core_sym("BTC", exclude_venue="BRK4H_DRY") == "SP_EMA1597_DRY"
         v_dup = eng._core_anti_squeeze_veto("BRK4H_DRY", "BTC", "short", {"qvol24_usd": 80_000_000.0}, min_qvol24=CORE_LANE_MIN_QVOL24_USD)
         assert v_dup is not None and "cross-lane dedup" in v_dup
-        # Fill 9 more shorts across core lanes (total 10) -> 11th short on new sym vetoed by MAX_DIR=10
+        # Fill 9 more shorts across active CORE9_PROP_VENUES (total 10) -> 11th short on new sym vetoed by MAX_DIR=10
         for idx, s in enumerate(("ETH", "SOL", "XRP", "BNB", "LINK", "ADA", "DOGE", "AVAX", "SUI")):
-            st.open_trade(signal_key=f"BRK4H:{s}:short:{idx+2}", sym=s, side="short", venue="BRK4H_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000 + idx)
-        assert st.count_open_core_side("short") == 10
+            st.open_trade(signal_key=f"VWAP6H:{s}:short:{idx+2}", sym=s, side="short", venue="VWAP6H_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000 + idx)
+        assert st.count_open_core_side("short", for_venue="TL4H_DRY") == 10
         v_dir = eng._core_anti_squeeze_veto("TL4H_DRY", "LTC", "short", {"qvol24_usd": 80_000_000.0}, min_qvol24=CORE_LANE_MIN_QVOL24_USD)
         assert v_dir is not None and "MAX_DIR" in v_dir
         # Opposite side (long) has 0 open -> allowed!
@@ -5104,6 +5104,75 @@ def test_kimi_muse_audit_regressions(tmp_path: Path, monkeypatch) -> None:
     with _patch.object(cms.c9r, "admit", return_value=(600.0, 600.0, None)):
         rm_frz = cms.simulate(grid_frz, {"X": hist_frz}, [cand_frz], cfg_frz, halt_on_breach=True, reset_on_breach=False)
     assert float(rm_frz["eq_close"][-1]) == 4430.0 and rm_frz["static_breached_ib"] is True
+
+
+def test_status_ewma_label_and_ou_poc_shadow_lifecycle(tmp_path: Path, monkeypatch) -> None:
+    """Verify vwap6h_status mode/EWMA parity and isolated OU_POC_DRY causal evaluation/lifecycle."""
+    import coinglass_live_3058.engine as eng_mod
+    from coinglass_live_3058.engine import CG3058Engine, evaluate_ou_poc_short
+    from coinglass_live_3058.store import CG3058Store, OU_POC_MAX_HOLD_SEC
+
+    st = CG3058Store(tmp_path / "ou_poc.db")
+    try:
+        eng = CG3058Engine(st)
+        st.set_kv("delta_exec_enabled", True)
+        st.set_kv("vwap6h_exec_enabled", True)
+        monkeypatch.setattr(eng, "_get_btc_ewma94_pct", lambda now_ts=None: 1.92)
+        sp = eng.status_payload()
+        assert sp["vwap6h_status"]["mode"] == "LIVE_DELTA"
+        assert sp["vwap6h_status"]["btc_ewma94_pct"] == 1.92
+        assert sp["vwap6h_status"]["btc_ewma94_regime"] == "NORMAL"
+        assert sp["ou_poc_status"]["mode"] == "SHADOW_DRY_ONLY"
+
+        # OU_POC must fail closed in live Delta gateway
+        ok_ou, rsn_ou = eng._is_delta_entry_allowed("OU_POC:BTC:short:1", "short")
+        assert ok_ou is False and "UNKNOWN_DELTA_PREFIX" in rsn_ou
+
+        # Craft deterministic anti-persistent bear trend with 72h VAH overshoot & crowded long funding
+        base_ts = 1790006400
+        h4_bars = []
+        for idx in range(255):
+            # 4-bar period mean-reverting cycle (0 < phi < 0.995, H < 0.48) inside falling bear trend
+            drift = 100.0 - 0.15 * idx
+            op_v = drift + (0.5 if (idx % 4) in (1, 2) else -0.5)
+            cl_v = drift + (1.0 if (idx % 4) in (1, 2) else -1.0)
+            if idx == 254:
+                cl_v = drift + 4.2
+                op_v = cl_v + 0.5
+            hi_v = max(op_v, cl_v) + 0.4
+            lo_v = min(op_v, cl_v) - 0.4
+            h4_bars.append({"time": base_ts + idx * 14400, "open": op_v, "high": hi_v, "low": lo_v, "close": cl_v, "qvol": 5_000_000.0 if idx < 254 else 100_000.0})
+        now_closed = base_ts + 254 * 14400 + 14400
+        # Add an unclosed future bar that must be ignored
+        h4_with_fut = h4_bars + [{"time": base_ts + 255 * 14400, "open": 500.0, "high": 510.0, "low": 490.0, "close": 505.0, "qvol": 99_000_000.0}]
+
+        res_ok = evaluate_ou_poc_short("SOL", h4_with_fut, fund_bp=1.2, fund_age_s=60.0, qvol24_usd=30_000_000.0, now_ts=now_closed)
+        cfm = res_ok["ou_poc_confirmed"]
+        assert cfm is not None and cfm["confirm_bar_ts"] == h4_bars[-1]["time"]
+        assert cfm["sl_px"] > cfm["entry_px"] and cfm["tp_px"] < cfm["entry_px"]
+        assert round((cfm["entry_px"] - cfm["tp_px"]) / (cfm["sl_px"] - cfm["entry_px"]), 2) == 4.0
+
+        # Gates: low funding (<0.5bp) or low qvol24 or stale funding must reject
+        assert evaluate_ou_poc_short("SOL", h4_bars, fund_bp=0.2, qvol24_usd=30_000_000.0, now_ts=now_closed)["ou_poc_confirmed"] is None
+        assert evaluate_ou_poc_short("SOL", h4_bars, fund_bp=1.2, qvol24_usd=5_000_000.0, now_ts=now_closed)["ou_poc_confirmed"] is None
+
+        # Dispatch into OU_POC_DRY leaves Core9 / Paper $5K open count untouched
+        eng._maybe_dispatch_ou_poc({"ou_poc_confirmed": cfm, "last_bar_ts": h4_bars[-1]["time"] + 12600}, {"sym": "SOL"})
+        assert st.count_open_ou_poc() == 1
+        assert st.paper_5k_snapshot(persist=False, now_ts=now_closed)["open_cnt"] == 0
+        assert "DRY_OU_POC" in st.snapshot_strategy_perf()["lanes"]
+
+        # Step through non-closing update -> FIXED_4R phase, then past 10d time-stop -> OU_POC_TIME_10D
+        tr_open = [t for t in st.snapshot_tables()["trades"] if t["venue"] == "OU_POC_DRY"][0]
+        t0_open = int(tr_open["opened_ts"])
+        st.update_open_trades_step3({"SOL": {"high": cfm["entry_px"] + 0.1, "low": cfm["entry_px"] - 0.1, "close": cfm["entry_px"], "bar_ts": t0_open + 3600}}, now_ts=t0_open + 3600)
+        tr_mid = [t for t in st.snapshot_tables()["trades"] if t["venue"] == "OU_POC_DRY"][0]
+        assert tr_mid["trail_phase"] == "FIXED_4R" and tr_mid["status"] == "OPEN"
+        st.update_open_trades_step3({"SOL": {"high": cfm["entry_px"], "low": cfm["entry_px"], "close": cfm["entry_px"], "bar_ts": t0_open + OU_POC_MAX_HOLD_SEC}}, now_ts=t0_open + OU_POC_MAX_HOLD_SEC)
+        tr_end = [t for t in st.snapshot_tables()["trades"] if t["venue"] == "OU_POC_DRY"][0]
+        assert tr_end["status"] == "CLOSED" and tr_end["exit_reason"] == "OU_POC_TIME_10D"
+    finally:
+        st.close()
 
 
 

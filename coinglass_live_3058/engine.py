@@ -49,6 +49,7 @@ from coinglass_live_3058.store import (
     FIB_GP_MAX_CONC,
     FIB_GP_MAX_HOLD_SEC,
     FUND_STALE_MAX_SEC,
+    OU_POC_MAX_CONC,
     PB_SHORT_MAX_CONC,
     PORTFOLIO_MAX_DIR,
     RAY1D_MAX_HOLD_SEC,
@@ -2759,6 +2760,151 @@ def evaluate_volexp_short(
     return {"volexp_dist_pct": q_ratio, "volexp_raw_trigger": cand, "volexp_confirmed": (cand if oi_ok else None)}
 
 
+OU_POC_MODEL = "OU_POC_4H_H48_VAH_F05_4R"
+OU_POC_HURST_MAX = 0.48
+OU_POC_HL_MAX = 16.0
+OU_POC_ZPOC_MIN = 1.75
+OU_POC_FUND_MIN_BP = 0.50
+OU_POC_SL_ATR_MULT = 2.5
+OU_POC_TP_R = 4.0
+OU_POC_RISK_USD = 15.0
+
+
+def _calc_hurst_vr4_and_ou_last(cl: list[float], e89: list[float], win: int = 48) -> tuple[float | None, float | None]:
+    """Causal rolling Hurst VR(4) and Ornstein-Uhlenbeck half-life in bars evaluated at the final closed bar."""
+    n = len(cl)
+    if n <= win + 4:
+        return None, None
+    lcl = [math.log(max(1e-12, v)) for v in cl]
+    r1 = [lcl[k] - lcl[k - 1] for k in range(n - win, n)]
+    r4 = [lcl[k] - lcl[k - 4] for k in range(n - win, n)]
+    m1 = sum(r1) / float(win)
+    m4 = sum(r4) / float(win)
+    v1 = sum((x - m1) ** 2 for x in r1) / float(win - 1)
+    v4 = sum((x - m4) ** 2 for x in r4) / float(win - 1)
+    hurst: float | None = None
+    if v1 > 1e-14 and v4 > 0.0:
+        vr4 = v4 / (4.0 * v1)
+        if vr4 > 0.0:
+            hurst = 0.5 + math.log(vr4) / (2.0 * math.log(4.0))
+
+    x_cur = [math.log(max(1e-12, cl[k]) / max(1e-12, e89[k])) for k in range(n - win, n)]
+    x_prv = [math.log(max(1e-12, cl[k - 1]) / max(1e-12, e89[k - 1])) for k in range(n - win, n)]
+    mx_c = sum(x_cur) / float(win)
+    mx_p = sum(x_prv) / float(win)
+    cov = sum((a - mx_c) * (b - mx_p) for a, b in zip(x_cur, x_prv)) / float(win)
+    varp = sum((b - mx_p) ** 2 for b in x_prv) / float(win)
+    ou_hl: float | None = None
+    if varp > 1e-14:
+        phi = cov / varp
+        if 0.01 < phi < 0.995:
+            ou_hl = math.log(2.0) / (-math.log(phi))
+    return hurst, ou_hl
+
+
+def _trailing_vp_vah_z_last(hi: list[float], lo: list[float], cl: list[float], qv: list[float], lb: int = 18) -> tuple[float | None, float | None]:
+    """Causal trailing 72h (18 x 4H) 24-bin volume-profile VAH and POC Z-score at the final closed bar."""
+    n = len(cl)
+    if n < lb:
+        return None, None
+    s = n - lb
+    w_lo = min(lo[s:])
+    w_hi = max(hi[s:])
+    if w_hi <= w_lo:
+        return None, None
+    step = (w_hi - w_lo) / 24.0
+    mids = [w_lo + (j + 0.5) * step for j in range(24)]
+    vols = [0.0] * 24
+    for j in range(s, n):
+        vq = float(qv[j] or 0.0)
+        if vq > 0.0:
+            bi = min(23, max(0, int((cl[j] - w_lo) / (w_hi - w_lo) * 24.0)))
+            vols[bi] += vq
+    tot = sum(vols)
+    if tot <= 0.0:
+        return None, None
+    poc_i = max(range(24), key=lambda idx: vols[idx])
+    acc = vols[poc_i]
+    l_i, r_i = poc_i, poc_i
+    while acc < 0.70 * tot and (l_i > 0 or r_i < 23):
+        lv = vols[l_i - 1] if l_i > 0 else -1.0
+        rv = vols[r_i + 1] if r_i < 23 else -1.0
+        if rv >= lv and r_i < 23:
+            r_i += 1
+            acc += vols[r_i]
+        elif l_i > 0:
+            l_i -= 1
+            acc += vols[l_i]
+        else:
+            break
+    vah = w_lo + (r_i + 1) * step
+    poc = mids[poc_i]
+    mu = sum(m * v for m, v in zip(mids, vols)) / tot
+    var = sum(v * ((m - mu) ** 2) for m, v in zip(mids, vols)) / tot
+    sd = math.sqrt(max(1e-18, var))
+    return vah, (cl[-1] - poc) / sd
+
+
+def evaluate_ou_poc_short(
+    sym: str,
+    h4_bars: list[dict[str, Any]],
+    *,
+    fund_bp: float | None = None,
+    fund_age_s: float | None = None,
+    qvol24_usd: float = 0.0,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Causal 08-sniper alpha: 4H BEAR + Hurst VR(4)<0.48 + OU t_1/2<=16 + >72h VAH & Z_poc>=1.75 + red close + fund>0.5bp (4R)."""
+    sym_u = str(sym).upper()
+    empty = {"ou_poc_dist_pct": None, "ou_poc_confirmed": None}
+    if float(qvol24_usd or 0.0) < CORE_LANE_MIN_QVOL24_USD:
+        return empty
+    if fund_bp is None or not math.isfinite(float(fund_bp)) or float(fund_bp) <= OU_POC_FUND_MIN_BP:
+        return empty
+    if fund_age_s is not None and math.isfinite(float(fund_age_s)) and float(fund_age_s) > FUND_STALE_MAX_SEC:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    bars = sorted(
+        {int(b["time"]): b for b in h4_bars if (int(b["time"]) + 14400) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    if len(bars) < 250:
+        return empty
+    op = [float(b.get("open") or b["close"]) for b in bars]
+    hi = [float(b["high"]) for b in bars]
+    lo = [float(b["low"]) for b in bars]
+    cl = [float(b["close"]) for b in bars]
+    qv = [float(b.get("qvol") or 0.0) for b in bars]
+    e233 = _ewm_series(cl, span=233)
+    e89 = _ewm_series(cl, span=89)
+    atr = _sma_atr14(hi, lo, cl)
+    i = len(bars) - 1
+    if atr[i] <= 0.0 or cl[i] >= e233[i] or cl[i] >= op[i]:
+        return empty
+    hurst, ou_hl = _calc_hurst_vr4_and_ou_last(cl, e89, win=48)
+    vah, zpoc = _trailing_vp_vah_z_last(hi, lo, cl, qv, lb=18)
+    if hurst is None or ou_hl is None or vah is None or zpoc is None:
+        return empty
+    dist_pct = round(((cl[i] / vah) - 1.0) * 100.0, 2) if vah > 0.0 else None
+    if not (hurst < OU_POC_HURST_MAX and ou_hl <= OU_POC_HL_MAX and cl[i] > vah and zpoc >= OU_POC_ZPOC_MIN):
+        return {"ou_poc_dist_pct": dist_pct, "ou_poc_confirmed": None}
+    ep = cl[i]
+    risk = OU_POC_SL_ATR_MULT * atr[i]
+    sl_px = ep + risk
+    tp_px = max(ep * 0.05, ep - OU_POC_TP_R * risk)
+    return {
+        "ou_poc_dist_pct": dist_pct,
+        "ou_poc_confirmed": {
+            "sym": sym_u, "side": "short", "model": OU_POC_MODEL,
+            "confirm_bar_ts": int(bars[i]["time"]), "spike_bar_ts": int(bars[i]["time"]),
+            "confirm_tf": "4h", "bars_ago_from_now": 0,
+            "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": OU_POC_TP_R,
+            "hurst": round(float(hurst), 3), "ou_hl": round(float(ou_hl), 2),
+            "z_poc": round(float(zpoc), 2), "fund_bp": round(float(fund_bp), 3), "atr_h4": round(atr[i], 6),
+        },
+    }
+
+
 def evaluate_comm7_bn_liq(
     sym: str,
     h4_bars: list[dict[str, Any]],
@@ -3880,6 +4026,7 @@ class CG3058Engine:
         self._confirmed_pb_short_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="PB_SHORT_SHADOW")
         self._confirmed_btc_lag_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="BTC_LAG_SHADOW")
         self._confirmed_volexp_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="VOLEXP_SHADOW")
+        self._confirmed_ou_poc_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="OU_POC_SHADOW")
         self._btc_h4_ctx: dict[str, Any] = {"bar_ts": None, "ret1": None, "below_ema200": None}
         self._btc_h4_by_ts: dict[int, dict[str, Any]] = {}
         self._fapi_oi1_cache: dict[tuple[str, int], tuple[int, float | None]] = {}
@@ -4924,6 +5071,13 @@ class CG3058Engine:
         ev["btc_lag_confirmed"] = lag_res["btc_lag_confirmed"]
         ev["volexp_dist_pct"] = vex_res["volexp_dist_pct"]
         ev["volexp_confirmed"] = vex_res["volexp_confirmed"]
+        opoc_res = evaluate_ou_poc_short(
+            sym, h4_candles,
+            fund_bp=ev.get("fund_bp"), fund_age_s=ev.get("fund_age_s"),
+            qvol24_usd=float(ev.get("qvol24_usd") or 0.0), now_ts=now_i,
+        )
+        ev["ou_poc_dist_pct"] = opoc_res["ou_poc_dist_pct"]
+        ev["ou_poc_confirmed"] = opoc_res["ou_poc_confirmed"]
         ev["delta_sym"] = meta["delta_sym"]
         ev["mt5_sym"] = meta["mt5_sym"]
         ev["dry_only"] = bool(meta.get("dry_only", False))
@@ -5157,7 +5311,7 @@ class CG3058Engine:
         other_v = self.store.has_open_core_sym(sym, exclude_venue=venue)
         if other_v:
             return f"cross-lane dedup ({sym} already OPEN on {other_v})"
-        n_dir = self.store.count_open_core_side(side)
+        n_dir = self.store.count_open_core_side(side, for_venue=venue)
         if n_dir >= PORTFOLIO_MAX_DIR:
             return f"global MAX_DIR {side.upper()} cap ({n_dir}/{PORTFOLIO_MAX_DIR})"
         return None
@@ -5656,6 +5810,7 @@ class CG3058Engine:
             self.store.log("SP_EMA1597_LIVE_DECOUPLE", f"{sym}: paper veto ({paper_veto_r}) ignored by independent Live venue budget", sym=sym)
         cfm_live = {
             **cfm,
+            "atr": _resolve_cfm_atr(cfm),
             "bos_tf": "30m",
             "bos_bars": max(0, (confirm_ts - spike_ts) // 1800),
             "tp_r": float(cfm.get("tp_r") or SP_EMA1597_TP_R),
@@ -5733,6 +5888,7 @@ class CG3058Engine:
             return
         cfm_live = {
             **cfm,
+            "atr": _resolve_cfm_atr(cfm),
             "bos_tf": "4h",
             "bos_bars": int(cfm.get("age_bars") or 0),
             "tp_r": float(cfm.get("tp_r") or BRK4H_TP_R),
@@ -6256,6 +6412,50 @@ class CG3058Engine:
             if ok_a:
                 self.store.log("VOLEXP_DRY_OPEN", f"{sym} SHORT [{VOLEXP_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} (${alloc_usd:.2f} {tot_mult:.2f}x CFT5K DRY)", sym=sym)
 
+    def _maybe_dispatch_ou_poc(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Isolated SHADOW_DRY_ONLY collector for 08-sniper Hurst+OU+VolumeProfile short mean-reversion (zero Core9/Delta interference)."""
+        cfm = ev.get("ou_poc_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        dedup_k = (sym.upper(), "short", confirm_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_ou_poc_spikes:
+                return
+        sig_key = f"OU_POC:{sym}:short:{confirm_ts}"
+        if not self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "OU_POC_DRY", "status": "OU_POC_SHADOW",
+        }):
+            return
+        with self._lock:
+            self._confirmed_ou_poc_spikes.add(dedup_k)
+            if len(self._confirmed_ou_poc_spikes) > 2000:
+                self._confirmed_ou_poc_spikes = set(sorted(self._confirmed_ou_poc_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="OU_POC_DRY"):
+            self.store.log("OU_POC_SKIP", f"{sym}: OU_POC_DRY already open", sym=sym)
+            return
+        twin = self._has_open_factor_twin(sym, "OU_POC_DRY")
+        if twin:
+            self.store.log("OU_POC_TWIN_SKIP", f"{sym}: blocked by open factor-twin {twin} on OU_POC_DRY", level="WARN", sym=sym)
+            return
+        open_c = self.store.count_open_ou_poc()
+        if open_c >= OU_POC_MAX_CONC:
+            self.store.log("OU_POC_CAP", f"{sym}: skipped OU-POC shadow (cap {open_c}/{OU_POC_MAX_CONC})", level="WARN", sym=sym)
+            return
+        self.store.open_trade(
+            signal_key=sig_key, sym=sym, side="short", venue="OU_POC_DRY", mode="DRY",
+            entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+            risk_usd=OU_POC_RISK_USD, bos_tf="4h",
+            opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
+        )
+        self.store.log(
+            "OU_POC_DRY_OPEN",
+            f"{sym} SHORT [{OU_POC_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} "
+            f"(H={cfm.get('hurst')}, hl={cfm.get('ou_hl')}, Zpoc={cfm.get('z_poc')}, fd={cfm.get('fund_bp')}bp, ${OU_POC_RISK_USD:.2f} DRY)",
+            sym=sym,
+        )
+
     def _maybe_dispatch_comm7(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
         """Strategy 8 · 4H Commodity Liq (SHADOW_DRY_ONLY, BF_COMM_7 Binance-only #liq_kline, FIXED_3R, 10d max)."""
         cfm = ev.get("comm7_confirmed")
@@ -6701,6 +6901,19 @@ class CG3058Engine:
             "COMM7": "comm7_exec_enabled",
         }.get(pref)
         if sw is None:
+            parts = sk.split(":")
+            side_l = str(side or "").lower()
+            known_syms = set(self._meta_by_sym) | set(RAY1D_D60_SYMS) | set(BF_CRYPTO_32)
+            if (
+                len(parts) == 3
+                and parts[0].upper() in known_syms
+                and parts[1].lower() in ("long", "short")
+                and (not side_l or parts[1].lower() == side_l)
+                and parts[2].isdigit()
+            ):
+                if bool(self.store.get_kv("sp_ema1597_only_mode", False)):
+                    return False, "sp_ema1597_only_mode=True"
+                return True, "OK"
             return False, f"UNKNOWN_DELTA_PREFIX:{pref}"
         if not bool(self.store.get_kv(sw, False)):
             return False, f"{sw}=False"
@@ -8406,6 +8619,10 @@ class CG3058Engine:
             self._maybe_dispatch_pb_short(ev, meta)
             self._maybe_dispatch_btc_lag(ev, meta)
             self._maybe_dispatch_volexp(ev, meta)
+        # Isolated orthogonal Sniper alpha shadow forward collector (08-sniper Hurst + OU + 72h Volume-Profile)
+        if not only_sp:
+            for ev, meta in batch_results:
+                self._maybe_dispatch_ou_poc(ev, meta)
         if err_cnt > 0:
             sym_list = ",".join(sorted(poll_err_syms)[:8]) + ("..." if err_cnt > 8 else "")
             self._log_throttled(
@@ -8458,7 +8675,22 @@ class CG3058Engine:
         except Exception:
             return None
 
+    def _lane_mode_label(self, kv_key: str) -> str:
+        """Return consistent UI/telemetry execution mode badge for any KV-controlled HTF lane."""
+        lane_on = bool(self.store.get_kv(kv_key, False))
+        delta_on = bool(self.store.get_kv("delta_exec_enabled", False))
+        mt5_on = bool(self.store.get_kv("mt5_exec_enabled", False))
+        if lane_on and delta_on and mt5_on:
+            return "LIVE_DELTA+MT5"
+        if lane_on and delta_on:
+            return "LIVE_DELTA"
+        if lane_on and mt5_on:
+            return "LIVE_MT5"
+        return "SHADOW_DRY_ONLY"
+
     def status_payload(self) -> dict[str, Any]:
+        # Resolve causal BTC EWMA94 outside _lock so stale-gap HTTP fallback never stalls lock readers
+        ew94_cur = self._get_btc_ewma94_pct()
         with self._lock:
             now_i = int(time.time())
             lh = self._read_legend_health()
@@ -8624,19 +8856,7 @@ class CG3058Engine:
                     "trend_filter": f"SMA{SP_SMA_SPAN} (45.8d)",
                     "span": SP_SMA_SPAN,
                     "live_enabled": bool(self.store.get_kv("sp_ema1597_exec_enabled", False)),
-                    "mode": (
-                        "LIVE_DELTA+MT5"
-                        if (bool(self.store.get_kv("sp_ema1597_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                        else (
-                            "LIVE_DELTA"
-                            if (bool(self.store.get_kv("sp_ema1597_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
-                            else (
-                                "LIVE_MT5"
-                                if (bool(self.store.get_kv("sp_ema1597_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                                else "SHADOW_DRY_ONLY"
-                            )
-                        )
-                    ),
+                    "mode": self._lane_mode_label("sp_ema1597_exec_enabled"),
                     "universe_size": len(SP_EMA1597_SYMS_19),
                     "max_conc": SP_EMA1597_MAX_CONC,
                     "live_delta_max_conc": SP_LIVE_DELTA_MAX_CONC,
@@ -8658,19 +8878,7 @@ class CG3058Engine:
                     "z_min": BRK4H_Z_MIN,
                     "ttl": BRK4H_TTL,
                     "live_enabled": bool(self.store.get_kv("brk4h_exec_enabled", False)),
-                    "mode": (
-                        "LIVE_DELTA+MT5"
-                        if (bool(self.store.get_kv("brk4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                        else (
-                            "LIVE_DELTA"
-                            if (bool(self.store.get_kv("brk4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
-                            else (
-                                "LIVE_MT5"
-                                if (bool(self.store.get_kv("brk4h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                                else "SHADOW_DRY_ONLY"
-                            )
-                        )
-                    ),
+                    "mode": self._lane_mode_label("brk4h_exec_enabled"),
                     "universe_size": bf_brk4h_sz,
                     "max_conc": BRK4H_MAX_CONC,
                     "live_delta_max_conc": BRK4H_LIVE_DELTA_MAX_CONC,
@@ -8694,19 +8902,7 @@ class CG3058Engine:
                     "brk_band_pct": f"[{VWAP4H_BRK_MIN_PCT:.2f}%,{VWAP4H_BRK_MAX_PCT:.2f}%]",
                     "ttl": VWAP4H_TTL,
                     "live_enabled": bool(self.store.get_kv("vwap4h_exec_enabled", False)),
-                    "mode": (
-                        "LIVE_DELTA+MT5"
-                        if (bool(self.store.get_kv("vwap4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                        else (
-                            "LIVE_DELTA"
-                            if (bool(self.store.get_kv("vwap4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
-                            else (
-                                "LIVE_MT5"
-                                if (bool(self.store.get_kv("vwap4h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                                else "SHADOW_DRY_ONLY"
-                            )
-                        )
-                    ),
+                    "mode": self._lane_mode_label("vwap4h_exec_enabled"),
                     "universe_size": bf_brk4h_sz,
                     "max_conc": VWAP4H_MAX_CONC,
                     "live_delta_max_conc": VWAP4H_LIVE_DELTA_MAX_CONC,
@@ -8717,11 +8913,11 @@ class CG3058Engine:
                     "vwap_anchor": "UTC_00",
                     "ewma94_gate_enabled": bool(self.store.get_kv("ewma94_gate_enabled", True)),
                     "ewma94_q75_pct": float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)),
-                    "btc_ewma94_pct": self._get_btc_ewma94_pct(),
+                    "btc_ewma94_pct": ew94_cur,
                     "btc_ewma94_regime": (
                         "WARMUP"
-                        if self._btc_ewma94_pct is None
-                        else ("HIGH_VOL_Q75" if self._btc_ewma94_pct > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)) else "NORMAL")
+                        if ew94_cur is None
+                        else ("HIGH_VOL_Q75" if ew94_cur > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)) else "NORMAL")
                     ),
                     "vwap4h_sqz_gate_enabled": bool(self.store.get_kv("vwap4h_sqz_gate_enabled", True)),
                     "core6_member": False,
@@ -8739,7 +8935,7 @@ class CG3058Engine:
                     "brk_band_pct": f"[{VWAP4H_BRK_MIN_PCT:.2f}%,{VWAP4H_BRK_MAX_PCT:.2f}%]",
                     "ttl": VWAP4H_TTL,
                     "live_enabled": bool(self.store.get_kv("vwap6h_exec_enabled", False)),
-                    "mode": "SHADOW_DRY_ONLY" if not bool(self.store.get_kv("vwap6h_exec_enabled", False)) else "LIVE_ARMED",
+                    "mode": self._lane_mode_label("vwap6h_exec_enabled"),
                     "universe_size": bf_brk4h_sz,
                     "max_conc": VWAP6H_MAX_CONC,
                     "tp_r": VWAP6H_TP_R,
@@ -8748,11 +8944,11 @@ class CG3058Engine:
                     "vwap_anchor": "UTC_00",
                     "ewma94_gate_enabled": bool(self.store.get_kv("ewma94_gate_enabled", True)),
                     "ewma94_q75_pct": float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)),
-                    "btc_ewma94_pct": self._btc_ewma94_pct,
+                    "btc_ewma94_pct": ew94_cur,
                     "btc_ewma94_regime": (
                         "WARMUP"
-                        if self._btc_ewma94_pct is None
-                        else ("HIGH_VOL_Q75" if self._btc_ewma94_pct > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)) else "NORMAL")
+                        if ew94_cur is None
+                        else ("HIGH_VOL_Q75" if ew94_cur > float(self.store.get_kv("ewma94_q75_pct", EWMA94_BTC_Q75_PCT)) else "NORMAL")
                     ),
                     "watches_active": sum(1 for r in rows if r.get("vwap6h_watch")),
                     "verdict": "SHADOW_6H_W9B_ALL33_542D_RAW275_WR58_PF230_C8_76R_SH221_PLACEBO_P0000",
@@ -8766,19 +8962,7 @@ class CG3058Engine:
                     "liq_win": TL4H_LIQ_WIN,
                     "z_min": TL4H_Z_MIN,
                     "live_enabled": bool(self.store.get_kv("tl4h_exec_enabled", False)),
-                    "mode": (
-                        "LIVE_DELTA+MT5"
-                        if (bool(self.store.get_kv("tl4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                        else (
-                            "LIVE_DELTA"
-                            if (bool(self.store.get_kv("tl4h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
-                            else (
-                                "LIVE_MT5"
-                                if (bool(self.store.get_kv("tl4h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                                else "SHADOW_DRY_ONLY"
-                            )
-                        )
-                    ),
+                    "mode": self._lane_mode_label("tl4h_exec_enabled"),
                     "universe_size": bf_brk4h_sz,
                     "max_conc": TL4H_MAX_CONC,
                     "live_delta_max_conc": TL4H_LIVE_DELTA_MAX_CONC,
@@ -8797,19 +8981,7 @@ class CG3058Engine:
                     "liq_win": NEST_LIQ_WIN,
                     "z_min": NEST_Z_MIN,
                     "live_enabled": bool(self.store.get_kv("nest4h1h_exec_enabled", False)),
-                    "mode": (
-                        "LIVE_DELTA+MT5"
-                        if (bool(self.store.get_kv("nest4h1h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                        else (
-                            "LIVE_DELTA"
-                            if (bool(self.store.get_kv("nest4h1h_exec_enabled", False)) and bool(self.store.get_kv("delta_exec_enabled", False)))
-                            else (
-                                "LIVE_MT5"
-                                if (bool(self.store.get_kv("nest4h1h_exec_enabled", False)) and bool(self.store.get_kv("mt5_exec_enabled", False)))
-                                else "SHADOW_DRY_ONLY"
-                            )
-                        )
-                    ),
+                    "mode": self._lane_mode_label("nest4h1h_exec_enabled"),
                     "universe_size": bf_nest_sz,
                     "max_conc": NEST_MAX_CONC,
                     "live_delta_max_conc": NEST_LIVE_DELTA_MAX_CONC,
@@ -8884,6 +9056,16 @@ class CG3058Engine:
                     "tp_r": VOLEXP_TP_R,
                     "exit_rule": "FIXED_3R (SL 2.5 ATR, 8d max)",
                     "verdict": "CORE9_BF32_59R_1H_60R_EXT40_59R_CORR011",
+                },
+                "ou_poc_status": {
+                    "model": OU_POC_MODEL,
+                    "trend_filter": "4H C<EMA233, Hurst VR(4)<0.48, OU hl<=16, C>72h VAH, Z_poc>=1.75, fund>0.5bp",
+                    "live_enabled": False,
+                    "mode": "SHADOW_DRY_ONLY",
+                    "max_conc": OU_POC_MAX_CONC,
+                    "tp_r": OU_POC_TP_R,
+                    "exit_rule": "FIXED_4R (SL 2.5 ATR, 10d max)",
+                    "verdict": "SHADOW_407A_N274_PF166_STR112R_MAXCORR0046_MC_RUIN194PCT",
                 },
                 "meta_ml_status": {
                     "loaded": bool(self._meta_ml_model.get("features")),

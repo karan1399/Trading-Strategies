@@ -1602,17 +1602,22 @@ def test_hard_core_veto_blocks_pb_short_live_and_dry_max_dir_does_not_starve_liv
         live_calls: list[tuple[str, str]] = []
         eng._dispatch_delta = lambda sk, sym, dsym, cfm: live_calls.append((sk, sym))
 
-        # Fill 10 DRY core shorts via demoted BRK4H_DRY to saturate PORTFOLIO_MAX_DIR=10
+        # 0. Demoted BRK4H_DRY filling 10 shorts MUST NOT starve active Core-9 DRY lanes (COMM7 / TL4H)
         for idx, s in enumerate(("BTC", "ETH", "SOL", "XRP", "BNB", "LINK", "ADA", "AVAX", "SUI", "TON")):
             st.open_trade(signal_key=f"BRK4H:{s}:short:{idx+1}", sym=s, side="short", venue="BRK4H_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1000 + idx)
         assert st.count_open_core_side("short") == 10
+        assert st.count_open_core_side("short", for_venue="COMM7_DRY") == 0
+        assert eng._core_anti_squeeze_veto("COMM7_DRY", "XAU", "short", {"qvol24_usd": 50e6}, min_qvol24=0.0) is None
 
         # 1. Illiquid DASH (qvol24=$12.9M < $15M) MUST block BOTH DRY and LIVE PB_SHORT
         eng._maybe_dispatch_pb_short({"qvol24_usd": 12.9e6, "pb_short_confirmed": {"sym": "DASH", "side": "short", "confirm_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 30.0, "sl_px": 31.0, "tp_px": 27.5, "atr_h4": 0.5}}, {"sym": "DASH", "delta_sym": "DASHUSD"})
         assert live_calls == []
         assert any(l["event_type"] == "PB_SHORT_VETO" and "qvol24" in l["message"] for l in st.recent_logs(10))
 
-        # 2. Saturated DRY MAX_DIR=10 (from BRK4H_DRY) skips DRY open on DOGE/FIL yet STILL routes live TL4H & PB_SHORT
+        # 2. Saturate CORE9_PROP_VENUES MAX_DIR=10 (FIB_GP_DRY): skips DRY open on DOGE/FIL yet STILL routes live TL4H & PB_SHORT
+        for idx, s in enumerate(("BTC", "ETH", "SOL", "XRP", "BNB", "LINK", "ADA", "AVAX", "SUI", "TON")):
+            st.open_trade(signal_key=f"FIB_GP:{s}:short:{idx+1}", sym=s, side="short", venue="FIB_GP_DRY", mode="DRY", entry_px=100.0, sl_px=105.0, tp_px=80.0, risk_usd=15.0, opened_ts=1100 + idx)
+        assert st.count_open_core_side("short", for_venue="TL4H_DRY") == 10
         eng._maybe_dispatch_tl4h({"qvol24_usd": 50e6, "tl4h_confirmed": {"sym": "DOGE", "side": "short", "confirm_bar_ts": 1798560000, "spike_bar_ts": 1798560000, "bars_ago_from_now": 0, "entry_px": 0.1, "sl_px": 0.105, "tp_px": 0.0875, "atr_h4": 0.002}}, {"sym": "DOGE", "delta_sym": "DOGEUSD"})
         eng._maybe_dispatch_pb_short({"qvol24_usd": 50e6, "pb_short_confirmed": {"sym": "FIL", "side": "short", "confirm_bar_ts": 1798560001, "bars_ago_from_now": 0, "entry_px": 0.45, "sl_px": 0.47, "tp_px": 0.40, "atr_h4": 0.01}}, {"sym": "FIL", "delta_sym": "FILUSD"})
         assert live_calls == [("TL4H:DOGE:short:1798560000", "DOGE"), ("PB_SHORT:FIL:short:1798560001", "FIL")]
