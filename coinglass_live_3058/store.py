@@ -32,6 +32,7 @@ FIXED_EXIT_LANE_PREFIXES: tuple[str, ...] = (
     "PB_SHORT:",
     "BTC_LAG:",
     "VOLEXP:",
+    "OI_TRAP:",
 )
 
 
@@ -54,7 +55,7 @@ FUND_STALE_MAX_SEC = 86400  # F5: ignore stale (>24h) cached funding readings on
 CHAND_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.75, 0.05), (1.50, -0.50))
 H4_SHORT_PRE_RUNGS: tuple[tuple[float, float], ...] = ((1.50, 0.05),)
 H4_BIDIR_MAX_HOLD_SEC = 180 * 14400
-SP_EMA1597_MAX_HOLD_SEC = 5 * 86400
+SP_EMA1597_MAX_HOLD_SEC = 7 * 86400  # 5m exact plateau 6d-8d: WR 44.4->53.3%, S_PF 1.60->1.78, IS +2.6->+8.7R, OOS +28.1->+29.7R
 SP_EMA1597_MAX_CONC = 8
 SP_EMA1597_FLOOR_R = 0.35  # aligned with L1_live_4h_mkt030 backtest floor_r=0.35
 BRK4H_MAX_HOLD_SEC = 120 * 14400
@@ -128,7 +129,7 @@ CORE_LANE_MIN_QVOL24_USD = 15_000_000.0
 CT_LONG_RUNGS: tuple[tuple[float, float], ...] = ((1.0, 0.05),)
 CT_LONG_MAX_HOLD_SEC = 12 * 3600
 SHADOW_VENUES: tuple[str, ...] = (
-    "CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY", "OU_POC_DRY",
+    "CT_LONG_DRY", "FUND_Z_DRY", "H4_BIDIR_DRY", "PERPDISC_DRY", "OU_POC_DRY", "OI_TRAP_DRY",
     "SP_EMA1597_DRY", "BRK4H_DRY", "VWAP4H_DRY", "VWAP6H_DRY", "TL4H_DRY", "NEST4H1H_DRY",
     "FIB_GP_DRY", "COMM7_DRY", "PB_SHORT_DRY", "BTC_LAG_DRY", "VOLEXP_DRY", "RAY1D_DRY", "ORB1230_DRY",
 )
@@ -137,6 +138,8 @@ H4_BIDIR_MAX_CONC = 6
 PERPDISC_MAX_CONC = 6
 OU_POC_MAX_CONC = 8
 OU_POC_MAX_HOLD_SEC = 60 * 14400  # 10d on 4H bars
+OI_TRAP_MAX_CONC = 8
+OI_TRAP_MAX_HOLD_SEC = 48 * 14400  # 8d on 4H bars
 
 _LIVE_TRADE_FIELDS = frozenset({
     "entry_px", "sl_orig", "tp_px", "risk_usd",
@@ -757,6 +760,7 @@ class CG3058Store:
                 is_ray1d = str(r["venue"] or "") == "RAY1D_DRY"
                 is_orb1230 = str(r["venue"] or "") == "ORB1230_DRY"
                 is_ou_poc = str(r["venue"] or "") == "OU_POC_DRY"
+                is_oi_trap = str(r["venue"] or "") == "OI_TRAP_DRY"
                 bh, bl, last_c = float(px_info["high"]), float(px_info["low"]), float(px_info["close"])
                 bar_ts = int(px_info.get("bar_ts") or 0)
                 obs_ts = int(px_info.get("obs_ts") or 0)
@@ -956,6 +960,14 @@ class CG3058Store:
                     )
                     updated += 1
                     continue
+                if is_oi_trap and (now_i - int(r["opened_ts"] or now_i)) >= OI_TRAP_MAX_HOLD_SEC:
+                    rr = ((last_c - ent) * sgn) / risk
+                    self._conn.execute(
+                        "UPDATE trades SET status='CLOSED', exit_px=?, exit_reason='OI_TRAP_TIME_8D', realized_r=?, realized_usd=?, trail_phase='CLOSED', closed_ts=?, last_sync_ts=? WHERE id=?",
+                        (last_c, round(rr, 4), round(rr * risk_usd, 2), now_i, now_i, r["id"]),
+                    )
+                    updated += 1
+                    continue
                 fav_px = eval_lo if is_s else eval_hi
                 fav_r = ((ent - fav_px) if is_s else (fav_px - ent)) / risk
                 cur_max_r = max(float(r["max_r"]), fav_r)
@@ -973,14 +985,14 @@ class CG3058Store:
                     continue
                 if same_cum_obs or pre_entry_bar or repeat_bar:
                     new_sl, max_r, phase = sl_cur, cur_max_r, str(r["trail_phase"] or "INITIAL")
-                elif is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7 or is_pb_short or is_btc_lag or is_volexp or is_ou_poc:
+                elif is_brk4h or is_vwap4h or is_vwap6h or is_tl4h or is_nest or is_comm7 or is_pb_short or is_btc_lag or is_volexp or is_ou_poc or is_oi_trap:
                     new_sl = sl_cur
                     max_r = cur_max_r
                     phase = (
                         "FIXED_4R" if is_ou_poc
                         else ("FIXED_35R" if is_nest
                               else ("FIXED_25R" if (is_tl4h or is_pb_short)
-                                    else ("FIXED_3R" if (is_vwap4h or is_comm7 or is_btc_lag or is_volexp) else "FIXED_2R")))
+                                    else ("FIXED_3R" if (is_vwap4h or is_comm7 or is_btc_lag or is_volexp or is_oi_trap) else "FIXED_2R")))
                     )
                 elif is_ray1d:
                     new_sl, max_r, phase, _ = compute_chand_trail(
@@ -1590,6 +1602,9 @@ class CG3058Store:
     def count_open_ou_poc(self) -> int:
         return self._count_open_venue("OU_POC_DRY")
 
+    def count_open_oi_trap(self) -> int:
+        return self._count_open_venue("OI_TRAP_DRY")
+
     def recent_ray1d_signal_syms(self, since_known_ts: int, until_known_ts: int) -> set[str]:
         """Return distinct confirmed `RAY1D_DRY` signal symbols whose known-close timestamp falls in `[since_known_ts, until_known_ts]`."""
         with self._lock:
@@ -2005,6 +2020,7 @@ class CG3058Store:
         dry_volexp = [r for r in rows if r.get("venue") == "VOLEXP_DRY"]
         dry_orb1230 = [r for r in rows if r.get("venue") == "ORB1230_DRY"]
         dry_ou_poc = [r for r in rows if r.get("venue") == "OU_POC_DRY"]
+        dry_oi_trap = [r for r in rows if r.get("venue") == "OI_TRAP_DRY"]
 
         def _with_live_link(base_obj: dict[str, Any], linked: list[dict[str, Any]]) -> dict[str, Any]:
             l_op = [r for r in linked if r.get("status") == "OPEN"]
@@ -2040,6 +2056,7 @@ class CG3058Store:
             _calc_lane("DRY_CT", "DRY · CT-Long", "DRY", dry_ct),
             _calc_lane("DRY_FZ", "DRY · FundZ", "DRY", dry_fz),
             _calc_lane("DRY_OU_POC", "DRY · OU-POC Bear", "DRY", dry_ou_poc),
+            _calc_lane("DRY_OI_TRAP", "DRY · OI-Trap Above Mean", "DRY", dry_oi_trap),
         ]
         return {"lanes": {l["key"]: l for l in lanes}, "order": [l["key"] for l in lanes], "total_rows": len(rows)}
 

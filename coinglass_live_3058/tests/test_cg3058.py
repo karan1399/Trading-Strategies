@@ -2637,8 +2637,8 @@ def test_sp_ema1597_dry_shadow_lane(tmp_path: Path) -> None:
     res_s = evaluate_sp_ema1597_30m("BTC", cs_s, ctx_s, ema_s, {t_cf: -6.0}, now_ts=now_ts)
     cs_ok = res_s["sp_confirmed"]
     assert cs_ok is not None and cs_ok["side"] == "short" and cs_ok["model"] == SP_EMA1597_MODEL
-    assert cs_ok["bars_ago_from_now"] == 0 and cs_ok["tp_r"] == 8.0 and cs_ok["oi_chg4_cf"] == -0.8
-    assert abs((cs_ok["entry_px"] - cs_ok["tp_px"]) / (cs_ok["sl_px"] - cs_ok["entry_px"]) - 8.0) < 1e-6
+    assert cs_ok["bars_ago_from_now"] == 0 and cs_ok["tp_r"] == 6.0 and cs_ok["oi_chg4_cf"] == -0.8
+    assert abs((cs_ok["entry_px"] - cs_ok["tp_px"]) / (cs_ok["sl_px"] - cs_ok["entry_px"]) - 6.0) < 1e-6
 
     # Reject short if confirm-bar OI is NOT flushing (oi_chg4 > -0.5%) or BTC > -5%
     ctx_s_bad_oi = {t_sp: {"oi_chg4": 0.9}, t_cf: {"oi_chg4": 0.2}}

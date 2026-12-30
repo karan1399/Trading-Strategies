@@ -49,6 +49,7 @@ from coinglass_live_3058.store import (
     FIB_GP_MAX_CONC,
     FIB_GP_MAX_HOLD_SEC,
     FUND_STALE_MAX_SEC,
+    OI_TRAP_MAX_CONC,
     OU_POC_MAX_CONC,
     PB_SHORT_MAX_CONC,
     PORTFOLIO_MAX_DIR,
@@ -1612,7 +1613,7 @@ SP_EMA1597_LONG_BTC_MIN = 0.5
 SP_EMA1597_LONG_ASSET_MIN = 0.5
 SP_EMA1597_LONG_RSI_MIN = 52.0
 SP_EMA1597_LONG_OI_CF_MAX = 0.0
-SP_EMA1597_TP_R = 8.0
+SP_EMA1597_TP_R = 6.0  # 5m exact audit vs 8.0R: +1.8R higher at every hold (5d/6d/7d/8d/10d); CH325_6R_7D P(beats live)=96.4%
 SP_EMA1597_SEED_TS = 1717200000  # 2024-06-01T00:00:00Z
 
 # 4H S275 Multi-Watch Liq Breakout (ALL33, 542d: RawN=1029, RawMu=+0.231R, PF=1.43, C8=+114.5R, Sh8=+2.21, DSR33=22.7%)
@@ -2905,6 +2906,81 @@ def evaluate_ou_poc_short(
     }
 
 
+OI_TRAP_MODEL = "OI_TRAP_4H_OI8_S275_3R"
+OI_TRAP_OI1D_MIN_PCT = 8.0
+OI_TRAP_SMA_SPAN = 275
+OI_TRAP_SL_MIN_PCT = 0.015
+OI_TRAP_SL_MAX_PCT = 0.08
+OI_TRAP_TP_R = 3.0
+OI_TRAP_RISK_USD = 15.0
+
+
+def evaluate_oi_trap_short(
+    sym: str,
+    h4_bars: list[dict[str, Any]],
+    *,
+    oi_c1d_pct: float | None = None,
+    qvol24_usd: float = 0.0,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Causal 4H Trapped-Long Breakdown Above SMA275:
+    - Closed 4H bar red (close < open) closing below prior 3-bar (12h) low.
+    - Price holds >= SMA275 (stretched/above 46d mean, NOT oversold deep-bear).
+    - SL = max(high[t-6:t+1]) + 0.25*ATR14(4H), clamped strictly to [1.5%, 8.0%] stop distance.
+    - Requires 24h OI buildup `oi_c1d_pct >= +8.0%` (fail-closed when missing).
+    Pre-returns `oi_trap_raw_trigger` so engine only calls Binance OI endpoint when price triggers.
+    """
+    sym_u = str(sym).upper()
+    empty = {"oi_trap_dist_pct": None, "oi_trap_raw_trigger": None, "oi_trap_confirmed": None}
+    if float(qvol24_usd or 0.0) < CORE_LANE_MIN_QVOL24_USD:
+        return empty
+    now_i = int(time.time() if now_ts is None else now_ts)
+    bars = sorted(
+        {int(b["time"]): b for b in h4_bars if (int(b["time"]) + 14400) <= now_i}.values(),
+        key=lambda x: int(x["time"]),
+    )
+    if len(bars) < OI_TRAP_SMA_SPAN + 5:
+        return empty
+    op = [float(b.get("open") or b["close"]) for b in bars]
+    hi = [float(b["high"]) for b in bars]
+    lo = [float(b["low"]) for b in bars]
+    cl = [float(b["close"]) for b in bars]
+    atr = _sma_atr14(hi, lo, cl)
+    i = len(bars) - 1
+    s275 = sum(cl[i - OI_TRAP_SMA_SPAN + 1 : i + 1]) / float(OI_TRAP_SMA_SPAN)
+    if not (s275 > 0.0 and atr[i] > 0.0):
+        return empty
+    dist_pct = round(((cl[i] / s275) - 1.0) * 100.0, 2)
+    lo3_prev = min(lo[i - 3 : i])
+    if not (cl[i] >= s275 and cl[i] < op[i] and cl[i] < lo3_prev):
+        return {"oi_trap_dist_pct": dist_pct, "oi_trap_raw_trigger": None, "oi_trap_confirmed": None}
+    hi6_prev = max(hi[i - 6 : i])
+    ep = cl[i]
+    sl_px = max(hi[i], hi6_prev) + 0.25 * atr[i]
+    risk = sl_px - ep
+    if risk <= 0.0:
+        return {"oi_trap_dist_pct": dist_pct, "oi_trap_raw_trigger": None, "oi_trap_confirmed": None}
+    sl_pct = risk / ep
+    if not (OI_TRAP_SL_MIN_PCT <= sl_pct <= OI_TRAP_SL_MAX_PCT):
+        return {"oi_trap_dist_pct": dist_pct, "oi_trap_raw_trigger": None, "oi_trap_confirmed": None}
+    tp_px = max(ep * 0.05, ep - OI_TRAP_TP_R * risk)
+    cand = {
+        "sym": sym_u, "side": "short", "model": OI_TRAP_MODEL,
+        "confirm_bar_ts": int(bars[i]["time"]), "spike_bar_ts": int(bars[i]["time"]),
+        "confirm_tf": "4h", "bars_ago_from_now": 0,
+        "entry_px": ep, "sl_px": sl_px, "tp_px": tp_px, "tp_r": OI_TRAP_TP_R,
+        "sl_pct": round(sl_pct * 100.0, 2), "dist_s275_pct": dist_pct,
+        "oi1d_pct": round(float(oi_c1d_pct), 2) if (oi_c1d_pct is not None and math.isfinite(float(oi_c1d_pct))) else None,
+        "atr_h4": round(atr[i], 6),
+    }
+    oi_ok = (oi_c1d_pct is not None and math.isfinite(float(oi_c1d_pct)) and float(oi_c1d_pct) >= OI_TRAP_OI1D_MIN_PCT)
+    return {
+        "oi_trap_dist_pct": dist_pct,
+        "oi_trap_raw_trigger": cand,
+        "oi_trap_confirmed": cand if oi_ok else None,
+    }
+
+
 def evaluate_comm7_bn_liq(
     sym: str,
     h4_bars: list[dict[str, Any]],
@@ -3625,7 +3701,7 @@ def evaluate_sp_ema1597_30m(
            confirm btc_dist<=-5.0% & rsi14<48 & oi_chg4<=-0.5%.
     LONG : spike long_liq_z>1.75 & oi_chg4>0 -> 30m BOS (>spike_high, TTL=12),
            confirm btc_dist>+0.5% & asset_dist>+0.5% & rsi14>52 & oi_chg4<=0.0% (exhaustion flush).
-    SL   : structural extreme +/- 0.5*ATR30; TP = 8.0R (CHAND_3.25ATR_TP8 floor +0.50R in store.py).
+    SL   : structural extreme +/- 0.5*ATR30; TP = 6.0R (CHAND_3.25ATR_TP6 floor +0.35R, 7d max in store.py).
     """
     sym_u = str(sym).upper()
     if sym_u not in SP_EMA1597_SYMS_19:
@@ -4027,6 +4103,7 @@ class CG3058Engine:
         self._confirmed_btc_lag_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="BTC_LAG_SHADOW")
         self._confirmed_volexp_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="VOLEXP_SHADOW")
         self._confirmed_ou_poc_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="OU_POC_SHADOW")
+        self._confirmed_oi_trap_spikes: set[tuple[str, str, int]] = self.store.confirmed_spike_keys(status="OI_TRAP_SHADOW")
         self._btc_h4_ctx: dict[str, Any] = {"bar_ts": None, "ret1": None, "below_ema200": None}
         self._btc_h4_by_ts: dict[int, dict[str, Any]] = {}
         self._fapi_oi1_cache: dict[tuple[str, int], tuple[int, float | None]] = {}
@@ -5078,6 +5155,22 @@ class CG3058Engine:
         )
         ev["ou_poc_dist_pct"] = opoc_res["ou_poc_dist_pct"]
         ev["ou_poc_confirmed"] = opoc_res["ou_poc_confirmed"]
+        if sym.upper() in BRK4H_SHADOW_SYMS and meta.get("legend_pair"):
+            oit_pre = evaluate_oi_trap_short(
+                sym, h4_candles, qvol24_usd=float(ev.get("qvol24_usd") or 0.0), now_ts=now_i,
+            )
+            if oit_pre.get("oi_trap_raw_trigger"):
+                _, oi1d_oit = self._fetch_binance_4h_w9_ctx(meta["legend_pair"], now_ts=now_i)
+                oit_res = evaluate_oi_trap_short(
+                    sym, h4_candles, oi_c1d_pct=oi1d_oit,
+                    qvol24_usd=float(ev.get("qvol24_usd") or 0.0), now_ts=now_i,
+                )
+            else:
+                oit_res = oit_pre
+        else:
+            oit_res = {"oi_trap_dist_pct": None, "oi_trap_raw_trigger": None, "oi_trap_confirmed": None}
+        ev["oi_trap_dist_pct"] = oit_res["oi_trap_dist_pct"]
+        ev["oi_trap_confirmed"] = oit_res["oi_trap_confirmed"]
         ev["delta_sym"] = meta["delta_sym"]
         ev["mt5_sym"] = meta["mt5_sym"]
         ev["dry_only"] = bool(meta.get("dry_only", False))
@@ -6453,6 +6546,50 @@ class CG3058Engine:
             "OU_POC_DRY_OPEN",
             f"{sym} SHORT [{OU_POC_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} "
             f"(H={cfm.get('hurst')}, hl={cfm.get('ou_hl')}, Zpoc={cfm.get('z_poc')}, fd={cfm.get('fund_bp')}bp, ${OU_POC_RISK_USD:.2f} DRY)",
+            sym=sym,
+        )
+
+    def _maybe_dispatch_oi_trap(self, ev: dict[str, Any], meta: dict[str, Any]) -> None:
+        """Isolated SHADOW_DRY_ONLY collector for 4H OI-Trap Breakdown Above SMA275 (zero Core9/Delta interference)."""
+        cfm = ev.get("oi_trap_confirmed")
+        if not cfm or cfm.get("bars_ago_from_now", 99) != 0:
+            return
+        sym = meta["sym"]
+        confirm_ts = int(cfm["confirm_bar_ts"])
+        dedup_k = (sym.upper(), "short", confirm_ts)
+        with self._lock:
+            if dedup_k in self._confirmed_oi_trap_spikes:
+                return
+        sig_key = f"OI_TRAP:{sym}:short:{confirm_ts}"
+        if not self.store.record_signal_if_new({
+            **cfm, "signal_key": sig_key, "sym": sym, "venue_plan": "OI_TRAP_DRY", "status": "OI_TRAP_SHADOW",
+        }):
+            return
+        with self._lock:
+            self._confirmed_oi_trap_spikes.add(dedup_k)
+            if len(self._confirmed_oi_trap_spikes) > 2000:
+                self._confirmed_oi_trap_spikes = set(sorted(self._confirmed_oi_trap_spikes, key=lambda x: x[2])[-1500:])
+        if self.store.has_open_trade_for_sym(sym, venue="OI_TRAP_DRY"):
+            self.store.log("OI_TRAP_SKIP", f"{sym}: OI_TRAP_DRY already open", sym=sym)
+            return
+        twin = self._has_open_factor_twin(sym, "OI_TRAP_DRY")
+        if twin:
+            self.store.log("OI_TRAP_TWIN_SKIP", f"{sym}: blocked by open factor-twin {twin} on OI_TRAP_DRY", level="WARN", sym=sym)
+            return
+        open_c = self.store.count_open_oi_trap()
+        if open_c >= OI_TRAP_MAX_CONC:
+            self.store.log("OI_TRAP_CAP", f"{sym}: skipped OI-Trap shadow (cap {open_c}/{OI_TRAP_MAX_CONC})", level="WARN", sym=sym)
+            return
+        self.store.open_trade(
+            signal_key=sig_key, sym=sym, side="short", venue="OI_TRAP_DRY", mode="DRY",
+            entry_px=float(cfm["entry_px"]), sl_px=float(cfm["sl_px"]), tp_px=float(cfm["tp_px"]),
+            risk_usd=OI_TRAP_RISK_USD, bos_tf="4h",
+            opened_bar_ts=int(ev.get("last_bar_ts") or (confirm_ts + 12600)),
+        )
+        self.store.log(
+            "OI_TRAP_DRY_OPEN",
+            f"{sym} SHORT [{OI_TRAP_MODEL}] @{cfm['entry_px']:.5g} SL={cfm['sl_px']:.5g} TP={cfm['tp_px']:.5g} "
+            f"(oi1d={cfm.get('oi1d_pct')}%, dS275={cfm.get('dist_s275_pct')}%, sl={cfm.get('sl_pct')}%, ${OI_TRAP_RISK_USD:.2f} DRY)",
             sym=sym,
         )
 
@@ -8623,6 +8760,7 @@ class CG3058Engine:
         if not only_sp:
             for ev, meta in batch_results:
                 self._maybe_dispatch_ou_poc(ev, meta)
+                self._maybe_dispatch_oi_trap(ev, meta)
         if err_cnt > 0:
             sym_list = ",".join(sorted(poll_err_syms)[:8]) + ("..." if err_cnt > 8 else "")
             self._log_throttled(
@@ -8862,8 +9000,8 @@ class CG3058Engine:
                     "live_delta_max_conc": SP_LIVE_DELTA_MAX_CONC,
                     "live_mt5_syms": sorted(SP_LIVE_MT5_SYMS),
                     "tp_r": SP_EMA1597_TP_R,
-                    "exit_rule": "CHAND_3.25ATR_TP8 (no 1.5R lock, >=2.0R trail 3.25xATR30, floor +0.50R, 5d alert on live / close on DRY)",
-                    "oi_cf_gate": "S oi_c4_cf<=-0.5% | L oi_c4_cf>=0.0%",
+                    "exit_rule": "CHAND_3.25ATR_TP6 (no 1.5R lock, >=2.0R trail 3.25xATR30, floor +0.35R, 7d alert on live / close on DRY)",
+                    "oi_cf_gate": "S oi_c4_cf<=-0.5% | L oi_c4_cf<=0.0%",
                     "btc_dist_ema1597_pct": round(self._sp_btc_dist_map[max(self._sp_btc_dist_map)], 2) if self._sp_btc_dist_map else None,
                     "polls": int(self._fapi_sp_polls),
                     "last_err": self._fapi_sp_last_err,
@@ -9066,6 +9204,22 @@ class CG3058Engine:
                     "tp_r": OU_POC_TP_R,
                     "exit_rule": "FIXED_4R (SL 2.5 ATR, 10d max)",
                     "verdict": "SHADOW_407A_N274_PF166_STR112R_MAXCORR0046_MC_RUIN194PCT",
+                },
+                "oi_trap_status": {
+                    "model": OI_TRAP_MODEL,
+                    "trend_filter": "4H C>=SMA275, C<O, C<min(L[t-3:t]), OI1d>=+8.0%, SL in [1.5%,8.0%]",
+                    "live_enabled": False,
+                    "mode": "SHADOW_DRY_ONLY",
+                    "max_conc": OI_TRAP_MAX_CONC,
+                    "tp_r": OI_TRAP_TP_R,
+                    "exit_rule": "FIXED_3R (SL max(H[t-6:t+1])+0.25 ATR, 8d max)",
+                    "verdict": "CONDITIONAL_252A_N347_PF146_STR99R_OOS61R_PROP_BR875_DELTA_RUIN268",
+                    "oi1d_cross_strategy": [
+                        {"lane": "SP_EMA1597", "oi_neg": "PF 0.92 (OOS -13.9R)", "oi_pos": "PF 1.29 (OOS +28.2R)", "oi_ge3": "PF 1.49 (+53.1R)", "action": "Telemetry Only"},
+                        {"lane": "PB_SHORT", "oi_neg": "PF 1.05 (OOS -10.1R)", "oi_pos": "PF 1.34 (OOS +28.2R)", "oi_ge3": "PF 1.53 (+29.2R)", "action": "Telemetry Only"},
+                        {"lane": "BTC_LAG", "oi_neg": "PF 0.73 (OOS -6.9R)", "oi_pos": "PF 1.66 (OOS +24.2R)", "oi_ge3": "PF 2.11 (+17.4R)", "action": "Telemetry Only"},
+                        {"lane": "COMM7", "oi_neg": "PF 1.48 (OOS +41.3R)", "oi_pos": "PF 0.97 (OOS -10.1R)", "oi_ge3": "PF 0.97 (-2.8R)", "action": "Do Not Gate"},
+                    ],
                 },
                 "meta_ml_status": {
                     "loaded": bool(self._meta_ml_model.get("features")),

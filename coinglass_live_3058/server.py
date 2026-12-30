@@ -12,7 +12,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from urllib.parse import parse_qs, urlparse
+
 from coinglass_live_3058.engine import CG3058Engine
+from coinglass_live_3058.inst_tracker import HyperliquidInstTracker
 from coinglass_live_3058.ray_tracker import RayTracker
 from coinglass_live_3058.store import CG3058Store
 
@@ -20,7 +23,12 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_INDEX = STATIC_DIR / "index.html"
 
 
-def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTracker | None = None):
+def make_handler(
+    engine: CG3058Engine,
+    store: CG3058Store,
+    ray_tracker: RayTracker | None = None,
+    inst_tracker: HyperliquidInstTracker | None = None,
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -76,7 +84,6 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
             if path == "/api/signals":
                 limit = 100
                 if "?" in self.path:
-                    from urllib.parse import parse_qs
                     qs = parse_qs(self.path.split("?", 1)[1])
                     try:
                         limit = int((qs.get("limit") or ["100"])[0])
@@ -121,14 +128,38 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
                 else:
                     self._json(200, ray_tracker.payload())
                 return
+            if path == "/api/inst-orders":
+                if inst_tracker is None:
+                    self._json(200, {"ok": False, "ready": False, "wallets": [], "positions": [], "open_orders": []})
+                else:
+                    qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                    coin_q = (qs.get("coin") or [""])[0]
+                    try:
+                        lim_q = int((qs.get("limit") or ["120"])[0])
+                    except ValueError:
+                        lim_q = 120
+                    self._json(200, inst_tracker.payload(coin=coin_q, limit=lim_q))
+                return
             self._json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/inst-orders/refresh":
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    parsed_host = (urlparse(origin).hostname or "").lower()
+                    if parsed_host not in ("127.0.0.1", "localhost"):
+                        self._json(403, {"ok": False, "error": "forbidden_origin"})
+                        return
+                if inst_tracker is not None:
+                    inst_tracker.request_refresh()
+                    self._json(200, {"ok": True, "refreshing": True})
+                else:
+                    self._json(503, {"ok": False, "error": "inst_tracker_disabled"})
+                return
             if path == "/api/rays/refresh":
                 origin = (self.headers.get("Origin") or "").strip()
                 if origin:
-                    from urllib.parse import urlparse
                     parsed_host = (urlparse(origin).hostname or "").lower()
                     if parsed_host not in ("127.0.0.1", "localhost"):
                         self._json(403, {"ok": False, "error": "forbidden_origin"})
@@ -142,7 +173,6 @@ def make_handler(engine: CG3058Engine, store: CG3058Store, ray_tracker: RayTrack
             if path == "/api/toggle":
                 origin = (self.headers.get("Origin") or "").strip()
                 if origin:
-                    from urllib.parse import urlparse
                     parsed_host = (urlparse(origin).hostname or "").lower()
                     if parsed_host not in ("127.0.0.1", "localhost"):
                         self._json(403, {"ok": False, "error": "forbidden_origin"})
@@ -217,16 +247,19 @@ def main() -> None:
     store = CG3058Store()
     engine = CG3058Engine(store)
     ray_tracker = RayTracker(engine)
+    inst_tracker = HyperliquidInstTracker()
     if not args.no_poll:
         engine.start(interval_sec=args.interval)
         ray_tracker.start()
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, store, ray_tracker))
+        inst_tracker.start()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, store, ray_tracker, inst_tracker))
     print(f"[CG-3058] Serving Real-Time CoinGlass 48-Asset Tri-Layout Terminal at http://127.0.0.1:{args.port}/ (assets={len(engine.assets)}, interval={args.interval}s)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        inst_tracker.stop()
         ray_tracker.stop()
         engine.stop()
         store.close()

@@ -475,6 +475,30 @@
     color: var(--muted);
     margin-top: 3px;
   }
+  .kpi.clickable {
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .kpi.clickable:hover {
+    border-color: var(--amber-border);
+    background: var(--panel-hover);
+  }
+  .kpi.clickable:focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
+    border-color: var(--amber-border);
+  }
+  .kpi.clickable .hint {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .kpi.clickable .kpi-cta {
+    color: var(--amber);
+    font-weight: 600;
+    white-space: nowrap;
+  }
 
   /* Cards & Panels */
   .card {
@@ -1001,7 +1025,7 @@
       <div id="tabMetrics" style="display:grid;gap:16px">
         <section class="kpis">
           <div class="kpi"><div class="lbl" id="kLiveLbl">Live Market Feeds</div><div id="kLive" class="val">-</div><div class="hint">Assets streaming Binance + CoinGlass data</div></div>
-          <div class="kpi"><div class="lbl" id="kWatchLbl">Armed Setups Waiting</div><div id="kWatch" class="val a">-</div><div class="hint">Assets awaiting structure confirmation</div></div>
+          <div id="kWatchCard" class="kpi clickable" role="button" tabindex="0" onclick="openArmedWatches()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openArmedWatches();}" aria-label="View armed setups waiting for confirmation" title="Click to list armed setups waiting for confirmation"><div class="lbl" id="kWatchLbl">Armed Setups Waiting</div><div id="kWatch" class="val a">-</div><div class="hint"><span id="kWatchHint">Assets awaiting structure confirmation</span><span class="kpi-cta">View &rarr;</span></div></div>
           <div class="kpi"><div class="lbl" id="kOpenLbl">Open Trades (Live / Paper)</div><div id="kOpen" class="val">-</div><div class="hint">Active exposure and remaining risk headroom</div></div>
           <div class="kpi"><div class="lbl" id="kClosedLbl">Net Return (Open / Closed)</div><div id="kClosedR" class="val">-</div><div class="hint">Cumulative R across Live &amp; Paper books</div></div>
         </section>
@@ -1204,7 +1228,7 @@
           </div>
         </section>
 
-        <section class="card">
+        <section id="liveTelemetryCard" class="card">
           <div class="card-hdr">
             <span class="rule-title"><strong>Live Market Telemetry &amp; Active Signals</strong> Scoped real-time feeds</span>
             <span id="btWin" class="m" style="font-size:11.8px"></span>
@@ -1241,6 +1265,96 @@
               </thead>
               <tbody id="tbAssets"><tr><td colspan="20" class="l m">Loading live telemetry...</td></tr></tbody>
             </table>
+          </div>
+        </section>
+
+        <section id="oiTrapCard" class="card" aria-label="OI-Trap Above Mean Paper Collector and Cross-Strategy OI Telemetry">
+          <div class="card-hdr">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <h3>4H OI-Trap Above Mean &amp; Cross-Strategy OI1D Telemetry</h3>
+              <span class="badge st-IDLE">Paper Tracking</span>
+            </div>
+            <span id="oiTrapMeta" class="m" style="font-size:12px">Loading...</span>
+          </div>
+          <div id="oiTrapRuleBar" class="m" style="padding:10px 18px 4px;font-size:12px">
+            Rule: 4H red close &lt; prior 3-bar low while <strong>Close &ge; SMA275</strong> and <strong>24h OI &ge; +8.0%</strong> · SL 1.5%–8.0% · 3.0R TP · 8d max (strictly isolated from live orders).
+          </div>
+          <div class="tbl-wrap" style="max-height:220px">
+            <table>
+              <thead>
+                <tr>
+                  <th class="l">Strategy</th>
+                  <th class="l">24h OI &lt; 0% (Depleted)</th>
+                  <th class="l">24h OI &ge; 0% (Built)</th>
+                  <th class="l">24h OI &ge; +3%</th>
+                  <th class="l">Status</th>
+                </tr>
+              </thead>
+              <tbody id="tbOiCross"><tr><td colspan="5" class="l m">Loading cross-strategy OI1D telemetry...</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="instOrdersCard" class="card" aria-label="Named Institutional Live Orders on Hyperliquid Public L1">
+          <div class="card-hdr">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <h3>Institutional Live Orders &amp; Positions (Hyperliquid Public L1)</h3>
+              <span id="instMeta" class="m" style="font-size:12px">Loading public on-chain wallets...</span>
+            </div>
+            <div class="pill-group">
+              <button class="flt-btn active-all" data-inst-coin="" onclick="setInstCoin('')">All</button>
+              <button class="flt-btn" data-inst-coin="BTC" onclick="setInstCoin('BTC')">BTC</button>
+              <button class="flt-btn" data-inst-coin="ETH" onclick="setInstCoin('ETH')">ETH</button>
+              <button class="flt-btn" data-inst-coin="SOL" onclick="setInstCoin('SOL')">SOL</button>
+              <button class="flt-btn" data-inst-coin="XRP" onclick="setInstCoin('XRP')">XRP</button>
+              <button class="flt-btn" data-inst-coin="DOGE" onclick="setInstCoin('DOGE')">DOGE</button>
+              <input id="instCoinInput" class="search-inp" style="width:120px" type="search" placeholder="Coin (e.g. AVAX)" oninput="setInstCoin(this.value, true)" />
+              <button class="flt-btn" onclick="refreshInstNow()">Refresh</button>
+            </div>
+          </div>
+          <div id="instNotice" style="padding:9px 18px;font-size:11.8px;color:var(--muted);border-bottom:1px solid var(--border)">
+            Loading attribution &amp; anonymity scope notice...
+          </div>
+          <div id="instWalletsStrip" style="display:flex;gap:8px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--border)"></div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:12px;padding:12px 18px 16px">
+            <div>
+              <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">Live Open Positions <span id="instPosCnt" class="m" style="font-weight:400"></span></div>
+              <div class="tbl-wrap" style="max-height:280px">
+                <table>
+                  <thead>
+                    <tr>
+                      <th class="l">Entity</th>
+                      <th class="l">Coin</th>
+                      <th class="l">Side</th>
+                      <th>Notional</th>
+                      <th>Entry</th>
+                      <th>Liq Px</th>
+                      <th>uPnL</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbInstPos"><tr><td colspan="7" class="l m">Waiting for Hyperliquid feed...</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+            <div>
+              <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">Live Resting Limit / Trigger Orders <span id="instOrdCnt" class="m" style="font-weight:400"></span></div>
+              <div class="tbl-wrap" style="max-height:280px">
+                <table>
+                  <thead>
+                    <tr>
+                      <th class="l">Entity</th>
+                      <th class="l">Coin</th>
+                      <th class="l">Side</th>
+                      <th>Limit Px</th>
+                      <th>Size</th>
+                      <th>Notional</th>
+                      <th class="l">Type</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbInstOrds"><tr><td colspan="7" class="l m">Waiting for Hyperliquid feed...</td></tr></tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -1657,7 +1771,7 @@ const SETUP_DIAGRAMS = {
       'Price trades below 46d SMA2200 while BTC <= -5.0% and RSI(14) < 48.',
       '30m Short-Liq spike (Z > 1.75) tags squeeze flush + 4H Open Interest drop (<= -0.5%) + MktImb <= +0.30.',
       'Enter SHORT on first closed 30m candle breaking spike low (next open on Delta).',
-      'Trailing 3.25× ATR Chandelier after +2.0R (tightens to 1.0× ATR if 24h funding crowds) toward 8.0R TP.',
+      'Trailing 3.25× ATR Chandelier after +2.0R (tightens to 1.0× ATR if 24h funding crowds) toward 6.0R TP (7d max hold).',
     ],
     longTitle: 'Long Setup · Bull Flush + OI Reset (DRY ONLY on Delta)',
     longSteps: [
@@ -2143,7 +2257,7 @@ const LANE_META = {
       ['Direction Filter', 'Shorts trigger below the 46-day SMA2200 when Bitcoin <= -5.0% and RSI < 48; Longs require Bitcoin > +0.5%, asset > +0.5%, and RSI > 52.'],
       ['Signal Confirmation', 'Waits for a Z > 1.75 forced liquidation candle (+ OI surge), verifies 4H Open Interest drop (<= -0.5% Short / <= 0.0% Long), then enters on 30-minute closing break.'],
       ['Volatility Guard', 'Prevents chasing oversized dust spikes by checking true Z-score and market imbalance.'],
-      ['Chandelier Trail', '3.25× ATR trailing stop starts at +2.0R (tightens to 1.0× ATR if funding crowds heavily) toward an 8.0R target.'],
+      ['Chandelier Trail', '3.25× ATR trailing stop starts at +2.0R (tightens to 1.0× ATR if funding crowds heavily) toward a 6.0R target (7d max hold).'],
     ],
   },
   DRY_COMM7: {
@@ -2416,6 +2530,27 @@ function setWorkTab(tab) {
   _saveHash();
 }
 
+function _isActionableWatch(it) {
+  return !(it.k === 'DRY_SP' && it.w && it.w.macro_aligned === false);
+}
+
+function _includesBos5mWatches() {
+  return !focusedLane || ['DRY_RAY1D', 'LIVE_DELTA', 'LIVE_TOTAL'].includes(focusedLane);
+}
+
+function openArmedWatches() {
+  searchTerm = '';
+  const inp = document.getElementById('symSearch');
+  if (inp) inp.value = '';
+  setWorkTab('live');
+  setFilter('armed', true);
+  const b5w = (lastRayData?.bos5m?.watches || []).length;
+  const showBos = _includesBos5mWatches() && b5w > 0;
+  if (showBos) setRayFilter('watches');
+  const targetEl = document.getElementById(showBos ? 'rayBosPanel' : 'liveTelemetryCard');
+  if (targetEl) requestAnimationFrame(() => targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+}
+
 function openRayWorkspace() {
   focusLane('DRY_RAY1D');
   setWorkTab('live');
@@ -2524,13 +2659,20 @@ function renderScopeHeaderAndKpis() {
   }
 
   const scopedAssets = (lastAssets || []).filter(assetInFocusedScope);
-  const watchCount = scopedAssets.filter(a => watchesForAsset(a).some(it => !(it.k === 'DRY_SP' && it.w && it.w.macro_aligned === false))).length;
+  const watchCount = scopedAssets.filter(a => watchesForAsset(a).some(_isActionableWatch)).length;
   const b5w = (lastRayData?.bos5m?.watches || []).length;
-  const totalWatches = watchCount + ((!focusedLane || ['DRY_RAY1D', 'LIVE_DELTA', 'LIVE_TOTAL'].includes(focusedLane)) ? b5w : 0);
+  const showBosCnt = _includesBos5mWatches();
+  const totalWatches = watchCount + (showBosCnt ? b5w : 0);
   const scopedLive = scopedAssets.filter(a => a.source === 'COINGLASS_LIVE').length;
 
   document.getElementById('kLive').textContent = `${scopedLive}/${scopedAssets.length || st.assets_total || 76}`;
   document.getElementById('kWatch').textContent = `${totalWatches}`;
+  const kWatchHint = document.getElementById('kWatchHint');
+  if (kWatchHint) {
+    kWatchHint.textContent = (showBosCnt && b5w > 0 && watchCount > 0)
+      ? `${watchCount} scanner + ${b5w} 5m BOS waiting`
+      : 'Assets awaiting structure confirmation';
+  }
 
   const trList = (lastTrades || []).filter(t => isAllowedTrade(t) && (!meta || _tradeMatchesLane(t, meta.trade)));
   const nOpen = trList.filter(t => t.status === 'OPEN').length;
@@ -3116,8 +3258,7 @@ function renderAssets(assets) {
   const scopedTrades = (lastTrades || []).filter(t => isAllowedTrade(t) && t.status === 'OPEN' && (!meta || _tradeMatchesLane(t, meta.trade)));
   const liveSyms = new Set(scopedTrades.filter(t => t.mode === 'LIVE').map(t => t.sym));
   const drySyms = new Set(scopedTrades.filter(t => t.mode === 'DRY').map(t => t.sym));
-  const isActionableWatch = (it) => !(it.k === 'DRY_SP' && it.w && it.w.macro_aligned === false);
-  const armedCnt = rawList.filter(a => watchesForAsset(a).some(isActionableWatch)).length;
+  const armedCnt = rawList.filter(a => watchesForAsset(a).some(_isActionableWatch)).length;
 
   document.getElementById('fltAll').textContent = `All (${rawList.length})`;
   document.getElementById('fltArmed').textContent = `Armed Watches (${armedCnt})`;
@@ -3125,7 +3266,7 @@ function renderAssets(assets) {
   document.getElementById('fltDryOpen').textContent = `Paper Open (${drySyms.size})`;
 
   let filtered = rawList.filter(a => {
-    if (activeFilter === 'armed' && !watchesForAsset(a).some(isActionableWatch)) return false;
+    if (activeFilter === 'armed' && !watchesForAsset(a).some(_isActionableWatch)) return false;
     if (activeFilter === 'live_open' && !liveSyms.has(a.sym)) return false;
     if (activeFilter === 'dry_open' && !drySyms.has(a.sym)) return false;
     if (['TX','VJ','L3','BF'].includes(activeFilter) && a.layout_tag !== activeFilter) return false;
@@ -3148,7 +3289,7 @@ function renderAssets(assets) {
   const btcSp = lastState?.sp_ema1597_status?.btc_dist_ema1597_pct;
   tb.innerHTML = filtered.map(a => {
     const ws = watchesForAsset(a);
-    const actWs = ws.filter(isActionableWatch);
+    const actWs = ws.filter(_isActionableWatch);
     const isArmed = actWs.length > 0, hasBlkSp = ws.length > 0 && !isArmed, hasLive = liveSyms.has(a.sym), hasDry = drySyms.has(a.sym);
     const vtag = a.dry_only ? '<span class="a">Paper</span>' : ((a.mt5_sym && a.delta_sym) ? 'Delta + MT5' : (a.mt5_sym ? 'MT5' : 'Delta'));
     const wTxt = ws.length ? ws.map(it => {
@@ -3243,6 +3384,7 @@ function syncAllViews() {
   renderPerfCards();
   renderStrategyInspector();
   renderAssets(lastAssets);
+  renderOiTrapPanel();
   renderTrades();
   renderLogs();
   if (activeWorkTab === 'perf') renderChart();
@@ -3594,10 +3736,136 @@ if (focusedLane && LANE_META[focusedLane]) {
   setChartMode(m.chart, false);
   setLogFilter(m.log, false);
 }
+let lastInstData = null;
+let instCoinFilter = '';
+let instTimer = null;
+
+function renderOiTrapPanel() {
+  const oiSt = lastState?.oi_trap_status || {};
+  const lane = lastPerf?.lanes?.DRY_OI_TRAP || {};
+  const metaEl = document.getElementById('oiTrapMeta');
+  if (metaEl) {
+    const oCnt = Number(lane.open_cnt || 0), cCnt = Number(lane.closed_cnt || 0);
+    const netR = Number(lane.open_r || 0) + Number(lane.closed_r || 0);
+    metaEl.textContent = `${oCnt} Open · ${cCnt} Closed · ${fSignR(netR)} · Cap ${oiSt.max_conc || 8} · 252A Stress PF 1.46 (+99.1R, OOS +61.6R)`;
+  }
+  const tb = document.getElementById('tbOiCross');
+  if (!tb) return;
+  const rows = oiSt.oi1d_cross_strategy || [];
+  tb.innerHTML = rows.length ? rows.map(r => {
+    const isSkip = String(r.action || '').toLowerCase().includes('do not');
+    return `<tr>
+      <td class="l"><strong>${escHtml(r.lane)}</strong></td>
+      <td class="l m">${escHtml(r.oi_neg)}</td>
+      <td class="l ${isSkip ? 'r' : 'g'}">${escHtml(r.oi_pos)}</td>
+      <td class="l ${isSkip ? 'm' : 'g'}">${escHtml(r.oi_ge3)}</td>
+      <td class="l"><span class="badge ${isSkip ? 'st-IDLE' : 'st-WATCH_ARMED'}">${escHtml(r.action)}</span></td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="5" class="l m">Cross-strategy telemetry unavailable.</td></tr>';
+}
+
+function setInstCoin(coin, fromInput = false) {
+  instCoinFilter = String(coin || '').trim().toUpperCase();
+  if (!fromInput) {
+    const inp = document.getElementById('instCoinInput');
+    if (inp) inp.value = instCoinFilter;
+  }
+  document.querySelectorAll('[data-inst-coin]').forEach(b => {
+    b.className = 'flt-btn' + (b.getAttribute('data-inst-coin') === instCoinFilter ? ' active-all' : '');
+  });
+  pollInstOrders(true);
+}
+
+async function refreshInstNow() {
+  try {
+    await fetch('/api/inst-orders/refresh', { method: 'POST' });
+    setTimeout(() => pollInstOrders(true), 1800);
+  } catch (_) {}
+}
+
+function renderInstOrders() {
+  const d = lastInstData;
+  if (!d) return;
+  const metaEl = document.getElementById('instMeta');
+  if (metaEl) {
+    const tStr = d.updated_utc ? String(d.updated_utc).slice(11, 19) + ' UTC' : 'syncing';
+    metaEl.textContent = d.ready
+      ? `Updated ${tStr} · ${d.total_positions || 0} pos · ${d.total_open_orders || 0} live orders${d.error ? ' · partial err' : ''}`
+      : 'Syncing Hyperliquid wallets...';
+  }
+  const nEl = document.getElementById('instNotice');
+  if (nEl && d.anonymity_notice) nEl.textContent = d.anonymity_notice;
+
+  const wStrip = document.getElementById('instWalletsStrip');
+  if (wStrip) {
+    const ws = d.wallets || [];
+    wStrip.innerHTML = ws.map(w => {
+      const tierLbl = w.tier === 'REPORTED_MM' ? 'Reported MM' : (w.tier === 'PROTOCOL_VAULT' ? 'Protocol Vault' : (w.tier === 'REPORTED_FUND' ? 'Reported Fund' : w.tier));
+      const eqTxt = w.account_value_usd != null ? fUsd0(w.account_value_usd) : '—';
+      const cls = w.status === 'ACTIVE' ? 'st-CONFIRMED_NEW' : 'st-IDLE';
+      return `<div class="chip" title="${escHtml((w.address || '') + ' · ' + (w.source || '') + ' · ' + (w.note || ''))}" style="display:inline-flex;align-items:center;gap:6px">
+        <span class="badge ${cls}" style="font-size:10px">${escHtml(tierLbl)}</span>
+        <strong>${escHtml(w.name)}</strong>
+        <span class="m">${eqTxt} · ${Number(w.positions_count || 0)}p / ${Number(w.open_orders_count || 0)}o</span>
+      </div>`;
+    }).join('');
+  }
+
+  const pos = d.positions || [], ords = d.open_orders || [];
+  const pCnt = document.getElementById('instPosCnt'), oCnt = document.getElementById('instOrdCnt');
+  if (pCnt) pCnt.textContent = `(${pos.length}/${d.filtered_positions ?? pos.length})`;
+  if (oCnt) oCnt.textContent = `(${ords.length}/${d.filtered_open_orders ?? ords.length})`;
+
+  const tbP = document.getElementById('tbInstPos');
+  if (tbP) {
+    tbP.innerHTML = pos.length ? pos.map(p => {
+      const isL = p.side === 'LONG', u = Number(p.upnl_usd || 0);
+      return `<tr>
+        <td class="l" title="${escHtml(p.address || '')}"><strong>${escHtml(p.entity)}</strong></td>
+        <td class="l"><strong>${escHtml(p.coin)}</strong></td>
+        <td class="l ${isL ? 'g' : 'r'}" style="font-weight:600">${escHtml(p.side)}</td>
+        <td>${fUsd0(p.notional_usd)}</td>
+        <td>${fPx(p.entry_px)}</td>
+        <td class="m">${p.liq_px != null ? fPx(p.liq_px) : '—'}</td>
+        <td class="${u >= 0 ? 'g' : 'r'}">${fSignUsd(u)}</td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="7" class="l m">${d.ready ? 'No matching institutional positions.' : 'Loading Hyperliquid positions...'}</td></tr>`;
+  }
+
+  const tbO = document.getElementById('tbInstOrds');
+  if (tbO) {
+    tbO.innerHTML = ords.length ? ords.map(o => {
+      const isB = o.side === 'BUY';
+      return `<tr>
+        <td class="l" title="${escHtml(o.address || '')}"><strong>${escHtml(o.entity)}</strong></td>
+        <td class="l"><strong>${escHtml(o.coin)}</strong></td>
+        <td class="l ${isB ? 'g' : 'r'}" style="font-weight:600">${escHtml(o.side)}</td>
+        <td>${fPx(o.limit_px)}</td>
+        <td class="m">${fNum(o.size, 4)}</td>
+        <td>${fUsd0(o.notional_usd)}</td>
+        <td class="l m">${escHtml(o.order_type)}${o.reduce_only ? ' · RO' : ''}</td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="7" class="l m">${d.ready ? 'No matching live resting orders.' : 'Loading Hyperliquid orders...'}</td></tr>`;
+  }
+}
+
+async function pollInstOrders(once = false) {
+  try {
+    const q = instCoinFilter ? `?coin=${encodeURIComponent(instCoinFilter)}&limit=80` : '?limit=80';
+    lastInstData = await fetchJson('/api/inst-orders' + q, 8000);
+    renderInstOrders();
+  } catch (_) {}
+  if (!once) {
+    if (instTimer) clearTimeout(instTimer);
+    instTimer = setTimeout(() => pollInstOrders(false), 60000);
+  }
+}
+
 setWorkTab(activeWorkTab);
 renderSetupDiagrams();
 updateRaySoundBtn();
 pollRays();
+pollInstOrders(false);
 refresh(true);
 </script>
 </body>
